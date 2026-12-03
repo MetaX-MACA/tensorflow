@@ -82,10 +82,7 @@ mkdir workspace && cd workspace
 git clone -b mx/master-2.13.1 https://github.com/MetaX-MACA/tensorflow.git
 
 # 将镜像里自带的依赖（distdir、mcEigen和fComp）迁移到跟tensorflow同目录
-
-### 2.2 安装环境
-
-推荐使用 Python 3.8 + Ubuntu 20.04 及以上版本环境构建。执行构建脚本时会通过 pip 源拉取安装相关依赖包，请确保当前环境支持该功能。
+```
 
 ### 2.3 编译
 
@@ -130,15 +127,15 @@ sed -i '150a\
 按以下选项配置：
 
 ```text
-ROCm support: N
+ROCm support: <直接回车>
 CUDA support: y
-TensorRT support: N
-use clang as CUDA compiler: N
-Please specify which gcc should be used by nvcc as the host compiler: /usr/bin/gcc
-configure ./WORKSPACE for Android builds? [y/N]: N
+TensorRT support: <直接回车>
+use clang as CUDA compiler: <直接回车>
+Please specify which gcc should be used by nvcc as the host compiler: <直接回车>
+configure ./WORKSPACE for Android builds? [y/N]: <直接回车>
 ```
 
-其余选项直接回车使用默认值。
+除 `CUDA support` 输入 `y` 外，其余选项直接回车使用默认值。
 
 
 #### 2.3.3 bazel build
@@ -154,8 +151,6 @@ bazel build --config=cuda --config=nonccl //tensorflow/tools/pip_package:build_p
 
 如果需要使用编译缓存，可以在命令后追加 `--disk_cache=/PATH/YOU/WANT/TO/SAVE`（例如 `--disk_cache=/workspace/.bazel_cache`）。
 
-
-```
 
 #### 2.3.4 生成 whl
 
