@@ -16,24 +16,22 @@ limitations under the License.
 #include "tensorflow/compiler/xla/service/gpu/cusolver_rewriter.h"
 
 #include <cstdlib>
-#include <functional>
 #include <numeric>
-#include <optional>
 #include <vector>
 
-#include "absl/algorithm/container.h"
-#include "tensorflow/compiler/xla/hlo/ir/dfs_hlo_visitor_with_default.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_computation.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_instruction.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_opcode.h"
+#include "absl/types/optional.h"
 #include "tensorflow/compiler/xla/literal.h"
 #include "tensorflow/compiler/xla/literal_util.h"
+#include "tensorflow/compiler/xla/service/dfs_hlo_visitor_with_default.h"
 #include "tensorflow/compiler/xla/service/gpu/ir_emission_utils.h"
-#include "tensorflow/compiler/xla/stream_executor/blas.h"
+#include "tensorflow/compiler/xla/service/hlo_computation.h"
+#include "tensorflow/compiler/xla/service/hlo_instruction.h"
+#include "tensorflow/compiler/xla/service/hlo_opcode.h"
 #include "tensorflow/compiler/xla/util.h"
 #include "tensorflow/compiler/xla/xla_data.pb.h"
-#include "tensorflow/tsl/platform/logging.h"
-#include "tensorflow/tsl/platform/status.h"
+#include "tensorflow/core/lib/core/status.h"
+#include "tensorflow/core/platform/logging.h"
+#include "tensorflow/stream_executor/blas.h"
 
 namespace xla {
 namespace gpu {
@@ -48,7 +46,7 @@ void SetFortranLayout(Shape* shape) {
             shape->mutable_layout()->mutable_minor_to_major()->at(1));
 }
 
-StatusOr<HloInstruction*> CreateCholesky(GpuSolverContext* context,
+StatusOr<HloInstruction*> CreateCholesky(CusolverContext* context,
                                          HloInstruction* operand,
                                          const CholeskyOptions& options,
                                          const OpMetadata& metadata) {
@@ -57,21 +55,19 @@ StatusOr<HloInstruction*> CreateCholesky(GpuSolverContext* context,
   Shape a_shape = operand->shape();
   int ndim = a_shape.dimensions_size();
   CHECK_GE(ndim, 2);
-  int64_t n = a_shape.dimensions(ndim - 1);
+  int64 n = a_shape.dimensions(ndim - 1);
 
-  std::vector<int64_t> batch_dims(a_shape.dimensions().begin(),
-                                  a_shape.dimensions().end() - 2);
-  std::vector<int64_t> batch_dim_ids(batch_dims.size());
+  std::vector<int64> batch_dims(a_shape.dimensions().begin(),
+                                a_shape.dimensions().end() - 2);
+  std::vector<int64> batch_dim_ids(batch_dims.size());
   absl::c_iota(batch_dim_ids, 0);
-  int64_t batch_size = absl::c_accumulate(batch_dims, 1, std::multiplies<>{});
 
   // Find the workspace size.
   se::blas::UpperLower uplo = options.lower() ? se::blas::UpperLower::kLower
                                               : se::blas::UpperLower::kUpper;
-  int64_t workspace_size;  // Number of elements of size a_shape.element_type()
-  TF_ASSIGN_OR_RETURN(
-      workspace_size,
-      context->PotrfBufferSize(a_shape.element_type(), uplo, n, n, batch_size));
+  int64 workspace_size;  // Number of elements of size a_shape.element_type()
+  TF_ASSIGN_OR_RETURN(workspace_size, context->PotrfBufferSize(
+                                          a_shape.element_type(), uplo, n, n));
 
   // TODO(phawkins): Ideally we would relax this constraint. What we actually
   // want is that:
@@ -130,8 +126,10 @@ StatusOr<HloInstruction*> CreateCholesky(GpuSolverContext* context,
   return select;
 }
 
+}  // namespace
+
 // Tries to rewrite a single convolution into a call to cudnn.
-StatusOr<bool> RunOnInstruction(GpuSolverContext* context,
+StatusOr<bool> RunOnInstruction(CusolverContext* context,
                                 HloInstruction* instruction) {
   if (instruction->opcode() != HloOpcode::kCholesky) {
     return false;
@@ -150,12 +148,9 @@ StatusOr<bool> RunOnInstruction(GpuSolverContext* context,
   return true;
 }
 
-}  // namespace
-
 // Rewrites the convolutions in the given computation into calls to cudnn.
 // Returns true if it made any changes.
-StatusOr<bool> GpusolverRewriter::RunOnComputation(
-    HloComputation* computation) {
+StatusOr<bool> CusolverRewriter::RunOnComputation(HloComputation* computation) {
   std::vector<HloInstruction*> cusolver_calls;
   for (auto* hlo : computation->instructions()) {
     if (hlo->opcode() == HloOpcode::kCholesky) {
@@ -167,7 +162,8 @@ StatusOr<bool> GpusolverRewriter::RunOnComputation(
     return false;
   }
 
-  TF_ASSIGN_OR_RETURN(GpuSolverContext context, GpuSolverContext::Create());
+  TF_ASSIGN_OR_RETURN(CusolverContext context,
+                      CusolverContext::Create(/*stream=*/nullptr));
 
   bool changed = false;
   for (HloInstruction* instruction : cusolver_calls) {
@@ -177,14 +173,11 @@ StatusOr<bool> GpusolverRewriter::RunOnComputation(
   return changed;
 }
 
-GpusolverRewriter::GpusolverRewriter() = default;
+CusolverRewriter::CusolverRewriter() = default;
 
-StatusOr<bool> GpusolverRewriter::Run(
-    HloModule* module,
-    const absl::flat_hash_set<absl::string_view>& execution_threads) {
+StatusOr<bool> CusolverRewriter::Run(HloModule* module) {
   bool changed = false;
-  for (HloComputation* computation :
-       module->MakeNonfusionComputations(execution_threads)) {
+  for (HloComputation* computation : module->MakeNonfusionComputations()) {
     TF_ASSIGN_OR_RETURN(bool result, RunOnComputation(computation));
     changed |= result;
   }

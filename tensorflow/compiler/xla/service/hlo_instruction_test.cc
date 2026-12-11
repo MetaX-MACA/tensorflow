@@ -13,29 +13,29 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "tensorflow/compiler/xla/hlo/ir/hlo_instruction.h"
+#include "tensorflow/compiler/xla/service/hlo_instruction.h"
 
-#include <optional>
 #include <set>
-#include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"
-#include "tensorflow/compiler/xla/hlo/ir/dfs_hlo_visitor_with_default.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_casting_utils.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_computation.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_instructions.h"
 #include "tensorflow/compiler/xla/literal.h"
 #include "tensorflow/compiler/xla/protobuf_util.h"
+#include "tensorflow/compiler/xla/service/dfs_hlo_visitor_with_default.h"
 #include "tensorflow/compiler/xla/service/gpu/backend_configs.pb.h"
+#include "tensorflow/compiler/xla/service/hlo_casting_utils.h"
+#include "tensorflow/compiler/xla/service/hlo_computation.h"
+#include "tensorflow/compiler/xla/service/hlo_instructions.h"
+#include "tensorflow/compiler/xla/service/hlo_parser.h"
 #include "tensorflow/compiler/xla/shape_util.h"
 #include "tensorflow/compiler/xla/test.h"
 #include "tensorflow/compiler/xla/test_helpers.h"
 #include "tensorflow/compiler/xla/tests/hlo_test_base.h"
 #include "tensorflow/compiler/xla/util.h"
 #include "tensorflow/compiler/xla/window_util.h"
-#include "tensorflow/tsl/lib/core/status_test_util.h"
+#include "tensorflow/core/lib/core/status_test_util.h"
 
 namespace xla {
 namespace {
@@ -61,13 +61,13 @@ class OpAndUserCollectingVisitor : public DfsHloVisitorWithDefault {
   Status HandleParameter(HloInstruction* parameter) override {
     EXPECT_FALSE(count_.contains(parameter));
     count_[parameter] = GetCountsForNode(parameter);
-    return OkStatus();
+    return Status::OK();
   }
 
   Status HandleConstant(HloInstruction* constant) override {
     EXPECT_FALSE(count_.contains(constant));
     count_[constant] = GetCountsForNode(constant);
-    return OkStatus();
+    return Status::OK();
   }
 
   Status HandleAdd(HloInstruction* add) override {
@@ -77,7 +77,7 @@ class OpAndUserCollectingVisitor : public DfsHloVisitorWithDefault {
     EXPECT_TRUE(count_.contains(lhs));
     EXPECT_TRUE(count_.contains(rhs));
     count_[add] = GetCountsForNode(add);
-    return OkStatus();
+    return Status::OK();
   }
 
   Status HandleNegate(HloInstruction* negate) override {
@@ -85,7 +85,7 @@ class OpAndUserCollectingVisitor : public DfsHloVisitorWithDefault {
     EXPECT_FALSE(count_.contains(negate));
     EXPECT_TRUE(count_.contains(operand));
     count_[negate] = GetCountsForNode(negate);
-    return OkStatus();
+    return Status::OK();
   }
 
   Status HandleMap(HloInstruction* map) override {
@@ -94,7 +94,7 @@ class OpAndUserCollectingVisitor : public DfsHloVisitorWithDefault {
       EXPECT_TRUE(count_.contains(arg));
     }
     count_[map] = GetCountsForNode(map);
-    return OkStatus();
+    return Status::OK();
   }
 
   Status HandleReduce(HloInstruction* reduce) override {
@@ -104,16 +104,16 @@ class OpAndUserCollectingVisitor : public DfsHloVisitorWithDefault {
     EXPECT_TRUE(count_.contains(arg));
     EXPECT_TRUE(count_.contains(init_value));
     count_[reduce] = GetCountsForNode(reduce);
-    return OkStatus();
+    return Status::OK();
   }
 
-  int64_t NumOperands(const HloInstruction* node) {
+  int64 NumOperands(const HloInstruction* node) {
     auto count_iterator = count_.find(node);
     EXPECT_NE(count_.end(), count_iterator);
     return count_iterator->second.operand_count;
   }
 
-  int64_t NumUsers(const HloInstruction* node) {
+  int64 NumUsers(const HloInstruction* node) {
     auto count_iterator = count_.find(node);
     EXPECT_NE(count_.end(), count_iterator);
     return count_iterator->second.user_count;
@@ -121,8 +121,8 @@ class OpAndUserCollectingVisitor : public DfsHloVisitorWithDefault {
 
  private:
   struct NumOpsAndUsers {
-    int64_t operand_count;
-    int64_t user_count;
+    int64 operand_count;
+    int64 user_count;
   };
 
   // Helper function to count operands and users for the given HLO.
@@ -572,12 +572,12 @@ class NodeCollectorAndPostProcessor : public DfsHloVisitorWithDefault {
 
   Status Postprocess(HloInstruction* hlo) override {
     post_processed_nodes_.push_back(hlo);
-    return OkStatus();
+    return Status::OK();
   }
 
   Status DefaultAction(HloInstruction* hlo_instruction) override {
     visited_nodes_.push_back(hlo_instruction);
-    return OkStatus();
+    return Status::OK();
   }
 
   const std::vector<const HloInstruction*>& visited_nodes() {
@@ -711,104 +711,6 @@ TEST_F(HloInstructionTest, PreserveMetadataInFusionAndClone) {
   EXPECT_TRUE(protobuf_util::ProtobufEquals(metadata, fusion->metadata()));
 }
 
-TEST_F(HloInstructionTest, BinaryCallOp) {
-  HloComputation::Builder builder(TestName());
-  // Create a call instruction containing a single binary operation.
-  auto constant1 = builder.AddInstruction(
-      HloInstruction::CreateConstant(LiteralUtil::CreateR0<float>(1.1f)));
-  auto constant2 = builder.AddInstruction(
-      HloInstruction::CreateConstant(LiteralUtil::CreateR0<float>(42.1f)));
-  auto add = builder.AddInstruction(HloInstruction::CreateBinary(
-      r0f32_, HloOpcode::kAdd, constant1, constant2));
-  auto module = CreateNewVerifiedModule();
-  auto* computation = module->AddEntryComputation(builder.Build());
-  auto* call = computation->CreateCallInstruction({add});
-
-  EXPECT_THAT(call->operands(), ElementsAre(constant1, constant2));
-  EXPECT_THAT(constant1->users(), ElementsAre(call));
-  EXPECT_THAT(constant2->users(), ElementsAre(call));
-}
-
-TEST_F(HloInstructionTest, ChainCallOp) {
-  HloComputation::Builder builder(TestName());
-  // Create a chain of called unary ops.
-  auto constant = builder.AddInstruction(
-      HloInstruction::CreateConstant(LiteralUtil::CreateR0<float>(1.1f)));
-  auto exp1 = builder.AddInstruction(
-      HloInstruction::CreateUnary(r0f32_, HloOpcode::kExp, constant));
-  auto exp2 = builder.AddInstruction(
-      HloInstruction::CreateUnary(r0f32_, HloOpcode::kExp, exp1));
-  auto exp3 = builder.AddInstruction(
-      HloInstruction::CreateUnary(r0f32_, HloOpcode::kExp, exp2));
-
-  auto module = CreateNewVerifiedModule();
-  auto* computation = module->AddEntryComputation(builder.Build());
-  auto* call = computation->CreateCallInstruction({exp3, exp2, exp1});
-
-  EXPECT_THAT(call->operands(), ElementsAre(constant));
-  EXPECT_THAT(constant->users(), ElementsAre(call));
-}
-
-TEST_F(HloInstructionTest, MultiOutputCallOp) {
-  HloComputation::Builder builder(TestName());
-  // Create a chain of called unary ops.
-  auto constant = builder.AddInstruction(
-      HloInstruction::CreateConstant(LiteralUtil::CreateR0<float>(1.1f)));
-  auto exp1 = builder.AddInstruction(
-      HloInstruction::CreateUnary(r0f32_, HloOpcode::kExp, constant));
-  auto exp2 = builder.AddInstruction(
-      HloInstruction::CreateUnary(r0f32_, HloOpcode::kExp, exp1));
-  auto exp3 = builder.AddInstruction(
-      HloInstruction::CreateUnary(r0f32_, HloOpcode::kExp, exp2));
-  auto exp4 = builder.AddInstruction(
-      HloInstruction::CreateUnary(r0f32_, HloOpcode::kExp, constant));
-  auto add = builder.AddInstruction(
-      HloInstruction::CreateBinary(r0f32_, HloOpcode::kAdd, exp3, exp4));
-
-  auto module = CreateNewVerifiedModule();
-  auto* computation = module->AddEntryComputation(builder.Build());
-  auto* call = computation->CreateCallInstruction({exp3, exp2, exp1});
-  call->AppendInstructionIntoCalledComputation(exp4, /*add_output=*/true);
-
-  EXPECT_THAT(call->operands(), ElementsAre(constant));
-  EXPECT_EQ(add->operand(0)->opcode(), HloOpcode::kGetTupleElement);
-  EXPECT_THAT(add->operand(0)->operands(), ElementsAre(call));
-  EXPECT_EQ(add->operand(1)->opcode(), HloOpcode::kGetTupleElement);
-  EXPECT_THAT(add->operand(1)->operands(), ElementsAre(call));
-}
-
-TEST_F(HloInstructionTest, AsyncOp) {
-  HloComputation::Builder builder(TestName());
-  // Create a call instruction containing a single binary operation.
-  auto constant1 = builder.AddInstruction(
-      HloInstruction::CreateConstant(LiteralUtil::CreateR0<float>(1.1f)));
-  auto constant2 = builder.AddInstruction(
-      HloInstruction::CreateConstant(LiteralUtil::CreateR0<float>(42.1f)));
-  auto add = builder.AddInstruction(HloInstruction::CreateBinary(
-      r0f32_, HloOpcode::kAdd, constant1, constant2));
-  auto module = CreateNewVerifiedModule();
-  auto* computation = module->AddEntryComputation(builder.Build());
-  TF_ASSERT_OK_AND_ASSIGN(
-      auto* async_done,
-      computation->CreateAsyncInstructions(
-          add, {ShapeUtil::MakeScalarShape(U32)}, "parallel_thread"));
-  auto* async_start = async_done->operand(0);
-
-  EXPECT_EQ(async_start->shape().tuple_shapes_size(), 3);
-  EXPECT_EQ(async_start->async_execution_thread(), "parallel_thread");
-  EXPECT_EQ(async_done->async_execution_thread(), "parallel_thread");
-  EXPECT_TRUE(ShapeUtil::Equal(async_start->shape().tuple_shapes(2),
-                               ShapeUtil::MakeScalarShape(U32)));
-  EXPECT_EQ(async_start->async_wrapped_computation()->execution_thread(),
-            "parallel_thread");
-  EXPECT_EQ(async_done->async_wrapped_computation()->execution_thread(),
-            "parallel_thread");
-  EXPECT_THAT(async_start->operands(), ElementsAre(constant1, constant2));
-  EXPECT_THAT(constant1->users(), ElementsAre(async_start));
-  EXPECT_THAT(constant2->users(), ElementsAre(async_start));
-  EXPECT_EQ(computation->root_instruction(), async_done);
-}
-
 TEST_F(HloInstructionTest, PreserveOutfeedShapeThroughClone) {
   HloComputation::Builder builder(TestName());
   auto constant = builder.AddInstruction(
@@ -816,8 +718,8 @@ TEST_F(HloInstructionTest, PreserveOutfeedShapeThroughClone) {
           {1, 2},
           {3, 4},
       })));
-  auto shape10 = ShapeUtil::MakeShapeWithDenseLayout(F32, {2, 2}, {1, 0});
-  auto shape01 = ShapeUtil::MakeShapeWithDenseLayout(F32, {2, 2}, {0, 1});
+  auto shape10 = ShapeUtil::MakeShapeWithLayout(F32, {2, 2}, {1, 0});
+  auto shape01 = ShapeUtil::MakeShapeWithLayout(F32, {2, 2}, {0, 1});
   auto token = builder.AddInstruction(HloInstruction::CreateToken());
   auto outfeed10 = builder.AddInstruction(
       HloInstruction::CreateOutfeed(shape10, constant, token, ""));
@@ -846,66 +748,6 @@ TEST_F(HloInstructionTest, PreserveTupleShapeThroughClone) {
        ->mutable_layout() = LayoutUtil::MakeLayout({1, 0});
   auto tuple_clone = tuple->Clone();
   EXPECT_TRUE(ShapeUtil::Equal(tuple_clone->shape(), tuple->shape()));
-}
-
-TEST_F(HloInstructionTest, PreserveShardingThroughCompatibleClone) {
-  HloSharding sharding = HloSharding::AssignDevice(5);
-  HloComputation::Builder builder(TestName());
-  auto* constant = builder.AddInstruction(
-      HloInstruction::CreateConstant(LiteralUtil::CreateR2<float>({
-          {1, 2},
-          {3, 4},
-      })));
-  auto* tuple =
-      builder.AddInstruction(HloInstruction::CreateTuple({constant, constant}));
-  HloSharding tuple_sharding =
-      HloSharding::SingleTuple(tuple->shape(), sharding);
-  tuple->set_sharding(tuple_sharding);
-  // Compatible with original shape as tuple tree structure and leaf ranks are
-  // identical
-  auto clone_shape = ShapeUtil::MakeShape(F32, {3, 3});
-  clone_shape = ShapeUtil::MakeTupleShape({clone_shape, clone_shape});
-  auto tuple_clone = tuple->CloneWithNewOperands(clone_shape, {});
-  EXPECT_EQ(tuple_clone->sharding(), tuple_sharding);
-}
-
-TEST_F(HloInstructionTest,
-       DoNotPreserveShardingThroughTupleTreeIncompatibleClone) {
-  HloSharding sharding = HloSharding::AssignDevice(5);
-  HloComputation::Builder builder(TestName());
-  auto* constant = builder.AddInstruction(
-      HloInstruction::CreateConstant(LiteralUtil::CreateR2<float>({
-          {1, 2},
-          {3, 4},
-      })));
-  auto* tuple =
-      builder.AddInstruction(HloInstruction::CreateTuple({constant, constant}));
-  tuple->set_sharding(HloSharding::SingleTuple(tuple->shape(), sharding));
-  // Incompatible with original shape as tuple tree structure is different
-  auto clone_shape = ShapeUtil::MakeShape(F32, {2, 2});
-  clone_shape =
-      ShapeUtil::MakeTupleShape({clone_shape, clone_shape, clone_shape});
-  auto tuple_clone = tuple->CloneWithNewOperands(clone_shape, {});
-  EXPECT_FALSE(tuple_clone->has_sharding());
-}
-
-TEST_F(HloInstructionTest,
-       DoNotPreserveShardingThroughLeafRankIncompatibleClone) {
-  HloSharding sharding = HloSharding::AssignDevice(5);
-  HloComputation::Builder builder(TestName());
-  auto* constant = builder.AddInstruction(
-      HloInstruction::CreateConstant(LiteralUtil::CreateR2<float>({
-          {1, 2},
-          {3, 4},
-      })));
-  auto* tuple =
-      builder.AddInstruction(HloInstruction::CreateTuple({constant, constant}));
-  tuple->set_sharding(HloSharding::SingleTuple(tuple->shape(), sharding));
-  // Incompatible with original shape as tuple tree structure is different
-  auto clone_shape = ShapeUtil::MakeShape(F32, {1, 2, 3});
-  clone_shape = ShapeUtil::MakeTupleShape({clone_shape, clone_shape});
-  auto tuple_clone = tuple->CloneWithNewOperands(clone_shape, {});
-  EXPECT_FALSE(tuple_clone->has_sharding());
 }
 
 TEST_F(HloInstructionTest, FusionOpWithCalledComputations) {
@@ -1109,7 +951,7 @@ ENTRY entry (param: f32[]) -> (f32[], f32[], f32[]) {
  }
 )";
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
-                          ParseAndReturnVerifiedModule(hlo_string));
+                          ParseAndReturnUnverifiedModule(hlo_string));
 
   auto* root = module->entry_computation()->root_instruction();
   auto* t1 = root->operand(0);
@@ -1148,7 +990,7 @@ TEST_F(HloInstructionTest, FunctionVisitor) {
     EXPECT_FALSE(visit_order.contains(inst));
     visit_order[inst] = visit_num;
     visit_num++;
-    return OkStatus();
+    return Status::OK();
   });
   EXPECT_IS_OK(add->Accept(&visitor));
 
@@ -1180,8 +1022,7 @@ TEST_F(HloInstructionTest, FullyElementwise) {
 
 TEST_F(HloInstructionTest, MapIsElementwise) {
   auto module = CreateNewVerifiedModule();
-  const Shape r2f32 =
-      ShapeUtil::MakeShapeWithDenseLayout(F32, {10, 10}, {1, 0});
+  const Shape r2f32 = ShapeUtil::MakeShapeWithLayout(F32, {10, 10}, {1, 0});
   HloComputation::Builder builder(TestName());
   HloComputation::Builder map_builder("id");
   map_builder.AddInstruction(
@@ -1236,7 +1077,7 @@ TEST_F(HloInstructionTest, PartiallyElementwise) {
   HloInstruction* fusion = computation->CreateFusionInstruction(
       {max, broadcast, div, mul}, HloInstruction::FusionKind::kLoop);
   EXPECT_FALSE(fusion->IsElementwise());
-  for (int64_t operand_idx = 0; operand_idx < fusion->operand_count();
+  for (int64 operand_idx = 0; operand_idx < fusion->operand_count();
        ++operand_idx) {
     const HloInstruction* operand = fusion->operand(operand_idx);
     if (operand == p3) {
@@ -1277,7 +1118,7 @@ TEST_F(HloInstructionTest, PartiallyElementwiseWithReuse) {
   HloInstruction* fusion = computation->CreateFusionInstruction(
       {sub, broadcast, min}, HloInstruction::FusionKind::kLoop);
   EXPECT_FALSE(fusion->IsElementwise());
-  for (int64_t operand_idx = 0; operand_idx < fusion->operand_count();
+  for (int64 operand_idx = 0; operand_idx < fusion->operand_count();
        ++operand_idx) {
     if (fusion->operand(operand_idx) == y) {
       EXPECT_FALSE(fusion->IsElementwiseOnOperand(operand_idx));
@@ -1346,12 +1187,11 @@ TEST_F(HloInstructionTest, FuseInstructionKeepsInstruction) {
     p2 = f32[32,32]{1,0} parameter(0)
     p3 = f32[32,32]{1,0} parameter(1)
     c1 = f32[] constant(1)
-    broadcast = f32[32,32]{1,0} broadcast(c1), dimensions={}
     mul = f32[32,32]{1,0} multiply(p2, p3)
-    ROOT add = f32[32,32]{1,0} fusion(mul, broadcast), kind=kLoop, calls=fused_add
+    ROOT add = f32[32,32]{1,0} fusion(mul, c1), kind=kLoop, calls=fused_add
   })";
   TF_ASSERT_OK_AND_ASSIGN(auto module,
-                          ParseAndReturnVerifiedModule(kHloString));
+                          ParseAndReturnUnverifiedModule(kHloString));
   HloInstruction* fused_add = module->entry_computation()->root_instruction();
   HloInstruction* mul = fused_add->mutable_operand(0);
   EXPECT_EQ(1, mul->user_count());
@@ -1375,12 +1215,11 @@ TEST_F(HloInstructionTest, FuseInstructionIntoMultiOutputKeepsInstruction) {
     p3 = f32[32,32]{1,0} parameter(1)
     c1 = f32[] constant(1)
     mul = f32[32,32]{1,0} multiply(p2, p3)
-    broadcast = f32[32,32]{1,0} broadcast(c1), dimensions={}
-    add = f32[32,32]{1,0} fusion(mul, broadcast), kind=kLoop, calls=fused_add
+    add = f32[32,32]{1,0} fusion(mul, c1), kind=kLoop, calls=fused_add
     ROOT root = (f32[32,32]{1,0}, f32[32,32]{1,0}) tuple(mul, add)
   })";
   TF_ASSERT_OK_AND_ASSIGN(auto module,
-                          ParseAndReturnVerifiedModule(kHloString));
+                          ParseAndReturnUnverifiedModule(kHloString));
   HloInstruction* root = module->entry_computation()->root_instruction();
   HloInstruction* mul = root->mutable_operand(0);
   HloInstruction* fused_add = root->mutable_operand(1);
@@ -1690,8 +1529,7 @@ TEST_F(HloInstructionTest, StringifyScatter) {
               /*inserted_window_dims=*/{},
               /*scatter_dims_to_operand_dims=*/{0, 1, 2, 3, 4},
               /*index_vector_dim=*/2),
-          /*indices_are_sorted=*/false,
-          /*unique_indices=*/false));
+          /*indices_are_sorted=*/false));
   module->AddEntryComputation(builder.Build());
 
   EXPECT_EQ(
@@ -1705,174 +1543,7 @@ TEST_F(HloInstructionTest, StringifyScatter) {
       "to_apply=%Scatter.update");
 }
 
-TEST_F(HloInstructionTest, StringifyAsyncOps) {
-  const Shape s1 = ShapeUtil::MakeShape(F32, {10});
-  const Shape s2 = ShapeUtil::MakeShape(F32, {20});
-  const Shape s_tuple = ShapeUtil::MakeTupleShape(
-      {ShapeUtil::MakeTupleShape({s1}), s2, ShapeUtil::MakeShape(S32, {})});
-
-  HloComputation::Builder async_builder("AsyncOp");
-  HloInstruction* param = async_builder.AddInstruction(
-      HloInstruction::CreateParameter(0, s1, "p0"));
-  async_builder.AddInstruction(
-      HloInstruction::CreateCustomCall(s2, {param},
-                                       /*custom_call_target=*/"foo"));
-  std::unique_ptr<HloComputation> async_computation = async_builder.Build();
-
-  HloComputation::Builder entry_builder("Entry");
-  HloInstruction* entry_param = entry_builder.AddInstruction(
-      HloInstruction::CreateParameter(0, s1, "p0"));
-  HloInstruction* async_start =
-      entry_builder.AddInstruction(HloInstruction::CreateAsyncStart(
-          s_tuple, {entry_param}, async_computation.get(),
-          /*async_group_id=*/std::nullopt,
-          /*async_execution_thread=*/"parallel_thread"));
-  HloInstruction* async_update =
-      entry_builder.AddInstruction(HloInstruction::CreateAsyncUpdate(
-          s_tuple, async_start, async_computation.get(),
-          /*async_group_id=*/std::nullopt,
-          /*async_execution_thread=*/"parallel_thread"));
-  entry_builder.AddInstruction(HloInstruction::CreateAsyncDone(
-      s2, async_update, async_computation.get(),
-      /*async_group_id=*/std::nullopt,
-      /*async_execution_thread=*/"parallel_thread"));
-
-  auto module = CreateNewVerifiedModule();
-  module->AddEntryComputation(entry_builder.Build());
-  module->AddEmbeddedComputation(std::move(async_computation));
-
-  const std::string expected_with_syntax_sugar =
-      R"(HloModule StringifyAsyncOps, entry_computation_layout={(f32[10]{0})->f32[20]{0}}
-
-ENTRY %Entry (p0: f32[10]) -> f32[20] {
-  %p0 = f32[10]{0} parameter(0)
-  %custom-call-start = ((f32[10]{0}), f32[20]{0}, s32[]) custom-call-start(f32[10]{0} %p0), async_execution_thread="parallel_thread", custom_call_target="foo"
-  %custom-call-update = ((f32[10]{0}), f32[20]{0}, s32[]) custom-call-update(((f32[10]{0}), f32[20]{0}, s32[]) %custom-call-start), async_execution_thread="parallel_thread", custom_call_target="foo"
-  ROOT %custom-call-done = f32[20]{0} custom-call-done(((f32[10]{0}), f32[20]{0}, s32[]) %custom-call-update), async_execution_thread="parallel_thread", custom_call_target="foo"
-}
-
-)";
-  EXPECT_EQ(module->ToString(), expected_with_syntax_sugar);
-  const std::string expected_without_syntax_sugar =
-      R"(HloModule StringifyAsyncOps, entry_computation_layout={(f32[10]{0})->f32[20]{0}}
-
-%AsyncOp (p0.1: f32[10]) -> f32[20] {
-  %p0.1 = f32[10]{0} parameter(0)
-  ROOT %custom-call = f32[20]{0} custom-call(f32[10]{0} %p0.1), custom_call_target="foo"
-}, execution_thread="parallel_thread"
-
-ENTRY %Entry (p0: f32[10]) -> f32[20] {
-  %p0 = f32[10]{0} parameter(0)
-  %custom-call-start = ((f32[10]{0}), f32[20]{0}, s32[]) async-start(f32[10]{0} %p0), async_execution_thread="parallel_thread", calls=%AsyncOp
-  %custom-call-update = ((f32[10]{0}), f32[20]{0}, s32[]) async-update(((f32[10]{0}), f32[20]{0}, s32[]) %custom-call-start), async_execution_thread="parallel_thread", calls=%AsyncOp
-  ROOT %custom-call-done = f32[20]{0} async-done(((f32[10]{0}), f32[20]{0}, s32[]) %custom-call-update), async_execution_thread="parallel_thread", calls=%AsyncOp
-}
-
-)";
-  auto options = HloPrintOptions().set_syntax_sugar_async_ops(false);
-  EXPECT_EQ(module->ToString(options), expected_without_syntax_sugar);
-}
-
-TEST_F(HloInstructionTest, StringifyAsyncOpsWithReduceScatter) {
-  const Shape rs_input_shape = ShapeUtil::MakeShape(F32, {20});
-  const Shape rs_output_shape = ShapeUtil::MakeShape(F32, {10});
-
-  std::unique_ptr<HloComputation> add_computation;
-  {
-    const Shape scalar_shape = ShapeUtil::MakeScalarShape(F32);
-    HloComputation::Builder add_builder("add");
-    HloInstruction* param0 = add_builder.AddInstruction(
-        HloInstruction::CreateParameter(0, scalar_shape, "p0"));
-    HloInstruction* param1 = add_builder.AddInstruction(
-        HloInstruction::CreateParameter(1, scalar_shape, "p1"));
-    add_builder.AddInstruction(HloInstruction::CreateBinary(
-        scalar_shape, HloOpcode::kAdd, param0, param1));
-    add_computation = add_builder.Build();
-  }
-
-  std::unique_ptr<HloComputation> async_computation;
-  {
-    HloComputation::Builder async_builder("AsyncOp");
-    HloInstruction* param = async_builder.AddInstruction(
-        HloInstruction::CreateParameter(0, rs_input_shape, "pasync"));
-    async_builder.AddInstruction(HloInstruction::CreateReduceScatter(
-        rs_output_shape, {param}, add_computation.get(), {}, false,
-        std::nullopt, false, 0));
-    async_computation = async_builder.Build();
-  }
-
-  const Shape async_start_shape = ShapeUtil::MakeTupleShape(
-      {ShapeUtil::MakeTupleShape({rs_input_shape}), rs_output_shape});
-
-  HloComputation::Builder entry_builder("Entry");
-  HloInstruction* entry_param = entry_builder.AddInstruction(
-      HloInstruction::CreateParameter(0, rs_input_shape, "pentry"));
-  HloInstruction* async_start =
-      entry_builder.AddInstruction(HloInstruction::CreateAsyncStart(
-          async_start_shape, {entry_param}, async_computation.get(),
-          /*async_group_id=*/std::nullopt,
-          /*async_execution_thread=*/"parallel_thread"));
-  HloInstruction* async_update =
-      entry_builder.AddInstruction(HloInstruction::CreateAsyncUpdate(
-          async_start_shape, async_start, async_computation.get(),
-          /*async_group_id=*/std::nullopt,
-          /*async_execution_thread=*/"parallel_thread"));
-  entry_builder.AddInstruction(HloInstruction::CreateAsyncDone(
-      rs_output_shape, async_update, async_computation.get(),
-      /*async_group_id=*/std::nullopt,
-      /*async_execution_thread=*/"parallel_thread"));
-
-  auto module = CreateNewVerifiedModule();
-  module->AddEntryComputation(entry_builder.Build());
-  module->AddEmbeddedComputation(std::move(async_computation));
-  module->AddEmbeddedComputation(std::move(add_computation));
-
-  const std::string expected_with_syntax_sugar =
-      R"(HloModule StringifyAsyncOpsWithReduceScatter, entry_computation_layout={(f32[20]{0})->f32[10]{0}}
-
-%add (p0: f32[], p1: f32[]) -> f32[] {
-  %p0 = f32[] parameter(0)
-  %p1 = f32[] parameter(1)
-  ROOT %add = f32[] add(f32[] %p0, f32[] %p1)
-}, execution_thread="parallel_thread"
-
-ENTRY %Entry (pentry: f32[20]) -> f32[10] {
-  %pentry = f32[20]{0} parameter(0)
-  %reduce-scatter-start = ((f32[20]{0}), f32[10]{0}) reduce-scatter-start(f32[20]{0} %pentry), async_execution_thread="parallel_thread", replica_groups={}, dimensions={0}, to_apply=%add
-  %reduce-scatter-update = ((f32[20]{0}), f32[10]{0}) reduce-scatter-update(((f32[20]{0}), f32[10]{0}) %reduce-scatter-start), async_execution_thread="parallel_thread", replica_groups={}, dimensions={0}, to_apply=%add
-  ROOT %reduce-scatter-done = f32[10]{0} reduce-scatter-done(((f32[20]{0}), f32[10]{0}) %reduce-scatter-update), async_execution_thread="parallel_thread", replica_groups={}, dimensions={0}, to_apply=%add
-}
-
-)";
-  EXPECT_EQ(module->ToString(), expected_with_syntax_sugar);
-
-  const std::string expected_without_syntax_sugar =
-      R"(HloModule StringifyAsyncOpsWithReduceScatter, entry_computation_layout={(f32[20]{0})->f32[10]{0}}
-
-%add (p0: f32[], p1: f32[]) -> f32[] {
-  %p0 = f32[] parameter(0)
-  %p1 = f32[] parameter(1)
-  ROOT %add = f32[] add(f32[] %p0, f32[] %p1)
-}, execution_thread="parallel_thread"
-
-%AsyncOp (pasync: f32[20]) -> f32[10] {
-  %pasync = f32[20]{0} parameter(0)
-  ROOT %reduce-scatter = f32[10]{0} reduce-scatter(f32[20]{0} %pasync), replica_groups={}, dimensions={0}, to_apply=%add
-}, execution_thread="parallel_thread"
-
-ENTRY %Entry (pentry: f32[20]) -> f32[10] {
-  %pentry = f32[20]{0} parameter(0)
-  %reduce-scatter-start = ((f32[20]{0}), f32[10]{0}) async-start(f32[20]{0} %pentry), async_execution_thread="parallel_thread", calls=%AsyncOp
-  %reduce-scatter-update = ((f32[20]{0}), f32[10]{0}) async-update(((f32[20]{0}), f32[10]{0}) %reduce-scatter-start), async_execution_thread="parallel_thread", calls=%AsyncOp
-  ROOT %reduce-scatter-done = f32[10]{0} async-done(((f32[20]{0}), f32[10]{0}) %reduce-scatter-update), async_execution_thread="parallel_thread", calls=%AsyncOp
-}
-
-)";
-  auto options = HloPrintOptions().set_syntax_sugar_async_ops(false);
-  EXPECT_EQ(module->ToString(options), expected_without_syntax_sugar);
-}
-
-TEST_F(HloInstructionTest, CanonicalStringificationFusion) {
+TEST_F(HloInstructionTest, CanonnicalStringificationFusion) {
   // Tests stringification of a simple op, fusion, while, and conditional.
   const Shape s1 = ShapeUtil::MakeShape(F32, {5, 10});
   const Shape s2 = ShapeUtil::MakeShape(F32, {20, 10});
@@ -1900,26 +1571,21 @@ TEST_F(HloInstructionTest, CanonicalStringificationFusion) {
 
   auto module = CreateNewVerifiedModule();
   auto* computation = module->AddEntryComputation(builder.Build());
-  constexpr char kParallelThreadName[] = "parallel_thread";
-  computation->SetExecutionThread(kParallelThreadName);
   HloInstruction* fusion = computation->CreateFusionInstruction(
       {dot, reshape}, HloInstruction::FusionKind::kLoop);
-  fusion->set_called_computations_execution_thread(
-      kParallelThreadName,
-      /*skip_async_execution_thread_overwrite*/ false);
 
-  const std::string expected_fusion =
+  const string expected_fusion =
       R"(f32[5,20]{1,0} fusion(f32[5,10]{1,0}, f32[20,10]{1,0}), kind=kLoop, calls=
 {
   tmp_0 = f32[5,10]{1,0} parameter(0)
   tmp_1 = f32[20,10]{1,0} parameter(1)
   tmp_2 = f32[10,20]{1,0} transpose(f32[20,10]{1,0} tmp_1), dimensions={1,0}
   ROOT tmp_3 = f32[5,20]{1,0} dot(f32[5,10]{1,0} tmp_0, f32[10,20]{1,0} tmp_2), lhs_contracting_dims={1}, rhs_contracting_dims={0}
-}, execution_thread="parallel_thread")";
+})";
   EXPECT_EQ(fusion->ToString(options), expected_fusion);
 }
 
-TEST_F(HloInstructionTest, CanonicalStringificationWhile) {
+TEST_F(HloInstructionTest, CanonnicalStringificationWhile) {
   // Tests stringification of a simple op, fusion, while, and conditional.
   const Shape s1 = ShapeUtil::MakeShape(F32, {5, 10});
   const Shape s2 = ShapeUtil::MakeShape(F32, {20, 10});
@@ -1948,7 +1614,7 @@ TEST_F(HloInstructionTest, CanonicalStringificationWhile) {
       HloInstruction::CreateWhile(sout, computation, computation, x));
 
   auto options = HloPrintOptions().Canonical();
-  const std::string expected_loop =
+  const string expected_loop =
       R"(f32[5,20]{1,0} while(f32[5,10]{1,0}), condition=
 {
   tmp_0 = f32[5,10]{1,0} parameter(0)
@@ -1975,7 +1641,7 @@ TEST_F(HloInstructionTest, CanonicalStringificationWhile) {
   EXPECT_EQ(loop->ToString(options), expected_loop);
 }
 
-TEST_F(HloInstructionTest, CanonicalStringificationConditional) {
+TEST_F(HloInstructionTest, CanonnicalStringificationConditional) {
   // Tests stringification of a simple op, fusion, while, and conditional.
   const Shape s1 = ShapeUtil::MakeShape(F32, {5, 10});
   const Shape s2 = ShapeUtil::MakeShape(F32, {20, 10});
@@ -2009,7 +1675,7 @@ TEST_F(HloInstructionTest, CanonicalStringificationConditional) {
       builder.AddInstruction(HloInstruction::CreateConditional(
           sout, pred, x, computation, x, computation));
   auto options = HloPrintOptions().Canonical();
-  const std::string expected_conditional =
+  const string expected_conditional =
       R"(f32[5,20]{1,0} conditional(pred[], f32[5,10]{1,0}, f32[5,10]{1,0}), true_computation=
 {
   tmp_0 = f32[5,10]{1,0} parameter(0)
@@ -2073,12 +1739,12 @@ ENTRY entry (param: s32[]) -> s32[] {
   // Check that deep clones really deep clones every instruction and
   // computations, without leaving dangling pointers to the old module.
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
-                          ParseAndReturnVerifiedModule(hlo_string));
+                          ParseAndReturnUnverifiedModule(hlo_string));
   std::unique_ptr<HloModule> clone = module->Clone();
   for (HloComputation* computation : clone->computations()) {
     EXPECT_EQ(computation->parent(), clone.get());
     for (HloInstruction* instruction : computation->instructions()) {
-      EXPECT_EQ(instruction->GetModule(), clone.get());
+      EXPECT_EQ(instruction->parent()->parent(), clone.get());
     }
   }
 }
@@ -2193,13 +1859,28 @@ TEST_F(HloInstructionTest, PreserveOperandPrecisionOnCloneConv) {
       dim_labels=b0f_0io->b0f, operand_precision={high,default}
   })";
   TF_ASSERT_OK_AND_ASSIGN(auto module,
-                          ParseAndReturnVerifiedModule(kHloString));
+                          ParseAndReturnUnverifiedModule(kHloString));
   auto* conv = module->entry_computation()->root_instruction();
 
   auto clone = conv->Clone();
   EXPECT_THAT(
       clone->precision_config().operand_precision(),
       ::testing::ElementsAre(PrecisionConfig::HIGH, PrecisionConfig::DEFAULT));
+}
+
+TEST_F(HloInstructionTest, PreserveOuterDimensionPartitionsOnClone) {
+  constexpr char kHloString[] = R"(
+  HloModule test_module
+  ENTRY test {
+    ROOT iota = f32[100] iota(), iota_dimension=1, outer_dimension_partitions={0, 50}
+  })";
+  TF_ASSERT_OK_AND_ASSIGN(auto module,
+                          ParseAndReturnUnverifiedModule(kHloString));
+  auto* iota = module->entry_computation()->root_instruction();
+
+  auto clone = iota->Clone();
+  EXPECT_THAT(clone->outer_dimension_partitions(),
+              ::testing::ElementsAre(0, 50));
 }
 
 TEST_F(HloInstructionTest, ReuseReshapeOfFusionParameter) {

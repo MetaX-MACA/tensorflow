@@ -1,4 +1,4 @@
-"""Starlark macros for building pasta."""
+"""Skylark makros for building pasta."""
 
 def copy_srcs(srcs):
     """Copies srcs from 'pasta' to parent directory."""

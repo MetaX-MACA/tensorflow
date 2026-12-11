@@ -14,10 +14,12 @@
 # ==============================================================================
 """Tests the graph freezing tool."""
 
+from __future__ import absolute_import
+from __future__ import division
+from __future__ import print_function
+
 import os
 import re
-
-from absl.testing import parameterized
 
 from tensorflow.core.example import example_pb2
 from tensorflow.core.framework import graph_pb2
@@ -34,7 +36,6 @@ from tensorflow.python.ops import nn
 from tensorflow.python.ops import parsing_ops
 from tensorflow.python.ops import partitioned_variables
 from tensorflow.python.ops import variable_scope
-from tensorflow.python.ops import variable_v1
 from tensorflow.python.ops import variables
 from tensorflow.python.platform import test
 from tensorflow.python.saved_model import builder as saved_model_builder
@@ -45,7 +46,7 @@ from tensorflow.python.tools import freeze_graph
 from tensorflow.python.training import saver as saver_lib
 
 
-class FreezeGraphTest(test_util.TensorFlowTestCase, parameterized.TestCase):
+class FreezeGraphTest(test_util.TensorFlowTestCase):
 
   def _testFreezeGraph(self, saver_write_version):
 
@@ -57,7 +58,7 @@ class FreezeGraphTest(test_util.TensorFlowTestCase, parameterized.TestCase):
     # We'll create an input graph that has a single variable containing 1.0,
     # and that then multiplies it by 2.
     with ops.Graph().as_default():
-      variable_node = variable_v1.VariableV1(1.0, name="variable_node")
+      variable_node = variables.VariableV1(1.0, name="variable_node")
       output_node = math_ops.multiply(variable_node, 2.0, name="output_node")
       sess = session.Session()
       init = variables.global_variables_initializer()
@@ -123,7 +124,7 @@ class FreezeGraphTest(test_util.TensorFlowTestCase, parameterized.TestCase):
         feature_value])
     return example.SerializeToString()
 
-  def _writeDummySavedModel(self, path, feature_name, tags):
+  def _writeDummySavedModel(self, path, feature_name):
     """Writes a classifier with two input features to the given path."""
     with ops.Graph().as_default():
       examples = array_ops.placeholder(dtypes.string, name="input_node")
@@ -134,7 +135,7 @@ class FreezeGraphTest(test_util.TensorFlowTestCase, parameterized.TestCase):
       features = parsing_ops.parse_example(examples, feature_configs)
       feature = features[feature_name]
 
-      variable_node = variable_v1.VariableV1(1.0, name="variable_node")
+      variable_node = variables.VariableV1(1.0, name="variable_node")
       scores = math_ops.multiply(variable_node, feature, name="output_node")
       class_feature = array_ops.fill(array_ops.shape(feature),
                                      "class_%s" % feature_name)
@@ -150,12 +151,11 @@ class FreezeGraphTest(test_util.TensorFlowTestCase, parameterized.TestCase):
         builder = saved_model_builder.SavedModelBuilder(path)
         builder.add_meta_graph_and_variables(
             sess,
-            tags,
+            [tag_constants.SERVING],
             signature_def_map={
                 signature_constants.DEFAULT_SERVING_SIGNATURE_DEF_KEY:
                     signature,
-            },
-        )
+            },)
         builder.save(as_text=True)
 
   @test_util.run_v1_only("b/120545219")
@@ -173,7 +173,7 @@ class FreezeGraphTest(test_util.TensorFlowTestCase, parameterized.TestCase):
     output_graph_filename = os.path.join(tmp_dir, "output_graph.pb")
 
     with ops.Graph().as_default():
-      variable_node = variable_v1.VariableV1(1.0, name="variable_node")
+      variable_node = variables.VariableV1(1.0, name="variable_node")
       output_node = math_ops.multiply(variable_node, 2.0, name="output_node")
       sess = session.Session()
       init = variables.global_variables_initializer()
@@ -218,14 +218,11 @@ class FreezeGraphTest(test_util.TensorFlowTestCase, parameterized.TestCase):
         output = sess.run(output_node)
         self.assertNear(2.0, output, 0.00001)
 
-  @parameterized.named_parameters(
-      ("empty_tags_set", "", []),
-      ("default_tags_set", tag_constants.SERVING, [tag_constants.SERVING]))
-  def testFreezeSavedModel(self, tags_string, tags_list):
+  def testFreezeSavedModel(self):
     tmp_dir = self.get_temp_dir()
     saved_model_dir = os.path.join(tmp_dir, "saved_model_dir")
     feature_name = "feature"
-    self._writeDummySavedModel(saved_model_dir, feature_name, tags_list)
+    self._writeDummySavedModel(saved_model_dir, feature_name)
     output_graph_filename = os.path.join(tmp_dir, "output_graph.pb")
 
     input_saved_model_dir = saved_model_dir
@@ -238,7 +235,7 @@ class FreezeGraphTest(test_util.TensorFlowTestCase, parameterized.TestCase):
     input_meta_graph = False
     checkpoint_path = None
     input_graph_filename = None
-    saved_model_tags = tags_string
+    saved_model_tags = tag_constants.SERVING
 
     freeze_graph.freeze_graph(input_graph_filename, input_saver_def_path,
                               input_binary, checkpoint_path, output_node_names,
@@ -255,11 +252,7 @@ class FreezeGraphTest(test_util.TensorFlowTestCase, parameterized.TestCase):
         output_graph_def.ParseFromString(f.read())
         _ = importer.import_graph_def(output_graph_def, name="")
 
-      if any(u"ParseExampleV2" in node.name for node in output_graph_def.node):
-        expected_node_count = 10
-      else:
-        expected_node_count = 8
-      self.assertEqual(expected_node_count, len(output_graph_def.node))
+      self.assertEqual(8, len(output_graph_def.node))
       for node in output_graph_def.node:
         self.assertNotEqual("VariableV2", node.op)
         self.assertNotEqual("Variable", node.op)

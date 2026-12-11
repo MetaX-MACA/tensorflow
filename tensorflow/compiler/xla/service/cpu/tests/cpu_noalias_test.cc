@@ -16,19 +16,20 @@ limitations under the License.
 #include <memory>
 #include <utility>
 
+#include "absl/memory/memory.h"
 #include "llvm/IR/Module.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_computation.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_instruction.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_module.h"
 #include "tensorflow/compiler/xla/literal.h"
 #include "tensorflow/compiler/xla/service/buffer_assignment.h"
 #include "tensorflow/compiler/xla/service/cpu/tests/cpu_codegen_test.h"
+#include "tensorflow/compiler/xla/service/hlo_computation.h"
+#include "tensorflow/compiler/xla/service/hlo_instruction.h"
+#include "tensorflow/compiler/xla/service/hlo_module.h"
 #include "tensorflow/compiler/xla/service/llvm_ir/alias_analysis.h"
 #include "tensorflow/compiler/xla/service/llvm_ir/llvm_util.h"
 #include "tensorflow/compiler/xla/shape_util.h"
 #include "tensorflow/compiler/xla/tests/filecheck.h"
 #include "tensorflow/compiler/xla/xla_data.pb.h"
-#include "tensorflow/tsl/platform/test.h"
+#include "tensorflow/core/platform/test.h"
 
 namespace xla {
 namespace cpu {
@@ -63,13 +64,13 @@ TEST_F(CpuNoAliasTest, Concat) {
   // Now that we have an HLO module, build an llvm_ir::AliasAnalysis for it.
   auto status_or_buffer_assn = BufferAssigner::Run(
       hlo_module.get(),
-      std::make_unique<DependencyHloOrdering>(hlo_module.get()),
+      absl::make_unique<DependencyHloOrdering>(hlo_module.get()),
       backend().compiler()->BufferSizeBytesFunction(),
       [](LogicalBuffer::Color) { return /*alignment=*/1; });
-  ASSERT_EQ(status_or_buffer_assn.status(), OkStatus());
+  ASSERT_EQ(status_or_buffer_assn.status(), Status::OK());
 
   llvm::LLVMContext context;
-  llvm_ir::AliasAnalysis aa(*hlo_module, *status_or_buffer_assn.value(),
+  llvm_ir::AliasAnalysis aa(*hlo_module, *status_or_buffer_assn.ValueOrDie(),
                             &context);
 
   // Construct an LLVM module containing loads that we annotate as being from
@@ -87,10 +88,9 @@ TEST_F(CpuNoAliasTest, Concat) {
       llvm::ArrayType::get(llvm::Type::getFloatTy(context), 100), 100);
 
   {
-    auto param_x_val = llvm::cast<llvm::GlobalVariable>(
-        ir_module.getOrInsertGlobal("param_x", array2d_type));
-    llvm_ir::IrArray param_x_array(param_x_val, param_x_val->getValueType(),
-                                   param_shape);
+    llvm::Value* param_x_val =
+        ir_module.getOrInsertGlobal("param_x", array2d_type);
+    llvm_ir::IrArray param_x_array(param_x_val, param_shape);
     aa.AddAliasingInformationToIrArray(*param_x, &param_x_array);
     llvm_ir::IrArray::Index zero_2d({zero, zero}, param_shape, zero->getType());
     param_x_array.EmitReadArrayElement(zero_2d, &b)
@@ -98,11 +98,10 @@ TEST_F(CpuNoAliasTest, Concat) {
   }
 
   {
-    auto concat1_val = llvm::cast<llvm::GlobalVariable>(
-        ir_module.getOrInsertGlobal("concat1", array2d_type));
+    llvm::Value* concat1_val =
+        ir_module.getOrInsertGlobal("concat1", array2d_type);
     auto shape = ShapeUtil::MakeShape(F32, {2, 4});
-    llvm_ir::IrArray concat1_array(concat1_val, concat1_val->getValueType(),
-                                   shape);
+    llvm_ir::IrArray concat1_array(concat1_val, shape);
     aa.AddAliasingInformationToIrArray(*concat1, &concat1_array);
     llvm_ir::IrArray::Index zero_2d({zero, zero}, shape, zero->getType());
     concat1_array.EmitReadArrayElement(zero_2d, &b)
@@ -110,11 +109,10 @@ TEST_F(CpuNoAliasTest, Concat) {
   }
 
   {
-    auto concat2_val = llvm::cast<llvm::GlobalVariable>(
-        ir_module.getOrInsertGlobal("concat2", array2d_type));
+    llvm::Value* concat2_val =
+        ir_module.getOrInsertGlobal("concat2", array2d_type);
     auto shape = ShapeUtil::MakeShape(F32, {2, 6});
-    llvm_ir::IrArray concat2_array(concat2_val, concat2_val->getValueType(),
-                                   shape);
+    llvm_ir::IrArray concat2_array(concat2_val, shape);
     aa.AddAliasingInformationToIrArray(*concat2, &concat2_array);
     llvm_ir::IrArray::Index zero_2d({zero, zero}, shape, zero->getType());
     concat2_array.EmitReadArrayElement(zero_2d, &b)
@@ -122,10 +120,9 @@ TEST_F(CpuNoAliasTest, Concat) {
   }
 
   {
-    auto concat2_val = llvm::cast<llvm::GlobalVariable>(
-        ir_module.getOrInsertGlobal("add", array2d_type));
+    llvm::Value* concat2_val = ir_module.getOrInsertGlobal("add", array2d_type);
     auto shape = ShapeUtil::MakeShape(F32, {2, 6});
-    llvm_ir::IrArray add_array(concat2_val, concat2_val->getValueType(), shape);
+    llvm_ir::IrArray add_array(concat2_val, shape);
     aa.AddAliasingInformationToIrArray(*add, &add_array);
     llvm_ir::IrArray::Index zero_2d({zero, zero}, shape, zero->getType());
     add_array.EmitReadArrayElement(zero_2d, &b)->setName("read_add_array");
@@ -146,7 +143,7 @@ TEST_F(CpuNoAliasTest, Concat) {
 
   TF_ASSERT_OK_AND_ASSIGN(
       bool filecheck_match,
-      RunFileCheck(llvm_ir::DumpToString(&ir_module), filecheck_pattern));
+      RunFileCheck(llvm_ir::DumpModuleToString(ir_module), filecheck_pattern));
   EXPECT_TRUE(filecheck_match);
 }
 

@@ -13,15 +13,14 @@
 # limitations under the License.
 # ==============================================================================
 
-load(
-    "//tensorflow/core/platform:build_config.bzl",
-    "tf_proto_library",
+package(
+    default_visibility = ["//visibility:public"],
+    licenses = ["notice"],  # Apache 2.0
 )
 
-package(
-    # copybara:uncomment default_applicable_licenses = ["//tensorflow:license"],
-    default_visibility = ["//visibility:public"],
-    licenses = ["notice"],
+load(
+    "//tensorflow/core/platform:default/build_config.bzl",
+    "tf_proto_library_py",
 )
 
 proto_library(
@@ -30,7 +29,6 @@ proto_library(
         "evaluation_stages.proto",
     ],
     visibility = ["//visibility:public"],
-    deps = [":preprocessing_steps_proto"],
 )
 
 cc_proto_library(
@@ -38,19 +36,15 @@ cc_proto_library(
     deps = ["evaluation_stages_proto"],
 )
 
-tf_proto_library(
+java_proto_library(
+    name = "evaluation_stages_java_proto",
+    deps = ["evaluation_stages_proto"],
+)
+
+tf_proto_library_py(
     name = "evaluation_stages",  # bzl adds _py
     srcs = [
         "evaluation_stages.proto",
-    ],
-    protodeps = [":preprocessing_steps"],
-    visibility = ["//visibility:public"],
-)
-
-tf_proto_library(
-    name = "preprocessing_steps",
-    srcs = [
-        "preprocessing_steps.proto",
     ],
     visibility = ["//visibility:public"],
 )
@@ -73,25 +67,3 @@ java_proto_library(
     name = "evaluation_config_java_proto",
     deps = ["evaluation_config_proto"],
 )
-
-proto_library(
-    name = "preprocessing_steps_proto",
-    srcs = [
-        "preprocessing_steps.proto",
-    ],
-    visibility = ["//visibility:public"],
-)
-
-cc_proto_library(
-    name = "preprocessing_steps_cc_proto",
-    deps = ["preprocessing_steps_proto"],
-)
-
-# copybara:uncomment_begin(google-only)
-# py_proto_library(
-#     name = "evaluation_stages_py_pb2",
-#     api_version = 2,
-#     visibility = ["//visibility:public"],
-#     deps = [":evaluation_stages_proto"],
-# )
-# copybara:uncomment_end

@@ -32,10 +32,10 @@ Status GenNode::BuildGraphInMap(const GraphDef& source, GenNodeMap* map) {
     const string& name = n.name();
     if (map->find(name) != map->end()) {
       // This error code looks more meaningful than ALREADY_EXISTS.
-      return Status(absl::StatusCode::kInvalidArgument,
+      return Status(error::INVALID_ARGUMENT,
                     "Duplicate node name '" + name + "'.");
     }
-    (*map)[name] = std::make_unique<GenNode>(&n);
+    (*map)[name] = absl::make_unique<GenNode>(&n);
   }
   // Now parse the links.
   for (const auto& mapit : *map) {
@@ -44,7 +44,7 @@ Status GenNode::BuildGraphInMap(const GraphDef& source, GenNodeMap* map) {
       return st;
     }
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 Status GenNode::ParseInputs(const GenNodeMap* map) {
@@ -52,9 +52,9 @@ Status GenNode::ParseInputs(const GenNodeMap* map) {
   Status st = OpRegistry::Global()->LookUpOpDef(opcode(), &op_);
   if (!st.ok()) {
     return Status(
-        absl::StatusCode::kInvalidArgument,
+        error::INVALID_ARGUMENT,
         absl::StrFormat("Node '%s' contains an undefined operation '%s': %s",
-                        name(), opcode(), st.message()));
+                        name(), opcode(), st.error_message()));
   }
 
   int n_inputs = node_->input_size();
@@ -94,7 +94,7 @@ Status GenNode::ParseInputs(const GenNodeMap* map) {
     auto other_it = map->find(other_name);
     if (other_it == map->end()) {
       return Status(
-          absl::StatusCode::kInvalidArgument,
+          error::INVALID_ARGUMENT,
           absl::StrFormat(
               "Node '%s' input %d refers to a non-existing node '%s'.", name(),
               i, other_name));
@@ -106,7 +106,7 @@ Status GenNode::ParseInputs(const GenNodeMap* map) {
     if (this_position >= 0 && n_multi_inputs == 0 &&
         this_position >= n_named_inputs) {
       return Status(
-          absl::StatusCode::kInvalidArgument,
+          error::INVALID_ARGUMENT,
           absl::StrFormat(
               "Node '%s' has a non-control input from '%s' at index %d but its "
               "operation '%s' defines only %d inputs.",
@@ -119,7 +119,7 @@ Status GenNode::ParseInputs(const GenNodeMap* map) {
     links_[this_port].emplace_back(LinkTarget(other_node, other_port));
     other_node->links_[other_port].emplace_back(LinkTarget(this, this_port));
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 bool GenNode::IsMultiInput(Port port) const {

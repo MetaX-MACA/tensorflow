@@ -17,8 +17,8 @@ limitations under the License.
 
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_computation.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_instruction.h"
+#include "tensorflow/compiler/xla/service/hlo_computation.h"
+#include "tensorflow/compiler/xla/service/hlo_instruction.h"
 #include "tensorflow/compiler/xla/types.h"
 
 namespace xla {
@@ -29,10 +29,12 @@ LogicalBuffer::LogicalBuffer(HloInstruction* instruction,
       instruction_(instruction),
       index_(index) {}
 
-std::string LogicalBuffer::ToString() const {
-  std::string color_string;
+LogicalBuffer::~LogicalBuffer() {}
+
+string LogicalBuffer::ToString() const {
+  string color_string;
   if (has_color()) {
-    color_string = absl::StrCat(" @", color());
+    color_string = absl::StrCat(" @", color().value());
   }
   return absl::StrCat(instruction_->name(), "[", absl::StrJoin(index_, ","),
                       "](#", id(), color_string, ")");

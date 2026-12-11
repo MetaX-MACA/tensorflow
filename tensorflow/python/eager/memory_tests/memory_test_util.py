@@ -14,9 +14,12 @@
 # ==============================================================================
 """Utils for memory tests."""
 
-import collections
-import gc
+from __future__ import absolute_import
+from __future__ import division
+from __future__ import print_function
+
 import time
+import six
 
 from tensorflow.python.eager import context
 
@@ -27,19 +30,7 @@ except ImportError:
   memory_profiler = None
 
 
-def _instance_count_by_class():
-  counter = collections.Counter()
-
-  for obj in gc.get_objects():
-    try:
-      counter[obj.__class__.__name__] += 1
-    except Exception:  # pylint:disable=broad-except
-      pass
-
-  return counter
-
-
-def assert_no_leak(f, num_iters=100000, increase_threshold_absolute_mb=25):
+def assert_no_leak(f, num_iters=100000, increase_threshold_absolute_mb=10):
   """Assert memory usage doesn't increase beyond given threshold for f."""
 
   with context.eager_mode():
@@ -51,22 +42,17 @@ def assert_no_leak(f, num_iters=100000, increase_threshold_absolute_mb=25):
     # is a better way to do this.
     time.sleep(4)
 
-    gc.collect()
     initial = memory_profiler.memory_usage(-1)[0]
-    instance_count_by_class_before = _instance_count_by_class()
 
-    for _ in range(num_iters):
+    for _ in six.moves.range(num_iters):
       f()
 
-    gc.collect()
     increase = memory_profiler.memory_usage(-1)[0] - initial
 
     assert increase < increase_threshold_absolute_mb, (
         "Increase is too high. Initial memory usage: %f MB. Increase: %f MB. "
-        "Maximum allowed increase: %f MB. "
-        "Instance count diff before/after: %s") % (
-            initial, increase, increase_threshold_absolute_mb,
-            _instance_count_by_class() - instance_count_by_class_before)
+        "Maximum allowed increase: %f") % (initial, increase,
+                                           increase_threshold_absolute_mb)
 
 
 def memory_profiler_is_available():

@@ -1,7 +1,6 @@
 package(
-    # copybara:uncomment default_applicable_licenses = ["//tensorflow:license"],
     default_visibility = ["//tensorflow/lite/delegates/gpu/gl:__subpackages__"],
-    licenses = ["notice"],
+    licenses = ["notice"],  # Apache 2.0
 )
 
 cc_library(
@@ -11,6 +10,7 @@ cc_library(
         "//tensorflow/lite/delegates/gpu/common:status",
         "//tensorflow/lite/delegates/gpu/common:util",
         "//tensorflow/lite/delegates/gpu/gl:gl_buffer",
+        "//tensorflow/lite/delegates/gpu/gl:gl_call",
         "//tensorflow/lite/delegates/gpu/gl:object",
         "//tensorflow/lite/delegates/gpu/gl:portable",
     ],

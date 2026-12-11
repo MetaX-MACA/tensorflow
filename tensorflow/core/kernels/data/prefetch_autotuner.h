@@ -39,10 +39,9 @@ namespace data {
 // PrefetchAutotuner is NOT thread safe.
 class PrefetchAutotuner {
  public:
-  explicit PrefetchAutotuner(int64_t initial_buffer_size,
-                             int64_t buffer_size_min);
+  explicit PrefetchAutotuner(int64 initial_buffer_size);
 
-  int64_t buffer_limit() const { return buffer_limit_; }
+  int64 buffer_limit() const { return buffer_limit_; }
 
   void RecordConsumption(size_t current_buffer_size);
   void RecordEmpty() { RecordConsumption(0); }
@@ -62,7 +61,7 @@ class PrefetchAutotuner {
     kDownswing,
   };
 
-  int64_t buffer_limit_;
+  int64 buffer_limit_;
   Mode mode_ = Mode::kDisabled;
 };
 

@@ -15,74 +15,51 @@ limitations under the License.
 
 #include "tensorflow/compiler/xla/service/computation_placer.h"
 
-#include <memory>
-#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "absl/memory/memory.h"
 #include "absl/strings/str_cat.h"
+#include "absl/types/optional.h"
 #include "tensorflow/compiler/xla/literal.h"
-#include "tensorflow/compiler/xla/service/global_device_id.h"
 #include "tensorflow/compiler/xla/shape_util.h"
 #include "tensorflow/compiler/xla/status.h"
 #include "tensorflow/compiler/xla/status_macros.h"
 #include "tensorflow/compiler/xla/statusor.h"
-#include "tensorflow/compiler/xla/stream_executor/cuda/cuda_platform_id.h"
-#include "tensorflow/compiler/xla/stream_executor/host/host_platform_id.h"
-#include "tensorflow/compiler/xla/stream_executor/rocm/rocm_platform_id.h"
 #include "tensorflow/compiler/xla/types.h"
 #include "tensorflow/compiler/xla/util.h"
-#include "tensorflow/tsl/platform/errors.h"
-#include "tensorflow/tsl/platform/logging.h"
-#include "tensorflow/tsl/platform/status.h"
+#include "tensorflow/core/lib/core/errors.h"
+#include "tensorflow/core/lib/core/status.h"
+#include "tensorflow/core/platform/logging.h"
+#include "tensorflow/core/platform/stream_executor_no_cuda.h"
 
 using absl::StrAppend;
 using absl::StrCat;
 
 namespace xla {
 
-StatusOr<DeviceAssignment::LogicalID> DeviceAssignment::LogicalIdForDevice(
-    GlobalDeviceId device_id) const {
-  std::optional<DeviceAssignment::LogicalID> logical_id;
-  for (int r = 0; r < replica_count(); ++r) {
-    for (int c = 0; c < computation_count(); ++c) {
-      if ((*this)(r, c) == device_id.value()) {
-        if (logical_id.has_value()) {
+StatusOr<int> DeviceAssignment::ReplicaIdForDeviceOrdinal(
+    int device_ordinal) const {
+  absl::optional<int> replica_id;
+  for (int64 r = 0; r < replica_count(); ++r) {
+    for (int64 c = 0; c < computation_count(); ++c) {
+      if ((*this)(r, c) == device_ordinal) {
+        if (replica_id.has_value()) {
           return InternalError(
-              "Device %d appears twice in DeviceAssignment: %s",
-              device_id.value(), ToString());
+              "Device ordinal %d appears twice in DeviceAssignment? %s",
+              device_ordinal, ToString());
         }
-        logical_id.emplace(DeviceAssignment::LogicalID{r, c});
+        replica_id = r;
       }
     }
   }
-  if (logical_id.has_value()) {
-    return *logical_id;
-  } else {
-    return InternalError("Device %d doesn't appear in DeviceAssignment: %s",
-                         device_id.value(), ToString());
+  if (!replica_id.has_value()) {
+    return InternalError(
+        "Device ordinal %d doesn't appear in DeviceAssignment %s",
+        device_ordinal, ToString());
   }
-}
-
-StatusOr<int> DeviceAssignment::ReplicaIdForDevice(
-    GlobalDeviceId device_id) const {
-  TF_ASSIGN_OR_RETURN(const LogicalID logical_id,
-                      LogicalIdForDevice(device_id));
-  return logical_id.replica_id;
-}
-
-absl::flat_hash_map<GlobalDeviceId, DeviceAssignment::LogicalID>
-DeviceAssignment::GetDeviceToLogicalIdMap() const {
-  absl::flat_hash_map<GlobalDeviceId, DeviceAssignment::LogicalID>
-      device_to_logical_id;
-  for (int r = 0; r < replica_count(); ++r) {
-    for (int c = 0; c < computation_count(); ++c) {
-      GlobalDeviceId device_id((*this)(r, c));
-      device_to_logical_id[device_id] = DeviceAssignment::LogicalID{r, c};
-    }
-  }
-  return device_to_logical_id;
+  return *replica_id;
 }
 
 Status DeviceAssignment::Serialize(DeviceAssignmentProto* proto) const {
@@ -95,7 +72,7 @@ Status DeviceAssignment::Serialize(DeviceAssignmentProto* proto) const {
       computation_device->add_replica_device_ids((*this)(replica, computation));
     }
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 /* static */ StatusOr<std::unique_ptr<DeviceAssignment>>
@@ -107,7 +84,7 @@ DeviceAssignment::Deserialize(const DeviceAssignmentProto& proto) {
         "computation_count=%d",
         proto.replica_count(), proto.computation_count());
   }
-  auto assignment = std::make_unique<DeviceAssignment>(
+  auto assignment = absl::make_unique<DeviceAssignment>(
       proto.replica_count(), proto.computation_count());
   for (int computation = 0; computation < proto.computation_count();
        ++computation) {
@@ -122,9 +99,9 @@ DeviceAssignment::Deserialize(const DeviceAssignmentProto& proto) {
   return std::move(assignment);
 }
 
-std::string DeviceAssignment::ToString() const {
-  std::string output = StrCat("Computations: ", computation_count(),
-                              " Replicas: ", replica_count(), "\n");
+string DeviceAssignment::ToString() const {
+  string output = StrCat("Computations: ", computation_count(),
+                         " Replicas: ", replica_count(), "\n");
   for (int computation = 0; computation < computation_count(); ++computation) {
     StrAppend(&output, "Computation ", computation, ": ");
     for (int replica = 0; replica < replica_count(); ++replica) {
@@ -161,7 +138,8 @@ StatusOr<DeviceAssignment> ComputationPlacer::AssignDevices(
 /* static */ void ComputationPlacer::RegisterComputationPlacer(
     se::Platform::Id platform_id,
     ComputationPlacerCreationFunction creation_function) {
-  absl::MutexLock lock(&ComputationPlacer::platform_computation_placer_mutex_);
+  tensorflow::mutex_lock lock(
+      ComputationPlacer::platform_computation_placer_mutex_);
   auto* computation_placers = GetPlatformComputationPlacers();
   CHECK(computation_placers->find(platform_id) == computation_placers->end());
   (*computation_placers)[platform_id].creation_function = creation_function;
@@ -169,7 +147,8 @@ StatusOr<DeviceAssignment> ComputationPlacer::AssignDevices(
 
 /* static */ StatusOr<ComputationPlacer*> ComputationPlacer::GetForPlatform(
     const se::Platform* platform) {
-  absl::MutexLock lock(&ComputationPlacer::platform_computation_placer_mutex_);
+  tensorflow::mutex_lock lock(
+      ComputationPlacer::platform_computation_placer_mutex_);
   auto* computation_placers = GetPlatformComputationPlacers();
 
   auto it = computation_placers->find(platform->id());
@@ -188,8 +167,9 @@ StatusOr<DeviceAssignment> ComputationPlacer::AssignDevices(
   return it->second.placer.get();
 }
 
-/* static */ absl::Mutex ComputationPlacer::platform_computation_placer_mutex_(
-    absl::kConstInit);
+/* static */ tensorflow::mutex
+    ComputationPlacer::platform_computation_placer_mutex_(
+        tensorflow::LINKER_INITIALIZED);
 
 /* static */ std::map<se::Platform::Id, ComputationPlacer::State>*
 ComputationPlacer::GetPlatformComputationPlacers() {
@@ -200,7 +180,7 @@ ComputationPlacer::GetPlatformComputationPlacers() {
 }  // namespace xla
 
 static std::unique_ptr<xla::ComputationPlacer> CreateComputationPlacer() {
-  return std::make_unique<xla::ComputationPlacer>();
+  return absl::make_unique<xla::ComputationPlacer>();
 }
 
 static bool InitModule() {

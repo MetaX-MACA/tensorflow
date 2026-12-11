@@ -15,19 +15,14 @@ limitations under the License.
 
 #include "tensorflow/core/common_runtime/lower_functional_ops.h"
 
-#include <string>
-
-#include "absl/container/flat_hash_set.h"
-#include "tensorflow/core/common_runtime/device_propagation.h"
-#include "tensorflow/core/common_runtime/function_utils.h"
-#include "tensorflow/core/common_runtime/inline_function_utils.h"
+#include "tensorflow/core/common_runtime/function.h"
 #include "tensorflow/core/common_runtime/lower_case_op.h"
 #include "tensorflow/core/common_runtime/lower_function_call_op.h"
 #include "tensorflow/core/common_runtime/lower_if_op.h"
 #include "tensorflow/core/common_runtime/lower_while_op.h"
-#include "tensorflow/core/framework/node_def_util.h"
+#include "tensorflow/core/framework/node_def_builder.h"
 #include "tensorflow/core/graph/graph.h"
-#include "tensorflow/core/graph/graph_node_util.h"
+#include "tensorflow/core/graph/node_builder.h"
 #include "tensorflow/core/public/session_options.h"
 
 namespace tensorflow {
@@ -35,13 +30,12 @@ namespace tensorflow {
 namespace {
 
 constexpr const char* const kLowerUsingSwitchMergeAttr =
-    LowerFunctionalOpsConstants::kLowerUsingSwitchMergeAttr;
+    LowerFunctionalOpsPass::kLowerUsingSwitchMergeAttr;
 constexpr const char* const kLowerAsMultiDeviceFunctionAttr =
-    LowerFunctionalOpsConstants::kLowerAsMultiDeviceFunctionAttr;
+    LowerFunctionalOpsPass::kLowerAsMultiDeviceFunctionAttr;
 
 constexpr const char* const kTpuReplicateAttr = "_tpu_replicate";
 constexpr const char* const kXlaClusterAttr = "_xla_compile_id";
-constexpr const char* const kXlaMustCompileAttr = "_XlaMustCompile";
 
 // Checks if boolean attribute is defined and it's value is 'true'.
 bool CheckBoolAttr(const Node* n, absl::string_view attr_name) {
@@ -70,8 +64,7 @@ bool MarkedForTpuCompilation(const Node* n) {
 }
 
 bool MarkedForXlaCompilation(const Node* n) {
-  return CheckStringAttr(n, kXlaClusterAttr) ||
-         CheckBoolAttr(n, kXlaMustCompileAttr);
+  return CheckStringAttr(n, kXlaClusterAttr);
 }
 
 bool HasArgsOrRetvals(const Graph& g) {
@@ -79,21 +72,6 @@ bool HasArgsOrRetvals(const Graph& g) {
     if (n->IsArg() || n->IsRetval()) return true;
   }
   return false;
-}
-
-const absl::flat_hash_set<std::string>& DevicePropagationOpList() {
-  // Control flow ops and Identity ops which are inserted by function call
-  // inlining.
-  static const auto op_list = new absl::flat_hash_set<std::string>(
-      {"Identity", "IdentityN", "Enter", "Exit", "Switch", "Merge",
-       "NextIteration"});
-  return *op_list;
-}
-
-bool IsPropagatableDevice(StringPiece device_string) {
-  DeviceNameUtils::ParsedName device;
-  return DeviceNameUtils::ParseFullName(device_string, &device) &&
-         device.type == DEVICE_TPU;
 }
 
 }  // namespace
@@ -105,7 +83,7 @@ Status LowerFunctionalOpsPass::Run(
         "Lowering If/While ops should happen before partitioning.");
   }
   if (options.graph == nullptr) {
-    return OkStatus();
+    return Status::OK();
   }
 
   Graph* g = options.graph->get();
@@ -133,28 +111,9 @@ Status LowerFunctionalOpsPass::Run(
   // When we do not keep lowered nodes fetchable, we still add a NoOp node to
   // the graph with the same name as lowered node, because it might be used as a
   // control output source, and it's currently not expressed in a graph.
-  bool keep_lowered_nodes_fetchable = !HasArgsOrRetvals(*g);
-
-  // We disable lowering control flow to switch/merge variants when requested,
-  // and for the single-threaded executor and TFRT runtime, which does not
-  // support it.
-  const bool functional_control_flow =
-      options.session_options &&
-      (options.session_options->config.experimental().executor_type() ==
-           "SINGLE_THREADED_EXECUTOR" ||
-       options.session_options->config.experimental().use_tfrt() ||
-       options.session_options->config.experimental()
-           .disable_functional_ops_lowering());
-
-  // Returns true if `node` will be used for XLA compilation.
-  const auto used_by_xla = [](Node* node) -> bool {
-    return MarkedForTpuCompilation(node) || MarkedForXlaCompilation(node);
-  };
-
-  // Returns true if control flow `node` should be lowered to Switch/Merge.
-  const auto lower_control_flow = [&](Node* node) -> bool {
-    return LowerUsingSwitchMergeIsOn(node) && !used_by_xla(node);
-  };
+  bool keep_lowered_nodes_fetchable = keep_lowered_nodes_fetchable_.has_value()
+                                          ? *keep_lowered_nodes_fetchable_
+                                          : !HasArgsOrRetvals(*g);
 
   // Lower all If, Case, While ops that have the `kLowerUsingSwitchMergeAttr`
   // attr set and inline all function calls into the graph.
@@ -163,56 +122,41 @@ Status LowerFunctionalOpsPass::Run(
   // Case, While node is lowered. Since new graph nodes are always added to the
   // end of the list of nodes it is ensured that nested If/Case/While nodes will
   // be lowered as well.
-  int num_node_ids_before_lowering = g->num_node_ids();
   for (int i = 2; i < g->num_node_ids(); ++i) {
     Node* n = g->FindNodeId(i);
     if (n == nullptr) continue;  // deleted node
+    if (MarkedForTpuCompilation(n)) continue;
+    if (MarkedForXlaCompilation(n)) continue;
 
-    // Always lower function calls produced by lowering If/While nodes.
-    if (IsFunctionCall(*flib_def, *n) && !used_by_xla(n) &&
+    // Always lower function calls produces by lowering If/While nodes.
+    if (IsFunctionCall(*flib_def, *n) &&
         (lower_function_calls || LowerAsMultiDeviceFunctionIsOn(n))) {
       TF_RETURN_IF_ERROR(RewriteFunctionCallNode(n, g, *flib_def,
                                                  keep_lowered_nodes_fetchable));
       continue;
     }
 
-    // If we are allowed to used function control flow, we do not need to check
-    // for If/While/Case nodes in the graph.
-    if (functional_control_flow) continue;
-
-    if (n->IsIfNode() && lower_control_flow(n)) {
-      TF_RETURN_IF_ERROR(RewriteIfNode(n, g, keep_lowered_nodes_fetchable));
-
-    } else if (n->IsCaseNode() && lower_control_flow(n)) {
-      TF_RETURN_IF_ERROR(RewriteCaseNode(n, g, keep_lowered_nodes_fetchable));
-
-    } else if (n->IsWhileNode() && lower_control_flow(n)) {
-      TF_RETURN_IF_ERROR(
-          RewriteWhileNode(n, g, flib_def, keep_lowered_nodes_fetchable));
-
-    } else {
-      DCHECK(!lower_control_flow(n))
-          << "Node " << FormatNodeForError(*n) << " of type "
-          << n->type_string() << " has '"
-          << LowerFunctionalOpsConstants::kLowerUsingSwitchMergeAttr
-          << "' attr set but it does not support lowering.\n";
+    if (LowerUsingSwitchMergeIsOn(n)) {
+      if (n->IsIfNode()) {
+        TF_RETURN_IF_ERROR(RewriteIfNode(n, g, keep_lowered_nodes_fetchable));
+      } else if (n->type_string() == "Case") {
+        TF_RETURN_IF_ERROR(RewriteCaseNode(n, g, keep_lowered_nodes_fetchable));
+      } else if (n->IsWhileNode()) {
+        TF_RETURN_IF_ERROR(
+            RewriteWhileNode(n, g, keep_lowered_nodes_fetchable));
+      } else {
+        return errors::Internal(
+            "Node ", FormatNodeForError(*n), " of type ", n->type_string(),
+            " has '", LowerFunctionalOpsPass::kLowerUsingSwitchMergeAttr,
+            "' attr set but it does not support lowering.\n");
+      }
     }
   }
 
-  // Propagates device assignments inside a function call to control flow ops
-  // after function call is lowered, bcause If/Case/While node lowering happen
-  // before function call lowering,
-  PropagateDevices(
-      [num_node_ids_before_lowering](const Node& n) {
-        return DevicePropagationOpList().contains(n.type_string()) &&
-               n.id() >= num_node_ids_before_lowering;  // Newly created nodes.
-      },
-      IsPropagatableDevice, g);
-
-  return OkStatus();
+  return Status::OK();
 }
 
-REGISTER_OPTIMIZATION(OptimizationPassRegistry::PRE_PLACEMENT, 10,
+REGISTER_OPTIMIZATION(OptimizationPassRegistry::PRE_PLACEMENT, 0,
                       LowerFunctionalOpsPass);
 
 }  // namespace tensorflow

@@ -27,6 +27,7 @@ limitations under the License.
 #include "tensorflow/core/framework/graph.pb.h"
 #include "tensorflow/core/framework/node_def.pb.h"
 #include "tensorflow/core/grappler/costs/graph_properties.h"
+#include "tensorflow/core/grappler/costs/virtual_placer.h"
 #include "tensorflow/core/grappler/utils.h"
 #include "tensorflow/core/grappler/utils/frame.h"
 #include "tensorflow/core/grappler/utils/graph_view.h"
@@ -40,7 +41,6 @@ constexpr char kAttrSrcFormat[] = "src_format";
 constexpr char kAttrDstFormat[] = "dst_format";
 constexpr char kAttrOutputShape[] = "_output_shapes";
 constexpr char kGPU[] = "GPU";
-constexpr char kCPU[] = "CPU";
 
 // TransposeContext owns all data members. Must initialize GraphProperties,
 // FrameView, GraphDef and MutableGraphView with the same graph. NodeDef
@@ -50,16 +50,9 @@ struct TransposeContext {
   // Initializes TransposeContext with given GrapplerItem. Because initializing
   // FrameMap and GraphProperties may return error, we initialize
   // TransposeContext outside constructor.
-  static Status InitializeTransposeContext(bool assume_valid_feeds,
-                                           const GrapplerItem& item,
-                                           const Cluster* cluster,
-                                           TransposeContext* context);
-
   static Status InitializeTransposeContext(const GrapplerItem& item,
                                            const Cluster* cluster,
-                                           TransposeContext* context) {
-    return InitializeTransposeContext(false, item, cluster, context);
-  }
+                                           TransposeContext* context);
 
   // Sets data formats to convert from and to for specified device type.
   void AssignDeviceAndDataFormats(absl::string_view target_device,
@@ -75,6 +68,7 @@ struct TransposeContext {
   absl::flat_hash_set<string> nodes_to_preserve;
   std::unique_ptr<GraphProperties> graph_properties;
   std::unique_ptr<utils::MutableGraphView> graph_view;
+  std::unique_ptr<const VirtualPlacer> virtual_placer;
 
   string target_device;
   string src_format;
@@ -83,8 +77,6 @@ struct TransposeContext {
   absl::flat_hash_map<char, int> dst_dim_indices;
   std::vector<int> src_to_dst;
   std::vector<int> dst_to_src;
-
-  string enforced_layout;
 };
 
 class Transposer {
@@ -156,12 +148,10 @@ class Transposer {
                               utils::MutationNewNode* added_node);
 
  protected:
-  int GetFanoutPortRank(const utils::MutableNodeView& node, int port) const;
   bool IsFanoutPortRankN(const utils::MutableNodeView& node, int port,
                          int n) const;
   bool IsFanoutPortsRankN(const utils::MutableNodeView& node,
                           absl::Span<const int> ports, int n) const;
-  int GetFaninPortRank(const utils::MutableNodeView& node, int port) const;
   bool IsFaninPortRankN(const utils::MutableNodeView& node, int port,
                         int n) const;
 
@@ -217,14 +207,6 @@ class DefaultLayoutSensitiveOpTransposer : public LayoutSensitiveOpTransposer {
                        utils::MutableNodeView* node) override;
 };
 
-class BiasAddTransposer : public LayoutSensitiveOpTransposer {
- public:
-  explicit BiasAddTransposer() : LayoutSensitiveOpTransposer() {}
-
-  Status TransposeNode(TransposeContext* context,
-                       utils::MutableNodeView* node) override;
-};
-
 class AvgPoolGradTransposer : public LayoutSensitiveOpTransposer {
  public:
   explicit AvgPoolGradTransposer() : LayoutSensitiveOpTransposer() {}
@@ -252,30 +234,6 @@ class Conv2DBackpropFilterTransposer : public LayoutSensitiveOpTransposer {
 class Conv2DBackpropInputTransposer : public LayoutSensitiveOpTransposer {
  public:
   explicit Conv2DBackpropInputTransposer() : LayoutSensitiveOpTransposer() {}
-
-  Status TransposeNode(TransposeContext* context,
-                       utils::MutableNodeView* node) override;
-};
-
-class Conv3DTransposer : public LayoutSensitiveOpTransposer {
- public:
-  explicit Conv3DTransposer() : LayoutSensitiveOpTransposer() {}
-
-  Status TransposeNode(TransposeContext* context,
-                       utils::MutableNodeView* node) override;
-};
-
-class Conv3DBackpropFilterTransposer : public LayoutSensitiveOpTransposer {
- public:
-  explicit Conv3DBackpropFilterTransposer() : LayoutSensitiveOpTransposer() {}
-
-  Status TransposeNode(TransposeContext* context,
-                       utils::MutableNodeView* node) override;
-};
-
-class Conv3DBackpropInputTransposer : public LayoutSensitiveOpTransposer {
- public:
-  explicit Conv3DBackpropInputTransposer() : LayoutSensitiveOpTransposer() {}
 
   Status TransposeNode(TransposeContext* context,
                        utils::MutableNodeView* node) override;
@@ -334,9 +292,9 @@ class LayoutAgnosticOpTransposer : public Transposer {
   bool IsAfterDstToSrcTransform(const TransposeContext& context,
                                 const utils::MutableNodeView& node) const;
 
-  std::vector<int> GetVariadicNDFaninPorts(const TransposeContext& context,
-                                           const utils::MutableNodeView& node,
-                                           int rank) const;
+  std::vector<int> GetVariadic4DFaninPorts(
+      const TransposeContext& context,
+      const utils::MutableNodeView& node) const;
 };
 
 class DefaultLayoutAgnosticOpTransposer : public LayoutAgnosticOpTransposer {
@@ -364,21 +322,19 @@ class BinaryOpTransposer : public LayoutAgnosticOpTransposer {
 
  private:
   bool IsNDOperateWithMD(const utils::MutableNodeView& node, int n, int m);
-  bool IsFaninShapeSupported(const utils::MutableNodeView& node, int rank);
-  std::vector<int> GetNDDataFaninPorts(const utils::MutableNodeView& node,
-                                       int rank);
+  bool IsFaninShapeSupported(const utils::MutableNodeView& node);
+  std::vector<int> Get4DDataFaninPorts(const utils::MutableNodeView& node);
   Status AddNodeShapeConst(utils::Mutation* mutation,
                            absl::string_view node_name,
                            absl::string_view node_device, bool node_in_frame,
-                           int num_channels, absl::string_view depended_node,
-                           int rank);
+                           int num_channels, absl::string_view depended_node);
   Status AddNodeReshape(utils::Mutation* mutation, absl::string_view node_name,
                         absl::string_view node_device,
                         absl::string_view input_name,
                         absl::string_view shape_const_node_name,
                         const DataType& data_type);
   Status MaybeReshapeVectorFanin(TransposeContext* context,
-                                 utils::MutableNodeView* node, int rank);
+                                 utils::MutableNodeView* node);
 };
 
 class ConcatOpTransposer : public LayoutAgnosticOpTransposer {
@@ -437,7 +393,7 @@ class ReduceTransposer : public LayoutAgnosticOpTransposer {
   bool KeepDims(const utils::MutableNodeView& node);
   bool IsAlongAxis(const Tensor& tensor, absl::Span<const int> axis, int rank);
   bool IsReduceAxisSupported(const TransposeContext& context,
-                             const utils::MutableNodeView& node, int rank);
+                             const utils::MutableNodeView& node);
 };
 
 class ReverseV2Transposer : public LayoutAgnosticOpTransposer {
@@ -572,12 +528,11 @@ template <typename T>
 Status PermuteSingle(absl::string_view location,
                      absl::Span<const int> permutation, T* values) {
   DCHECK(values != nullptr);
-  int permutation_size = permutation.size();
-  if (values->size() != permutation_size) {
-    return Status(absl::StatusCode::kInvalidArgument,
+  if (values->size() != permutation.size()) {
+    return Status(tensorflow::error::Code::INVALID_ARGUMENT,
                   absl::StrCat("Size of values ", values->size(),
                                " does not match size of permutation ",
-                               permutation_size, " @ ", location));
+                               permutation.size(), " @ ", location));
   }
   typedef typename T::value_type V;
   std::vector<V> elements(values->begin(), values->end());
@@ -585,7 +540,7 @@ Status PermuteSingle(absl::string_view location,
   for (V& element : *values) {
     element = elements[permutation[index++]];
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 // Permutes two elements at a time according to permutation and replaces the
@@ -594,12 +549,11 @@ template <typename T>
 Status PermuteDouble(absl::string_view location,
                      absl::Span<const int> permutation, T* values) {
   DCHECK(values != nullptr);
-  int permutation_size = permutation.size();
-  if (values->size() != permutation_size * 2) {
-    return Status(absl::StatusCode::kInvalidArgument,
+  if (values->size() != permutation.size() * 2) {
+    return Status(tensorflow::error::Code::INVALID_ARGUMENT,
                   absl::StrCat("Size of values ", values->size(),
                                " does not match twice the size of permutation ",
-                               permutation_size, " @ ", location));
+                               permutation.size(), " @ ", location));
   }
   typedef typename T::value_type V;
   std::vector<V> elements(values->begin(), values->end());
@@ -608,10 +562,10 @@ Status PermuteDouble(absl::string_view location,
     (*values)[i] = elements[permutation_index * 2];
     (*values)[i + 1] = elements[permutation_index * 2 + 1];
   }
-  return OkStatus();
+  return Status::OK();
 }
 
-string GetDeviceName(const NodeDef& node);
+string GetDeviceName(const VirtualPlacer* virtual_placer, const NodeDef& node);
 
 bool IsDefaultLayoutSensitiveOp(const NodeDef& node);
 

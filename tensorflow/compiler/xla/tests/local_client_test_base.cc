@@ -16,60 +16,54 @@ limitations under the License.
 
 #include "tensorflow/compiler/xla/tests/local_client_test_base.h"
 
-#include <memory>
 #include <vector>
 
-#include "absl/strings/string_view.h"
+#include "absl/memory/memory.h"
 #include "third_party/eigen3/unsupported/Eigen/CXX11/Tensor"
 #include "tensorflow/compiler/xla/client/local_client.h"
 #include "tensorflow/compiler/xla/client/xla_computation.h"
 #include "tensorflow/compiler/xla/map_util.h"
-#include "tensorflow/compiler/xla/service/hlo_module_config.h"
-#include "tensorflow/compiler/xla/service/hlo_parser.h"
 #include "tensorflow/compiler/xla/shape_util.h"
 #include "tensorflow/compiler/xla/status_macros.h"
-#include "tensorflow/compiler/xla/statusor.h"
 #include "tensorflow/compiler/xla/test_helpers.h"
-#include "tensorflow/tsl/platform/env.h"
-#include "tensorflow/tsl/platform/errors.h"
-#include "tensorflow/tsl/platform/logging.h"
-#include "tensorflow/tsl/platform/threadpool.h"
+#include "tensorflow/core/lib/core/threadpool.h"
+#include "tensorflow/core/platform/byte_order.h"
+#include "tensorflow/core/platform/env.h"
+#include "tensorflow/core/platform/logging.h"
 
 namespace xla {
 
 /* static */ TestAllocator* LocalClientTestBase::allocator_;
 
-StatusOr<se::OwningDeviceMemory> TestAllocator::Allocate(int device_ordinal,
-                                                         uint64_t size,
-                                                         bool retry_on_failure,
-                                                         int64_t memory_space) {
+StatusOr<se::OwningDeviceMemory> TestAllocator::Allocate(
+    int device_ordinal, uint64 size, bool retry_on_failure) {
   VLOG(2) << "Allocate(" << device_ordinal << ", " << size << ")";
   {
-    absl::MutexLock lock(&count_mutex_);
+    tensorflow::mutex_lock lock(count_mutex_);
     allocation_count_++;
     device_allocation_count_[device_ordinal]++;
   }
-  return se::StreamExecutorMemoryAllocator::Allocate(
-      device_ordinal, size, retry_on_failure, memory_space);
+  return se::StreamExecutorMemoryAllocator::Allocate(device_ordinal, size,
+                                                     retry_on_failure);
 }
 
 Status TestAllocator::Deallocate(int device_ordinal, se::DeviceMemoryBase mem) {
   VLOG(2) << "Deallocate(" << device_ordinal << ")";
   {
-    absl::MutexLock lock(&count_mutex_);
+    tensorflow::mutex_lock lock(count_mutex_);
     deallocation_count_++;
     device_deallocation_count_[device_ordinal]++;
   }
   return se::StreamExecutorMemoryAllocator::Deallocate(device_ordinal, mem);
 }
 
-int64_t TestAllocator::allocation_count() const {
-  absl::MutexLock lock(&count_mutex_);
+int64 TestAllocator::allocation_count() const {
+  tensorflow::mutex_lock lock(count_mutex_);
   return allocation_count_;
 }
 
-int64_t TestAllocator::allocation_count(int device_ordinal) const {
-  absl::MutexLock lock(&count_mutex_);
+int64 TestAllocator::allocation_count(int device_ordinal) const {
+  tensorflow::mutex_lock lock(count_mutex_);
   auto it = device_allocation_count_.find(device_ordinal);
   if (it == device_allocation_count_.end()) {
     return 0;
@@ -78,13 +72,13 @@ int64_t TestAllocator::allocation_count(int device_ordinal) const {
   }
 }
 
-int64_t TestAllocator::deallocation_count() const {
-  absl::MutexLock lock(&count_mutex_);
+int64 TestAllocator::deallocation_count() const {
+  tensorflow::mutex_lock lock(count_mutex_);
   return deallocation_count_;
 }
 
-int64_t TestAllocator::deallocation_count(int device_ordinal) const {
-  absl::MutexLock lock(&count_mutex_);
+int64 TestAllocator::deallocation_count(int device_ordinal) const {
+  tensorflow::mutex_lock lock(count_mutex_);
   auto it = device_deallocation_count_.find(device_ordinal);
   if (it == device_deallocation_count_.end()) {
     return 0;
@@ -95,12 +89,12 @@ int64_t TestAllocator::deallocation_count(int device_ordinal) const {
 
 /* static */ TestAllocator* LocalClientTestBase::GetOrCreateAllocator(
     se::Platform* platform) {
-  static absl::Mutex mu(absl::kConstInit);
-  absl::MutexLock lock(&mu);
+  static tensorflow::mutex mu(tensorflow::LINKER_INITIALIZED);
+  tensorflow::mutex_lock lock(mu);
 
   if (allocator_ == nullptr) {
     allocator_ = new TestAllocator(
-        platform == nullptr ? PlatformUtil::GetDefaultPlatform().value()
+        platform == nullptr ? PlatformUtil::GetDefaultPlatform().ValueOrDie()
                             : platform);
   }
   return allocator_;
@@ -110,24 +104,25 @@ int64_t TestAllocator::deallocation_count(int device_ordinal) const {
 // these types in the header.
 struct LocalClientTestBase::EigenThreadPoolWrapper {
   explicit EigenThreadPoolWrapper()
-      : pool(new tsl::thread::ThreadPool(tsl::Env::Default(), "XLAEigenTest",
-                                         /*num_threads=*/2)),
+      : pool(new tensorflow::thread::ThreadPool(
+            tensorflow::Env::Default(), "XLAEigenTest", /*num_threads=*/2)),
         device(new Eigen::ThreadPoolDevice(pool->AsEigenThreadPool(),
                                            pool->NumThreads())) {}
 
-  std::unique_ptr<tsl::thread::ThreadPool> pool;
+  std::unique_ptr<tensorflow::thread::ThreadPool> pool;
   std::unique_ptr<Eigen::ThreadPoolDevice> device;
 };
 
 LocalClientTestBase::LocalClientTestBase(se::Platform* platform)
-    : local_client_(ClientLibrary::GetOrCreateLocalClient(platform).value()),
+    : local_client_(
+          ClientLibrary::GetOrCreateLocalClient(platform).ValueOrDie()),
       thread_pool_wrapper_(new EigenThreadPoolWrapper()) {
   // Take the first executor, since it's the default one.
   stream_executor_ = PlatformUtil::GetStreamExecutors(local_client_->platform())
-                         .value()
+                         .ValueOrDie()
                          .front();
   transfer_manager_ =
-      TransferManager::GetForPlatform(local_client_->platform()).value();
+      TransferManager::GetForPlatform(local_client_->platform()).ValueOrDie();
 }
 
 LocalClientTestBase::~LocalClientTestBase() {}
@@ -136,12 +131,13 @@ ScopedShapedBuffer LocalClientTestBase::LiteralToShapedBuffer(
     const Literal& literal) {
   return local_client_
       ->LiteralToShapedBuffer(literal, local_client_->default_device_ordinal())
-      .value();
+      .ConsumeValueOrDie();
 }
 
 Literal LocalClientTestBase::ShapedBufferToLiteral(
     const ShapedBuffer& shaped_buffer) {
-  return local_client_->ShapedBufferToLiteral(shaped_buffer).value();
+  return local_client_->ShapedBufferToLiteral(shaped_buffer)
+      .ConsumeValueOrDie();
 }
 
 ExecutableBuildOptions LocalClientTestBase::DefaultExecutableBuildOptions()
@@ -161,7 +157,7 @@ ScopedShapedBuffer LocalClientTestBase::ExecuteLocallyOrDie(
     absl::Span<const ShapedBuffer* const> arguments) {
   return ExecuteLocally(computation, arguments, DefaultExecutableBuildOptions(),
                         DefaultExecutableRunOptions())
-      .value();
+      .ConsumeValueOrDie();
 }
 
 ScopedShapedBuffer LocalClientTestBase::ExecuteLocallyOrDie(
@@ -170,7 +166,7 @@ ScopedShapedBuffer LocalClientTestBase::ExecuteLocallyOrDie(
     const ExecutableBuildOptions& build_options,
     const ExecutableRunOptions& run_options) {
   return ExecuteLocally(computation, arguments, build_options, run_options)
-      .value();
+      .ConsumeValueOrDie();
 }
 
 StatusOr<ScopedShapedBuffer> LocalClientTestBase::ExecuteLocally(
@@ -187,13 +183,12 @@ StatusOr<ScopedShapedBuffer> LocalClientTestBase::ExecuteLocally(
     const ExecutableRunOptions& run_options) {
   std::vector<const Shape*> argument_layouts(arguments.size());
   for (int i = 0; i < arguments.size(); ++i) {
-    argument_layouts[i] = &arguments[i]->on_device_shape();
+    argument_layouts[i] = &arguments[i]->on_host_shape();
   }
   TF_ASSIGN_OR_RETURN(
-      auto executables,
+      std::unique_ptr<LocalExecutable> executable,
       local_client_->Compile(computation, argument_layouts, build_options));
-  TF_RET_CHECK(executables.size() == 1);
-  TF_ASSIGN_OR_RETURN(auto ret, executables[0]->Run(arguments, run_options));
+  TF_ASSIGN_OR_RETURN(auto ret, executable->Run(arguments, run_options));
 
   auto device_ordinal =
       build_options.device_ordinal() == -1 ? 0 : build_options.device_ordinal();
@@ -201,27 +196,11 @@ StatusOr<ScopedShapedBuffer> LocalClientTestBase::ExecuteLocally(
   if (!stream) {
     stream = local_client_->mutable_backend()
                  ->BorrowStream(device_ordinal)
-                 .value()
+                 .ValueOrDie()
                  .get();
   }
   TF_RETURN_IF_ERROR(stream->BlockHostUntilDone());
   return std::move(ret);
-}
-
-StatusOr<std::unique_ptr<VerifiedHloModule>>
-LocalClientTestBase::ParseAndReturnVerifiedModule(absl::string_view hlo_text) {
-  return ParseAndReturnVerifiedModule(hlo_text, HloModuleConfig());
-}
-
-StatusOr<std::unique_ptr<VerifiedHloModule>>
-LocalClientTestBase::ParseAndReturnVerifiedModule(
-    absl::string_view hlo_text, const HloModuleConfig& config) {
-  auto module = std::make_unique<VerifiedHloModule>(
-      TestName(), config, /*verifier_layout_sensitive=*/false,
-      /*allow_mixed_precision_in_hlo_verifier=*/true,
-      local_client_->backend().compiler()->ShapeSizeBytesFunction());
-  TF_RETURN_IF_ERROR(module->ParseHloStringAndVerifyModule(hlo_text));
-  return std::move(module);
 }
 
 }  // namespace xla

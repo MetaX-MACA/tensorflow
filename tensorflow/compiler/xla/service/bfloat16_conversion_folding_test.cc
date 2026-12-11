@@ -14,12 +14,11 @@ limitations under the License.
 ==============================================================================*/
 
 #include "tensorflow/compiler/xla/service/bfloat16_conversion_folding.h"
-
-#include "tensorflow/compiler/xla/hlo/ir/hlo_computation.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_instruction.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_module.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_opcode.h"
-#include "tensorflow/compiler/xla/service/float_support.h"
+#include "tensorflow/compiler/xla/service/bfloat16_support.h"
+#include "tensorflow/compiler/xla/service/hlo_computation.h"
+#include "tensorflow/compiler/xla/service/hlo_instruction.h"
+#include "tensorflow/compiler/xla/service/hlo_module.h"
+#include "tensorflow/compiler/xla/service/hlo_opcode.h"
 #include "tensorflow/compiler/xla/shape_util.h"
 #include "tensorflow/compiler/xla/test.h"
 #include "tensorflow/compiler/xla/test_helpers.h"
@@ -28,13 +27,13 @@ limitations under the License.
 
 namespace xla {
 
-class TestBFloat16Support : public FloatSupport {
+class TestBFloat16Support : public BFloat16Support {
  public:
-  TestBFloat16Support() : FloatSupport(BF16) {}
+  TestBFloat16Support() {}
   ~TestBFloat16Support() override {}
 
-  bool SupportsLowPrecisionOperand(const HloInstruction& hlo,
-                                   int64_t operand_index) const override {
+  bool SupportsBF16Operand(const HloInstruction& hlo,
+                           int64 operand_index) const override {
     if (hlo.opcode() == HloOpcode::kAdd ||
         hlo.opcode() == HloOpcode::kSubtract ||
         hlo.opcode() == HloOpcode::kTuple ||
@@ -45,7 +44,7 @@ class TestBFloat16Support : public FloatSupport {
     return false;
   }
 
-  bool SupportsLowPrecisionOutput(const HloInstruction& hlo) const override {
+  bool SupportsBF16Output(const HloInstruction& hlo) const override {
     if (hlo.opcode() == HloOpcode::kAdd ||
         hlo.opcode() == HloOpcode::kSubtract ||
         hlo.opcode() == HloOpcode::kTuple ||
@@ -77,7 +76,7 @@ class BFloat16ConversionFoldingTest : public HloTestBase {
     BFloat16ConversionFolding fold(&bfloat16_support_);
     StatusOr<bool> result = fold.Run(module);
     EXPECT_IS_OK(result.status());
-    return result.value();
+    return result.ValueOrDie();
   }
 };
 
@@ -240,8 +239,7 @@ TEST_F(BFloat16ConversionFoldingTest, FoldAllReduceTupleOutput) {
   HloInstruction* crs = builder.AddInstruction(HloInstruction::CreateAllReduce(
       ShapeUtil::MakeTupleShape({f32_shape, f32_shape}), {convert_a, b}, sum,
       /*replica_groups=*/{},
-      /*constrain_layout=*/false,
-      /*channel_id=*/std::nullopt, /*use_global_device_ids=*/false));
+      /*channel_id=*/absl::nullopt));
   HloInstruction* gte_a = builder.AddInstruction(
       HloInstruction::CreateGetTupleElement(f32_shape, crs, 0));
   HloInstruction* gte_b = builder.AddInstruction(

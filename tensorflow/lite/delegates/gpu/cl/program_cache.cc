@@ -17,9 +17,8 @@ limitations under the License.
 
 #include <cstdint>
 #include <string>
-#include <utility>
 
-#include "flatbuffers/flatbuffers.h"  // from @flatbuffers
+#include "flatbuffers/flatbuffers.h"  // TF:flatbuffers
 #include "tensorflow/lite/delegates/gpu/cl/cl_program.h"
 #include "tensorflow/lite/delegates/gpu/cl/compiled_program_cache_generated.h"
 #include "tensorflow/lite/delegates/gpu/cl/util.h"
@@ -29,150 +28,98 @@ limitations under the License.
 namespace tflite {
 namespace gpu {
 namespace cl {
-namespace {
 
-// Farmhash Fingerprint
-inline uint64_t CombineFingerprints(uint64_t l, uint64_t h) {
-  // Murmur-inspired hashing.
-  const uint64_t kMul = 0x9ddfea08eb382d69ULL;
-  uint64_t a = (l ^ h) * kMul;
-  a ^= (a >> 47);
-  uint64_t b = (h ^ a) * kMul;
-  b ^= (b >> 44);
-  b *= kMul;
-  b ^= (b >> 41);
-  b *= kMul;
-  return b;
-}
-
-uint64_t GetProgramFingerprint(const std::string& code,
-                               const std::string& compiler_options) {
+ProgramCache::ProgramDescriptor::ProgramDescriptor(const std::string& code_text,
+                                                   const std::string& options,
+                                                   bool use_fingerprints)
+    : code(code_text),
+      compiler_options(options),
+      use_fingerprint(use_fingerprints) {
   const uint64_t code_fingerprint = ::util::Fingerprint64(code);
   const uint64_t options_fingerprint =
       ::util::Fingerprint64(compiler_options);
-  return CombineFingerprints(code_fingerprint, options_fingerprint);
+  fingerprint = code_fingerprint + options_fingerprint;
 }
-
-std::string GetDriverVersion(const CLDevice& device) {
-  return device.GetPlatformVersion() + "_jet_version_0";
-}
-
-}  // namespace
-
-ProgramCache::ProgramDescriptor::ProgramDescriptor(
-    const std::string& code, const std::string& compiler_options)
-    : fingerprint(GetProgramFingerprint(code, compiler_options)) {}
 
 ProgramCache::ProgramDescriptor::ProgramDescriptor(uint64_t fingerprints)
-    : fingerprint(fingerprints) {}
+    : fingerprint(fingerprints), use_fingerprint(true) {}
 
 ProgramCache::ProgramCache(ProgramCache&& program_cache)
-    : programs_(std::move(program_cache.programs_)) {}
+    : use_fingerprints_(program_cache.use_fingerprints_),
+      programs_(std::move(program_cache.programs_)) {}
 
 ProgramCache& ProgramCache::operator=(ProgramCache&& program_cache) {
   if (this != &program_cache) {
+    use_fingerprints_ = program_cache.use_fingerprints_;
     programs_ = std::move(program_cache.programs_);
   }
   return *this;
 }
 
-absl::Status ProgramCache::GetOrCreateCLKernel(
+Status ProgramCache::GetOrCreateCLKernel(
     const std::string& code, const std::string& function_name,
     const std::vector<CompilerOptions>& compiler_options,
-    const CLContext& context, const CLDevice& device, CLKernel* result,
-    uint64_t* kernel_fingerprint) {
-  const std::string options =
-      CompilerOptionsToString(device.GetInfo(), compiler_options);
-  ProgramDescriptor desc(code, options);
-  if (kernel_fingerprint) {
-    *kernel_fingerprint = desc.fingerprint;
-  }
+    const CLContext& context, const CLDevice& device, CLKernel* result) {
+  const std::string options = CompilerOptionsToString(device, compiler_options);
+  ProgramDescriptor desc{code, options, use_fingerprints_};
   auto it = programs_.find(desc);
   if (it != programs_.end()) {
-    return result->CreateFromProgram(it->second, function_name);
+    RETURN_IF_ERROR(result->CreateFromProgram(it->second, function_name));
+    return OkStatus();
   }
 
   CLProgram program;
   RETURN_IF_ERROR(CreateCLProgram(code, options, context, device, &program));
   RETURN_IF_ERROR(result->CreateFromProgram(program, function_name));
   programs_.insert(std::make_pair(std::move(desc), std::move(program)));
-  return absl::OkStatus();
+  return OkStatus();
 }
 
-absl::Status ProgramCache::GetOrCreateCLKernel(const std::string& code,
-                                               const std::string& function_name,
-                                               const CLContext& context,
-                                               const CLDevice& device,
-                                               CLKernel* result,
-                                               uint64_t* kernel_fingerprint) {
-  return GetOrCreateCLKernel(code, function_name, {}, context, device, result,
-                             kernel_fingerprint);
+Status ProgramCache::GetOrCreateCLKernel(const std::string& code,
+                                         const std::string& function_name,
+                                         const CLContext& context,
+                                         const CLDevice& device,
+                                         CLKernel* result) {
+  return GetOrCreateCLKernel(code, function_name, {}, context, device, result);
 }
 
-absl::Status ProgramCache::GetKernel(uint64_t fingerprint,
-                                     const std::string& function_name,
-                                     CLKernel* result) const {
-  ProgramDescriptor desc(fingerprint);
-  auto it = programs_.find(desc);
-  if (it == programs_.end()) {
-    return absl::NotFoundError("No program with this fingerprint.");
-  }
-  return result->CreateFromProgram(it->second, function_name);
-}
-
-absl::Status ProgramCache::AddProgramBinary(const CLContext& context,
-                                            const CLDevice& device,
-                                            uint64_t fingerprint,
-                                            absl::Span<const uint8_t> binary) {
-  ProgramDescriptor desc(fingerprint);
-  auto it = programs_.find(desc);
-  if (it == programs_.end()) {
-    CLProgram program;
-    RETURN_IF_ERROR(
-        CreateCLProgramFromBinary(context, device, binary, &program));
-    programs_.insert(std::make_pair(std::move(desc), std::move(program)));
-  }
-  return absl::OkStatus();
-}
-
-absl::Status ProgramCache::GetProgramBinary(
-    uint64_t fingerprint, std::vector<uint8_t>* program_binary) const {
-  ProgramDescriptor desc(fingerprint);
-  auto it = programs_.find(desc);
-  if (it == programs_.end()) {
-    return absl::NotFoundError("No program with this fingerprint.");
-  }
-  return it->second.GetBinary(program_binary);
-}
-
-absl::Status ProgramCache::AddSerializedCache(
+Status ProgramCache::AddSerializedCache(
     const CLContext& context, const CLDevice& device,
     absl::Span<const uint8_t> serialized_cache) {
   flatbuffers::Verifier verifier(serialized_cache.data(),
                                  serialized_cache.size());
   if (!data::VerifyCompiledCacheBuffer(verifier)) {
-    return absl::InvalidArgumentError("Serialized model is corrupted.");
+    return InvalidArgumentError("Serialized model is corrupted.");
   }
 
   auto model = data::GetCompiledCache(serialized_cache.data());
   std::string platform_version(model->driver_version()->c_str(),
                                model->driver_version()->size());
 
-  if (GetDriverVersion(device) != platform_version) {
-    return absl::InvalidArgumentError(
+  if (device.GetPlatformVersion() != platform_version) {
+    return InvalidArgumentError(
         "OpenCL driver changed, cache invalid, should be regenerated");
   }
 
+  use_fingerprints_ = true;
+
   for (auto serialized_program : *model->programs()) {
-    auto binary_span = absl::MakeSpan(serialized_program->binary()->data(),
-                                      serialized_program->binary()->size());
-    RETURN_IF_ERROR(AddProgramBinary(
-        context, device, serialized_program->fingerprint(), binary_span));
+    ProgramDescriptor desc(serialized_program->fingerprint());
+    CLProgram program;
+    RETURN_IF_ERROR(CreateCLProgramFromBinary(
+        context, device,
+        absl::MakeSpan(serialized_program->binary()->data(),
+                       serialized_program->binary()->size()),
+        &program));
+    auto it = programs_.find(desc);
+    if (it == programs_.end()) {
+      programs_.insert(std::make_pair(std::move(desc), std::move(program)));
+    }
   }
-  return absl::OkStatus();
+  return OkStatus();
 }
 
-absl::Status ProgramCache::GetSerializedCache(
+Status ProgramCache::GetSerializedCache(
     const CLDevice& device, std::vector<uint8_t>* serialized_cache) const {
   ::flatbuffers::FlatBufferBuilder builder;
   std::vector<flatbuffers::Offset<data::Program>> serialized_programs;
@@ -185,7 +132,7 @@ absl::Status ProgramCache::GetSerializedCache(
     program_builder.add_binary(binary_offset);
     serialized_programs.push_back(program_builder.Finish());
   }
-  auto driver_version = builder.CreateString(GetDriverVersion(device));
+  auto driver_version = builder.CreateString(device.GetPlatformVersion());
   auto programs_s = builder.CreateVector(serialized_programs);
   data::CompiledCacheBuilder cache_builder(builder);
   cache_builder.add_driver_version(driver_version);
@@ -193,9 +140,9 @@ absl::Status ProgramCache::GetSerializedCache(
   data::FinishCompiledCacheBuffer(builder, cache_builder.Finish());
   size_t next_element = serialized_cache->size();
   serialized_cache->resize(serialized_cache->size() + builder.GetSize());
-  std::memcpy(&(*serialized_cache)[next_element], builder.GetBufferPointer(),
-              builder.GetSize());
-  return absl::OkStatus();
+  memcpy(&(*serialized_cache)[next_element], builder.GetBufferPointer(),
+         builder.GetSize());
+  return OkStatus();
 }
 
 }  // namespace cl

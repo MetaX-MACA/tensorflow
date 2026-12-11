@@ -15,22 +15,16 @@ limitations under the License.
 
 #include "tensorflow/compiler/xla/literal_comparison.h"
 
-#ifndef _WIN32
 #include <unistd.h>
-#endif
-
 #include <cmath>
-#include <string>
 #include <vector>
 
 #include "absl/base/casts.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "tensorflow/compiler/xla/literal_util.h"
-#include "tensorflow/compiler/xla/shape_util.h"
 #include "tensorflow/compiler/xla/util.h"
-#include "tensorflow/tsl/platform/env.h"
-#include "tensorflow/tsl/platform/float8.h"
+#include "tensorflow/core/platform/env.h"
 
 using absl::StrAppend;
 using absl::StrAppendFormat;
@@ -46,16 +40,14 @@ template <typename T>
 T GetRawValue(T val) {
   return val;
 }
-uint16_t GetRawValue(Eigen::half val) {
-  return Eigen::numext::bit_cast<uint16_t>(val);
-}
+uint16 GetRawValue(Eigen::half val) { return val.x; }
 
 // Helper function for comparing a floating point type, FloatT, bitwise equal
 // between the left-hand-side and right-hand-side, by bit-casting to UnsignedT
 // -- on miscompare, a nice error message is given in the AssertionFailure.
 template <typename FloatT, typename UnsignedT>
 bool CompareFloatsBitwiseEqual(FloatT lhs, FloatT rhs,
-                               absl::Span<const int64_t> multi_index) {
+                               absl::Span<const int64> multi_index) {
   auto ulhs = absl::bit_cast<UnsignedT>(GetRawValue(lhs));
   auto urhs = absl::bit_cast<UnsignedT>(GetRawValue(rhs));
   return ulhs == urhs;
@@ -66,77 +58,63 @@ bool CompareFloatsBitwiseEqual(FloatT lhs, FloatT rhs,
 // default gunit implementation).
 template <typename NativeT>
 bool CompareEqual(NativeT lhs, NativeT rhs,
-                  absl::Span<const int64_t> multi_index) {
+                  absl::Span<const int64> multi_index) {
   return lhs == rhs;
 }
 
 // Specializations for floating types that do bitwise comparisons when equality
 // comparison is requested.
 template <>
-bool CompareEqual<tsl::float8_e5m2>(tsl::float8_e5m2 lhs, tsl::float8_e5m2 rhs,
-                                    absl::Span<const int64_t> multi_index) {
-  return CompareFloatsBitwiseEqual<tsl::float8_e5m2, uint8_t>(lhs, rhs,
-                                                              multi_index);
-}
-template <>
-bool CompareEqual<tsl::float8_e4m3fn>(tsl::float8_e4m3fn lhs,
-                                      tsl::float8_e4m3fn rhs,
-                                      absl::Span<const int64_t> multi_index) {
-  return CompareFloatsBitwiseEqual<tsl::float8_e4m3fn, uint8_t>(lhs, rhs,
-                                                                multi_index);
-}
-template <>
 bool CompareEqual<bfloat16>(bfloat16 lhs, bfloat16 rhs,
-                            absl::Span<const int64_t> multi_index) {
-  return CompareFloatsBitwiseEqual<bfloat16, uint16_t>(lhs, rhs, multi_index);
+                            absl::Span<const int64> multi_index) {
+  return CompareFloatsBitwiseEqual<bfloat16, uint16>(lhs, rhs, multi_index);
 }
 template <>
 bool CompareEqual<Eigen::half>(Eigen::half lhs, Eigen::half rhs,
-                               absl::Span<const int64_t> multi_index) {
-  return CompareFloatsBitwiseEqual<Eigen::half, uint16_t>(lhs, rhs,
-                                                          multi_index);
+                               absl::Span<const int64> multi_index) {
+  return CompareFloatsBitwiseEqual<Eigen::half, uint16>(lhs, rhs, multi_index);
 }
 template <>
 bool CompareEqual<float>(float lhs, float rhs,
-                         absl::Span<const int64_t> multi_index) {
-  return CompareFloatsBitwiseEqual<float, uint32_t>(lhs, rhs, multi_index);
+                         absl::Span<const int64> multi_index) {
+  return CompareFloatsBitwiseEqual<float, uint32>(lhs, rhs, multi_index);
 }
 template <>
 bool CompareEqual<double>(double lhs, double rhs,
-                          absl::Span<const int64_t> multi_index) {
-  return CompareFloatsBitwiseEqual<double, uint64_t>(lhs, rhs, multi_index);
+                          absl::Span<const int64> multi_index) {
+  return CompareFloatsBitwiseEqual<double, uint64>(lhs, rhs, multi_index);
 }
 template <>
 bool CompareEqual<complex64>(complex64 lhs, complex64 rhs,
-                             absl::Span<const int64_t> multi_index) {
+                             absl::Span<const int64> multi_index) {
   return CompareEqual<float>(lhs.real(), rhs.real(), multi_index) &&
          CompareEqual<float>(lhs.imag(), rhs.imag(), multi_index);
 }
 template <>
 bool CompareEqual<complex128>(complex128 lhs, complex128 rhs,
-                              absl::Span<const int64_t> multi_index) {
+                              absl::Span<const int64> multi_index) {
   return CompareEqual<double>(lhs.real(), rhs.real(), multi_index) &&
          CompareEqual<double>(lhs.imag(), rhs.imag(), multi_index);
 }
 
 template <typename NativeT, typename UnsignedT>
 Status MakeBitwiseErrorStatus(NativeT lhs, NativeT rhs,
-                              absl::Span<const int64_t> multi_index) {
+                              absl::Span<const int64> multi_index) {
   auto ulhs = absl::bit_cast<UnsignedT>(GetRawValue(lhs));
   auto urhs = absl::bit_cast<UnsignedT>(GetRawValue(rhs));
   auto lhs_double = static_cast<double>(lhs);
   auto rhs_double = static_cast<double>(rhs);
-  return InvalidArgument(
-      "floating values are not bitwise-equal; and equality testing "
-      "was requested: %s=%s=%a vs %s=%s=%a at array index %s",
-      StrCat(absl::Hex(ulhs)), RoundTripFpToString(lhs), lhs_double,
-      StrCat(absl::Hex(urhs)), RoundTripFpToString(rhs), rhs_double,
-      LiteralUtil::MultiIndexAsString(multi_index));
+    return InvalidArgument(
+        "floating values are not bitwise-equal; and equality testing "
+        "was requested: %s=%g=%a vs %s=%g=%a at array index %s",
+        StrCat(absl::Hex(ulhs)), lhs_double, lhs_double,
+        StrCat(absl::Hex(urhs)), rhs_double, rhs_double,
+        LiteralUtil::MultiIndexAsString(multi_index));
 }
 
 template <typename NativeT>
 Status MakeErrorStatus(NativeT lhs, NativeT rhs,
-                       absl::Span<const int64_t> multi_index) {
+                       absl::Span<const int64> multi_index) {
   return InvalidArgument(
       "first mismatch at array index %s:\n  expected value: %s\n  actual "
       "value:   %s",
@@ -144,58 +122,28 @@ Status MakeErrorStatus(NativeT lhs, NativeT rhs,
 }
 
 template <>
-Status MakeErrorStatus(s4 lhs, s4 rhs, absl::Span<const int64_t> multi_index) {
-  return InvalidArgument(
-      "first mismatch at array index %s:\n  expected value: %s\n  actual "
-      "value:   %s",
-      LiteralUtil::MultiIndexAsString(multi_index),
-      StrCat(static_cast<int8_t>(lhs)), StrCat(static_cast<int8_t>(rhs)));
-}
-
-template <>
-Status MakeErrorStatus(u4 lhs, u4 rhs, absl::Span<const int64_t> multi_index) {
-  return InvalidArgument(
-      "first mismatch at array index %s:\n  expected value: %s\n  actual "
-      "value:   %s",
-      LiteralUtil::MultiIndexAsString(multi_index),
-      StrCat(static_cast<uint8_t>(lhs)), StrCat(static_cast<uint8_t>(rhs)));
-}
-
-template <>
-Status MakeErrorStatus(tsl::float8_e5m2 lhs, tsl::float8_e5m2 rhs,
-                       absl::Span<const int64_t> multi_index) {
-  return MakeBitwiseErrorStatus<tsl::float8_e5m2, uint8_t>(lhs, rhs,
-                                                           multi_index);
-}
-template <>
-Status MakeErrorStatus(tsl::float8_e4m3fn lhs, tsl::float8_e4m3fn rhs,
-                       absl::Span<const int64_t> multi_index) {
-  return MakeBitwiseErrorStatus<tsl::float8_e4m3fn, uint8_t>(lhs, rhs,
-                                                             multi_index);
-}
-template <>
 Status MakeErrorStatus(bfloat16 lhs, bfloat16 rhs,
-                       absl::Span<const int64_t> multi_index) {
-  return MakeBitwiseErrorStatus<bfloat16, uint16_t>(lhs, rhs, multi_index);
+                       absl::Span<const int64> multi_index) {
+  return MakeBitwiseErrorStatus<bfloat16, uint16>(lhs, rhs, multi_index);
 }
 template <>
 Status MakeErrorStatus(Eigen::half lhs, Eigen::half rhs,
-                       absl::Span<const int64_t> multi_index) {
-  return MakeBitwiseErrorStatus<Eigen::half, uint16_t>(lhs, rhs, multi_index);
+                       absl::Span<const int64> multi_index) {
+  return MakeBitwiseErrorStatus<Eigen::half, uint16>(lhs, rhs, multi_index);
 }
 template <>
 Status MakeErrorStatus(float lhs, float rhs,
-                       absl::Span<const int64_t> multi_index) {
-  return MakeBitwiseErrorStatus<float, uint32_t>(lhs, rhs, multi_index);
+                       absl::Span<const int64> multi_index) {
+  return MakeBitwiseErrorStatus<float, uint32>(lhs, rhs, multi_index);
 }
 template <>
 Status MakeErrorStatus(double lhs, double rhs,
-                       absl::Span<const int64_t> multi_index) {
-  return MakeBitwiseErrorStatus<double, uint64_t>(lhs, rhs, multi_index);
+                       absl::Span<const int64> multi_index) {
+  return MakeBitwiseErrorStatus<double, uint64>(lhs, rhs, multi_index);
 }
 template <>
 Status MakeErrorStatus(complex64 lhs, complex64 rhs,
-                       absl::Span<const int64_t> multi_index) {
+                       absl::Span<const int64> multi_index) {
   if (!CompareEqual<float>(lhs.real(), rhs.real(), multi_index)) {
     return MakeErrorStatus(lhs.real(), rhs.real(), multi_index);
   }
@@ -203,7 +151,7 @@ Status MakeErrorStatus(complex64 lhs, complex64 rhs,
 }
 template <>
 Status MakeErrorStatus(complex128 lhs, complex128 rhs,
-                       absl::Span<const int64_t> multi_index) {
+                       absl::Span<const int64> multi_index) {
   if (!CompareEqual<double>(lhs.real(), rhs.real(), multi_index)) {
     return MakeErrorStatus(lhs.real(), rhs.real(), multi_index);
   }
@@ -220,7 +168,7 @@ Status MakeErrorStatus(complex128 lhs, complex128 rhs,
 //      found between expected and actual.
 template <typename NativeT>
 Status Equal(LiteralSlice expected, LiteralSlice actual,
-             absl::Span<int64_t> multi_index, int64_t dimension,
+             absl::Span<int64> multi_index, int64 dimension,
              Literal* mismatched = nullptr) {
   if (dimension == expected.shape().dimensions_size()) {
     NativeT expected_value = expected.Get<NativeT>(multi_index);
@@ -230,20 +178,13 @@ Status Equal(LiteralSlice expected, LiteralSlice actual,
     if (mismatched) {
       mismatched->Set<bool>(multi_index, !result);
     }
-    return result ? OkStatus()
+    return result ? Status::OK()
                   : MakeErrorStatus<NativeT>(expected_value, actual_value,
                                              multi_index);
   }
 
   Status result;
-  int64_t upper_bound = expected.shape().dimensions(dimension);
-  if (expected.shape().is_dynamic_dimension(dimension)) {
-    // If the dimension is dynamic, we only want to check up until the actual
-    // dynamic size specified by the literal.
-    upper_bound = expected.GetDynamicSize(dimension);
-  }
-
-  for (int64_t i = 0; i < upper_bound; ++i) {
+  for (int64 i = 0; i < expected.shape().dimensions(dimension); ++i) {
     multi_index[dimension] = i;
     if (mismatched != nullptr) {
       result.Update(Equal<NativeT>(expected, actual, multi_index, dimension + 1,
@@ -258,11 +199,11 @@ Status Equal(LiteralSlice expected, LiteralSlice actual,
 
 // Gets the total element count.  For tuples, this is not the count of tuple
 // elements, but the sum of elements of each tuple element.
-int64_t RecursiveElementCount(const Shape& shape) {
+int64 RecursiveElementCount(const Shape& shape) {
   if (shape.IsTuple()) {
-    const int64_t tuple_elements = ShapeUtil::TupleElementCount(shape);
-    int64_t total = 0;
-    for (int64_t i = 0; i < tuple_elements; ++i) {
+    const int64 tuple_elements = ShapeUtil::TupleElementCount(shape);
+    int64 total = 0;
+    for (int64 i = 0; i < tuple_elements; ++i) {
       total += RecursiveElementCount(ShapeUtil::GetTupleElementShape(shape, i));
     }
     return total;
@@ -276,51 +217,43 @@ int64_t RecursiveElementCount(const Shape& shape) {
 // Returns whether the given value is infinity.
 template <typename NativeT>
 bool IsInf(NativeT val) {
-  return Eigen::numext::isinf(val);
+  return std::isinf(val);
 }
+
+template <>
+bool IsInf<half>(half val) {
+  return std::isinf(static_cast<float>(val));
+}
+
 // Returns whether the given value is nan.
 template <typename NativeT>
-bool IsNan(NativeT value) {
-  return Eigen::numext::isnan(value);
+float IsNan(NativeT value) {
+  return std::isnan(value);
+}
+
+template <>
+float IsNan(half value) {
+  return IsNan<float>(static_cast<float>(value));
 }
 
 // Converts the given floating-point value to a string.
-std::string FpValueToString(tsl::float8_e5m2 value) {
-  return absl::StrFormat("%5.3g", static_cast<double>(value));
+template <typename NativeT>
+string FpValueToString(NativeT value) {
+  return absl::StrFormat("%8.4g", static_cast<double>(value));
 }
 
-std::string FpValueToString(tsl::float8_e4m3fn value) {
-  return absl::StrFormat("%5.3g", static_cast<double>(value));
+template <>
+string FpValueToString<complex64>(complex64 value) {
+  return absl::StrFormat("%8.4g + %8.4fi", value.real(), value.imag());
 }
 
-std::string FpValueToString(bfloat16 value) {
-  return absl::StrFormat("%10.4g", static_cast<double>(value));
-}
-
-std::string FpValueToString(half value) {
-  return absl::StrFormat("%11.5g", static_cast<double>(value));
-}
-
-std::string FpValueToString(float value) {
-  return absl::StrFormat("%15.9g", static_cast<double>(value));
-}
-
-std::string FpValueToString(double value) {
-  return absl::StrFormat("%24.17g", value);
-}
-
-std::string FpValueToString(complex64 value) {
-  return absl::StrCat(FpValueToString(value.real()), " + ",
-                      FpValueToString(value.imag()));
-}
-
-std::string FpValueToString(complex128 value) {
-  return absl::StrCat(FpValueToString(value.real()), " + ",
-                      FpValueToString(value.imag()));
+template <>
+string FpValueToString<complex128>(complex128 value) {
+  return absl::StrFormat("%8.4g + %8.4fi", value.real(), value.imag());
 }
 
 // A wrapper of std::abs to include data types that are not supported by
-// std::abs, such as bfloat16 and half.
+// std::abs, in particular, bfloat16 and half.
 template <typename NativeT>
 double FpAbsoluteValue(NativeT value) {
   return std::abs(value);
@@ -333,16 +266,6 @@ double FpAbsoluteValue(bfloat16 value) {
 
 template <>
 double FpAbsoluteValue(half value) {
-  return FpAbsoluteValue<float>(static_cast<float>(value));
-}
-
-template <>
-double FpAbsoluteValue(tsl::float8_e5m2 value) {
-  return FpAbsoluteValue<float>(static_cast<float>(value));
-}
-
-template <>
-double FpAbsoluteValue(tsl::float8_e4m3fn value) {
   return FpAbsoluteValue<float>(static_cast<float>(value));
 }
 
@@ -374,13 +297,13 @@ class NearComparator {
 
     // The linear index of the failure within the shape. This linear index is
     // from the 'actual' literal.
-    int64_t linear_index;
+    int64 linear_index;
 
     bool operator<(const Mismatch& other) const {
       return rel_error < other.rel_error;
     }
 
-    std::string ToString(const Shape& shape) const {
+    string ToString(const Shape& shape) const {
       return absl::StrFormat(
           "actual %s, expected %s, index %s, rel error %8.3g, abs error %8.3g",
           FpValueToString(actual), FpValueToString(expected),
@@ -421,11 +344,9 @@ class NearComparator {
     CompareLiterals();
 
     if (num_mismatches_ == 0) {
-      return OkStatus();
+      return Status::OK();
     } else if (!VLOG_IS_ON(1) && miscompare_callback_ != nullptr) {
-      miscompare_callback_(
-          expected_, actual_, mismatches_, shape_index_,
-          ErrorBuckets(abs_error_buckets_, rel_error_buckets_));
+      miscompare_callback_(expected_, actual_, mismatches_, shape_index_);
     }
     return InvalidArgument("%s", ErrorMessage());
   }
@@ -452,7 +373,7 @@ class NearComparator {
   }
 
   // Insert the given error into the given error bucket vector.
-  void UpdateErrorBucket(double error, absl::Span<int64_t> error_buckets) {
+  void UpdateErrorBucket(double error, absl::Span<int64> error_buckets) {
     CHECK_EQ(error_buckets.size(), kErrorBucketBounds.size());
     for (int i = 0; i < error_buckets.size(); ++i) {
       if (error >= kErrorBucketBounds[i]) {
@@ -464,7 +385,7 @@ class NearComparator {
   // Compares the two given elements from the expected and actual literals at
   // the given literal_index and keeps track of various mismatch statistics.
   template <typename T>
-  void CompareValues(T expected, T actual, int64_t linear_index) {
+  void CompareValues(T expected, T actual, int64 linear_index) {
     double abs_error;
     double rel_error;
     if (CompareEqual<T>(expected, actual, {linear_index})) {
@@ -475,7 +396,7 @@ class NearComparator {
           (error_.relaxed_nans && !IsNan(expected) && IsNan(actual))) {
         num_nan_mismatches_++;
         // A nan mismatch is considered to have infinite error. rel_error is
-        // used for sorting a std::set of the top mismatches, and a nan value
+        // used for sorting a std::set of the top mismatchs, and a nan value
         // here will result in undefined behavior because nan's do not satisfy
         // the strict weak ordering requirement of std containers.
         abs_error = std::numeric_limits<float>::infinity();
@@ -500,7 +421,7 @@ class NearComparator {
       }
     } else if (IsInf(expected) || IsInf(actual)) {
       // If either the expected or actual value is infinity but not both,
-      // then both absolute and relative error are regarded as infinity.
+      // then both absolute and relative error are regarded as inifity.
       CHECK(!CompareEqual(expected, actual, {linear_index}));
       abs_error = std::numeric_limits<float>::infinity();
       rel_error = std::numeric_limits<float>::infinity();
@@ -553,8 +474,7 @@ class NearComparator {
   }
 
   // For complex types, we compare real and imaginary parts individually.
-  void CompareValues(complex64 expected, complex64 actual,
-                     int64_t linear_index) {
+  void CompareValues(complex64 expected, complex64 actual, int64 linear_index) {
     const auto both_parts_mismatch = num_mismatches_ + 2;
     CompareValues<float>(expected.real(), actual.real(), linear_index);
     CompareValues<float>(expected.imag(), actual.imag(), linear_index);
@@ -568,7 +488,7 @@ class NearComparator {
   }
 
   void CompareValues(complex128 expected, complex128 actual,
-                     int64_t linear_index) {
+                     int64 linear_index) {
     const auto both_parts_mismatch = num_mismatches_ + 2;
     CompareValues<double>(expected.real(), actual.real(), linear_index);
     CompareValues<double>(expected.imag(), actual.imag(), linear_index);
@@ -583,41 +503,32 @@ class NearComparator {
 
   // Compares the two literals elementwise.
   void CompareLiterals() {
-    // Fast path optimization for the case were layouts match and the shapes are
-    // static.
+    // Fast path optimization for the case were layouts match.
     if (LayoutUtil::Equal(actual_.shape().layout(),
-                          expected_.shape().layout()) &&
-        expected_.shape().is_static() && actual_.shape().is_static()) {
+                          expected_.shape().layout())) {
       absl::Span<const NativeT> expected_data = expected_.data<NativeT>();
       absl::Span<const NativeT> actual_data = actual_.data<NativeT>();
-      const int64_t len = expected_data.size();
-      for (int64_t i = 0; i < len; ++i) {
+      const int64 len = expected_data.size();
+      for (int64 i = 0; i < len; ++i) {
         CompareValues(expected_data[i], actual_data[i], i);
       }
       return;
     }
-    std::vector<int64_t> multi_index(actual_.shape().rank(), 0);
+    std::vector<int64> multi_index(actual_.shape().rank(), 0);
     CompareLiteralsSlow(0, &multi_index);
   }
 
-  // Slow path for CompareLiterals when 'actual' and 'expected' literals are
-  // dynamic or have different layouts. In this case, multidimensional indices
-  // are constructed and indexed for each element.
-  void CompareLiteralsSlow(int64_t dimension,
-                           std::vector<int64_t>* multi_index) {
+  // Slow path for CompareLiterals when 'actual' and 'expected' literals have
+  // different layouts. In this case, multidimensional indices are constructed
+  // and indexed for each element.
+  void CompareLiteralsSlow(int64 dimension, std::vector<int64>* multi_index) {
     if (dimension == multi_index->size()) {
       CompareValues(expected_.Get<NativeT>(*multi_index),
                     actual_.Get<NativeT>(*multi_index),
                     IndexUtil::MultidimensionalIndexToLinearIndex(
                         actual_.shape(), *multi_index));
     } else {
-      int64_t upper_bound = expected_.shape().dimensions(dimension);
-      if (expected_.shape().is_dynamic_dimension(dimension)) {
-        // If the dimension is dynamic, we only want to check up until the
-        // actual dynamic size specified by the literal.
-        upper_bound = expected_.GetDynamicSize(dimension);
-      }
-      for (int64_t i = 0; i < upper_bound; ++i) {
+      for (int64 i = 0; i < expected_.shape().dimensions(dimension); ++i) {
         (*multi_index)[dimension] = i;
         CompareLiteralsSlow(dimension + 1, multi_index);
       }
@@ -626,9 +537,9 @@ class NearComparator {
 
   // Returns an error message string with a detailed breakdown of the
   // mismatches. Called after calling Run().
-  std::string ErrorMessage() {
-    std::string out;
-    int64_t element_count = ShapeUtil::ElementsIn(actual_.shape());
+  string ErrorMessage() {
+    string out;
+    int64 element_count = ShapeUtil::ElementsIn(actual_.shape());
 
     auto percent_string = [](float a, float b) {
       float pct = b == 0.0 ? 0.0 : 100.0 * a / b;
@@ -658,9 +569,9 @@ class NearComparator {
     StrAppend(&out, "Absolute magnitude breakdown of actual values:\n");
     CHECK_EQ(abs_value_buckets_.size() + 1, kAbsValueBucketBounds.size());
     for (int i = 0; i < abs_value_buckets_.size(); ++i) {
-      const int64_t bucket_size = abs_value_buckets_[i].first;
-      const int64_t bucket_mismatches = abs_value_buckets_[i].second;
-      std::string mismatch_str =
+      const int64 bucket_size = abs_value_buckets_[i].first;
+      const int64 bucket_mismatches = abs_value_buckets_[i].second;
+      string mismatch_str =
           bucket_mismatches > 0
               ? absl::StrFormat(", mismatches %d", bucket_mismatches)
               : "";
@@ -670,8 +581,8 @@ class NearComparator {
                       mismatch_str);
     }
 
-    auto print_accum_buckets = [&](const std::string& header, int64_t total,
-                                   absl::Span<const int64_t> buckets) {
+    auto print_accum_buckets = [&](const string& header, int64 total,
+                                   absl::Span<const int64> buckets) {
       StrAppend(&out, header, ":\n");
       StrAppendFormat(&out, "  <  %-6g : %7d (%s)\n", kErrorBucketBounds[0],
                       total - buckets[0],
@@ -713,15 +624,15 @@ class NearComparator {
   // Callback to invoke on miscompare.
   MiscompareCallback miscompare_callback_;
 
-  // Number of element mismatches encountered so far.
-  int64_t num_mismatches_ = 0;
+  // Number of element element mismatches encountered so far.
+  int64 num_mismatches_ = 0;
 
   // Number of elements with a nan mismatch.
-  int64_t num_nan_mismatches_ = 0;
+  int64 num_nan_mismatches_ = 0;
 
   // Number of elements which exceed the absolute/relative error bound.
-  int64_t num_abs_mismatches_ = 0;
-  int64_t num_rel_mismatches_ = 0;
+  int64 num_abs_mismatches_ = 0;
+  int64 num_rel_mismatches_ = 0;
 
   // A Literal containing which elements did not match in the expected and
   // actual literals. mismatches_ contains PREDs and is of the same sizes as
@@ -730,7 +641,7 @@ class NearComparator {
 
   // The number of mismatches to report in the output, sorted by relative error
   // magnitude.
-  static constexpr int64_t kTopRelativeErrorCount = 5;
+  static constexpr int64 kTopRelativeErrorCount = 5;
 
   // The set of mismatches with the largest relative error. The size of this set
   // is bounded by kTopRelativeErrorCount.
@@ -741,7 +652,7 @@ class NearComparator {
   // bucket: the element count and failure count.
   static constexpr std::array<float, 7> kAbsValueBucketBounds = {
       0.0, 0.0001, 0.001, 0.01, 0.1, 1, std::numeric_limits<float>::infinity()};
-  std::vector<std::pair<int64_t, int64_t>> abs_value_buckets_;
+  std::vector<std::pair<int64, int64>> abs_value_buckets_;
 
   // Buckets for relative and absolute errors. The relative error buckets only
   // contains those elements which exceed the *absolute* error bound, and vice
@@ -753,8 +664,8 @@ class NearComparator {
   // bounded by 0.01, 0.1, and 1.0.
   static constexpr std::array<float, 5> kErrorBucketBounds = {0.0001, 0.001,
                                                               0.01, 0.1, 1};
-  std::vector<int64_t> abs_error_buckets_;
-  std::vector<int64_t> rel_error_buckets_;
+  std::vector<int64> abs_error_buckets_;
+  std::vector<int64> rel_error_buckets_;
 };
 
 template <typename NativeT>
@@ -765,11 +676,7 @@ constexpr std::array<float, 5> NearComparator<NativeT>::kErrorBucketBounds;
 Status EqualHelper(const LiteralSlice& expected, const LiteralSlice& actual,
                    const ShapeIndex& shape_index,
                    const MiscompareCallback& miscompare_callback) {
-  if (expected.shape().is_static() && actual.shape().is_static()) {
-    TF_RETURN_IF_ERROR(EqualShapes(expected.shape(), actual.shape()));
-  } else {
-    TF_RETURN_IF_ERROR(EqualDynamicShapesAndDimensions(expected, actual));
-  }
+  TF_RETURN_IF_ERROR(EqualShapes(expected.shape(), actual.shape()));
 
   Status result;
   if (expected.shape().IsTuple()) {
@@ -787,7 +694,7 @@ Status EqualHelper(const LiteralSlice& expected, const LiteralSlice& actual,
       next_index.pop_back();
     }
   } else {
-    std::vector<int64_t> multi_index(expected.shape().dimensions_size(), 0);
+    std::vector<int64> multi_index(expected.shape().dimensions_size(), 0);
     auto index = absl::MakeSpan(multi_index);
 
     Shape unequal_shape = ShapeUtil::MakeShape(PrimitiveType::PRED,
@@ -800,43 +707,29 @@ Status EqualHelper(const LiteralSlice& expected, const LiteralSlice& actual,
       case PRED:
         result = Equal<bool>(expected, actual, index, 0, miscompared_ptr);
         break;
-      case S4:
-        result = Equal<s4>(expected, actual, index, 0, miscompared_ptr);
-        break;
       case S8:
-        result = Equal<int8_t>(expected, actual, index, 0, miscompared_ptr);
+        result = Equal<int8>(expected, actual, index, 0, miscompared_ptr);
         break;
       case S16:
-        result = Equal<int16_t>(expected, actual, index, 0, miscompared_ptr);
+        result = Equal<int16>(expected, actual, index, 0, miscompared_ptr);
         break;
       case S32:
-        result = Equal<int32_t>(expected, actual, index, 0, miscompared_ptr);
+        result = Equal<int32>(expected, actual, index, 0, miscompared_ptr);
         break;
       case S64:
-        result = Equal<int64_t>(expected, actual, index, 0, miscompared_ptr);
-        break;
-      case U4:
-        result = Equal<u4>(expected, actual, index, 0, miscompared_ptr);
+        result = Equal<int64>(expected, actual, index, 0, miscompared_ptr);
         break;
       case U8:
-        result = Equal<uint8_t>(expected, actual, index, 0, miscompared_ptr);
+        result = Equal<uint8>(expected, actual, index, 0, miscompared_ptr);
         break;
       case U16:
-        result = Equal<uint16_t>(expected, actual, index, 0, miscompared_ptr);
+        result = Equal<uint16>(expected, actual, index, 0, miscompared_ptr);
         break;
       case U32:
-        result = Equal<uint32_t>(expected, actual, index, 0, miscompared_ptr);
+        result = Equal<uint32>(expected, actual, index, 0, miscompared_ptr);
         break;
       case U64:
-        result = Equal<uint64_t>(expected, actual, index, 0, miscompared_ptr);
-        break;
-      case F8E5M2:
-        result = Equal<tsl::float8_e5m2>(expected, actual, index, 0,
-                                         miscompared_ptr);
-        break;
-      case F8E4M3FN:
-        result = Equal<tsl::float8_e4m3fn>(expected, actual, index, 0,
-                                           miscompared_ptr);
+        result = Equal<uint64>(expected, actual, index, 0, miscompared_ptr);
         break;
       case BF16:
         result = Equal<bfloat16>(expected, actual, index, 0, miscompared_ptr);
@@ -858,7 +751,7 @@ Status EqualHelper(const LiteralSlice& expected, const LiteralSlice& actual,
         break;
       case TOKEN:
         // Tokens have no on-device representation and are trivially equal.
-        return OkStatus();
+        return Status::OK();
       default:
         LOG(FATAL) << "Unsupported primitive type: "
                    << PrimitiveType_Name(expected.shape().element_type());
@@ -866,7 +759,7 @@ Status EqualHelper(const LiteralSlice& expected, const LiteralSlice& actual,
 
     if (!result.ok() && miscompare_callback) {
       miscompare_callback(expected, actual, LiteralSlice(miscompared),
-                          shape_index, ErrorBuckets());
+                          shape_index);
     }
   }
 
@@ -878,18 +771,13 @@ Status EqualHelper(const LiteralSlice& expected, const LiteralSlice& actual,
 // currently being compared.
 Status NearHelper(const LiteralSlice& expected, const LiteralSlice& actual,
                   const ShapeIndex& shape_index, const ErrorSpec& error,
-                  std::optional<bool> detailed_message,
+                  absl::optional<bool> detailed_message,
                   const MiscompareCallback& miscompare_callback) {
-  if (expected.shape().is_static() && actual.shape().is_static()) {
-    TF_RETURN_IF_ERROR(EqualShapes(expected.shape(), actual.shape()));
-  } else {
-    TF_RETURN_IF_ERROR(EqualDynamicShapesAndDimensions(expected, actual));
-  }
+  TF_RETURN_IF_ERROR(EqualShapes(expected.shape(), actual.shape()));
 
   if (expected.shape().IsTuple()) {
     Status return_status;
-    for (int64_t i = 0; i < ShapeUtil::TupleElementCount(expected.shape());
-         ++i) {
+    for (int64 i = 0; i < ShapeUtil::TupleElementCount(expected.shape()); ++i) {
       const auto expected_element = LiteralSlice(expected, {i});
       const auto actual_element = LiteralSlice(actual, {i});
       ShapeIndex element_index = shape_index;
@@ -898,24 +786,25 @@ Status NearHelper(const LiteralSlice& expected, const LiteralSlice& actual,
           NearHelper(expected_element, actual_element, element_index, error,
                      detailed_message, miscompare_callback);
       if (!element_result.ok()) {
-        element_result =
-            InvalidArgument("Array at shape index %s, %s",
-                            element_index.ToString(), element_result.message());
+        element_result = InvalidArgument("Array at shape index %s, %s",
+                                         element_index.ToString(),
+                                         element_result.error_message());
         if (return_status.ok()) {
           return_status = element_result;
         } else {
-          return_status = AppendStatus(return_status, element_result.message());
+          return_status =
+              AppendStatus(return_status, element_result.error_message());
         }
       }
     }
     if (!return_status.ok() && shape_index.empty()) {
       // Emit a top-level error message containing the top-level shape in case
       // of mismatch.
-      int64_t total_elements = RecursiveElementCount(actual.shape());
+      int64 total_elements = RecursiveElementCount(actual.shape());
       return_status =
           InvalidArgument("\nMismatches in shape %s (%d elements):\n%s",
                           ShapeUtil::HumanString(actual.shape()),
-                          total_elements, return_status.message());
+                          total_elements, return_status.error_message());
     }
     return return_status;
   }
@@ -925,16 +814,6 @@ Status NearHelper(const LiteralSlice& expected, const LiteralSlice& actual,
     bool use_detailed_message = detailed_message.value_or(
         ShapeUtil::ElementsIn(expected.shape()) >= 64);
     switch (expected.shape().element_type()) {
-      case F8E5M2:
-        return NearComparator<tsl::float8_e5m2>::Compare(
-            expected, actual, shape_index, error, use_detailed_message,
-            miscompare_callback);
-        break;
-      case F8E4M3FN:
-        return NearComparator<tsl::float8_e4m3fn>::Compare(
-            expected, actual, shape_index, error, use_detailed_message,
-            miscompare_callback);
-        break;
       case BF16:
         return NearComparator<bfloat16>::Compare(expected, actual, shape_index,
                                                  error, use_detailed_message,
@@ -1024,54 +903,7 @@ Status EqualShapes(const Shape& expected, const Shape& actual) {
     }
   }
   // Non-array, non-tuple shapes are trivially equivalent.
-  return OkStatus();
-}
-
-Status EqualDynamicShapesAndDimensions(const LiteralSlice& expected,
-                                       const LiteralSlice& actual) {
-  TF_RETURN_IF_ERROR(EqualShapes(expected.shape(), actual.shape()));
-  return ShapeUtil::ForEachSubshapeWithStatus(
-      expected.shape(), [&expected, &actual](const Shape& expected_shape,
-                                             const ShapeIndex& index) {
-        auto actual_shape = ShapeUtil::GetSubshape(actual.shape(), index);
-        for (int i = 0; i < expected_shape.dimensions().size(); ++i) {
-          if (!expected_shape.is_dynamic_dimension(i) &&
-              !actual_shape.is_dynamic_dimension(i)) {
-            // We're only interested in dynamic dimensions.
-            continue;
-          }
-          if (expected_shape.is_dynamic_dimension(i) &&
-              !actual_shape.is_dynamic_dimension(i)) {
-            return InvalidArgument(
-                "mismatch at dimension %d. the expected shape %s is dynamic "
-                "while "
-                "the actual shape %s is not.",
-                i, ShapeUtil::HumanString(expected.shape()),
-                ShapeUtil::HumanString(actual.shape()));
-          }
-          if (!expected_shape.is_dynamic_dimension(i) &&
-              actual_shape.is_dynamic_dimension(i)) {
-            return InvalidArgument(
-                "mismatch at dimension %d. the expected shape %s is not "
-                "dynamic "
-                "while the actual shape %s is dynamic.",
-                i, ShapeUtil::HumanString(expected.shape()),
-                ShapeUtil::HumanString(actual.shape()));
-          }
-          // Both dimensions are dynamic. Check that they are equal.
-          int64_t expected_dynamic_size = expected.GetDynamicSize(i, index);
-          int64_t actual_dynamic_size = actual.GetDynamicSize(i, index);
-          if (expected_dynamic_size != actual_dynamic_size) {
-            return InvalidArgument(
-                "mismatch at dimension %d. The expected dynamic size does not "
-                "match "
-                "the actual dynamic size. %d vs. %d",
-                i, expected_dynamic_size, actual_dynamic_size);
-          }
-        }
-
-        return OkStatus();
-      });
+  return Status::OK();
 }
 
 namespace {
@@ -1085,7 +917,7 @@ Status EmitLiteralsInErrorMessage(const Status& result,
     return result;
   }
   return InvalidArgument("%s\n\nExpected literal:\n%s\n\nActual literal:\n%s",
-                         result.message(), ToStringTruncated(expected),
+                         result.error_message(), ToStringTruncated(expected),
                          ToStringTruncated(actual));
 }
 
@@ -1101,7 +933,7 @@ Status Equal(const LiteralSlice& expected, const LiteralSlice& actual) {
 }
 
 Status Near(const LiteralSlice& expected, const LiteralSlice& actual,
-            const ErrorSpec& error, std::optional<bool> detailed_message,
+            const ErrorSpec& error, absl::optional<bool> detailed_message,
             const MiscompareCallback& miscompare_callback) {
   VLOG(1) << "Expected literal:";
   XLA_VLOG_LINES(1, expected.ToString());
@@ -1112,7 +944,7 @@ Status Near(const LiteralSlice& expected, const LiteralSlice& actual,
   return EmitLiteralsInErrorMessage(result, expected, actual);
 }
 
-std::string ToStringTruncated(const LiteralSlice& literal) {
+string ToStringTruncated(const LiteralSlice& literal) {
   return RecursiveElementCount(literal.shape()) < 1000
              ? literal.ToString()
              : "[TRUNCATED, Literal with more than 1000 values]";

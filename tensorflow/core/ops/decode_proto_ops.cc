@@ -55,7 +55,7 @@ REGISTER_OP("DecodeProtoV2")
         c->set_output(i + 1, values);
       }
 
-      return OkStatus();
+      return Status::OK();
     });
 
 // TODO(nix): Consider adding an additional input argument that truncates

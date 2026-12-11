@@ -18,13 +18,9 @@ limitations under the License.
 #ifndef TENSORFLOW_COMPILER_XRT_XRT_DEVICE_H_
 #define TENSORFLOW_COMPILER_XRT_XRT_DEVICE_H_
 
-#include "absl/container/flat_hash_map.h"
 #include "tensorflow/compiler/xla/client/local_client.h"
-#include "tensorflow/compiler/xla/stream_executor/tf_allocator_adapter.h"
-#include "tensorflow/compiler/xrt/xrt_compilation_cache.h"
 #include "tensorflow/core/framework/op_kernel.h"
 #include "tensorflow/core/framework/resource_mgr.h"
-#include "tensorflow/core/platform/mutex.h"
 
 namespace tensorflow {
 
@@ -34,9 +30,6 @@ namespace tensorflow {
 class XRTGenericDeviceAccessor {
  public:
   static Status GetResourceManager(OpKernelContext* ctx, ResourceMgr** rm);
-
-  static xla::StatusOr<RefPtr<XRTCompilationCache>> GetOrCreateCompilationCache(
-      OpKernelContext* ctx, int64_t max_number_of_entries);
 
   // We use a ScopedRef pattern here even though it's not strictly necessary,
   // just so that templated uses of this and the TPU accessor class will be as
@@ -50,26 +43,18 @@ class XRTGenericDeviceAccessor {
     ScopedRef& operator=(const ScopedRef&) = delete;
 
     // Returns the XLA device protected by this ScopedRef.
-    xla::LocalClient* client() const { return client_; }
+    xla::LocalClient* client() { return client_; }
     xla::Backend* backend() { return client_->mutable_backend(); }
-    int device_ordinal() const { return ordinal_; }
-    se::DeviceMemoryAllocator* allocator() { return allocator_; }
+    int device_ordinal() { return 0; }
 
    private:
     // XRTGenericDeviceAccessor::InitScopedRef is the only way to initialize
     // ScopedRef.
     friend class XRTGenericDeviceAccessor;
 
-    void Acquire(xla::LocalClient* client, int ordinal,
-                 const std::string& platform_name, OpKernelContext* ctx);
+    void Acquire(xla::LocalClient* client) { client_ = client; }
 
     xla::LocalClient* client_ = nullptr;
-    int ordinal_ = 0;
-    se::DeviceMemoryAllocator* allocator_ = nullptr;
-    static tensorflow::mutex cuda_allocator_mutex_;
-    static absl::flat_hash_map<stream_executor::Stream*,
-                               std::unique_ptr<se::TfAllocatorAdapter>>*
-        cuda_allocators_;
   };
 
   static Status InitScopedRef(OpKernelContext* ctx, int device_ordinal,

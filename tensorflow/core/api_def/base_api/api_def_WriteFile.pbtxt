@@ -12,8 +12,8 @@ END
 scalar. The content to be written to the output file.
 END
   }
-  summary: "Writes `contents` to the file at input `filename`."
+  summary: "Writes contents to the file at input filename. Creates file and recursively"
   description: <<END
-Creates the file and recursively creates directory if it does not exist.
+creates directory if not existing.
 END
 }

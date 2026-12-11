@@ -19,13 +19,10 @@ limitations under the License.
 #include <stddef.h>
 #include <stdint.h>
 
-#include "tensorflow/c/c_api_macros.h"
 #include "tensorflow/c/tf_attrtype.h"
-#include "tensorflow/c/tf_buffer.h"
 #include "tensorflow/c/tf_datatype.h"
 #include "tensorflow/c/tf_status.h"
 #include "tensorflow/c/tf_tensor.h"
-#include "tensorflow/c/tf_tstring.h"
 
 // --------------------------------------------------------------------------
 // C API for TensorFlow.
@@ -73,26 +70,59 @@ limitations under the License.
 //   and the API just provides high level controls over the number of
 //   devices of each type.
 
+// Macro to control visibility of exported symbols in the shared library (.so,
+// .dylib, .dll).
+// This duplicates the TF_EXPORT macro definition in
+// tensorflow/core/platform/macros.h in order to keep this .h file independent
+// of any other includes.
+#ifdef SWIG
+#define TF_CAPI_EXPORT
+#else
+#if defined(_WIN32)
+#ifdef TF_COMPILE_LIBRARY
+#define TF_CAPI_EXPORT __declspec(dllexport)
+#else
+#define TF_CAPI_EXPORT __declspec(dllimport)
+#endif  // TF_COMPILE_LIBRARY
+#else
+#define TF_CAPI_EXPORT __attribute__((visibility("default")))
+#endif  // _WIN32
+#endif  // SWIG
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 // --------------------------------------------------------------------------
 // TF_Version returns a string describing version information of the
-// TensorFlow library. TensorFlow uses semantic versioning.
+// TensorFlow library. TensorFlow using semantic versioning.
 TF_CAPI_EXPORT extern const char* TF_Version(void);
 
-// Parsing a serialized TensorProto into a TF_Tensor.
-TF_CAPI_EXPORT extern void TF_TensorFromProto(const TF_Buffer* from,
-                                              TF_Tensor* to, TF_Status* status);
-
 // --------------------------------------------------------------------------
-// Used to return strings across the C API. The caller does not take ownership
-// of the underlying data pointer and is not responsible for freeing it.
-typedef struct TF_StringView {
-  const char* data;
-  size_t len;
-} TF_StringView;
+// TF_Buffer holds a pointer to a block of data and its associated length.
+// Typically, the data consists of a serialized protocol buffer, but other data
+// may also be held in a buffer.
+//
+// By default, TF_Buffer itself does not do any memory management of the
+// pointed-to block.  If need be, users of this struct should specify how to
+// deallocate the block by setting the `data_deallocator` function pointer.
+typedef struct TF_Buffer {
+  const void* data;
+  size_t length;
+  void (*data_deallocator)(void* data, size_t length);
+} TF_Buffer;
+
+// Makes a copy of the input and sets an appropriate deallocator.  Useful for
+// passing in read-only, input protobufs.
+TF_CAPI_EXPORT extern TF_Buffer* TF_NewBufferFromString(const void* proto,
+                                                        size_t proto_len);
+
+// Useful for passing *out* a protobuf.
+TF_CAPI_EXPORT extern TF_Buffer* TF_NewBuffer(void);
+
+TF_CAPI_EXPORT extern void TF_DeleteBuffer(TF_Buffer*);
+
+TF_CAPI_EXPORT extern TF_Buffer TF_GetBuffer(TF_Buffer* buffer);
 
 // --------------------------------------------------------------------------
 // TF_SessionOptions holds options that can be passed during session creation.
@@ -134,7 +164,7 @@ typedef struct TF_Graph TF_Graph;
 // Return a new graph object.
 TF_CAPI_EXPORT extern TF_Graph* TF_NewGraph(void);
 
-// Destroy an options object. Graph will be deleted once no more
+// Destroy an options object.  Graph will be deleted once no more
 // TFSession's are referencing it.
 TF_CAPI_EXPORT extern void TF_DeleteGraph(TF_Graph*);
 
@@ -215,15 +245,6 @@ TF_CAPI_EXPORT extern void TF_GraphGetTensorShape(TF_Graph* graph,
                                                   TF_Output output,
                                                   int64_t* dims, int num_dims,
                                                   TF_Status* status);
-
-// Creates a new operation - see `TF_NewOperation` for more details.
-//
-// The lock for `graph` must be held when calling this function.
-//
-// Unless implementing advanced behavior, like custom gradient functions, you
-// most likely need to call `TF_NewOperation` instead.
-TF_CAPI_EXPORT extern TF_OperationDescription* TF_NewOperationLocked(
-    TF_Graph* graph, const char* op_type, const char* oper_name);
 
 // Operation will only be added to *graph when TF_FinishOperation() is
 // called (assuming TF_FinishOperation() does not return an error).
@@ -376,15 +397,6 @@ TF_CAPI_EXPORT extern void TF_SetAttrValueProto(TF_OperationDescription* desc,
                                                 size_t proto_len,
                                                 TF_Status* status);
 
-// Adds this operation to the graph - see `TF_FinishOperation` for more details.
-//
-// The lock for `graph` must be held when calling this function.
-//
-// Unless implementing advanced behavior, like custom gradient functions, you
-// most likely need to call `TF_FinishOperation` instead.
-TF_CAPI_EXPORT extern TF_Operation* TF_FinishOperationLocked(
-    TF_OperationDescription* desc, TF_Status* status);
-
 // If this function succeeds:
 //   * *status is set to an OK value,
 //   * a TF_Operation is added to the graph,
@@ -422,15 +434,6 @@ TF_CAPI_EXPORT extern int TF_OperationInputListLength(TF_Operation* oper,
 // There is an edge from producer.oper's output (given by
 // producer.index) to consumer.oper's input (given by consumer.index).
 TF_CAPI_EXPORT extern TF_Output TF_OperationInput(TF_Input oper_in);
-
-// Get list of all inputs of a specific operation.  `inputs` must point to
-// an array of length at least `max_inputs` (ideally set to
-// TF_OperationNumInputs(oper)).  Beware that a concurrent
-// modification of the graph can increase the number of inputs of
-// an operation.
-TF_CAPI_EXPORT extern void TF_OperationAllInputs(TF_Operation* oper,
-                                                 TF_Output* inputs,
-                                                 int max_inputs);
 
 // Get the number of current consumers of a specific output of an
 // operation.  Note that this number can change when new operations
@@ -621,7 +624,7 @@ TF_CAPI_EXPORT extern void TF_OperationGetAttrShapeList(
     int num_shapes, int64_t* storage, int storage_size, TF_Status* status);
 
 // Sets `value` to the binary-serialized TensorShapeProto of the value of
-// `attr_name` attribute of `oper`.
+// `attr_name` attribute of `oper`'.
 TF_CAPI_EXPORT extern void TF_OperationGetAttrTensorShapeProto(
     TF_Operation* oper, const char* attr_name, TF_Buffer* value,
     TF_Status* status);
@@ -661,20 +664,6 @@ TF_CAPI_EXPORT extern void TF_OperationGetAttrTensorList(TF_Operation* oper,
 TF_CAPI_EXPORT extern void TF_OperationGetAttrValueProto(
     TF_Operation* oper, const char* attr_name, TF_Buffer* output_attr_value,
     TF_Status* status);
-
-// Get the number of attributes the operation has.
-TF_CAPI_EXPORT extern int TF_OperationGetNumAttrs(TF_Operation* oper);
-
-// Get the length of the name of the ith attribute, or -1 if there is not an
-// ith attribute.
-TF_CAPI_EXPORT extern int TF_OperationGetAttrNameLength(TF_Operation* oper,
-                                                        int i);
-
-// Get the name of the ith attribute.  output should have the size of
-// TF_OperationGetAttrNameLength(oper, i).
-TF_CAPI_EXPORT extern void TF_OperationGetAttrName(TF_Operation* oper, int i,
-                                                   char* output,
-                                                   TF_Status* status);
 
 // Returns the operation in the graph with `oper_name`. Returns nullptr if
 // no operation found.
@@ -1037,7 +1026,7 @@ TF_CAPI_EXPORT void TF_AddGradientsWithPrefix(TF_Graph* g, const char* prefix,
 //              the nodes in the graph (except for the automatic skipping, see
 //              below).
 //  opers - Array of operations to become the body of the function or null.
-//          - If no array is given (`num_opers` = -1), all the
+//          - If no array is given (`num_opers`  = -1), all the
 //          operations in `fn_body` will become part of the function
 //          except operations referenced in `inputs`. These operations
 //          must have a single output (these operations are typically
@@ -1198,7 +1187,7 @@ typedef struct TF_Session TF_Session;
 // Return a new execution session with the associated graph, or NULL on
 // error. Does not take ownership of any input parameters.
 //
-// *`graph` must be a valid graph (not deleted or nullptr). `graph` will be
+// *`graph` must be a valid graph (not deleted or nullptr). `graph` will be be
 // kept alive for the lifetime of the returned TF_Session. New nodes can still
 // be added to `graph` after this call.
 TF_CAPI_EXPORT extern TF_Session* TF_NewSession(TF_Graph* graph,
@@ -1517,10 +1506,6 @@ TF_CAPI_EXPORT extern TF_Buffer* TF_GetAllRegisteredKernels(TF_Status* status);
 TF_CAPI_EXPORT extern TF_Buffer* TF_GetRegisteredKernelsForOp(
     const char* name, TF_Status* status);
 
-// Update edge, switch input/ output in a node
-TF_CAPI_EXPORT extern void TF_UpdateEdge(TF_Graph* graph, TF_Output new_src,
-                                         TF_Input dst, TF_Status* status);
-
 // --------------------------------------------------------------------------
 // In-process TensorFlow server functionality, for use in distributed training.
 // A Server instance encapsulates a set of devices and a Session target that
@@ -1569,13 +1554,6 @@ TF_CAPI_EXPORT extern void TF_DeleteServer(TF_Server* server);
 // logs.
 TF_CAPI_EXPORT extern void TF_RegisterLogListener(
     void (*listener)(const char*));
-
-// Register a FileSystem plugin from filename `plugin_filename`.
-//
-// On success, place OK in status.
-// On failure, place an error status in status.
-TF_CAPI_EXPORT extern void TF_RegisterFilesystemPlugin(
-    const char* plugin_filename, TF_Status* status);
 
 #ifdef __cplusplus
 } /* end extern "C" */

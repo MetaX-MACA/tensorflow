@@ -39,7 +39,7 @@ Status ParseBoolString(const string& bool_str, bool* bool_val) {
   } else {
     return errors::InvalidArgument("Invalid string for bool value: ", bool_str);
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 }  // namespace
@@ -53,7 +53,7 @@ Status DebugNodeInserter::InsertNodes(
 
   if (watches.empty()) {
     // Nothing to do: Return OK right away.
-    return OkStatus();
+    return Status::OK();
   }
 
   // Debug ops and URLs for wildcard node names (if any).
@@ -86,7 +86,7 @@ Status DebugNodeInserter::InsertNodes(
                                   watch.debug_urls().begin(),
                                   watch.debug_urls().end());
       } else {
-        return Status(absl::StatusCode::kFailedPrecondition,
+        return Status(error::FAILED_PRECONDITION,
                       strings::StrCat(
                           "output_slot is expected to be -1 for wildcard ",
                           "node name (\"*\"), but got ", watch.output_slot()));
@@ -95,7 +95,7 @@ Status DebugNodeInserter::InsertNodes(
     } else {
       if (watch.output_slot() < 0) {
         return Status(
-            absl::StatusCode::kFailedPrecondition,
+            error::FAILED_PRECONDITION,
             strings::StrCat("A negative output_slot in DebugTensorWatch is ",
                             "valid only for the wildcard node name (\"*\"), ",
                             "but got node name ", watch.node_name()));
@@ -122,7 +122,7 @@ Status DebugNodeInserter::InsertNodes(
   }
 
   if (tensor_watches.empty()) {
-    return OkStatus();
+    return Status::OK();
   }
 
   DeviceType device_type = DeviceType{device->device_type()};
@@ -186,9 +186,9 @@ Status DebugNodeInserter::InsertNodes(
                          debug_ops, debug_urls, &copy_node);
       if (!copy_s.ok()) {
         return Status(
-            absl::StatusCode::kFailedPrecondition,
+            error::FAILED_PRECONDITION,
             strings::StrCat("Failed to create Copy/CopyHost node for tensor ",
-                            tensor_name, ", due to: ", copy_s.message()));
+                            tensor_name, ", due to: ", copy_s.error_message()));
       }
 
       // Add edge from watched tensor to the copy node.
@@ -213,10 +213,10 @@ Status DebugNodeInserter::InsertNodes(
                       << "debug op name = " << debug_op_name;
           } else {
             return Status(
-                absl::StatusCode::kFailedPrecondition,
+                error::FAILED_PRECONDITION,
                 strings::StrCat("Failed to create debug node ", debug_op_name,
                                 " for tensor ", tensor_name,
-                                ", due to: ", debug_s.message()));
+                                ", due to: ", debug_s.error_message()));
           }
         }
       }
@@ -250,7 +250,7 @@ Status DebugNodeInserter::InsertNodes(
     graph->RemoveEdge(edge);
   }
 
-  return OkStatus();
+  return Status::OK();
 }
 
 void DebugNodeInserter::DeparallelizeWhileLoops(Graph* graph, Device* device) {
@@ -265,7 +265,7 @@ void DebugNodeInserter::DeparallelizeWhileLoops(Graph* graph, Device* device) {
                 << "Enter/RefEnter node \"" << node->name() << "\" on device \""
                 << device->name() << "\" from " << parallel_iterations->i()
                 << " to 1.";
-        node->AddAttr<int64_t>("parallel_iterations", 1);
+        node->AddAttr<int64>("parallel_iterations", 1);
       }
     }
   }
@@ -336,7 +336,7 @@ Status DebugNodeInserter::CreateCopyNode(
 
   if (!builder.Finalize(&node_def).ok()) {
     return Status(
-        absl::StatusCode::kFailedPrecondition,
+        error::FAILED_PRECONDITION,
         strings::StrCat("Failed to create node definition ", "for copy op ",
                         copy_node_name, " on watched tensor ", tensor_name));
   }
@@ -344,17 +344,17 @@ Status DebugNodeInserter::CreateCopyNode(
 
   if (!s.ok()) {
     return Status(
-        absl::StatusCode::kFailedPrecondition,
+        error::FAILED_PRECONDITION,
         strings::StrCat("Failed to find kernel definition ", "for copy op ",
                         copy_node_name, " on watched tensor ", tensor_name));
   }
   if (!NodeBuilder(builder).Finalize(graph, copy_node).ok()) {
-    return Status(absl::StatusCode::kFailedPrecondition,
+    return Status(error::FAILED_PRECONDITION,
                   strings::StrCat("Failed to create copy node ", copy_node_name,
                                   " on watched tensor ", tensor_name));
   }
 
-  return OkStatus();
+  return Status::OK();
 }
 
 // static
@@ -406,7 +406,7 @@ Status DebugNodeInserter::ParseDebugOpName(
       }
     }
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 // static
@@ -432,7 +432,7 @@ Status DebugNodeInserter::SetDebugNodeAttributes(
         }
         debug_node->AddAttr<float>(attr.name(), float_value);
       } else if (attr.type() == "int") {
-        int64_t int_value = 0;
+        int64 int_value = 0;
         if (!::tensorflow::strings::safe_strto64(attr_value, &int_value)) {
           return errors::InvalidArgument(
               "Invalid value string for int-type attribute ", attr.name(),
@@ -458,7 +458,7 @@ Status DebugNodeInserter::SetDebugNodeAttributes(
   }
 
   if (unfulfilled_keys.empty()) {
-    return OkStatus();
+    return Status::OK();
   } else {
     return errors::InvalidArgument(
         unfulfilled_keys.size(),
@@ -511,7 +511,7 @@ Status DebugNodeInserter::CreateDebugNode(
     TF_RETURN_IF_ERROR(SetDebugNodeAttributes(*debug_node, custom_attributes));
   }
 
-  return OkStatus();
+  return Status::OK();
 }
 
 }  // namespace tensorflow

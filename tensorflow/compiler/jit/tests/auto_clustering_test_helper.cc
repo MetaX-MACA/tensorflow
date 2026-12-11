@@ -20,7 +20,7 @@ limitations under the License.
 #include "tensorflow/compiler/jit/xla_cluster_util.h"
 #include "tensorflow/compiler/xla/status_macros.h"
 #include "tensorflow/compiler/xla/statusor.h"
-#include "tensorflow/core/common_runtime/graph_constructor.h"
+#include "tensorflow/core/graph/graph_constructor.h"
 #include "tensorflow/core/lib/core/status_test_util.h"
 #include "tensorflow/core/lib/io/random_inputstream.h"
 #include "tensorflow/core/lib/io/zlib_compression_options.h"
@@ -33,7 +33,8 @@ limitations under the License.
 
 namespace tensorflow {
 namespace {
-StatusOr<string> SummarizeClustering(const GraphDef& auto_clustered_graph_def) {
+xla::StatusOr<string> SummarizeClustering(
+    const GraphDef& auto_clustered_graph_def) {
   testing::ResetClusterSequenceNumber();
   Graph graph(OpRegistry::Global());
   GraphConstructorOptions graph_opts;
@@ -49,7 +50,7 @@ StatusOr<string> SummarizeClustering(const GraphDef& auto_clustered_graph_def) {
   int clustered_nodes = 0;
   for (Node* n : graph.op_nodes()) {
     int cluster = kNoCluster;
-    if (std::optional<absl::string_view> maybe_cluster =
+    if (absl::optional<absl::string_view> maybe_cluster =
             GetXlaClusterForNode(*n)) {
       maybe_cluster->remove_prefix(absl::string_view("cluster_").size());
       TF_RET_CHECK(absl::SimpleAtoi(*maybe_cluster, &cluster));
@@ -95,7 +96,7 @@ Status AssertGraphDefIsUnclustered(const GraphDef& graphdef) {
     }
   }
 
-  return OkStatus();
+  return Status::OK();
 }
 
 Status ReadTextProtoFromString(Env* env, const string& data,
@@ -103,7 +104,7 @@ Status ReadTextProtoFromString(Env* env, const string& data,
   if (!::tensorflow::protobuf::TextFormat::ParseFromString(data, proto)) {
     return errors::DataLoss("Can't parse input data as text proto");
   }
-  return OkStatus();
+  return Status::OK();
 }
 }  // namespace
 
@@ -121,7 +122,7 @@ Status AutoClusteringTest::RunAutoClusteringTestImpl(
     LOG(INFO) << "Not running "
               << ::testing::UnitTest::GetInstance()->current_test_info()->name()
               << " since test was not built with --config=cuda";
-    return OkStatus();
+    return Status::OK();
   }
 
   TF_RETURN_IF_ERROR(AssertGraphDefIsUnclustered(graphdef));
@@ -158,7 +159,7 @@ Status AutoClusteringTest::RunAutoClusteringTestImpl(
 
   EXPECT_EQ(golden_file_contents, clustering_summary);
 
-  return OkStatus();
+  return Status::OK();
 }
 
 Status AutoClusteringTest::RunAutoClusteringTestWithPbtxt(
@@ -185,7 +186,7 @@ Status AutoClusteringTest::RunAutoClusteringTestWithGzippedPbtxt(
                          /*input_buffer_bytes=*/k_buffer_size,
                          /*output_buffer_bytes=*/k_buffer_size,
                          io::ZlibCompressionOptions::GZIP());
-  tstring decompressed_pbtxt_string;
+  string decompressed_pbtxt_string;
   Status s = in.ReadNBytes(INT_MAX, &decompressed_pbtxt_string);
   if (!s.ok() && !errors::IsOutOfRange(s)) {
     // OutOfRange is fine since we set the number of read bytes to INT_MAX.
@@ -213,15 +214,15 @@ Status BenchmarkMarkForCompilation(absl::string_view graph_def_path,
   TF_RETURN_IF_ERROR(runner.AddGpus(8));
 
   for (auto _ : state) {
-    state.PauseTiming();
+    StopBenchmarkTiming();
     GraphDef result;
     GraphDef graph_def_copy = graph_def;
-    state.ResumeTiming();
+    StartBenchmarkTiming();
     TF_RETURN_IF_ERROR(runner.Run("MarkForCompilationPass",
                                   std::move(graph_def_copy), &result));
   }
 
-  return OkStatus();
+  return Status::OK();
 }
 #endif  // PLATFORM_GOOGLE
 

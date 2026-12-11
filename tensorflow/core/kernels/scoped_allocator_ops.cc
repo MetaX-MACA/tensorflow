@@ -39,7 +39,7 @@ class ScopedAllocatorOp : public OpKernel {
     // the subtensors to be allocated from it, taking into account
     // alignment considerations.
     ScopedAllocatorMgr::PopulateFields(id_, shapes_, dtype_, &fields_);
-    size_t num_bytes = fields_.back().offset + fields_.back().bytes_allocated;
+    size_t num_bytes = fields_.back().offset + fields_.back().bytes;
     num_elements_ = num_bytes / DataTypeSize(dtype_);
     OP_REQUIRES(context, num_bytes % DataTypeSize(dtype_) == 0,
                 errors::InvalidArgument(
@@ -58,11 +58,10 @@ class ScopedAllocatorOp : public OpKernel {
     AllocatorAttributes attr = context->output_alloc_attr(0);
     Status s =
         context->allocate_output(0, {num_elements_}, &backing_tensor, attr);
-    VLOG(1) << "_ScopedAllocatorOp " << context->op_kernel().name()
-            << " new backing tensor size " << backing_tensor->TotalBytes()
-            << " num_elements_ " << num_elements_ << " buffer "
-            << DMAHelper::buffer(backing_tensor) << " base addr "
-            << DMAHelper::base(backing_tensor);
+    VLOG(1) << "_ScopedAllocatorOp new backing tensor size "
+            << backing_tensor->TotalBytes() << " num_elements_ "
+            << num_elements_ << " buffer " << DMAHelper::buffer(backing_tensor)
+            << " base addr " << DMAHelper::base(backing_tensor);
     if (s.ok()) {
       s = sam->AddScopedAllocator(*backing_tensor, context->step_id(), id_,
                                   name_, fields_, expected_call_count_);
@@ -75,7 +74,7 @@ class ScopedAllocatorOp : public OpKernel {
  private:
   std::vector<TensorShape> shapes_;
   DataType dtype_;
-  int64_t num_elements_;
+  int64 num_elements_;
   std::vector<ScopedAllocator::Field> fields_;
   string name_;
   int32 id_;
@@ -87,9 +86,6 @@ REGISTER_KERNEL_BUILDER(Name("_ScopedAllocator").Device(DEVICE_CPU),
                         ScopedAllocatorOp);
 
 REGISTER_KERNEL_BUILDER(Name("_ScopedAllocator").Device(DEVICE_GPU),
-                        ScopedAllocatorOp);
-
-REGISTER_KERNEL_BUILDER(Name("_ScopedAllocator").Device(DEVICE_DEFAULT),
                         ScopedAllocatorOp);
 
 class ScopedAllocatorConcatOp : public OpKernel {
@@ -173,9 +169,6 @@ REGISTER_KERNEL_BUILDER(Name("_ScopedAllocatorConcat").Device(DEVICE_CPU),
 REGISTER_KERNEL_BUILDER(Name("_ScopedAllocatorConcat").Device(DEVICE_GPU),
                         ScopedAllocatorConcatOp);
 
-REGISTER_KERNEL_BUILDER(Name("_ScopedAllocatorConcat").Device(DEVICE_DEFAULT),
-                        ScopedAllocatorConcatOp);
-
 class ScopedAllocatorSplitOp : public OpKernel {
  public:
   explicit ScopedAllocatorSplitOp(OpKernelConstruction* context)
@@ -236,9 +229,6 @@ REGISTER_KERNEL_BUILDER(Name("_ScopedAllocatorSplit").Device(DEVICE_CPU),
                         ScopedAllocatorSplitOp);
 
 REGISTER_KERNEL_BUILDER(Name("_ScopedAllocatorSplit").Device(DEVICE_GPU),
-                        ScopedAllocatorSplitOp);
-
-REGISTER_KERNEL_BUILDER(Name("_ScopedAllocatorSplit").Device(DEVICE_DEFAULT),
                         ScopedAllocatorSplitOp);
 
 }  // namespace tensorflow

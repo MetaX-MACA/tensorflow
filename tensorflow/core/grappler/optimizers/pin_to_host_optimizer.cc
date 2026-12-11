@@ -24,6 +24,7 @@ limitations under the License.
 #include "tensorflow/core/grappler/utils/symbolic_shapes.h"
 #include "tensorflow/core/grappler/utils/topological_sort.h"
 #include "tensorflow/core/grappler/utils/tpu.h"
+#include "tensorflow/core/lib/core/error_codes.pb.h"
 #include "tensorflow/core/lib/core/errors.h"
 #include "tensorflow/core/lib/strings/str_util.h"
 
@@ -33,10 +34,10 @@ namespace internal {
 
 // TODO(williamchan): Change this constant to be something smarter, maybe
 // dynamically determined.
-constexpr int64_t kTensorMaxSize = 64;
+constexpr int64 kTensorMaxSize = 64;
 
-// All the nodes that should be denylisted and not swapped.
-bool IsDenylisted(const NodeDef& node) {
+// All the nodes that should be blacklisted and not swapped.
+bool IsBlacklisted(const NodeDef& node) {
   return
       // Collective ops should not be swapped.
       IsCollective(node) ||
@@ -54,13 +55,12 @@ bool IsTensorSmall(const OpInfo::TensorProperties& prop) {
 
   // Check type to be int32 or int64.
   if (prop.dtype() != DataType::DT_INT32 &&
-      prop.dtype() != DataType::DT_INT64 &&
-      prop.dtype() != DataType::DT_FLOAT) {
+      prop.dtype() != DataType::DT_INT64) {
     return false;
   }
 
   // Check size known and small.
-  const int64_t size = NumCoefficients(prop.shape());
+  const int64 size = NumCoefficients(prop.shape());
   if (size < 0 || size > kTensorMaxSize) {
     return false;
   }
@@ -78,7 +78,7 @@ Status TryFindKernelDef(const std::vector<DeviceType>& devices,
       if (kdef) {
         *kdef = kernel;
       }
-      return OkStatus();
+      return Status::OK();
     }
   }
 
@@ -93,9 +93,9 @@ Status IsNodeOutputPortHostFriendly(const GraphView& graph,
                                     bool* is_candidate) {
   *is_candidate = false;
 
-  // Make sure we are not a denylisted op.
-  if (IsDenylisted(node)) {
-    return OkStatus();
+  // Make sure we are not a blacklisted op.
+  if (IsBlacklisted(node)) {
+    return Status::OK();
   }
 
   // Check to make sure we have the right properties (i.e., statically shaped).
@@ -106,37 +106,36 @@ Status IsNodeOutputPortHostFriendly(const GraphView& graph,
         /*include_tensor_values=*/false));
   }
   const auto& output_properties = properties->GetOutputProperties(node.name());
-  int output_properties_size = output_properties.size();
-  if (port_id >= output_properties_size) {
+  if (port_id >= output_properties.size()) {
     LOG(WARNING) << "port_id=" << port_id
                  << " but output_properties.size()=" << output_properties.size()
                  << "\n"
                  << node.DebugString();
-    return OkStatus();
+    return Status::OK();
   }
   if (!IsTensorSmall(output_properties[port_id])) {
-    return OkStatus();
+    return Status::OK();
   }
 
   // These nodes may be optimized away downstream (even if pinned to Host), we
-  // should (recursively) check their source.
+  // should (recusively) check their source.
   if (IsIdentity(node) || IsIdentityNSingleInput(node)) {
     for (const auto& fanin : graph.GetFanins(node, false)) {
       bool fanin_candidate = false;
       TF_RETURN_IF_ERROR(IsNodeOutputPortHostFriendly(
           graph, properties, *fanin.node, fanin.port_id, &fanin_candidate));
       if (!fanin_candidate) {
-        return OkStatus();
+        return Status::OK();
       }
     }
     *is_candidate = true;
-    return OkStatus();
+    return Status::OK();
   }
 
   // Check if op's device is on CPU.
   if (absl::StrContains(node.device(), DEVICE_CPU)) {
     *is_candidate = true;
-    return OkStatus();
+    return Status::OK();
   }
 
   // Check if op's output port is pinned to HostMemory.
@@ -144,7 +143,7 @@ Status IsNodeOutputPortHostFriendly(const GraphView& graph,
   Status s = OpRegistry::Global()->LookUpOpDef(node.op(), &op);
   if (!s.ok()) {
     LOG(WARNING) << "Could not find OpDef for : " << node.op();
-    return OkStatus();
+    return Status::OK();
   }
 
   // Map the port_id to output_arg_id.
@@ -153,7 +152,7 @@ Status IsNodeOutputPortHostFriendly(const GraphView& graph,
     LOG(WARNING) << "Invalid port: " << port_id << "!\n"
                  << node.DebugString() << "\n"
                  << op->DebugString();
-    return OkStatus();
+    return Status::OK();
   }
 
   // Find the kernel.
@@ -162,7 +161,7 @@ Status IsNodeOutputPortHostFriendly(const GraphView& graph,
                        &kernel);
   if (!s.ok()) {
     LOG(INFO) << "Could not find KernelDef for: " << node.op();
-    return OkStatus();
+    return Status::OK();
   }
 
   // Check if the output_arg is pinned to Host.
@@ -173,7 +172,7 @@ Status IsNodeOutputPortHostFriendly(const GraphView& graph,
     }
   }
 
-  return OkStatus();
+  return Status::OK();
 }
 
 // Checks if a node's input port is Host friendly.
@@ -214,7 +213,7 @@ bool IsNodeInputPortHostFriendly(const NodeDef& node, int port_id) {
 
 // Checks if a node is a candidate to pin to Host.
 // The rough algorithm is as follows:
-// 1] Check if node is denylisted.
+// 1] Check if node is blacklisted.
 // 2] Check if node can run on Host.
 // 3] Check all input/outputs are Host "friendly" (atm, friendly means small,
 //    ints, and pinned to Host).
@@ -225,18 +224,18 @@ Status IsNodeHostCandidate(const GraphView& graph, GraphProperties* properties,
   // Check if node already on CPU.
   if (absl::StrContains(node.device(), DEVICE_CPU)) {
     *is_candidate = true;
-    return OkStatus();
+    return Status::OK();
   }
 
   // Skip these node types.
-  if (IsDenylisted(node)) {
-    return OkStatus();
+  if (IsBlacklisted(node)) {
+    return Status::OK();
   }
 
   // Check the node can be run on CPU.
   Status s = TryFindKernelDef({DEVICE_CPU}, node, nullptr);
   if (!s.ok()) {
-    return OkStatus();
+    return Status::OK();
   }
 
   // Check all inputs are Host friendly.
@@ -246,7 +245,7 @@ Status IsNodeHostCandidate(const GraphView& graph, GraphProperties* properties,
     TF_RETURN_IF_ERROR(IsNodeOutputPortHostFriendly(
         graph, properties, *fanin.node, fanin.port_id, &fanin_candidate));
     if (!fanin_candidate) {
-      return OkStatus();
+      return Status::OK();
     }
   }
 
@@ -259,12 +258,12 @@ Status IsNodeHostCandidate(const GraphView& graph, GraphProperties* properties,
   }
   for (const auto& prop : properties->GetOutputProperties(node.name())) {
     if (!IsTensorSmall(prop)) {
-      return OkStatus();
+      return Status::OK();
     }
   }
 
   *is_candidate = true;
-  return OkStatus();
+  return Status::OK();
 }
 
 // Tries to find a Host device from `devices`. Returns empty string if no
@@ -299,9 +298,9 @@ Status PinToHostOptimizer::Optimize(Cluster* cluster, const GrapplerItem& item,
                                     GraphDef* optimized_graph) {
   *optimized_graph = item.graph;
 
-  // Skip Legacy TPU bridge graphs.
-  if (IsLegacyTPUBridgeGraphDef(*optimized_graph)) {
-    return OkStatus();
+  // Skip all TPU graphs.
+  if (IsTPUGraphDef(*optimized_graph)) {
+    return Status::OK();
   }
 
   GraphProperties properties(item);
@@ -340,7 +339,6 @@ Status PinToHostOptimizer::Optimize(Cluster* cluster, const GrapplerItem& item,
       if (IsConstant(node)) {
         const_nodes.emplace_back(&node, node.device());
       }
-      VLOG(2) << "Moving node " << node.name() << " to device " << device;
       *node.mutable_device() = std::move(device);
     }
   }
@@ -357,14 +355,12 @@ Status PinToHostOptimizer::Optimize(Cluster* cluster, const GrapplerItem& item,
       // The consumer is not Host friendly, swap it back to the original device.
       if (!internal::IsNodeInputPortHostFriendly(*fanout.node,
                                                  fanout.port_id)) {
-        VLOG(2) << "Swapping node " << node->name() << " back to device "
-                << device;
         node->set_device(device);
         break;
       }
     }
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 }  // end namespace grappler

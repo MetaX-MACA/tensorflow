@@ -36,26 +36,11 @@ add_runtime = [
 			"filter": [],
 			"replacer": [],
 			"adder": ["--include cuda_runtime.h"]
-		},
-		{
-			"match": "cufft_stub.cc$",
-			"filter": [],
-			"replacer": [],
-			"adder": ["--include cuda_runtime.h"]
-		},
-		{
-			"match": "cuda_blas_utils.cc$",
-			"filter": [],
-			"replacer": [],
-			"adder": ["--include cuda_runtime.h"]
 		}
-
 ]
 
 maca_path_src = os.environ.get('MACA_PATH_SRC')
 maca_path_dst = os.environ.get('MACA_PATH')
-cubridge_path = os.environ.get('CUBRIDGE_HOME')
-
 
 if os.path.exists(maca_path_dst):
     shutil.rmtree(maca_path_dst)
@@ -85,22 +70,12 @@ for conf in jsons:
     all_adder = conf_data['all']['adder']
     new_alladder = []
     for add in all_adder:
-        if "MACA_PATH" not in add and "CUDA_PATH" not in add:
+        if "MACA_PATH" not in add:
             new_alladder.append(add)
     conf_data['all']['adder'] = new_alladder
 
     with open(wcuda_bin + conf, 'w') as f:
         json.dump(conf_data, f, indent=4)
-
-
-# git clone eigen3.3.9
-print('git clone eigen3......')
-os.chdir(maca_path_dst + '/include')
-if os.path.exists('./eigen3'):
-	shutil.rmtree('eigen3')
-os.system('cp -rd /workspace/eigen eigen3')
-print("==eigen3 dir: {}".format(os.getcwd()))
-
 
 maca_tar_gz = '/tmp/maca.tar.gz'
 if os.path.exists(maca_tar_gz):

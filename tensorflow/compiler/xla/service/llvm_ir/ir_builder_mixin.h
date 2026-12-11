@@ -16,8 +16,6 @@ limitations under the License.
 #ifndef TENSORFLOW_COMPILER_XLA_SERVICE_LLVM_IR_IR_BUILDER_MIXIN_H_
 #define TENSORFLOW_COMPILER_XLA_SERVICE_LLVM_IR_IR_BUILDER_MIXIN_H_
 
-#include <optional>
-
 #include "llvm/IR/IRBuilder.h"
 
 namespace xla {
@@ -81,19 +79,11 @@ class IrBuilderMixin {
     return mixin_builder()->CreateBr(std::forward<Args>(args)...);
   }
 
-  llvm::CallInst* Call(llvm::FunctionCallee func_callee,
-                       llvm::ArrayRef<llvm::Value*> args = std::nullopt,
+  llvm::CallInst* Call(llvm::Value* callee,
+                       llvm::ArrayRef<llvm::Value*> args = llvm::None,
                        const llvm::Twine& name = "",
                        llvm::MDNode* fp_math_tag = nullptr) {
-    return mixin_builder()->CreateCall(func_callee, args, name, fp_math_tag);
-  }
-
-  llvm::CallInst* Call(llvm::FunctionType* func_type, llvm::Value* callee,
-                       llvm::ArrayRef<llvm::Value*> args = std::nullopt,
-                       const llvm::Twine& name = "",
-                       llvm::MDNode* fp_math_tag = nullptr) {
-    return mixin_builder()->CreateCall(func_type, callee, args, name,
-                                       fp_math_tag);
+    return mixin_builder()->CreateCall(callee, args, name, fp_math_tag);
   }
 
   template <class... Args>
@@ -117,10 +107,9 @@ class IrBuilderMixin {
     return mixin_builder()->CreateFMul(std::forward<Args>(args)...);
   }
 
-  llvm::Value* GEP(llvm::Type* type, llvm::Value* ptr,
-                   llvm::ArrayRef<llvm::Value*> idx_list,
+  llvm::Value* GEP(llvm::Value* ptr, llvm::ArrayRef<llvm::Value*> idx_list,
                    const llvm::Twine& name = "") {
-    return mixin_builder()->CreateGEP(type, ptr, idx_list, name);
+    return mixin_builder()->CreateGEP(ptr, idx_list, name);
   }
 
   template <class... Args>
@@ -143,10 +132,10 @@ class IrBuilderMixin {
     return mixin_builder()->CreateICmpULT(std::forward<Args>(args)...);
   }
 
-  llvm::Value* InBoundsGEP(llvm::Type* type, llvm::Value* ptr,
+  llvm::Value* InBoundsGEP(llvm::Value* ptr,
                            llvm::ArrayRef<llvm::Value*> idx_list,
                            const llvm::Twine& name = "") {
-    return mixin_builder()->CreateInBoundsGEP(type, ptr, idx_list, name);
+    return mixin_builder()->CreateInBoundsGEP(ptr, idx_list, name);
   }
 
   llvm::Value* ExtractValue(llvm::Value* agg, llvm::ArrayRef<unsigned> idxs,
@@ -278,11 +267,6 @@ class IrBuilderMixin {
   template <class... Args>
   llvm::Value* FCmpULT(Args&&... args) {
     return mixin_builder()->CreateFCmpULT(std::forward<Args>(args)...);
-  }
-
-  template <class... Args>
-  llvm::Value* FCmpULE(Args&&... args) {
-    return mixin_builder()->CreateFCmpULE(std::forward<Args>(args)...);
   }
 
   template <class... Args>

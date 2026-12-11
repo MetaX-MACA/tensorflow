@@ -16,14 +16,11 @@ limitations under the License.
 #ifndef TENSORFLOW_COMPILER_XLA_SERVICE_GPU_OUTFEED_MANAGER_H_
 #define TENSORFLOW_COMPILER_XLA_SERVICE_GPU_OUTFEED_MANAGER_H_
 
-#include <memory>
-#include <utility>
-
 #include "tensorflow/compiler/xla/literal.h"
 #include "tensorflow/compiler/xla/service/gpu/xfeed_queue.h"
 #include "tensorflow/compiler/xla/shape_tree.h"
-#include "tensorflow/compiler/xla/stream_executor/stream_executor.h"
-#include "tensorflow/tsl/platform/notification.h"
+#include "tensorflow/core/platform/mutex.h"
+#include "tensorflow/core/platform/notification.h"
 
 namespace xla {
 namespace gpu {
@@ -36,12 +33,12 @@ namespace gpu {
 // notification when that triggers when the transfer is done.
 class OutfeedBuffer {
  public:
-  explicit OutfeedBuffer(int64_t length) : length_(length) {}
+  OutfeedBuffer(int64 length) : length_(length) {}
 
   // Waits for the device transfer to be finished.
   void WaitUntilAvailable() { done_.WaitForNotification(); }
 
-  int64_t length() const { return length_; }
+  int64 length() const { return length_; }
   void set_destination(std::unique_ptr<MutableBorrowingLiteral> destination) {
     destination_ = std::move(destination);
   }
@@ -52,21 +49,16 @@ class OutfeedBuffer {
 
  private:
   std::unique_ptr<MutableBorrowingLiteral> destination_;
-  const int64_t length_;
-  tsl::Notification done_;
+  const int64 length_;
+  tensorflow::Notification done_;
 };
 
 // Manages a thread-safe queue of buffers. The buffers are supposed to be
 // produced by the transfer manager and consumed by the device.
-class OutfeedManager
-    : public XfeedQueue<ShapeTree<std::unique_ptr<OutfeedBuffer>>*> {
- public:
-  Status TransferLiteralFromOutfeed(se::StreamExecutor* executor,
-                                    MutableBorrowingLiteral literal);
-};
+using OutfeedManager = XfeedQueue<ShapeTree<std::unique_ptr<OutfeedBuffer>>*>;
 
-// Returns the GPU outfeed manager for the given stream executor.
-OutfeedManager* GetOrCreateOutfeedManager(se::StreamExecutor* executor);
+// Singleton creator-or-accessor: Returns the GPU outfeed manager.
+OutfeedManager* GetOrCreateOutfeedManager();
 
 }  // namespace gpu
 }  // namespace xla

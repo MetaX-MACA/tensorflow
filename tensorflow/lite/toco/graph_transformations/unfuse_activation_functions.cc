@@ -34,7 +34,7 @@ namespace toco {
 
   // If a conv operation has an im2col array, yield: it should be dropped first.
   if ((op->type == OperatorType::kConv) && (op->outputs.size() == 2)) {
-    return ::tensorflow::OkStatus();
+    return ::tensorflow::Status::OK();
   }
 
   Operator* ac_op = nullptr;
@@ -49,7 +49,7 @@ namespace toco {
       ac_op = new Relu1Operator;
       break;
     default:
-      return ::tensorflow::OkStatus();
+      return ::tensorflow::Status::OK();
   }
 
   // At this point we know that the op has a fused activation function. At the
@@ -64,7 +64,7 @@ namespace toco {
   // Wire up arrays, constructing a new intermediate array to connect the
   // op to its new unfused activation function.
   ac_op->outputs = op->outputs;
-  const std::string& tmp_array_name =
+  const string& tmp_array_name =
       AvailableArrayName(*model, op->outputs[0] + "_unfused");
   CHECK(!model->HasArray(tmp_array_name));
 
@@ -78,7 +78,7 @@ namespace toco {
   ac_op->inputs = {tmp_array_name};
   op->outputs = {tmp_array_name};
   *modified = true;
-  return ::tensorflow::OkStatus();
+  return ::tensorflow::Status::OK();
 }
 
 }  // namespace toco

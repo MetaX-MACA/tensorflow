@@ -36,296 +36,193 @@ limitations under the License.
 #include "llvm/Pass.h"
 #include "llvm/Support/Program.h"
 #include "llvm/Support/raw_ostream.h"
-#include "llvm/Transforms/Utils/Cloning.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_opcode.h"
+
 #include "tensorflow/compiler/xla/service/algebraic_simplifier.h"
-#include "tensorflow/compiler/xla/service/call_inliner.h"
-#include "tensorflow/compiler/xla/service/convert_mover.h"
 #include "tensorflow/compiler/xla/service/dump.h"
-#include "tensorflow/compiler/xla/service/float_normalization.h"
-#include "tensorflow/compiler/xla/service/float_support.h"
-#include "tensorflow/compiler/xla/service/gpu/cublas_cudnn.h"
-#include "tensorflow/compiler/xla/service/gpu/cublas_pad_for_gemms.h"
+#include "tensorflow/compiler/xla/service/gpu/cudnn_conv_algorithm_picker.h"
+#include "tensorflow/compiler/xla/service/gpu/cudnn_conv_pad_for_tensor_cores.h"
+#include "tensorflow/compiler/xla/service/gpu/cudnn_conv_padding_legalization.h"
+#include "tensorflow/compiler/xla/service/gpu/cudnn_conv_rewriter.h"
 #include "tensorflow/compiler/xla/service/gpu/cudnn_fused_conv_rewriter.h"
-#include "tensorflow/compiler/xla/service/gpu/cudnn_pad_for_convolutions.h"
-#include "tensorflow/compiler/xla/service/gpu/cudnn_simplify_padding.h"
-#include "tensorflow/compiler/xla/service/gpu/cudnn_vectorize_convolutions.h"
 #include "tensorflow/compiler/xla/service/gpu/cusolver_rewriter.h"
-#include "tensorflow/compiler/xla/service/gpu/gpu_asm_opts_util.h"
-#include "tensorflow/compiler/xla/service/gpu/gpu_conv_padding_legalization.h"
-#include "tensorflow/compiler/xla/service/gpu/gpu_conv_rewriter.h"
-#include "tensorflow/compiler/xla/service/gpu/gpu_serializable_autotuner.h"
-#include "tensorflow/compiler/xla/service/gpu/ir_emission_utils.h"
+#include "tensorflow/compiler/xla/service/gpu/gemm_algorithm_picker.h"
+#include "tensorflow/compiler/xla/service/gpu/gemm_rewriter.h"
+#include "tensorflow/compiler/xla/service/gpu/gpu_layout_assignment.h"
 #include "tensorflow/compiler/xla/service/gpu/llvm_gpu_backend/gpu_backend_lib.h"
-#include "tensorflow/compiler/xla/service/gpu/metrics.h"
+#include "tensorflow/compiler/xla/service/gpu/stream_executor_util.h"
 #include "tensorflow/compiler/xla/service/gpu/target_constants.h"
-#include "tensorflow/compiler/xla/service/gpu/triangular_solve_rewriter.h"
 #include "tensorflow/compiler/xla/service/hlo_constant_folding.h"
+#include "tensorflow/compiler/xla/service/hlo_cse.h"
 #include "tensorflow/compiler/xla/service/hlo_pass_fix.h"
 #include "tensorflow/compiler/xla/service/hlo_pass_pipeline.h"
 #include "tensorflow/compiler/xla/service/hlo_verifier.h"
 #include "tensorflow/compiler/xla/service/llvm_ir/llvm_util.h"
-#include "tensorflow/compiler/xla/service/reshape_mover.h"
 #include "tensorflow/compiler/xla/service/tuple_simplifier.h"
-#include "tensorflow/compiler/xla/stream_executor/cuda/cuda_diagnostics.h"
-#include "tensorflow/compiler/xla/stream_executor/cuda/cuda_platform_id.h"
-#include "tensorflow/compiler/xla/stream_executor/device_description.h"
-#include "tensorflow/compiler/xla/stream_executor/gpu/asm_compiler.h"
+#include "tensorflow/compiler/xla/status_macros.h"
+#include "tensorflow/compiler/xla/types.h"
 #include "tensorflow/compiler/xla/util.h"
-#include "tensorflow/tsl/platform/path.h"
-#include "tensorflow/tsl/platform/status.h"
-#include "tensorflow/tsl/platform/statusor.h"
-#include "tensorflow/tsl/profiler/lib/traceme.h"
-#include "tensorflow/tsl/util/env_var.h"
+#include "tensorflow/core/lib/core/status.h"
+#include "tensorflow/core/lib/io/path.h"
+#include "tensorflow/core/platform/cuda_libdevice_path.h"
+#include "tensorflow/core/platform/tracing.h"
+#include "tensorflow/core/profiler/lib/traceme.h"
+#include "tensorflow/stream_executor/cuda/cuda_diagnostics.h"
+#include "tensorflow/stream_executor/cuda/ptxas_utils.h"
 
 namespace xla {
 namespace gpu {
+
 namespace {
 
-class ConvBfloat16Support : public FloatSupport {
- public:
-  explicit ConvBfloat16Support(
-      se::dnn::VersionInfo cudnn_version,
-      se::CudaComputeCapability cuda_compute_capability)
-      : FloatSupport(BF16),
-        is_conv_bf16_supported_((cudnn_version.major_version() > 8 ||
-                                 (cudnn_version.major_version() == 8 &&
-                                  cudnn_version.minor_version() >= 2)) &&
-                                cuda_compute_capability.IsAtLeast(
-                                    se::CudaComputeCapability::AMPERE)) {}
+namespace tracing = tensorflow::tracing;
 
-  bool SupportsLowPrecisionOperand(const HloInstruction& hlo,
-                                   int64_t operand_index) const override {
-    return (hlo.opcode() != HloOpcode::kConvolution) || is_conv_bf16_supported_;
+static std::vector<std::string> CandidateCudaRoots(
+    const HloModuleConfig& config) {
+  return tensorflow::CandidateCudaRoots(
+      config.debug_options().xla_gpu_cuda_data_dir());
+}
+
+void PrintCantFindCudaMessage(absl::string_view msg,
+                              const HloModuleConfig& hlo_module_config) {
+  LOG(WARNING) << msg;
+  LOG(WARNING) << "Searched for CUDA in the following directories:";
+
+  for (const auto& dir : CandidateCudaRoots(hlo_module_config)) {
+    LOG(WARNING) << "  " << dir;
   }
+  LOG(WARNING)
+      << "You can choose the search directory by setting xla_gpu_cuda_data_dir "
+         "in HloModule's DebugOptions.  For most apps, setting the environment "
+         "variable XLA_FLAGS=--xla_gpu_cuda_data_dir=/path/to/cuda will work.";
+}
 
-  bool SupportsLowPrecisionOutput(const HloInstruction& hlo) const override {
-    return (hlo.opcode() != HloOpcode::kConvolution) || is_conv_bf16_supported_;
+// Returns the directory containing nvvm libdevice files.
+string GetLibdeviceDir(const HloModuleConfig& hlo_module_config) {
+  for (const string& cuda_root : CandidateCudaRoots(hlo_module_config)) {
+    string libdevice_dir =
+        tensorflow::io::JoinPath(cuda_root, "nvvm", "libdevice");
+    VLOG(2) << "Looking for libdevice at " << libdevice_dir;
+    if (tensorflow::Env::Default()->IsDirectory(libdevice_dir).ok()) {
+      VLOG(2) << "Found libdevice dir " << libdevice_dir;
+      return libdevice_dir;
+    }
   }
+  PrintCantFindCudaMessage(
+      "Can't find libdevice directory ${CUDA_DIR}/nvvm/libdevice. This may "
+      "result in compilation or runtime failures, if the program we try to run "
+      "uses routines from libdevice.",
+      hlo_module_config);
 
- private:
-  bool is_conv_bf16_supported_;
-};
+  // GetCudaRootCandidates always inclues ".", but but if everything fails, we
+  // return it anyway.  Better than returning the empty string.
+  return ".";
+}
 
 }  // namespace
 
 Status NVPTXCompiler::OptimizeHloConvolutionCanonicalization(
-    HloModule* hlo_module, GpuVersion gpu_version,
-    se::dnn::VersionInfo dnn_version,
+    HloModule* hlo_module, se::StreamExecutor* stream_exec,
     se::DeviceMemoryAllocator* device_allocator) {
-  auto cuda_compute_capability =
-      std::get<se::CudaComputeCapability>(gpu_version);
   // Convert convolutions into CustomCalls to cudnn, then canonicalize them
-  // (GpuConvPaddingLegalization). Also expand cuSolver calls.
+  // (CudnnConvPaddingLegalization). Also expand cuSolver calls.
   HloPassPipeline pipeline("conv_canonicalization");
-  pipeline.AddInvariantCheckerDebug<HloVerifier>(
-      /*layout_sensitive=*/false,
-      /*allow_mixed_precision=*/false);
-
-  // Convert upsupported bf16 convolutions to f32.
-  ConvBfloat16Support conv_bf16_support(dnn_version, cuda_compute_capability);
-  pipeline.AddPass<FloatNormalization>(&conv_bf16_support);
-
-  pipeline.AddPass<GpusolverRewriter>();
-  pipeline.AddPass<GpuConvRewriter>();
-  pipeline.AddPass<CudnnFusedConvRewriter>(cuda_compute_capability);
-  pipeline.AddPass<GpuConvPaddingLegalization>();
-  pipeline.AddPass<CudnnPadForConvolutions>(cuda_compute_capability);
-  pipeline.AddPass<CudnnVectorizeConvolutions>(cuda_compute_capability,
-                                               dnn_version);
-  // The conv padding/vectorization passes which we need to get rid of.  They
-  // also leave behind unnecessary tuple/get-tuple-element pairs that
-  // TupleSimplifier fixes.
-  pipeline.AddPass<CallInliner>();
-  pipeline.AddPass<TupleSimplifier>();
-
-  AlgebraicSimplifierOptions algsimp_options;
-  algsimp_options.set_enable_conv_operand_swap(false);
-  algsimp_options.set_unconditionally_simplify_reduce_of_transpose_or_reshape(
-      true);
-  pipeline.AddPass<HloPassFix<AlgebraicSimplifier>>(algsimp_options);
-
-  // CudnnSimplifyPadding gets rid of some padding introduced by
-  // CudnnPadForConvolutions and used by CudnnVectorizeConvolutions.  The
-  // pattern-matches in this pass need to be run after inlining and simplifying
-  // tuples from CudnnVectorizeConvolutions.  We also need to run algsimp to
-  // e.g. clean up unnecessary nop `convert`s.
-  pipeline.AddPass<CudnnSimplifyPadding>();
-
-  // tf2xla bridge, DepthwiseConvolutionConverter, GpuConvRewriter, and
-  // CudnnSimplifyPadding introduce reshapes and transposes.
-  pipeline.AddPass<HloPassFix<ReshapeMover>>();
-  // The reshapes and transposes can possibly be eliminated using
-  // AlgebraicSimplifier. ConvertMover and ReshapeMover fight with each other.
-  // ConvertMover wants to move some converts down the graph, but ReshapeMover
-  // wants to move them up the graph. We run ConvertMover and algsimp to a fixed
-  // point.
-  [&, &pipeline = pipeline.AddPass<HloPassFix<HloPassPipeline>>(
-          "simplify_after_conv_canonicalization")] {
-    pipeline.AddPass<ConvertMover>();
-    pipeline.AddPass<AlgebraicSimplifier>(algsimp_options);
-  }();
-
-  // GpuConvRewriter, GpuConvPaddingLegalization and
+  pipeline.AddInvariantChecker<HloVerifier>(/*layout_sensitive=*/false,
+                                            /*allow_mixed_precision=*/false);
+  pipeline.AddPass<CusolverRewriter>();
+  pipeline.AddPass<CudnnConvRewriter>();
+  pipeline.AddPass<CudnnFusedConvRewriter>();
+  pipeline.AddPass<CudnnConvPaddingLegalization>();
+  if (IsVoltaOrLater(*stream_exec)) {
+    pipeline.AddPass<CudnnConvPadForTensorCores>();
+    // CudnnConvPadForTensorCores leaves behind unnecessary
+    // tuple/get-tuple-element pairs that TupleSimplifier fixes.
+    pipeline.AddPass<TupleSimplifier>();
+  }
+  // CudnnConvRewriter, CudnnConvPaddingLegalization and
   // CudnnConvPadForTensorCores may add instructions which can be simplified
   // by constant folding.
   pipeline.AddPass<HloConstantFolding>();
   TF_RETURN_IF_ERROR(pipeline.Run(hlo_module).status());
 
-  return OkStatus();
+  return Status::OK();
 }
 
 Status NVPTXCompiler::OptimizeHloPostLayoutAssignment(
     HloModule* hlo_module, se::StreamExecutor* stream_exec,
-    const CompileOptions& options, const GpuTargetConfig& gpu_target_config,
-    const AutotuneResults* autotune_results) {
-  HloPassPipeline pre_pipeline("nvptx post-layout_assignment part 1");
+    se::DeviceMemoryAllocator* device_allocator) {
+  HloPassPipeline pipeline("post-layout_assignment");
+  /* TODO(b/117531509): Use LayoutAssignment::InstructionCanChangeLayout after
+   * fixing the ticket. */
+  pipeline.AddInvariantChecker<HloVerifier>(
+      /*layout_sensitive=*/true,
+      /*allow_mixed_precision=*/false,
+      LayoutAssignment::InstructionCanChangeLayout);
 
-  // This needs to run before GemmRewriter, which is part of
-  // OptimizeHloPostLayoutAssignment().
-  auto cuda_compute_capability =
-      std::get<se::CudaComputeCapability>(gpu_target_config.gpu_version);
-  if (cuda_compute_capability.IsAtLeast(se::CudaComputeCapability::AMPERE)) {
-    pre_pipeline.AddPass<CublasPadForGemms>(cuda_compute_capability,
-                                            PrimitiveType::BF16,
-                                            /*pad_to_multiple_of=*/8);
-  }
-  if (cuda_compute_capability.IsAtLeast(se::CudaComputeCapability::VOLTA)) {
-    // Pad gemms over S8 to multiples of 4 so cuBLAS can run them.
-    pre_pipeline.AddPass<CublasPadForGemms>(cuda_compute_capability,
-                                            PrimitiveType::S8,
-                                            /*pad_to_multiple_of=*/4);
+  // The LayoutAssignment pass may leave behind kCopy instructions which are
+  // duplicate or NOPs, so remove them with algebraic simplification and CSE.
+  AlgebraicSimplifierOptions options;
+  options.set_is_layout_sensitive(true);
+  pipeline.AddPass<HloPassFix<AlgebraicSimplifier>>(options);
 
-    // Pad the dimensions of matrices in dot operations to multiples of 8.
-    pre_pipeline.AddPass<CublasPadForGemms>(cuda_compute_capability,
-                                            PrimitiveType::F16,
-                                            /*pad_to_multiple_of=*/8);
-  }
-  // Padding a gemm operand that's a constant results in pad(constant).  Run
-  // constant-folding to simplify this into a new constant.
-  pre_pipeline.AddPass<HloConstantFolding>();
-  TF_RETURN_IF_ERROR(pre_pipeline.Run(hlo_module).status());
+  // Rewrite GEMMs into custom calls.
+  pipeline.AddPass<GemmRewriter>();
 
-  TF_RETURN_IF_ERROR(GpuCompiler::OptimizeHloPostLayoutAssignment(
-      hlo_module, stream_exec, options, gpu_target_config, autotune_results));
+  // Choose the fastest algorithm for each conv.
+  //
+  // We pick the algorithm before fusion so we can generate better HLO. After
+  // CudnnConvRewriter, our convolutions are CustomCalls which return a
+  // tuple (conv_result, scratch_memory), and the each conv uses 0 bytes of
+  // scratch:
+  //
+  //   customcall = (f32[...], f32[0])
+  //   return gte(customcall, 0)
+  //
+  // The algorithm picker then chooses the best algorithm, and potentially
+  // increases the scratch space.  It replaces customcall with new_tuple,
+  // giving us the following:
+  //
+  //   new_customcall = (f32[...], f32[N])
+  //   new_tuple = tuple(gte(new_customcall, 0), constant f32[0])
+  //   return gte(new_tuple, 0)
+  //
+  // The new tuple and gte instructions then be simplified away, because
+  // nobody is expected to use the scratch value.
+  //
+  // However, if we were to run CudnnConvAlgorithmPicker after fusion
+  // the gte(customcall, 0) would probably already be into a fusion node.  We
+  // can't simplify across HloComputation boundaries, so in this case we
+  // wouldn't be able to simplify away the new_tuple bits.
+  pipeline.AddPass<CudnnConvAlgorithmPicker>(stream_exec, device_allocator);
 
-  HloPassPipeline post_pipeline("nvptx post-layout_assignment part 2");
+  // Find the fastest algorithm for GEMMs.
+  pipeline.AddPass<GemmAlgorithmPicker>(stream_exec, device_allocator);
 
-  // Transform TriangularSolve ops into custom-calls, so we can add temp
-  // memory.
-  post_pipeline.AddPass<TriangularSolveRewriter>();
+  // Clean up new_tuple described above.
+  pipeline.AddPass<TupleSimplifier>();
 
-  TF_RETURN_IF_ERROR(post_pipeline.Run(hlo_module).status());
+  pipeline.AddPass<HloCSE>(/*is_layout_sensitive=*/true);
+  TF_RETURN_IF_ERROR(pipeline.Run(hlo_module).status());
 
-  return OkStatus();
+  return Status::OK();
 }
 
 namespace {
-std::optional<bool> CanShareBufferHint(const HloInstruction* user,
-                                       const HloInstruction* operand,
-                                       const ShapeIndex& user_index) {
-  switch (user->opcode()) {
-    case HloOpcode::kAllReduce:
-      // NCCL all-reduce can be performed in-place.
-      return user->operand_count() == 1 ||
-             (user_index.size() == 1 &&
-              user->operand(user_index[0]) == operand);
-    case HloOpcode::kCustomCall:
-      // The matrix bias operand can be overwritten in-place.
-      if (user->custom_call_target() == kCublasLtMatmulCallTarget) {
-        GemmBackendConfig config =
-            std::move(user->backend_config<GemmBackendConfig>()).value();
-        return (config.beta() != 0.) && user->operand(2) == operand;
-      }
-      // The operand of cholesky can be shared with the first output.
-      if (user->custom_call_target() == kCusolverCholeskyCallTarget) {
-        return user_index.size() == 1 && user_index[0] == 0;
-      }
-      return false;
-    default:
-      return std::nullopt;
-  }
-}
-
-// Try to load ptx from files defined in the FLAGS. If successful, return true.
-bool MaybeLoadPtxFromFile(const HloModuleConfig module_config,
-                          const HloModule* module, std::string* ptx) {
-  // If the xla_gpu_ptx_file option is set, be explicit if a file is used
-  // and warn when a file is not used to ease catching typo in filename.
-  std::string prefix = xla::FilenameFor(*module, "", *ptx);
-  std::string matched_filename;
-  for (const std::string& full_filename :
-       module_config.debug_options().xla_gpu_ptx_file()) {
-    // To ease comparing many PTX versions, accept different suffixes then
-    // the original filename.
-    auto filename = tsl::io::Basename(full_filename);
-    if (absl::StartsWith(filename, prefix)) {
-      matched_filename = full_filename;
-      VLOG(1) << "RunBackend() - Will load PTX from file: " << full_filename;
-      break;
+absl::optional<bool> CanShareBufferHint(const HloInstruction* user,
+                                        const HloInstruction* operand,
+                                        const ShapeIndex& user_index) {
+  // Share the bias buffer with the parent instruction.
+  if (IsCublasGemm(*user)) {
+    if (user->operand_count() == 3 && user->operand(2) == operand) {
+      return true;
     }
   }
-  if (!module_config.debug_options().xla_gpu_ptx_file().empty() &&
-      matched_filename.empty()) {
-    VLOG(1) << "RunBackend() - For module with prefix '" << prefix
-            << "', we did not found a PTX file to load.";
+  // The operand of cholesky can be shared with the first output.
+  if (user->opcode() == HloOpcode::kCustomCall &&
+      user->custom_call_target() == kCusolverCholeskyCallTarget) {
+    return user_index.size() == 1 && user_index[0] == 0;
   }
-
-  if (!matched_filename.empty()) {
-    std::ifstream ifs(matched_filename, std::ifstream::in);
-    *ptx = std::string(std::istreambuf_iterator<char>(ifs),
-                       std::istreambuf_iterator<char>());
-    CHECK(!ptx->empty()) << "Empty or non existing PTX file: "
-                         << matched_filename;
-    return true;
-  }
-  return false;
+  return absl::nullopt;
 }
-
-// Try to load textual LLVM IR from files defined in the FLAGS. If
-// successful, return the llvm::Module, otherwise return nullptr.
-std::unique_ptr<llvm::Module> MaybeLoadLLVMFromFile(const HloModule* module,
-                                                    llvm::Module* llvm_module) {
-  // If the xla_gpu_llvm_ir_file option is set, be explicit if a file is used
-  // and warn when a file is not used to ease catching typo in filename.
-  if (module == nullptr) {
-    return nullptr;
-  }
-
-  std::string prefix = xla::FilenameFor(*module, "", "");
-  auto xla_gpu_llvm_ir_file =
-      module->config().debug_options().xla_gpu_llvm_ir_file();
-  auto matched_filename = absl::c_find_if(
-      xla_gpu_llvm_ir_file, [prefix](const std::string& full_filename) {
-        // To ease comparing many LLVM versions, accept different suffixes then
-        // the original filename.
-        return absl::StartsWith(tsl::io::Basename(full_filename), prefix);
-      });
-  if (!xla_gpu_llvm_ir_file.empty() &&
-      matched_filename == std::end(xla_gpu_llvm_ir_file)) {
-    VLOG(1) << "RunBackend() - For module with prefix '" << prefix
-            << "', we did not found a LLVM file to load.";
-  }
-
-  if (matched_filename != std::end(xla_gpu_llvm_ir_file)) {
-    VLOG(1) << "RunBackend() - Will load LLVM from file: " << *matched_filename;
-    llvm::LLVMContext& context = llvm_module->getContext();
-    llvm::SMDiagnostic err;
-    std::unique_ptr<llvm::Module> loaded_module =
-        llvm::parseIRFile(*matched_filename, err, context);
-
-    if (!loaded_module) {
-      err.print("ERR", llvm::errs());
-      LOG(FATAL) << "Failed to load an LLVM file. It is probably invalid LLVM.";
-    }
-    // Overwrite the dumped not optimized LLVM to show which one will be used.
-    llvm_ir::DumpIrIfEnabled(*module, *loaded_module, /*optimized=*/false);
-    return loaded_module;
-  }
-  return nullptr;
-}
-
-}  // namespace
 
 // Prints a warning if the ptx->sass JIT in the driver has known bugs.
 //
@@ -335,14 +232,14 @@ std::unique_ptr<llvm::Module> MaybeLoadLLVMFromFile(const HloModule* module,
 //
 // Only prints a warning the first time it's called.
 void WarnIfBadDriverJITVersion() {
-  static absl::once_flag run_once;
-  absl::call_once(run_once, [] {
+  static std::once_flag run_once;
+  std::call_once(run_once, [] {
     auto version_or_status = se::cuda::Diagnostician::FindKernelDriverVersion();
     if (!version_or_status.ok()) {
       LOG(WARNING) << "Couldn't read CUDA driver version.";
       return;
     }
-    se::cuda::DriverVersion version = version_or_status.value();
+    se::cuda::DriverVersion version = version_or_status.ValueOrDie();
 
     // The following versions of the driver JIT miscompile some address
     // calculations with large offsets (e.g. "load ptr + large_constant"),
@@ -367,19 +264,61 @@ void WarnIfBadDriverJITVersion() {
   });
 }
 
+// Try to load ptx from files defined in the FLAGS. If successful, return true.
+bool MaybeLoadPtxFromFile(const HloModule* module, std::string* ptx) {
+  // If the xla_gpu_ptx_file options is set, be explicit when a file is used
+  // and warn when a file is not used to ease catching typo in filename.
+  std::string prefix = xla::FilenameFor(*module, *ptx);
+  std::string matched_filename;
+  for (const string filename :
+       module->config().debug_options().xla_gpu_ptx_file()) {
+    // To ease comparing many PTX versions, accept different suffixes then
+    // the original filename.
+    if (absl::StartsWith(filename, prefix)) {
+      matched_filename = filename;
+      VLOG(0) << "RunBackend() - Will load PTX from file: " << filename;
+      break;
+    }
+  }
+  if (module->config().debug_options().xla_gpu_ptx_file().size() > 0 &&
+      matched_filename.empty()) {
+    VLOG(0) << "RunBackend() - For module with prefix '" << prefix
+            << "', we did not found a PTX file to load.";
+  }
+
+  if (!matched_filename.empty()) {
+    std::ifstream ifs(matched_filename, std::ifstream::in);
+    *ptx = std::string(std::istreambuf_iterator<char>(ifs),
+                       std::istreambuf_iterator<char>());
+    CHECK(!ptx->empty()) << "Empty or non existing PTX file: "
+                         << matched_filename;
+    return true;
+  }
+  return false;
+}
+
+}  // namespace
+
 NVPTXCompiler::NVPTXCompiler()
-    : GpuCompiler(stream_executor::cuda::kCudaPlatformId, nvptx::TargetTriple(),
-                  nvptx::DataLayout()) {}
+    : GpuCompiler(stream_executor::cuda::kCudaPlatformId, nvptx::kTargetTriple,
+                  nvptx::kDataLayout) {}
 
 HloDataflowAnalysis::CanShareBuffer NVPTXCompiler::GetCanShareBuffer() {
   return &CanShareBufferHint;
 }
 
 GpuVersion NVPTXCompiler::GetGpuVersion(se::StreamExecutor* stream_exec) {
-  return stream_exec->GetDeviceDescription().cuda_compute_capability();
-}
+  int cc_major, cc_minor;
+  if (!stream_exec->GetDeviceDescription().cuda_compute_capability(&cc_major,
+                                                                   &cc_minor)) {
+    LOG(WARNING)
+        << "Couldn't get compute capability for device; assuming sm_20.";
+    cc_major = 2;
+    cc_minor = 0;
+  }
 
-constexpr const uint8_t kPtxPrefix[] = {'P', 'T', 'X', ':', ' '};
+  return std::make_pair(cc_major, cc_minor);
+}
 
 static std::string FindMACATool(const std::string &name) {
   if (auto maca_clang_path = std::getenv("MACA_LLVM19_CLANG_PATH")) {
@@ -395,10 +334,7 @@ static std::string FindMACATool(const std::string &name) {
 
 struct ForceReplaceToMACA : llvm::ModulePass {
   inline static char ID = 0;
-  std::string xcore;
-  ForceReplaceToMACA(std::string xcore) : ModulePass(ID) {
-    this->xcore = xcore;
-  }
+  ForceReplaceToMACA() : ModulePass(ID) {}
 
   bool runOnModule(llvm::Module &m) override {
     bool changed = false;
@@ -414,7 +350,7 @@ struct ForceReplaceToMACA : llvm::ModulePass {
     changed |= replaceFunc(m, "__nv_sinf", "mc_math_func_sinf");
     changed |= replaceFunc(m, "__nv_sin", "mc_math_func_sin");
     changed |= replaceFunc(m, "__nv_atan2f", "mc_math_func_atan2f");
-    changed |= replaceFunc(m, "__nv_atan2", "mc_math_func_atan2");
+    changed |= replaceFunc(m, "__nv_atan2", "mc_math_func_atan");
     changed |= replaceFunc(m, "__nv_cosf", "mc_math_func_cosf");
     changed |= replaceFunc(m, "__nv_cos", "mc_math_func_cos");
     changed |= replaceFunc(m, "__nv_expf", "mc_math_func_expf");
@@ -492,7 +428,7 @@ struct ForceReplaceToMACA : llvm::ModulePass {
   }
 
   bool replaceFunc(llvm::Module &m, llvm::StringRef old_name, llvm::StringRef new_name) {
-    return replaceFunc(m, old_name, new_name, [](auto v) { return v; }, [](auto v) { return v; });
+    return replaceFunc(m, old_name, new_name, [](llvm::FunctionType *v) { return v; }, [](std::vector<llvm::Value *> v) { return v; });
   }
 
   template <typename F, typename G>
@@ -548,13 +484,10 @@ struct ForceReplaceToMACA : llvm::ModulePass {
       if (!str) continue;
 
       if (str->getString() == "kernel") {
-        // we cannot use metaxgpu_kernel without
-        // changing the source code of LLVM,
-        // so here we use PTX_Kernel instead as a mark
-        func->setCallingConv(llvm::CallingConv::PTX_Kernel);
-        func->addFnAttr("target-cpu", xcore);
-        std::string target_features = "+" + xcore;
-        func->addFnAttr("target-features", target_features);
+        // we cannot use enum type `llvm::CallingConv::MetaXGPU_KERNEL` without changing the source code of LLVM,
+        // so here we directly use the real unsigned integer value `101` of the enum type llvm::CallingConv::MetaXGPU_KERNEL.
+        func->setCallingConv(101);
+        func->addFnAttr("metaxgpu-max-block-size", "1024");
         changed = true;
       }
     }
@@ -587,7 +520,7 @@ struct AllocaAddrSpace5Pass : public llvm::FunctionPass {
       auto *NewAI =
         Builder.CreateAlloca(ElemTy, /*AddressSpace=*/5, NumElems);
 
-      NewAI->setAlignment(AI->getAlign());
+      NewAI->setAlignment(AI->getAlignment());
 
       auto *CastBack = Builder.CreateAddrSpaceCast(
         NewAI,
@@ -604,290 +537,45 @@ struct AllocaAddrSpace5Pass : public llvm::FunctionPass {
   }
 };
 
-struct BFloat16LoweringPass : public llvm::PassInfoMixin<BFloat16LoweringPass> {
-  llvm::FunctionCallee getOrInsertFloatToBFloat16(llvm::Module &M) {
-    llvm::LLVMContext &Ctx = M.getContext();
-    llvm::FunctionType *FTy = llvm::FunctionType::get(
-        llvm::Type::getInt16Ty(Ctx), {llvm::Type::getFloatTy(Ctx)}, false);
-    return M.getOrInsertFunction("mc_math_func___float2bfloat16", FTy);
-  }
-
-  llvm::FunctionCallee getOrInsertBFloat16ToFloat(llvm::Module &M) {
-    llvm::LLVMContext &Ctx = M.getContext();
-    llvm::FunctionType *FTy = llvm::FunctionType::get(
-        llvm::Type::getFloatTy(Ctx), {llvm::Type::getInt16Ty(Ctx)}, false);
-    return M.getOrInsertFunction("mc_math_func___bfloat162float", FTy);
-  }
-
-  llvm::PreservedAnalyses run(llvm::Module &M, llvm::ModuleAnalysisManager &) {
-    llvm::LLVMContext &Ctx = M.getContext();
-
-    llvm::FunctionCallee FloatToBF16Func = getOrInsertFloatToBFloat16(M);
-    llvm::FunctionCallee BF16ToFloatFunc = getOrInsertBFloat16ToFloat(M);
-
-    llvm::SmallVector<llvm::Instruction *> ToErase;
-
-    for (llvm::Function &F : M) {
-      for (llvm::BasicBlock &BB : F) {
-        for (auto It = BB.begin(), End = BB.end(); It != End;) {
-          llvm::Instruction *I = &*It++;
-          llvm::IRBuilder<> B(I);
-
-          if (auto *LI = llvm::dyn_cast<llvm::LoadInst>(I)) {
-            if (LI->getType()->isBFloatTy()) {
-              llvm::Value *NewLoad =
-                  B.CreateLoad(llvm::Type::getInt16Ty(Ctx), LI->getPointerOperand());
-              LI->replaceAllUsesWith(NewLoad);
-              ToErase.push_back(LI);
-            }
-          } else if (auto *SI = llvm::dyn_cast<llvm::StoreInst>(I)) {
-            if (SI->getValueOperand()->getType()->isBFloatTy()) {
-              llvm::Value *Val = SI->getValueOperand();
-              llvm::Value *IntVal = B.CreateBitCast(Val, llvm::Type::getInt16Ty(Ctx));
-              B.CreateStore(IntVal, SI->getPointerOperand());
-              ToErase.push_back(SI);
-            }
-          } else if (auto *Cast = llvm::dyn_cast<llvm::FPExtInst>(I)) {
-            if ((Cast->getSrcTy()->isBFloatTy() || Cast->getSrcTy()->isIntegerTy(16)) && Cast->getDestTy()->isFloatTy()) {
-              llvm::Value *Input = Cast->getOperand(0);
-              if (Input->getType()->isBFloatTy()) Input = B.CreateBitCast(Input, llvm::Type::getInt16Ty(Ctx));
-              llvm::Value *Call = B.CreateCall(BF16ToFloatFunc, {Input});
-              Cast->replaceAllUsesWith(Call);
-              ToErase.push_back(Cast);
-            }
-          } else if (auto *Cast = llvm::dyn_cast<llvm::FPTruncInst>(I)) {
-            if (Cast->getSrcTy()->isFloatTy() && (Cast->getDestTy()->isBFloatTy() || Cast->getDestTy()->isIntegerTy(16))) {
-              llvm::Value *Input = Cast->getOperand(0);
-              llvm::Value *Call = B.CreateCall(FloatToBF16Func, {Input});
-              Cast->replaceAllUsesWith(Call);
-              ToErase.push_back(Cast);
-            }
-          } else if (auto *Phi = llvm::dyn_cast<llvm::PHINode>(I)) {
-            if (Phi->getType()->isBFloatTy()) {
-              llvm::PHINode *NewPhi = llvm::PHINode::Create(
-                  llvm::Type::getInt16Ty(Ctx), Phi->getNumIncomingValues(), "", Phi);
-
-              for (unsigned i = 0; i < Phi->getNumIncomingValues(); ++i) {
-                llvm::Value *InVal = Phi->getIncomingValue(i);
-                llvm::BasicBlock *InBB = Phi->getIncomingBlock(i);
-                llvm::IRBuilder<> BBBuilder(InBB->getTerminator());
-
-                if (InVal->getType()->isBFloatTy()) InVal = BBBuilder.CreateBitCast(InVal, llvm::Type::getInt16Ty(Ctx));
-                NewPhi->addIncoming(InVal, InBB);
-              }
-
-              Phi->replaceAllUsesWith(NewPhi);
-              ToErase.push_back(Phi);
-            }
-          } else if (auto *Sel = llvm::dyn_cast<llvm::SelectInst>(I)) {
-            if (Sel->getType()->isBFloatTy()) {
-              llvm::Value *TrueVal = Sel->getTrueValue();
-              if (TrueVal->getType()->isBFloatTy()) TrueVal = B.CreateBitCast(TrueVal, llvm::Type::getInt16Ty(Ctx));
-              llvm::Value *FalseVal = Sel->getFalseValue();
-              if (FalseVal->getType()->isBFloatTy()) FalseVal = B.CreateBitCast(FalseVal, llvm::Type::getInt16Ty(Ctx));
-              llvm::Value *NewSel = B.CreateSelect(Sel->getCondition(), TrueVal, FalseVal);
-              Sel->replaceAllUsesWith(NewSel);
-              ToErase.push_back(Sel);
-            }
-          } else if (auto *SI2F = llvm::dyn_cast<llvm::SIToFPInst>(I)) {
-            if (SI2F->getDestTy()->isBFloatTy()) {
-              llvm::Value *IntVal = SI2F->getOperand(0);
-              llvm::Value *FloatVal = B.CreateSIToFP(IntVal, llvm::Type::getFloatTy(Ctx));
-              llvm::Value *BFloatInt = B.CreateCall(FloatToBF16Func, {FloatVal});
-              SI2F->replaceAllUsesWith(BFloatInt);
-              ToErase.push_back(SI2F);
-            }
-          } else if (auto *FP2SI = llvm::dyn_cast<llvm::FPToSIInst>(I)) {
-            if (FP2SI->getOperand(0)->getType()->isBFloatTy() || FP2SI->getOperand(0)->getType()->isIntegerTy(16)) {
-              llvm::Value *BFloatVal = FP2SI->getOperand(0);
-              if (BFloatVal->getType()->isBFloatTy()) BFloatVal = B.CreateBitCast(BFloatVal, llvm::Type::getInt16Ty(Ctx));
-              llvm::Value *AsFloat = B.CreateCall(BF16ToFloatFunc, {BFloatVal});
-              llvm::Value *IntVal = B.CreateFPToSI(AsFloat, FP2SI->getType());
-              FP2SI->replaceAllUsesWith(IntVal);
-              ToErase.push_back(FP2SI);
-            }
-          } else if (auto *UI2F = llvm::dyn_cast<llvm::UIToFPInst>(I)) {
-            if (UI2F->getDestTy()->isBFloatTy()) {
-              llvm::Value *IntVal = UI2F->getOperand(0);
-              llvm::Value *FloatVal = B.CreateUIToFP(IntVal, llvm::Type::getFloatTy(Ctx));
-              llvm::Value *BFloatInt = B.CreateCall(FloatToBF16Func, {FloatVal});
-              UI2F->replaceAllUsesWith(BFloatInt);
-              ToErase.push_back(UI2F);
-            }
-          } else if (auto *FP2UI = llvm::dyn_cast<llvm::FPToUIInst>(I)) {
-            if (FP2UI->getOperand(0)->getType()->isBFloatTy() || FP2UI->getOperand(0)->getType()->isIntegerTy(16)) {
-              llvm::Value *BFloatVal = FP2UI->getOperand(0);
-              if (BFloatVal->getType()->isBFloatTy()) BFloatVal = B.CreateBitCast(BFloatVal, llvm::Type::getInt16Ty(Ctx));
-              llvm::Value *AsFloat = B.CreateCall(BF16ToFloatFunc, {BFloatVal});
-              llvm::Value *IntVal = B.CreateFPToUI(AsFloat, FP2UI->getType());
-              FP2UI->replaceAllUsesWith(IntVal);
-              ToErase.push_back(FP2UI);
-            }
-          } else if (auto *FC = llvm::dyn_cast<llvm::FCmpInst>(I)) {
-            llvm::Type *Ty = FC->getOperand(0)->getType();
-            if (Ty->isBFloatTy() || Ty->isIntegerTy(16)) {
-              llvm::Value *A = FC->getOperand(0);
-              llvm::Value *BVal = FC->getOperand(1);
-
-              if (A->getType()->isBFloatTy()) A = B.CreateBitCast(A, llvm::Type::getInt16Ty(Ctx));
-              if (BVal->getType()->isBFloatTy()) BVal = B.CreateBitCast(BVal, llvm::Type::getInt16Ty(Ctx));
-
-              llvm::Value *AFloat = B.CreateCall(BF16ToFloatFunc, {A});
-              llvm::Value *BFloat = B.CreateCall(BF16ToFloatFunc, {BVal});
-
-              llvm::Value *NewCmp = B.CreateFCmp(FC->getPredicate(), AFloat, BFloat);
-              FC->replaceAllUsesWith(NewCmp);
-              ToErase.push_back(FC);
-            }
-          } else if (auto *Insert = llvm::dyn_cast<llvm::InsertElementInst>(I)) {
-            auto *VecTy = llvm::dyn_cast<llvm::VectorType>(Insert->getType());
-            if (VecTy && VecTy->getElementType()->isBFloatTy()) {
-              llvm::Value *Vec = Insert->getOperand(0);
-              llvm::Value *Elem = Insert->getOperand(1);
-              llvm::Value *Index = Insert->getOperand(2);
-
-              auto *NewVecTy = llvm::VectorType::get(llvm::Type::getInt16Ty(Ctx), VecTy->getElementCount());
-              if (llvm::isa<llvm::ConstantAggregateZero>(Vec)) {
-                Vec = llvm::ConstantAggregateZero::get(NewVecTy);
-              } else if (llvm::Constant *C = llvm::dyn_cast<llvm::Constant>(Vec)) {
-                Vec = llvm::ConstantExpr::getBitCast(C, NewVecTy);
-              } else {
-                Vec = B.CreateBitCast(Vec, NewVecTy);
-              }
-              if (Elem->getType()->isBFloatTy()) Elem = B.CreateBitCast(Elem, llvm::Type::getInt16Ty(Ctx));
-
-              llvm::Value *NI = B.CreateInsertElement(Vec, Elem, Index);
-              Insert->replaceAllUsesWith(NI);
-              ToErase.push_back(Insert);
-            }
-          }
-        }
-      }
-    }
-
-    for (llvm::Instruction *I : ToErase) {
-      I->eraseFromParent();
-    }
-
-    std::vector<llvm::Function *> ToProcess;
-    for (llvm::Function &F : M) {
-      if (F.isDeclaration()) continue;
-      if (F.getReturnType()->isBFloatTy()) {
-        ToProcess.push_back(&F);
-      }
-    }
-
-    for (auto *F : ToProcess) {
-      auto *I16 = llvm::Type::getInt16Ty(Ctx);
-      auto *NewFTy = llvm::FunctionType::get(I16, F->getFunctionType()->params(), F->isVarArg());
-      auto *NewF = llvm::Function::Create(NewFTy, F->getLinkage(), F->getAddressSpace(), F->getName(), F->getParent());
-
-      llvm::ValueToValueMapTy VMap;
-      auto NewArgIt = NewF->arg_begin();
-      for (llvm::Argument &OldArg : F->args()) {
-        llvm::Argument &NewArg = *NewArgIt++;
-        NewArg.setName(OldArg.getName());
-        VMap[&OldArg] = &NewArg;
-      }
-
-      llvm::SmallVector<llvm::ReturnInst *, 4> Returns;
-      llvm::CloneFunctionInto(NewF, F, VMap, llvm::CloneFunctionChangeType::DifferentModule, Returns);
-
-      for (llvm::User *U : F->users()) {
-        if (llvm::CallInst *CI = llvm::dyn_cast<llvm::CallInst>(U)) {
-          llvm::IRBuilder<> Builder(CI);
-          std::vector<llvm::Value *> Args(CI->arg_begin(), CI->arg_end());
-
-          llvm::CallInst *NewCI = Builder.CreateCall(NewF, Args);
-          CI->replaceAllUsesWith(NewCI);
-          CI->eraseFromParent();
-        }
-      }
-      F->eraseFromParent();
-    }
-
-    return llvm::PreservedAnalyses::none();
-  }
-};
-
-struct BFloat16LoweringLegacyPass : public llvm::ModulePass {
-  inline static char ID = 0;
-  BFloat16LoweringLegacyPass() : llvm::ModulePass(ID) {}
-
-  bool runOnModule(llvm::Module &M) override {
-    BFloat16LoweringPass P;
-    llvm::ModuleAnalysisManager DummyAM;
-    P.run(M, DummyAM);
-    return true;
-  }
-};
-
-StatusOr<std::pair<std::string, std::vector<uint8_t>>>
-NVPTXCompiler::CompileTargetBinary(const HloModuleConfig& module_config,
+StatusOr<std::pair<std::string, std::vector<uint8>>>
+NVPTXCompiler::CompileTargetBinary(const HloModule* module,
                                    llvm::Module* llvm_module,
-                                   GpuVersion gpu_version, bool relocatable,
-                                   const HloModule* debug_module) {
-  std::unique_ptr<llvm::Module> loaded_module =
-      MaybeLoadLLVMFromFile(debug_module, llvm_module);
-  llvm::Module* selected_module = nullptr;
-  if (loaded_module) {
-    selected_module = loaded_module.get();
-  } else {
-    selected_module = llvm_module;
-  }
-
-  auto ccMACA = std::get<se::CudaComputeCapability>(gpu_version);
-  std::string xcore = "xcore" + std::to_string(ccMACA.maca_major) + "00";
-
+                                   GpuVersion gpu_version,
+                                   se::StreamExecutor* stream_exec) {
+  llvm::Module* selected_module = llvm_module;
   selected_module->setTargetTriple("mxc-metax-macahca");
-  selected_module->setDataLayout("e-p:64:64-p1:64:64-p2:32:32-p3:32:32-p4:64:64-p5:32:32-p6:32:32-i64:64-v16:16-v24:32-v32:32-v48:64-v96:128-v192:256-v256:256-v512:512-v1024:1024-v2048:2048-n32:64-S32-A5-G1-ni:7");
-
-  auto maca_path = std::getenv("MACA_PATH");
-  if (!maca_path) {
-    return absl::Status(absl::StatusCode::kInternal,
-                        "failed to find MACA_PATH");
-  }
+  /* The completely correct datalayout should be `e-p:64:64-p1:64:64-p2:32:32-p3:32:32-p4:64:64-p5:32:32-p6:32:32-i64:64-v16:16-v24:32-v32:32-v48:64-v96:128-v192:256-v256:256-v512:512-v1024:1024-v2048:2048-n32:64-S32-A5-G1-ni:7`, but LLVM 10 does not support it, so we are using `e-p:64:64-p1:64:64-p2:32:32-p3:32:32-p4:64:64-p5:32:32-p6:32:32-i64:64-v16:16-v24:32-v32:32-v48:64-v96:128-v192:256-v256:256-v512:512-v1024:1024-v2048:2048-n32:64-S32-A5-ni:7` instead. This may cause issues later (to be tested).*/
+  selected_module->setDataLayout("e-p:64:64-p1:64:64-p2:32:32-p3:32:32-p4:64:64-p5:32:32-p6:32:32-i64:64-v16:16-v24:32-v32:32-v48:64-v96:128-v192:256-v256:256-v512:512-v1024:1024-v2048:2048-n32:64-S32-A5-ni:7");
 
   llvm::legacy::PassManager pm;
   pm.add(new AllocaAddrSpace5Pass{});
-  pm.add(new ForceReplaceToMACA{xcore});
-  pm.add(new BFloat16LoweringLegacyPass{});
+  pm.add(new ForceReplaceToMACA{});
   pm.run(*selected_module);
 
-  llvm::SmallString<128> llvm_filename;
+  llvm::SmallString<128> llvm_bc_filename;
+  std::error_code ec = llvm::sys::fs::createTemporaryFile("xla_maca_llvm", "bc", llvm_bc_filename);
+  llvm::raw_fd_ostream llvm_bc_os(llvm_bc_filename, ec, llvm::sys::fs::OF_None);
 
-  std::error_code ec;
-  // use absolute path for modify IR
-  const char *path = getenv("KERNEL_TEMP_IR_PATH");
-  if (path && path[0] != '\0') {
-    llvm_filename.assign(path);
-  } else {
-    ec = llvm::sys::fs::createTemporaryFile("xla_maca_llvm", "ll",
-                                            llvm_filename);
-    llvm::raw_fd_ostream llvm_bc_os(llvm_filename, ec, llvm::sys::fs::OF_None);
-    selected_module->print(llvm_bc_os, nullptr);
-  }
+  llvm::WriteBitcodeToFile(*selected_module, llvm_bc_os);
+  llvm_bc_os.flush();
 
-  LOG(WARNING) << "[XLA-MACA] llvm module written to: " << llvm_filename.c_str();
-
-  // add metaxgpu_kernel attr to kernel
-  llvm::sys::ExecuteAndWait("/bin/sed", {
-    "/bin/sed", "-i",
-    "s/ptx_kernel/metaxgpu_kernel/g", llvm_filename
-  });
+  LOG(WARNING) << "[XLA-MACA] llvm module written to: " << llvm_bc_filename.c_str();
 
   auto llvm_link = FindMACATool("llvm-link");
   if (llvm_link.empty()) {
-    return absl::Status(absl::StatusCode::kInternal,
-                        "failed to find llvm-link");
+    return xla::InternalError("failed to find llvm-link");
   }
-
+  auto maca_path = std::getenv("MACA_PATH");
+  if (!maca_path) {
+    return xla::InternalError("failed to find MACA_PATH");
+  }
   llvm::SmallString<128> linked_llvm_filename;
-  std::string devicelib_filename = std::string(maca_path) + "/mxgpu_llvm/lib/libmaca_" + xcore + "_device_intrinsic.bc";
-  
-  ec = llvm::sys::fs::createTemporaryFile("xla_maca_llvm", "linked.ll", linked_llvm_filename);
+  std::string devicelib_filename = std::string(maca_path) + "/mxgpu_llvm/lib/libmaca_device_intrinsic.bc";
+  std::string mathlib_filename = std::string(maca_path) + "/lib/maca_mathlib.bc";
+
+  ec = llvm::sys::fs::createTemporaryFile("xla_maca_llvm", "linked.bc", linked_llvm_filename);
   std::vector<llvm::StringRef> llvm_link_args {
-    llvm_link, "--only-needed", llvm_filename, devicelib_filename,
+    llvm_link, "--only-needed", llvm_bc_filename, devicelib_filename, mathlib_filename,
     "-o", linked_llvm_filename,
   };
 
@@ -896,15 +584,13 @@ NVPTXCompiler::CompileTargetBinary(const HloModuleConfig& module_config,
   LOG(WARNING) << "[XLA-MACA] executing: " << llvm_link_cmd;
 
   std::string err_msg;
-  if (llvm::sys::ExecuteAndWait(llvm_link, llvm_link_args, std::nullopt, {}, 0, 0, &err_msg) != 0) {
-    return absl::Status(absl::StatusCode::kInternal,
-                        "failed to execute llvm-link to link LLVM IR: " + err_msg);
+  if (llvm::sys::ExecuteAndWait(llvm_link, llvm_link_args, llvm::None, {}, 0, 0, &err_msg) != 0) {
+    return xla::InternalError("failed to execute llvm-link to link LLVM IR: ", err_msg);
   }
 
   auto mxcc = FindMACATool("mxcc");
   if (mxcc.empty()) {
-    return absl::Status(absl::StatusCode::kInternal,
-                        "failed to find mxcc");
+    return xla::InternalError("failed to find mxcc");
   }
 
   llvm::SmallString<128> object_filename;
@@ -920,19 +606,17 @@ NVPTXCompiler::CompileTargetBinary(const HloModuleConfig& module_config,
   for (const auto &i : mxcc_args) mxcc_cmd += std::string(i) + " ";
   LOG(WARNING) << "[XLA-MACA] executing: " << mxcc_cmd;
 
-  if (llvm::sys::ExecuteAndWait(mxcc, mxcc_args, std::nullopt, {}, 0, 0, &err_msg) != 0) {
-    return absl::Status(absl::StatusCode::kInternal,
-                        "failed to execute mxcc to compile LLVM IR: " + err_msg);
+  if (llvm::sys::ExecuteAndWait(mxcc, mxcc_args, llvm::None, {}, 0, 0, &err_msg) != 0) {
+    return xla::InternalError("failed to execute mxcc to compile LLVM IR: ", err_msg);
   }
 
   std::vector<uint8_t> cubin;
   llvm::ErrorOr<std::unique_ptr<llvm::MemoryBuffer>> ownedBuffer =
-    llvm::MemoryBuffer::getFileOrSTDIN(object_filename, /* Is<Binary> */ true);
+    llvm::MemoryBuffer::getFileOrSTDIN(object_filename);
 
   if (std::error_code E = ownedBuffer.getError()) {
     llvm::errs() << "Error reading file: " << object_filename << "\n";
-    return absl::Status(absl::StatusCode::kInternal,
-      "failed to read the compiled object file");
+    return xla::InternalError("failed to read the compiled object file");
   }
 
   llvm::MemoryBuffer* mb = ownedBuffer->get();
@@ -946,26 +630,24 @@ NVPTXCompiler::CompileTargetBinary(const HloModuleConfig& module_config,
                                                       std::move(cubin));
 }
 
-std::vector<uint8_t> NVPTXCompiler::CompileGpuAsmOrGetCachedResult(
-    const std::string& ptx, se::CudaComputeCapability cc,
-    const HloModuleConfig& hlo_module_config, absl::string_view module_name,
-    bool relocatable) {
-  XLA_SCOPED_LOGGING_TIMER(absl::StrCat(
-      "NVPTXCompiler::CompileGpuAsmOrGetCachedResult for ", module_name));
-  tsl::profiler::TraceMe activity("PTX->CUBIN",
-                                  tsl::profiler::TraceMeLevel::kInfo);
+std::vector<uint8> NVPTXCompiler::CompilePtxOrGetCachedResult(
+    se::StreamExecutor* stream_exec, const string& ptx, int cc_major,
+    int cc_minor, const HloModuleConfig& hlo_module_config) {
+  XLA_SCOPED_LOGGING_TIMER("NVPTXCompiler::CompilePtxOrGetCachedResult");
+  tensorflow::profiler::TraceMe activity(
+      "PTX->CUBIN", tensorflow::profiler::TraceMeLevel::kInfo);
   bool inserted;
   decltype(compilation_cache_.begin()) iter;
   // Pointers into compilation_cache_ where the ptx and (optional) cubin are
   // stored.
-  const std::string* cache_ptx = nullptr;
+  const string* cache_ptx = nullptr;
   CompilationCacheValue* cache_value = nullptr;
 
   {
-    absl::MutexLock lock(&mutex_);
+    tensorflow::mutex_lock lock(mutex_);
     std::tie(iter, inserted) = compilation_cache_.emplace(
         std::piecewise_construct,
-        std::forward_as_tuple(ptx, cc.major, cc.minor, relocatable),
+        std::forward_as_tuple(ptx, cc_major, cc_minor),
         std::forward_as_tuple());
     cache_ptx = &iter->first.ptx;
     cache_value = &iter->second;
@@ -975,64 +657,37 @@ std::vector<uint8_t> NVPTXCompiler::CompileGpuAsmOrGetCachedResult(
   // Other threads asking for the same compilation key will block on
   // cache_value->mutex_ until compilation is done.
   {
-    absl::MutexLock lock(&cache_value->mutex);
+    tensorflow::mutex_lock lock(cache_value->mutex_);
     if (inserted) {
       CHECK(!cache_value->compilation_done);
       if (!ptx.empty()) {
-        se::GpuAsmOpts ptxas_config =
-            PtxOptsFromDebugOptions(hlo_module_config.debug_options());
-        if (relocatable) {
-          ptxas_config.extra_flags.push_back("-c");
-        }
-        uint64_t start_usecs = tsl::Env::Default()->NowMicros();
-
-        StatusOr<std::vector<uint8_t>> maybe_cubin = se::CompileGpuAsm(
-            cc.major, cc.minor, cache_ptx->c_str(), ptxas_config);
-
+        StatusOr<std::vector<uint8>> maybe_cubin = se::cuda::CompilePtx(
+            stream_exec->device_ordinal(), cache_ptx->c_str(),
+            PtxOptsFromConfig(hlo_module_config));
         if (maybe_cubin.ok()) {
-          uint64_t end_usecs = tsl::Env::Default()->NowMicros();
-          // This won't record values for calls that error out (because if they
-          // error out we have no way of telling how far through the process we
-          // got).
-          RecordPtxToCubinDuration(end_usecs - start_usecs);
-          cache_value->cubin_data = std::move(maybe_cubin).value();
-          VLOG(1) << "Compiled PTX size:" << ptx.size()
+          cache_value->cubin_data = std::move(maybe_cubin).ValueOrDie();
+          VLOG(2) << "Compiled PTX size:" << ptx.size()
                   << " CUBIN size: " << cache_value->cubin_data.size();
         } else {
-          if (maybe_cubin.status().code() == absl::StatusCode::kNotFound) {
-            if (!hlo_module_config.debug_options()
-                     .xla_gpu_unsafe_fallback_to_driver_on_ptxas_not_found()) {
-              LOG(WARNING) << nvptx::CantFindCudaMessage(
-                  "Can't find ptxas binary in ${CUDA_DIR}/bin.  Custom ptxas "
-                  "location can be specified using $PATH.",
-                  hlo_module_config.debug_options().xla_gpu_cuda_data_dir());
-              LOG(FATAL)
-                  << "Can't find ptxas binary.  You can pass the flag "
-                     "--xla_gpu_unsafe_fallback_to_driver_on_ptxas_not_found "
-                     "to use the GPU driver for compiling ptx instead. However "
-                     "this option is discouraged and can lead to increased "
-                     "memory consumptions and other subtle runtime issues.";
-            }
+          bool log_warning = true;
+          if (maybe_cubin.status().code() ==
+              tensorflow::error::Code::NOT_FOUND) {
             // Missing ptxas is expected in some environments where CUDA SDK
             // binaries are not available. We don't want to spam logs with
             // identical warnings in this case.
 
-            LOG_FIRST_N(WARNING, 1) << nvptx::CantFindCudaMessage(
-                "Can't find ptxas binary in ${CUDA_DIR}/bin.  Will back to "
-                "the GPU driver for PTX -> sass compilation.  This is OK so "
-                "long as you don't see a warning below about an out-of-date "
-                "driver version. Custom ptxas location can be specified "
-                "using $PATH.",
-                hlo_module_config.debug_options().xla_gpu_cuda_data_dir());
-          } else if (maybe_cubin.status().code() !=
-                     absl::StatusCode::kUnimplemented) {
-            // If unimplemented is returned, we fallback to the driver.
-            LOG(FATAL) << "ptxas returned an error during compilation of ptx "
-                          "to sass: '"
-                       << maybe_cubin.status() << "'  "
-                       << "If the error message indicates that a file could "
-                          "not be written, please verify that sufficient "
-                          "filesystem space is provided.";
+            // TODO(jlebar): we should implement a LOG_FIRST_N and LOG_EVERY_N
+            // for more general usage.
+            static std::atomic<bool> warning_done(false);
+            log_warning = !warning_done.exchange(true);
+          }
+          if (log_warning) {
+            PrintCantFindCudaMessage(
+                "Can't find ptxas binary in ${CUDA_DIR}/bin.  Will back to the "
+                "GPU driver for PTX -> sass compilation.  This is OK so long "
+                "as you don't see a warning below about an out-of-date driver "
+                "version.",
+                hlo_module_config);
           }
 
           // We're going to use the driver to JIT our PTX->SASS, so warn if
@@ -1041,10 +696,10 @@ std::vector<uint8_t> NVPTXCompiler::CompileGpuAsmOrGetCachedResult(
         }
       }
       cache_value->compilation_done = true;
-      cache_value->compilation_done_cv.SignalAll();
+      cache_value->compilation_done_cv_.notify_all();
     } else {
       while (!cache_value->compilation_done) {
-        cache_value->compilation_done_cv.Wait(&cache_value->mutex);
+        cache_value->compilation_done_cv_.wait(lock);
       }
     }
   }
@@ -1052,86 +707,6 @@ std::vector<uint8_t> NVPTXCompiler::CompileGpuAsmOrGetCachedResult(
   CHECK(cache_value != nullptr);
   CHECK(cache_value->compilation_done);
   return cache_value->cubin_data;
-}
-
-static bool UseNvlink(const std::string& preferred_cuda_dir) {
-  const bool use_nvlink_by_default =
-#ifdef TF_DISABLE_NVLINK_BY_DEFAULT
-      false;
-#else
-      true;
-#endif
-  bool use_nvlink;
-  TF_CHECK_OK(tsl::ReadBoolFromEnvVar("TF_USE_NVLINK_FOR_PARALLEL_COMPILATION",
-                                      /*default_val=*/
-                                      use_nvlink_by_default, &use_nvlink));
-
-  if (!use_nvlink) {
-    return false;
-  }
-
-  // Make sure nvlink exists and is executable.
-  const std::string bin_path =
-      se::FindCudaExecutable("nvlink", preferred_cuda_dir);
-  return se::GetToolVersion(bin_path).ok();
-}
-
-StatusOr<bool> NVPTXCompiler::CanUseLinkModules(
-    const HloModuleConfig& hlo_module_config) {
-  // TODO(phawkins): rather than comparing version numbers, it might be more
-  // robust if we simply tried to link something the first time we compile.
-  auto ptxas_config =
-      PtxOptsFromDebugOptions(hlo_module_config.debug_options());
-
-  static const bool use_nvlink = UseNvlink(ptxas_config.preferred_cuda_dir);
-  if (use_nvlink) {
-    return true;
-  }
-
-  TF_ASSIGN_OR_RETURN(
-      auto ptxas_version_tuple,
-      se::GetAsmCompilerVersion(ptxas_config.preferred_cuda_dir));
-  int ptxas_version = std::get<0>(ptxas_version_tuple) * 1000 +
-                      std::get<1>(ptxas_version_tuple) * 10;
-  int driver_version;
-  if (!se::gpu::GpuDriver::GetDriverVersion(&driver_version)) {
-    return FailedPrecondition("Unable to get CUDA driver version");
-  }
-  bool ok = driver_version >= ptxas_version;
-  if (!ok) {
-    LOG_FIRST_N(WARNING, 1)
-        << "The NVIDIA driver's CUDA version is "
-        << absl::StrFormat("%d.%d", driver_version / 1000,
-                           (driver_version % 1000) / 10)
-        << " which is older than the ptxas CUDA version "
-        << absl::StrFormat("(%d.%d.%d)", std::get<0>(ptxas_version_tuple),
-                           std::get<1>(ptxas_version_tuple),
-                           std::get<2>(ptxas_version_tuple))
-        << ". Because the driver is older than the ptxas version, XLA is "
-           "disabling parallel compilation, which may slow down compilation. "
-           "You should update your NVIDIA driver or use the NVIDIA-provided "
-           "CUDA forward compatibility packages.";
-  }
-  return ok;
-}
-
-StatusOr<std::vector<uint8_t>> NVPTXCompiler::LinkModules(
-    se::StreamExecutor* stream_exec, std::vector<std::vector<uint8_t>> modules,
-    const DebugOptions& debug_options) {
-  auto ptxas_config = PtxOptsFromDebugOptions(debug_options);
-
-  std::vector<stream_executor::CubinOrPTXImage> images;
-  images.reserve(modules.size());
-  for (std::vector<uint8_t>& module : modules) {
-    images.push_back({"", std::move(module)});
-  }
-  auto context = static_cast<se::gpu::GpuContext*>(
-      stream_exec->implementation()->GpuContextHack());
-  if (UseNvlink(ptxas_config.preferred_cuda_dir)) {
-    return LinkUsingNvlink(debug_options.xla_gpu_cuda_data_dir(), context,
-                           images);
-  }
-  return LinkGpuAsm(context, images);
 }
 
 }  // namespace gpu

@@ -17,18 +17,13 @@ limitations under the License.
 
 #include <algorithm>
 #include <cstdint>
-#include <functional>
-#include <memory>
-#include <utility>
-#include <variant>
+#include <unordered_map>
 #include <vector>
 
-#include "absl/status/status.h"
 #include "absl/strings/str_cat.h"
 #include "tensorflow/lite/delegates/gpu/common/data_type.h"
 #include "tensorflow/lite/delegates/gpu/common/gpu_info.h"
 #include "tensorflow/lite/delegates/gpu/common/memory_management.h"
-#include "tensorflow/lite/delegates/gpu/common/memory_management/types.h"
 #include "tensorflow/lite/delegates/gpu/common/status.h"
 #include "tensorflow/lite/delegates/gpu/common/types.h"
 #include "tensorflow/lite/delegates/gpu/gl/gl_call.h"
@@ -45,13 +40,13 @@ namespace gl {
 namespace {
 
 struct TextureF16Maker {
-  absl::Status operator()(const uint3& size) const {
+  Status operator()(const uint3& size) const {
     return CreateReadOnlyImageTextureF16(size, data, gl_texture);
   }
-  absl::Status operator()(const uint2& size) const {
+  Status operator()(const uint2& size) const {
     return CreateReadOnlyImageTextureF16(size, data, gl_texture);
   }
-  absl::Status operator()(const size_t& size) const {
+  Status operator()(const size_t& size) const {
     return CreateReadOnlyImageTextureF16(uint2(static_cast<uint32_t>(size), 1U),
                                          data, gl_texture);
   }
@@ -60,13 +55,13 @@ struct TextureF16Maker {
 };
 
 struct TextureF32Maker {
-  absl::Status operator()(const uint3& size) const {
+  Status operator()(const uint3& size) const {
     return CreateReadOnlyImageTexture(size, data, gl_texture);
   }
-  absl::Status operator()(const uint2& size) const {
+  Status operator()(const uint2& size) const {
     return CreateReadOnlyImageTexture(size, data, gl_texture);
   }
-  absl::Status operator()(const size_t& size) const {
+  Status operator()(const size_t& size) const {
     return CreateReadOnlyImageTexture(uint2(static_cast<uint32_t>(size), 1U),
                                       data, gl_texture);
   }
@@ -74,23 +69,22 @@ struct TextureF32Maker {
   GlTexture* gl_texture;
 };
 
-absl::Status MakeGlTexture(const Object& object, const ObjectData& data,
-                           GlTexture* gl_texture) {
+Status MakeGlTexture(const Object& object, const ObjectData& data,
+                     GlTexture* gl_texture) {
   if (object.access == AccessType::READ_WRITE ||
       object.access == AccessType::WRITE) {
-    return absl::InvalidArgumentError("Read-write textures are not supported");
+    return InvalidArgumentError("Read-write textures are not supported");
   }
   if (object.data_type != DataType::FLOAT16 &&
       object.data_type != DataType::FLOAT32) {
-    return absl::InvalidArgumentError(
-        "Textures support float16 or float32 only.");
+    return InvalidArgumentError("Textures support float16 or float32 only.");
   }
   switch (object.data_type) {
     case DataType::FLOAT16: {
       if (data.size() % 2 != 0) {
-        return absl::InvalidArgumentError("Texture size is not aligned");
+        return InvalidArgumentError("Texture size is not aligned");
       }
-      return std::visit(
+      return absl::visit(
           TextureF16Maker{
               .data = absl::MakeConstSpan(
                   reinterpret_cast<const uint16_t*>(data.data()),
@@ -101,9 +95,9 @@ absl::Status MakeGlTexture(const Object& object, const ObjectData& data,
     }
     case DataType::FLOAT32: {
       if (data.size() % sizeof(float) != 0) {
-        return absl::InvalidArgumentError("Texture size is not aligned");
+        return InvalidArgumentError("Texture size is not aligned");
       }
-      return std::visit(
+      return absl::visit(
           TextureF32Maker{
               .data = absl::MakeConstSpan(
                   reinterpret_cast<const float*>(data.data()),
@@ -113,18 +107,18 @@ absl::Status MakeGlTexture(const Object& object, const ObjectData& data,
           object.size);
     }
     default:
-      return absl::InvalidArgumentError("Unsupported textures data type.");
+      return InvalidArgumentError("Unsupported textures data type.");
   }
 }
 
 struct TextureRefMaker {
-  absl::Status operator()(const uint3& size) const {
+  Status operator()(const uint3& size) const {
     return CreateReadWriteRgbaImageTexture(type, size, gl_texture);
   }
-  absl::Status operator()(const uint2& size) const {
+  Status operator()(const uint2& size) const {
     return CreateReadWriteRgbaImageTexture(type, size, gl_texture);
   }
-  absl::Status operator()(const size_t& size) const {
+  Status operator()(const size_t& size) const {
     return CreateReadWriteRgbaImageTexture(
         type, uint2(static_cast<uint32_t>(size), 1U), gl_texture);
   }
@@ -133,34 +127,37 @@ struct TextureRefMaker {
 };
 
 // Makes read-write gl texture
-absl::Status MakeGlTextureRef(const Object& object, GlTexture* gl_texture) {
-  return std::visit(TextureRefMaker{object.data_type, gl_texture}, object.size);
+Status MakeGlTextureRef(const Object& object, GlTexture* gl_texture) {
+  return absl::visit(TextureRefMaker{object.data_type, gl_texture},
+                     object.size);
 }
 
-absl::Status MakeGlBuffer(const Object& object, const ObjectData& data,
-                          GlBuffer* gl_buffer) {
+Status MakeGlBuffer(const Object& object, const ObjectData& data,
+                    GlBuffer* gl_buffer) {
   if (data.size() % SizeOf(object.data_type) != 0) {
-    return absl::InvalidArgumentError("Buffer size is not aligned");
+    return InvalidArgumentError("Buffer size is not aligned");
   }
   return CreateReadOnlyShaderStorageBuffer(absl::MakeConstSpan(data),
                                            gl_buffer);
 }
 
-absl::Status MakeBindingFunc(const Object& object, uint32_t id,
-                             const ObjectManager* objects,
-                             std::function<absl::Status()>* binding_func) {
+// Looks up an object with the given id. If found, makes a binding function.
+Status MakeBindingFunc(const Object& object, uint32_t id,
+                       const ObjectManager& objects,
+                       std::function<Status()>* binding_func) {
   const uint32_t binding = object.binding;
   switch (object.object_type) {
     case ObjectType::BUFFER: {
-      auto ptr = objects->FindBuffer(id);
+      auto ptr = objects.FindBuffer(id);
       if (!ptr) {
-        return absl::NotFoundError(
-            absl::StrCat("Buffer ", id, " is not found"));
+        return NotFoundError(absl::StrCat("Buffer ", id, " is not found"));
       }
+
+      // Validate buffer.
       size_t size_in_bytes = ByteSizeOf(object);
       // TODO(akulik): make comparison != instead of <
       if (ptr->bytes_size() < size_in_bytes) {
-        return absl::FailedPreconditionError(
+        return FailedPreconditionError(
             absl::StrCat("Buffer ", id, " size in bytes ", ptr->bytes_size(),
                          " < requested size_in_bytes ", size_in_bytes));
       }
@@ -168,74 +165,17 @@ absl::Status MakeBindingFunc(const Object& object, uint32_t id,
       break;
     }
     case ObjectType::TEXTURE: {
-      auto ptr = objects->FindTexture(id);
+      auto ptr = objects.FindTexture(id);
       if (!ptr) {
-        return absl::NotFoundError(
-            absl::StrCat("Texture ", id, " is not found"));
+        return NotFoundError(absl::StrCat("Texture ", id, " is not found"));
       }
       *binding_func = [=]() { return ptr->BindAsReadWriteImage(binding); };
       break;
     }
     case ObjectType::UNKNOWN:
-      return absl::InvalidArgumentError("Unknown object type");
+      return InvalidArgumentError("Unknown object type");
   }
-  return absl::OkStatus();
-}
-
-// TODO(b/147771327): think about merging this function with MakeBindingFunc()
-absl::Status MakeLateBindingFunc(const Object& object, uint32_t id,
-                                 const ObjectManager* objects,
-                                 std::function<absl::Status()>* binding_func) {
-  const uint32_t binding = object.binding;
-  switch (object.object_type) {
-    case ObjectType::BUFFER: {
-      auto ptr = objects->FindBuffer(id);
-      if (!ptr) {
-        return absl::NotFoundError(
-            absl::StrCat("Buffer ", id, " is not found"));
-      }
-      *binding_func = [=]() {
-        auto ptr = objects->FindBuffer(id);
-        if (!ptr) {
-          return absl::NotFoundError(
-              absl::StrCat("Buffer ", id, " is not found"));
-        }
-        if (!ptr->is_valid()) {
-          return absl::InvalidArgumentError("Buffer is not initialized.");
-        }
-        size_t size_in_bytes = ByteSizeOf(object);
-        if (ptr->bytes_size() < size_in_bytes) {
-          return absl::FailedPreconditionError(
-              absl::StrCat("Buffer ", id, " size in bytes ", ptr->bytes_size(),
-                           " < requested size_in_bytes ", size_in_bytes));
-        }
-        return ptr->BindToIndex(binding);
-      };
-      break;
-    }
-    case ObjectType::TEXTURE: {
-      auto ptr = objects->FindTexture(id);
-      if (!ptr) {
-        return absl::NotFoundError(
-            absl::StrCat("Texture ", id, " is not found"));
-      }
-      *binding_func = [=]() {
-        auto ptr = objects->FindTexture(id);
-        if (!ptr) {
-          return absl::NotFoundError(
-              absl::StrCat("Texture ", id, " is not found"));
-        }
-        if (!ptr->is_valid()) {
-          return absl::InvalidArgumentError("Texture is not initialized.");
-        }
-        return ptr->BindAsReadWriteImage(binding);
-      };
-      break;
-    }
-    case ObjectType::UNKNOWN:
-      return absl::InvalidArgumentError("Unknown object type");
-  }
-  return absl::OkStatus();
+  return OkStatus();
 }
 
 }  // namespace
@@ -249,14 +189,14 @@ Runtime::Runtime(const RuntimeOptions& options, const GpuInfo& gpu_info,
       command_queue_(command_queue) {
   programs_.reserve(256);
   if (options_.bundle_readonly_objects) {
-    shared_readonly_buffer_ = std::make_unique<SharedBufferData>();
+    shared_readonly_buffer_ = absl::make_unique<SharedBufferData>();
   }
 }
 
-absl::Status Runtime::AddProgram(const GlShader& shader,
-                                 const std::vector<Variable>& parameters,
-                                 const std::vector<Object>& objects,
-                                 const uint3& num_workgroups) {
+Status Runtime::AddProgram(const GlShader& shader,
+                           const std::vector<Variable>& parameters,
+                           const std::vector<Object>& objects,
+                           const uint3& num_workgroups) {
   GlProgram program;
   RETURN_IF_ERROR(GlProgram::CreateWithShader(shader, &program));
 
@@ -276,10 +216,10 @@ absl::Status Runtime::AddProgram(const GlShader& shader,
       // Reference object could be provided externally as a model input/output
       // but also for debugging purposes. Otherwise all references are collected
       // and allocated later.
-      absl::Status status = MakeLateBindingFunc(
-          object, GetRef(object), external_objects_, &binding_func);
+      Status status = MakeBindingFunc(object, GetRef(object),
+                                      *external_objects_, &binding_func);
       if (!status.ok()) {
-        if (absl::IsNotFound(status)) {
+        if (status.code() == StatusCode::kNotFound) {
           program.refs.push_back(object);
           continue;  // don't add to binding.
         }
@@ -290,17 +230,17 @@ absl::Status Runtime::AddProgram(const GlShader& shader,
       uint32_t id;
       RETURN_IF_ERROR(AllocateConstObject(object, &id));
       RETURN_IF_ERROR(
-          MakeBindingFunc(object, id, &const_objects_, &binding_func));
+          MakeBindingFunc(object, id, const_objects_, &binding_func));
     }
     program.bindings.push_back(std::move(binding_func));
   }
 
   // All parameters once set stay with program, therefore, we only need to keep
   // program and bindings for execution.
-  return absl::OkStatus();
+  return OkStatus();
 }
 
-absl::Status Runtime::AllocateInternalObject(const Object& object) {
+Status Runtime::AllocateInternalObject(const Object& object) {
   const ObjectRef ref = GetRef(object);
   switch (object.object_type) {
     case ObjectType::BUFFER: {
@@ -319,16 +259,15 @@ absl::Status Runtime::AllocateInternalObject(const Object& object) {
       break;
     }
     default:
-      return absl::InternalError("Unexpected internal object type");
+      return InternalError("Unexpected internal object type");
   }
-  return absl::OkStatus();
+  return OkStatus();
 }
 
-absl::Status Runtime::AllocateConstObject(const Object& object, uint32_t* id) {
+Status Runtime::AllocateConstObject(const Object& object, uint32_t* id) {
   const ObjectData* data = GetData(object);
   if (data == nullptr) {
-    return absl::InternalError(
-        "Unable to allocate reference as a const object");
+    return InternalError("Unable to allocate reference as a const object");
   }
   *id = next_const_id_++;
   switch (object.object_type) {
@@ -349,12 +288,12 @@ absl::Status Runtime::AllocateConstObject(const Object& object, uint32_t* id) {
       break;
     }
     case ObjectType::UNKNOWN:
-      return absl::InternalError("Unknown object type");
+      return InternalError("Unknown object type");
   }
-  return absl::OkStatus();
+  return OkStatus();
 }
 
-absl::Status Runtime::PrepareForExecution() {
+Status Runtime::PrepareForExecution() {
   if (shared_readonly_buffer_ && !shared_readonly_buffer_->empty()) {
     GlBuffer shared_buffer;
     RETURN_IF_ERROR(
@@ -380,22 +319,20 @@ absl::Status Runtime::PrepareForExecution() {
       // Check whether it is created already.
       BindFunc binding;
       ObjectRef ref = GetRef(object);
-      absl::Status status =
-          MakeBindingFunc(object, ref, &internal_objects_, &binding);
+      Status status = MakeBindingFunc(object, ref, internal_objects_, &binding);
       if (!status.ok()) {
-        if (absl::IsNotFound(status)) {
-          RETURN_IF_ERROR(AllocateInternalObject(object));
-          RETURN_IF_ERROR(
-              MakeBindingFunc(object, ref, &internal_objects_, &binding));
-        } else {
+        if (status.code() != StatusCode::kNotFound) {
           return status;
         }
+        RETURN_IF_ERROR(AllocateInternalObject(object));
+        RETURN_IF_ERROR(
+            MakeBindingFunc(object, ref, internal_objects_, &binding));
       }
       program.bindings.push_back(std::move(binding));
     }
     program.refs.clear();
   }
-  return absl::OkStatus();
+  return OkStatus();
 }
 
 namespace {
@@ -461,8 +398,8 @@ struct AddUsageRecordForTextureFunc {
 
 // We assume that AddUsageRecord for different objects is called in order of
 // program_id.
-absl::Status AddUsageRecord(CombinedUsageRecords* usage_records,
-                            const Object& object, const size_t program_id) {
+Status AddUsageRecord(CombinedUsageRecords* usage_records, const Object& object,
+                      const size_t program_id) {
   auto ref = GetRef(object);
   if (ref >= usage_records->usage_refs.size()) {
     usage_records->usage_refs.resize(ref + 1, kNotAssigned);
@@ -478,17 +415,17 @@ absl::Status AddUsageRecord(CombinedUsageRecords* usage_records,
     } else {
       UpdateUsageRecord(&usage_records->buffers[usage_ref], program_id);
     }
-    return absl::OkStatus();
+    return OkStatus();
   }
   if (object.object_type == ObjectType::TEXTURE) {
-    std::visit(AddUsageRecordForTextureFunc{usage_records, ref, program_id},
-               object.size);
-    return absl::OkStatus();
+    absl::visit(AddUsageRecordForTextureFunc{usage_records, ref, program_id},
+                object.size);
+    return OkStatus();
   }
-  return absl::InternalError("Unexpected object type");
+  return InternalError("Unexpected object type");
 }
 
-absl::Status ApplyBuffersAssignment(
+Status ApplyBuffersAssignment(
     const ObjectsAssignment<size_t>& assignment,
     const std::vector<size_t>& global_ref_to_usage_rec,
     const std::vector<Object*>& global_ref_to_object_ptr,
@@ -524,11 +461,11 @@ absl::Status ApplyBuffersAssignment(
     }
     (*global_ref_to_shared_ref)[global_ref] = shared_ref;
   }
-  return absl::OkStatus();
+  return OkStatus();
 }
 
 template <typename ObjectSizeT>
-absl::Status ApplyTexturesAssignment(
+Status ApplyTexturesAssignment(
     const ObjectsAssignment<ObjectSizeT>& assignment,
     const std::vector<size_t>& global_ref_to_usage_rec,
     const std::vector<Object*>& global_ref_to_object_ptr,
@@ -542,7 +479,7 @@ absl::Status ApplyTexturesAssignment(
     Object* object = global_ref_to_object_ptr[global_ref];
     if (usage_rec_id == kNotAssigned || object == nullptr ||
         object->object_type != ObjectType::TEXTURE ||
-        !std::holds_alternative<ObjectSizeT>(object->size)) {
+        !absl::get_if<ObjectSizeT>(&object->size)) {
       // Skip objects with other data type, non-textures and textures with wrong
       // number of dimensions.
       continue;
@@ -566,7 +503,7 @@ absl::Status ApplyTexturesAssignment(
     }
     (*global_ref_to_shared_ref)[global_ref] = shared_ref;
   }
-  return absl::OkStatus();
+  return OkStatus();
 }
 
 }  // namespace
@@ -574,8 +511,7 @@ absl::Status ApplyTexturesAssignment(
 // Assign shared objects to internal objects, using memory allocation
 // algorithms. Usage records for the algorithms are calculated separately for
 // each data type and object type.
-absl::Status Runtime::AssignInternalObjects(
-    std::vector<Object>* shared_objects) {
+Status Runtime::AssignInternalObjects(std::vector<Object>* shared_objects) {
   // Build tensor usage records, clusterized by object type and data type.
   std::map<DataType, CombinedUsageRecords> usage_records_by_data_type;
   std::vector<Object*> global_ref_to_object_ptr;
@@ -601,9 +537,8 @@ absl::Status Runtime::AssignInternalObjects(
     const CombinedUsageRecords& usage_records = it.second;
     if (!usage_records.buffers.empty()) {
       ObjectsAssignment<size_t> buffer_assignment;
-      RETURN_IF_ERROR(AssignObjectsToTensors(usage_records.buffers,
-                                             MemoryStrategy::GREEDY_BEST,
-                                             &buffer_assignment));
+      RETURN_IF_ERROR(AssignObjectsToTensors(
+          usage_records.buffers, MemoryStrategy::GREEDY, &buffer_assignment));
       RETURN_IF_ERROR(ApplyBuffersAssignment(
           buffer_assignment, usage_records.usage_refs, global_ref_to_object_ptr,
           &global_ref_to_shared_ref, shared_objects));
@@ -611,7 +546,7 @@ absl::Status Runtime::AssignInternalObjects(
     if (!usage_records.textures_1d.empty()) {
       ObjectsAssignment<size_t> texture_1d_assignment;
       RETURN_IF_ERROR(AssignObjectsToTensors(usage_records.textures_1d,
-                                             MemoryStrategy::GREEDY_BEST,
+                                             MemoryStrategy::GREEDY,
                                              &texture_1d_assignment));
       RETURN_IF_ERROR(ApplyTexturesAssignment(
           texture_1d_assignment, usage_records.usage_refs,
@@ -620,7 +555,7 @@ absl::Status Runtime::AssignInternalObjects(
     if (!usage_records.textures_2d.empty()) {
       ObjectsAssignment<uint2> texture_2d_assignment;
       RETURN_IF_ERROR(AssignObjectsToTensors(usage_records.textures_2d,
-                                             MemoryStrategy::GREEDY_IN_ORDER,
+                                             MemoryStrategy::GREEDY,
                                              &texture_2d_assignment));
       RETURN_IF_ERROR(ApplyTexturesAssignment(
           texture_2d_assignment, usage_records.usage_refs,
@@ -629,7 +564,7 @@ absl::Status Runtime::AssignInternalObjects(
     if (!usage_records.textures_3d.empty()) {
       ObjectsAssignment<uint3> texture_3d_assignment;
       RETURN_IF_ERROR(AssignObjectsToTensors(usage_records.textures_3d,
-                                             MemoryStrategy::GREEDY_IN_ORDER,
+                                             MemoryStrategy::GREEDY,
                                              &texture_3d_assignment));
       RETURN_IF_ERROR(ApplyTexturesAssignment(
           texture_3d_assignment, usage_records.usage_refs,
@@ -642,10 +577,10 @@ absl::Status Runtime::AssignInternalObjects(
       object.object = global_ref_to_shared_ref[GetRef(object)];
     }
   }
-  return absl::OkStatus();
+  return OkStatus();
 }
 
-absl::Status Runtime::Execute() {
+Status Runtime::Execute() {
   for (const auto& descriptor : programs_) {
     for (auto& b : descriptor.bindings) {
       RETURN_IF_ERROR(b());
@@ -653,7 +588,7 @@ absl::Status Runtime::Execute() {
     RETURN_IF_ERROR(command_queue_->Dispatch(descriptor.program,
                                              descriptor.num_workgroups));
   }
-  return absl::OkStatus();
+  return OkStatus();
 }
 
 }  // namespace gl

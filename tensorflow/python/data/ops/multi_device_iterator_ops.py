@@ -13,20 +13,21 @@
 # limitations under the License.
 # ==============================================================================
 """Python wrapper for prefetching_ops."""
+from __future__ import absolute_import
+from __future__ import division
+from __future__ import print_function
+
 from tensorflow.python.data.ops import dataset_ops
 from tensorflow.python.data.ops import iterator_ops
-from tensorflow.python.data.ops import options as options_lib
-from tensorflow.python.data.ops import prefetch_op
 from tensorflow.python.data.util import structure
 from tensorflow.python.eager import context
-from tensorflow.python.eager import def_function
+from tensorflow.python.eager import function
 from tensorflow.python.framework import composite_tensor
 from tensorflow.python.framework import dtypes
 from tensorflow.python.framework import errors
 from tensorflow.python.framework import ops
 from tensorflow.python.framework import tensor_spec
 from tensorflow.python.framework import type_spec
-from tensorflow.python.framework import type_utils
 from tensorflow.python.ops import array_ops
 from tensorflow.python.ops import control_flow_ops
 from tensorflow.python.ops import functional_ops
@@ -38,7 +39,7 @@ class _PerDeviceGenerator(dataset_ops.DatasetV2):
   """A `dummy` generator dataset."""
 
   def __init__(self, shard_num, multi_device_iterator_resource, incarnation_id,
-               source_device, element_spec, iterator_is_anonymous):
+               source_device, element_spec):
     self._element_spec = element_spec
 
     multi_device_iterator_string_handle = (
@@ -46,14 +47,14 @@ class _PerDeviceGenerator(dataset_ops.DatasetV2):
             multi_device_iterator_resource))
 
     # TODO(b/124254153): Enable autograph once the overhead is low enough.
-    @def_function.function(autograph=False)  # Pure graph code.
+    @function.defun(autograph=False)  # Pure graph code.
     def _init_func():
       return multi_device_iterator_string_handle
 
-    init_func_concrete = _init_func.get_concrete_function()
+    init_func_concrete = _init_func._get_concrete_function_internal()  # pylint: disable=protected-access
 
     # TODO(b/124254153): Enable autograph once the overhead is low enough.
-    @def_function.function(autograph=False)  # Pure graph code.
+    @function.defun(autograph=False)  # Pure graph code.
     def _remote_init_func():
       return functional_ops.remote_call(
           target=source_device,
@@ -61,11 +62,11 @@ class _PerDeviceGenerator(dataset_ops.DatasetV2):
           Tout=[dtypes.string],
           f=init_func_concrete)
 
-    self._init_func = _remote_init_func.get_concrete_function()
+    self._init_func = _remote_init_func._get_concrete_function_internal()  # pylint: disable=protected-access
     self._init_captured_args = self._init_func.captured_inputs
 
     # TODO(b/124254153): Enable autograph once the overhead is low enough.
-    @def_function.function(
+    @function.defun(
         input_signature=[tensor_spec.TensorSpec([], dtypes.string)],
         autograph=False)  # Pure graph code.
     def _next_func(string_handle):
@@ -83,38 +84,22 @@ class _PerDeviceGenerator(dataset_ops.DatasetV2):
           output_types=structure.get_flat_tensor_types(self._element_spec),
           output_shapes=structure.get_flat_tensor_shapes(self._element_spec))
 
-    next_func_concrete = _next_func.get_concrete_function()
+    next_func_concrete = _next_func._get_concrete_function_internal()  # pylint: disable=protected-access
 
     # TODO(b/124254153): Enable autograph once the overhead is low enough.
-    @def_function.function(
+    @function.defun_with_attributes(
         input_signature=[tensor_spec.TensorSpec([], dtypes.string)],
-        experimental_attributes={"experimental_ints_on_device": True},
+        attributes={"experimental_ints_on_device": True},
         autograph=False)  # Pure graph code.
     def _remote_next_func(string_handle):
-      return_values = functional_ops.remote_call(
+      return functional_ops.remote_call(
           target=source_device,
           args=[string_handle] + next_func_concrete.captured_inputs,
           Tout=structure.get_flat_tensor_types(self._element_spec),
           f=next_func_concrete)
-      # Add full type information to the graph so that the RemoteCall op
-      # can determine for each of its outputs whether or not they are ragged
-      # tensors (or other types that use variants) that contain strings
-      # (or other host memory types). Then RemoteCall can
-      # appropriately set AllocatorAttributes to control copies so
-      # strings/host memory types stay on CPU.
-      fulltype_list = type_utils.fulltypes_for_flat_tensors(self._element_spec)
-      fulltype = type_utils.fulltype_list_to_product(fulltype_list)
-      for return_value in return_values:
-        return_value.op.experimental_set_type(fulltype)
-      return return_values
 
-    self._next_func = _remote_next_func.get_concrete_function()
+    self._next_func = _remote_next_func._get_concrete_function_internal()  # pylint: disable=protected-access
     self._next_captured_args = self._next_func.captured_inputs
-
-    if iterator_is_anonymous:
-      self._next_captured_args = self._next_captured_args + [
-          multi_device_iterator_resource
-      ]
 
     self._incarnation_id_index = -1
     for i, arg in enumerate(self._next_captured_args):
@@ -122,16 +107,16 @@ class _PerDeviceGenerator(dataset_ops.DatasetV2):
         self._incarnation_id_index = i
 
     # TODO(b/124254153): Enable autograph once the overhead is low enough.
-    @def_function.function(
+    @function.defun(
         input_signature=[tensor_spec.TensorSpec([], dtypes.string)],
         autograph=False)  # Pure graph code.
     def _finalize_func(unused_string_handle):
       return array_ops.constant(0, dtypes.int64)
 
-    finalize_func_concrete = _finalize_func.get_concrete_function()
+    finalize_func_concrete = _finalize_func._get_concrete_function_internal()  # pylint: disable=protected-access
 
     # TODO(b/124254153): Enable autograph once the overhead is low enough.
-    @def_function.function(
+    @function.defun(
         input_signature=[tensor_spec.TensorSpec([], dtypes.string)],
         autograph=False)  # Pure graph code.
     def _remote_finalize_func(string_handle):
@@ -141,7 +126,8 @@ class _PerDeviceGenerator(dataset_ops.DatasetV2):
           Tout=[dtypes.int64],
           f=finalize_func_concrete)
 
-    self._finalize_func = _remote_finalize_func.get_concrete_function()
+    self._finalize_func = _remote_finalize_func._get_concrete_function_internal(  # pylint: disable=protected-access
+    )
     self._finalize_captured_args = self._finalize_func.captured_inputs
 
     variant_tensor = gen_dataset_ops.generator_dataset(
@@ -211,14 +197,19 @@ def _create_device_dataset(prototype_ds, incarnation_id, prefetch_buffer_size,
   ds = _ReincarnatedPerDeviceGenerator(prototype_ds, incarnation_id)
   if prefetch_buffer_size > 0:
     if experimental_slack:
-      ds = prefetch_op._PrefetchDataset(  # pylint: disable=protected-access
-          ds, prefetch_buffer_size, slack_period=1)
+      ds = dataset_ops.PrefetchDataset(ds, prefetch_buffer_size, slack_period=1)
     else:
       ds = ds.prefetch(prefetch_buffer_size)
+  # TODO(jsimsa): Enable auto-tuning and optimizations when supported for
+  # non-CPU devices.
+  options = dataset_ops.Options()
+  options.experimental_optimization.apply_default_optimizations = False
+  options.experimental_optimization.autotune = False
+  ds = ds.with_options(options)
   return ds
 
 
-class MultiDeviceIterator:
+class MultiDeviceIterator(object):
   """An iterator over multiple devices."""
 
   def __init__(self,
@@ -233,20 +224,16 @@ class MultiDeviceIterator:
       dataset: The input dataset to be iterated over.
       devices: The list of devices to fetch data to.
       max_buffer_size: Maximum size of the host side per device buffer to keep.
-      prefetch_buffer_size: if > 0, then we setup a buffer on each device to
+      prefetch_buffer_size: if > 1, then we setup a buffer on each device to
         prefetch into.
       source_device: The host device to place the `dataset` on.  In order to
         prevent deadlocks, if the prefetch_buffer_size is greater than the
         max_buffer_size, we set the max_buffer_size to prefetch_buffer_size.
     """
-    options = options_lib.Options()
+    options = dataset_ops.Options()
     options.experimental_distribute.num_devices = len(devices)
-    # If `prefetch_buffer_size` is 0, we turn off the `inject_prefetch`
-    # optimization to prevent potentially introducing asynchrony.
-    if prefetch_buffer_size == 0:
-      options.experimental_optimization.inject_prefetch = False
     dataset = dataset.with_options(options)
-    self._dataset = dataset._apply_debug_options()  # pylint: disable=protected-access
+    self._dataset = dataset._apply_options()  # pylint: disable=protected-access
     self._experimental_slack = dataset.options().experimental_slack
     self._devices = devices
     self._source_device = source_device
@@ -262,7 +249,7 @@ class MultiDeviceIterator:
       # TODO(b/121378567): Get rid of this shared_name hack.
       shared_name = ""
       if context.executing_eagerly():
-        shared_name = context.anonymous_name()
+        shared_name = context.shared_name()
       self._multi_device_iterator_resource = (
           gen_dataset_ops.multi_device_iterator(
               devices=self._devices,
@@ -285,13 +272,10 @@ class MultiDeviceIterator:
     self._prototype_device_datasets = []
     for i, device in enumerate(self._devices):
       with ops.device(device):
-        ds = _PerDeviceGenerator(
-            i,
-            self._multi_device_iterator_resource,
-            self._incarnation_id,
-            self._source_device_tensor,
-            self._dataset.element_spec,
-            iterator_is_anonymous=False)
+        ds = _PerDeviceGenerator(i, self._multi_device_iterator_resource,
+                                 self._incarnation_id,
+                                 self._source_device_tensor,
+                                 self._dataset.element_spec)
         self._prototype_device_datasets.append(ds)
 
     # TODO(rohanj): Explore the possibility of the MultiDeviceIterator to
@@ -318,6 +302,24 @@ class MultiDeviceIterator:
       ]
       self._initializer = control_flow_ops.group(*device_iterator_initializers)
 
+  def _create_device_dataset(self, i):
+    """Uses _prototype_device_datasets[i] to build a dataset for the device."""
+    ds = self._prototype_device_datasets[i]
+    ds = _ReincarnatedPerDeviceGenerator(ds, self._incarnation_id)
+    if self._prefetch_buffer_size > 0:
+      if self._experimental_slack:
+        ds = dataset_ops.PrefetchDataset(
+            ds, self._prefetch_buffer_size, slack_period=1)
+      else:
+        ds = ds.prefetch(self._prefetch_buffer_size)
+    # TODO(jsimsa): Enable auto-tuning and optimizations when supported for
+    # non-CPU devices.
+    options = dataset_ops.Options()
+    options.experimental_optimization.apply_default_optimizations = False
+    options.experimental_optimization.autotune = False
+    ds = ds.with_options(options)
+    return ds
+
   def get_next(self, device=None):
     """Returns the next element given a `device`, else returns all in a list."""
     if device is not None:
@@ -334,7 +336,8 @@ class MultiDeviceIterator:
     result = []
     for i, device in enumerate(self._devices):
       with ops.device(device):
-        result.append(self._device_iterators[i].get_next_as_optional())
+        result.append(
+            iterator_ops.get_next_as_optional(self._device_iterators[i]))
     return result
 
   @property
@@ -346,9 +349,7 @@ class MultiDeviceIterator:
   def _eager_reset(self):
     """Resets the MultiDeviceIterator in eager mode."""
     if not ops.executing_eagerly_outside_functions():
-      raise ValueError(
-          "Resetting a multi-device iterator is only supported in the eager "
-          "mode.")
+      raise ValueError("Eager reset is only supported in eager mode.")
     # pylint: disable=protected-access
     self._incarnation_id = gen_dataset_ops.multi_device_iterator_init(
         self._dataset._variant_tensor,
@@ -370,8 +371,41 @@ class MultiDeviceIterator:
     return self._dataset.element_spec
 
 
+class MultiDeviceIteratorResourceDeleter(object):
+  """An object which cleans up a Multi Device Iterator resource.
+
+  An alternative to defining a __del__ method on an object. Even if the parent
+  object is part of a reference cycle, the cycle will be collectible.
+  """
+
+  def __init__(self, multi_device_iterator, iterators, device, deleter):
+    self._deleter = deleter
+    self._multi_device_iterator = multi_device_iterator
+    self._iterators = iterators
+    self._device = device
+    self._eager_mode = context.executing_eagerly()
+
+  def __del__(self):
+    with ops.device(self._device):
+      # Make sure the resource is deleted in the same mode as it was created in.
+      # We pass in the iterator handles as inputs to the op to make sure that
+      # this op runs after all the iterators are deleted.
+      if self._eager_mode:
+        with context.eager_mode():
+          gen_dataset_ops.delete_multi_device_iterator(
+              multi_device_iterator=self._multi_device_iterator,
+              iterators=self._iterators,
+              deleter=self._deleter)
+      else:
+        with context.graph_mode():
+          gen_dataset_ops.delete_multi_device_iterator(
+              multi_device_iterator=self._multi_device_iterator,
+              iterators=self._iterators,
+              deleter=self._deleter)
+
+
 class MultiDeviceIteratorSpec(type_spec.TypeSpec):
-  """Type specification for `OwnedMultiDeviceIterator`."""
+  """Type specification for `MultiDeviceIteratorV2`."""
 
   __slots__ = ["_devices", "_source_device", "_element_spec"]
 
@@ -382,7 +416,7 @@ class MultiDeviceIteratorSpec(type_spec.TypeSpec):
 
   @property
   def value_type(self):
-    return OwnedMultiDeviceIterator
+    return MultiDeviceIteratorV2
 
   def _serialize(self):
     return (tuple(self._devices), self._source_device, self._element_spec)
@@ -391,6 +425,7 @@ class MultiDeviceIteratorSpec(type_spec.TypeSpec):
   def _component_specs(self):
     specs = [
         tensor_spec.TensorSpec([], dtypes.resource),
+        tensor_spec.TensorSpec([], dtypes.scalar)
     ]
     for _ in range(len(self._devices)):
       specs.append(iterator_ops.IteratorSpec(self._element_spec))
@@ -398,12 +433,12 @@ class MultiDeviceIteratorSpec(type_spec.TypeSpec):
 
   def _to_components(self, value):
     # pylint: disable=protected-access
-    c = [value._multi_device_iterator_resource]
+    c = [value._multi_device_iterator_resource, value._deleter]
     c.extend(value._device_iterators)
     return c
 
   def _from_components(self, components):
-    return OwnedMultiDeviceIterator(
+    return MultiDeviceIteratorV2(
         dataset=None,
         devices=self._devices,
         source_device=self._source_device,
@@ -419,15 +454,8 @@ class MultiDeviceIteratorSpec(type_spec.TypeSpec):
         value.element_spec)
 
 
-class OwnedMultiDeviceIterator(composite_tensor.CompositeTensor):
-  """An iterator over multiple devices.
-
-  The multi-device iterator resource created through `OwnedMultiDeviceIterator`
-  is owned by the Python object and the life time of the underlying resource is
-  tied to the life time of the `OwnedMultiDeviceIterator` object. This makes
-  `OwnedMultiDeviceIterator` appropriate for use in eager mode and inside of
-  tf.functions.
-  """
+class MultiDeviceIteratorV2(composite_tensor.CompositeTensor):
+  """An iterator over multiple devices."""
 
   def __init__(self,
                dataset=None,
@@ -437,60 +465,53 @@ class OwnedMultiDeviceIterator(composite_tensor.CompositeTensor):
                source_device="/cpu:0",
                components=None,
                element_spec=None):
-    """Constructs an owned MultiDeviceIterator object.
+    """Constructs a MultiDeviceIteratorV2 object.
 
     Args:
       dataset: The input dataset to be iterated over.
-      devices: (Required.) The list of devices to fetch data to.
+      devices: The list of devices to fetch data to.
       max_buffer_size: Maximum size of the host side per device buffer to keep.
-      prefetch_buffer_size: if > 0, then we setup a buffer on each device to
+      prefetch_buffer_size: if > 1, then we setup a buffer on each device to
         prefetch into.
       source_device: The host device to place the `dataset` on.  In order to
         prevent deadlocks, if the prefetch_buffer_size is greater than the
         max_buffer_size, we set the max_buffer_size to prefetch_buffer_size.
       components: Tensor components to construct the MultiDeviceIterator from.
-      element_spec: A (nested) structure of `tf.TypeSpec` objects that
+      element_spec: A nested structure of `TypeSpec` objects that
         represents the type specification of elements of the iterator.
 
     Raises:
       RuntimeError: If executed in graph mode or outside of function building
-        mode.
-      ValueError: If any of the following happens:
-        - `devices` is `None`
-        - `dataset` is `None` and either `components` or `element_spec` is
-          `None`
-        - `dataset` is not None and either `components` or `element_spec` is
-          provided
+      mode.
     """
-    if not context.executing_eagerly() and not ops.inside_function():
-      raise RuntimeError("OwnedMultiDeviceIterator is only supported inside of "
+    if (not context.executing_eagerly() and
+        not ops.get_default_graph()._building_function):  # pylint: disable=protected-access
+      raise RuntimeError("MultiDeviceIteratorV2 is only supported inside of "
                          "tf.function or when eager execution is enabled.")
     if devices is None:
-      raise ValueError("`devices` must be provided.")
+      raise ValueError("`devices` must be provided")
+    error_message = "Either `dataset` or both `components` and "
+    "`element_spec` need to be provided."
 
     if dataset is None:
       if (components is None or element_spec is None):
-        raise ValueError(
-            "When `dataset` is not provided, both `components` and "
-            "`element_spec` must be specified.")
+        raise ValueError(error_message)
       self._element_spec = element_spec
       self._devices = devices
       self._source_device = source_device
       self._multi_device_iterator_resource = components[0]
-      self._device_iterators = components[1:]
+      self._deleter = components[1]
+      self._device_iterators = components[2:]
+      iterator_handles = []
+      for it in self._device_iterators:
+        iterator_handles.append(it._iterator_resource)  # pylint: disable=protected-access
     else:
       if (components is not None or element_spec is not None):
-        raise ValueError(
-            "When `dataset` is provided, `element_spec` and `components` must "
-            "not be specified.")
-      options = options_lib.Options()
+        raise ValueError(error_message)
+      options = dataset_ops.Options()
       options.experimental_distribute.num_devices = len(devices)
-      # If `prefetch_buffer_size` is 0, we turn off the `inject_prefetch`
-      # optimization to prevent potentially introducing asynchrony.
-      if prefetch_buffer_size == 0:
-        options.experimental_optimization.inject_prefetch = False
       dataset = dataset.with_options(options)
-      dataset = dataset._apply_debug_options()  # pylint: disable=protected-access
+      dataset = dataset._apply_options()  # pylint: disable=protected-access
       self._element_spec = dataset.element_spec
       experimental_slack = dataset.options().experimental_slack
       self._devices = devices
@@ -502,8 +523,8 @@ class OwnedMultiDeviceIterator(composite_tensor.CompositeTensor):
 
       # Create the MultiDeviceIterator.
       with ops.device(self._source_device):
-        self._multi_device_iterator_resource = (
-            gen_dataset_ops.anonymous_multi_device_iterator_v3(
+        self._multi_device_iterator_resource, self._deleter = (
+            gen_dataset_ops.anonymous_multi_device_iterator(
                 devices=self._devices, **dataset._flat_structure))  # pylint: disable=protected-access
 
         # The incarnation ID is used to ensure consistency between the
@@ -516,14 +537,9 @@ class OwnedMultiDeviceIterator(composite_tensor.CompositeTensor):
       prototype_device_datasets = []
       for i, device in enumerate(self._devices):
         with ops.device(device):
-          ds = _PerDeviceGenerator(
-              i,
-              self._multi_device_iterator_resource,
-              incarnation_id,
-              source_device_tensor,
-              dataset.element_spec,
-              iterator_is_anonymous=True,
-          )
+          ds = _PerDeviceGenerator(i, self._multi_device_iterator_resource,
+                                   incarnation_id, source_device_tensor,
+                                   dataset.element_spec)
           prototype_device_datasets.append(ds)
 
       # TODO(rohanj): Explore the possibility of the MultiDeviceIterator to
@@ -532,7 +548,7 @@ class OwnedMultiDeviceIterator(composite_tensor.CompositeTensor):
       # into the device side from its input. It might be useful in rewriting.
       # Create the per device iterators.
       self._device_iterators = []
-
+      iterator_handles = []
       for i, device in enumerate(self._devices):
         with ops.device(device):
           ds = _create_device_dataset(prototype_device_datasets[i],
@@ -540,6 +556,13 @@ class OwnedMultiDeviceIterator(composite_tensor.CompositeTensor):
                                       experimental_slack)
           iterator = iter(ds)
           self._device_iterators.append(iterator)
+          iterator_handles.append(iterator._iterator_resource)  # pylint: disable=protected-access
+
+    self._resource_deleter = MultiDeviceIteratorResourceDeleter(
+        multi_device_iterator=self._multi_device_iterator_resource,
+        iterators=iterator_handles,
+        device=self._source_device,
+        deleter=self._deleter)
 
   def get_next(self, device=None):
     """Returns the next element given a `device`, else returns all in a list."""
@@ -556,10 +579,10 @@ class OwnedMultiDeviceIterator(composite_tensor.CompositeTensor):
   def __iter__(self):
     return self
 
-  def next(self):
-    return self.__next__()
-
   def __next__(self):
+    return self.next()
+
+  def next(self):
     try:
       return self.get_next()
     except errors.OutOfRangeError:
@@ -569,7 +592,8 @@ class OwnedMultiDeviceIterator(composite_tensor.CompositeTensor):
     result = []
     for i, device in enumerate(self._devices):
       with ops.device(device):
-        result.append(self._device_iterators[i].get_next_as_optional())
+        result.append(
+            iterator_ops.get_next_as_optional(self._device_iterators[i]))
     return result
 
   @property

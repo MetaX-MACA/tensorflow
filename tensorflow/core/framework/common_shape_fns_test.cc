@@ -21,7 +21,6 @@ limitations under the License.
 #include "tensorflow/core/framework/tensor_testutil.h"
 #include "tensorflow/core/lib/core/status_test_util.h"
 #include "tensorflow/core/lib/strings/str_util.h"
-#include "tensorflow/core/platform/status_matchers.h"
 #include "tensorflow/core/platform/test.h"
 
 namespace tensorflow {
@@ -29,7 +28,7 @@ namespace shape_inference {
 
 namespace {
 
-PartialTensorShape S(std::initializer_list<int64_t> dims) {
+PartialTensorShape S(std::initializer_list<int64> dims) {
   return PartialTensorShape(dims);
 }
 
@@ -64,7 +63,7 @@ TEST(CommonShapeFnsTest, NoOutputShapeTest) {
                   .Input({{"data", 0, DT_FLOAT}})
                   .Finalize(&def));
 
-  InferenceContext c(TF_GRAPH_DEF_VERSION, def, op_def, {S({}), S({10})}, {},
+  InferenceContext c(TF_GRAPH_DEF_VERSION, &def, op_def, {S({}), S({10})}, {},
                      {}, {});
   TF_EXPECT_OK(NoOutputs(&c));
   EXPECT_EQ(0, c.num_outputs());
@@ -83,15 +82,15 @@ TEST(CommonShapeFnsTest, ScalarShapeTest) {
       NodeDefBuilder("test", "L2Loss").Input("t", 0, DT_FLOAT).Finalize(&def));
 
   {
-    InferenceContext c(TF_GRAPH_DEF_VERSION, def, op_def, {S({})}, {}, {}, {});
+    InferenceContext c(TF_GRAPH_DEF_VERSION, &def, op_def, {S({})}, {}, {}, {});
     TF_EXPECT_OK(ScalarShape(&c));
     ShapeHandle output = c.output(0);
     EXPECT_EQ(0, c.Rank(output));
   }
 
   {
-    InferenceContext c(TF_GRAPH_DEF_VERSION, def, op_def, {S({1, 23, 4, 4, 2})},
-                       {}, {}, {});
+    InferenceContext c(TF_GRAPH_DEF_VERSION, &def, op_def,
+                       {S({1, 23, 4, 4, 2})}, {}, {}, {});
     TF_EXPECT_OK(ScalarShape(&c));
     ShapeHandle output = c.output(0);
     EXPECT_EQ(0, c.Rank(output));
@@ -118,7 +117,7 @@ TEST(CommonShapeFnsTest, MatMulShapeTest) {
                   .Finalize(&def));
 
   {
-    InferenceContext c(TF_GRAPH_DEF_VERSION, def, op_def,
+    InferenceContext c(TF_GRAPH_DEF_VERSION, &def, op_def,
                        {S({2, 3}), S({3, 4})}, {}, {}, {});
     TF_EXPECT_OK(MatMulShape(&c));
     ShapeHandle output = c.output(0);
@@ -128,7 +127,7 @@ TEST(CommonShapeFnsTest, MatMulShapeTest) {
 
   {
     // Unknown inner dimension for one
-    InferenceContext c(TF_GRAPH_DEF_VERSION, def, op_def,
+    InferenceContext c(TF_GRAPH_DEF_VERSION, &def, op_def,
                        {S({2, -1}), S({3, 4})}, {}, {}, {});
     TF_EXPECT_OK(MatMulShape(&c));
     ShapeHandle output = c.output(0);
@@ -138,18 +137,17 @@ TEST(CommonShapeFnsTest, MatMulShapeTest) {
 
   {
     // Invalid rank.
-    InferenceContext c(TF_GRAPH_DEF_VERSION, def, op_def, {S({2}), S({3, 4})},
+    InferenceContext c(TF_GRAPH_DEF_VERSION, &def, op_def, {S({2}), S({3, 4})},
                        {}, {}, {});
     auto s = MatMulShape(&c);
     EXPECT_FALSE(s.ok());
-    EXPECT_EQ(s.code(), error::INVALID_ARGUMENT);
-    EXPECT_TRUE(
-        absl::StrContains(s.message(), "Shape must be rank 2 but is rank 1"));
+    EXPECT_TRUE(absl::StrContains(
+        s.ToString(), "Invalid argument: Shape must be rank 2 but is rank 1"));
   }
 
   {
     // Unknown outer dimension
-    InferenceContext c(TF_GRAPH_DEF_VERSION, def, op_def,
+    InferenceContext c(TF_GRAPH_DEF_VERSION, &def, op_def,
                        {S({2, 3}), S({3, -1})}, {}, {}, {});
     TF_EXPECT_OK(MatMulShape(&c));
     ShapeHandle output = c.output(0);
@@ -159,23 +157,23 @@ TEST(CommonShapeFnsTest, MatMulShapeTest) {
 
   {
     // Inner shapes not compatible
-    InferenceContext c(TF_GRAPH_DEF_VERSION, def, op_def,
+    InferenceContext c(TF_GRAPH_DEF_VERSION, &def, op_def,
                        {S({2, 5}), S({3, 4})}, {}, {}, {});
     auto s = MatMulShape(&c);
     EXPECT_FALSE(s.ok());
-    EXPECT_EQ(s.code(), error::INVALID_ARGUMENT);
-    EXPECT_TRUE(absl::StrContains(s.message(),
-                                  "Dimensions must be equal, but are 5 and 3"));
+    EXPECT_TRUE(absl::StrContains(
+        s.ToString(),
+        "Invalid argument: Dimensions must be equal, but are 5 and 3"));
   }
 
   {
     // Inner shapes not compatible
-    InferenceContext c(TF_GRAPH_DEF_VERSION, def, op_def,
+    InferenceContext c(TF_GRAPH_DEF_VERSION, &def, op_def,
                        {S({2, 5, 3}), S({3, 5, 4})}, {}, {}, {});
     auto s = MatMulShape(&c);
-    EXPECT_EQ(s.code(), error::INVALID_ARGUMENT);
-    EXPECT_TRUE(
-        absl::StrContains(s.message(), "Shape must be rank 2 but is rank 3"));
+    EXPECT_FALSE(s.ok());
+    EXPECT_TRUE(absl::StrContains(
+        s.ToString(), "Invalid argument: Shape must be rank 2 but is rank 3"));
   }
 
   {
@@ -188,7 +186,7 @@ TEST(CommonShapeFnsTest, MatMulShapeTest) {
                     .Attr("type", DT_FLOAT)
                     .Finalize(&def));
 
-    InferenceContext c(TF_GRAPH_DEF_VERSION, def, op_def,
+    InferenceContext c(TF_GRAPH_DEF_VERSION, &def, op_def,
                        {S({3, 2}), S({3, 4})}, {}, {}, {});
     auto s = MatMulShape(&c);
     ShapeHandle output = c.output(0);
@@ -206,7 +204,7 @@ TEST(CommonShapeFnsTest, MatMulShapeTest) {
                     .Attr("type", DT_FLOAT)
                     .Finalize(&def));
 
-    InferenceContext c(TF_GRAPH_DEF_VERSION, def, op_def,
+    InferenceContext c(TF_GRAPH_DEF_VERSION, &def, op_def,
                        {S({2, 3}), S({4, 3})}, {}, {}, {});
     auto s = MatMulShape(&c);
     ShapeHandle output = c.output(0);
@@ -422,8 +420,8 @@ TEST(CommonShapeFnsTest, BiasAddShapeTest) {
                   .Finalize(&def));
 
   {
-    InferenceContext c(TF_GRAPH_DEF_VERSION, def, op_def, {S({2, 10}), S({10})},
-                       {}, {}, {});
+    InferenceContext c(TF_GRAPH_DEF_VERSION, &def, op_def,
+                       {S({2, 10}), S({10})}, {}, {}, {});
     TF_EXPECT_OK(BiasAddShape(&c));
     ShapeHandle output = c.output(0);
     EXPECT_EQ(2, c.Value(c.Dim(output, 0)));
@@ -432,7 +430,7 @@ TEST(CommonShapeFnsTest, BiasAddShapeTest) {
 
   {
     // Unknown ranks.
-    InferenceContext c(TF_GRAPH_DEF_VERSION, def, op_def,
+    InferenceContext c(TF_GRAPH_DEF_VERSION, &def, op_def,
                        {Unknown(), Unknown()}, {}, {}, {});
     TF_EXPECT_OK(BiasAddShape(&c));
     ShapeHandle output = c.output(0);
@@ -441,7 +439,7 @@ TEST(CommonShapeFnsTest, BiasAddShapeTest) {
 
   {
     // Rank > 2
-    InferenceContext c(TF_GRAPH_DEF_VERSION, def, op_def,
+    InferenceContext c(TF_GRAPH_DEF_VERSION, &def, op_def,
                        {S({4, 3, 4, 2, 15}), S({15})}, {}, {}, {});
     TF_EXPECT_OK(BiasAddShape(&c));
     ShapeHandle output = c.output(0);
@@ -455,7 +453,7 @@ TEST(CommonShapeFnsTest, BiasAddShapeTest) {
                     .Input("b", 0, DT_FLOAT)
                     .Attr("data_format", "NCHW")
                     .Finalize(&def));
-    InferenceContext c(TF_GRAPH_DEF_VERSION, def, op_def,
+    InferenceContext c(TF_GRAPH_DEF_VERSION, &def, op_def,
                        {S({2, 3, 4, 5}), S({3})}, {}, {}, {});
     TF_EXPECT_OK(BiasAddShape(&c));
     ShapeHandle output = c.output(0);
@@ -469,7 +467,7 @@ TEST(CommonShapeFnsTest, BiasAddShapeTest) {
                     .Input("b", 0, DT_FLOAT)
                     .Attr("data_format", "NCHW")
                     .Finalize(&def));
-    InferenceContext c(TF_GRAPH_DEF_VERSION, def, op_def,
+    InferenceContext c(TF_GRAPH_DEF_VERSION, &def, op_def,
                        {S({8, 6, 4, 2, 3, 4, 5}), S({3})}, {}, {}, {});
     EXPECT_FALSE(BiasAddShape(&c).ok());
   }
@@ -481,7 +479,7 @@ TEST(CommonShapeFnsTest, BiasAddShapeTest) {
                     .Input("b", 0, DT_FLOAT)
                     .Attr("data_format", "NCHW")
                     .Finalize(&def));
-    InferenceContext c(TF_GRAPH_DEF_VERSION, def, op_def,
+    InferenceContext c(TF_GRAPH_DEF_VERSION, &def, op_def,
                        {S({10, 11, 12}), S({11})}, {}, {}, {});
     TF_EXPECT_OK(BiasAddShape(&c));
     ShapeHandle output = c.output(0);
@@ -490,7 +488,7 @@ TEST(CommonShapeFnsTest, BiasAddShapeTest) {
 
   {
     // Input rank not high enough
-    InferenceContext c(TF_GRAPH_DEF_VERSION, def, op_def, {S({3}), S({3})}, {},
+    InferenceContext c(TF_GRAPH_DEF_VERSION, &def, op_def, {S({3}), S({3})}, {},
                        {}, {});
     EXPECT_FALSE(BiasAddShape(&c).ok());
   }
@@ -503,7 +501,7 @@ TEST(CommonShapeFnsTest, BiasAddShapeTest) {
                     .Attr("data_format", "NCHW")
                     .Finalize(&def));
     // NCHW format
-    InferenceContext c(TF_GRAPH_DEF_VERSION, def, op_def, {S({2, 3}), S({3})},
+    InferenceContext c(TF_GRAPH_DEF_VERSION, &def, op_def, {S({2, 3}), S({3})},
                        {}, {}, {});
     EXPECT_FALSE(BiasAddShape(&c).ok());
   }
@@ -530,9 +528,9 @@ TEST(CommonShapeFnsTest, FusedBatchNormExTest) {
                   .Finalize(&op.node_def));
 
   // Channels are not multiple of 4.
-  INFER_ERROR("must be divisible by 4", op, "[2,2,2,2];[2];[2];[2];[2]");
+  INFER_ERROR("must be divisible by 4", op, "[2,2,2,2];[2];[2];[0];[0]");
 
-  INFER_OK(op, "[2,2,2,4];[4];[4];[4];[4]",
+  INFER_OK(op, "[2,2,2,4];[4];[4];[0];[0]",
            "[d0_0,d0_1,d0_2,d0_3];[d0_3];[d0_3];[d0_3];[d0_3];?");
 }
 
@@ -550,7 +548,7 @@ TEST(CommonShapeFnsTest, BiasAddGradShapeTest) {
                   .Finalize(&def));
 
   {
-    InferenceContext c(TF_GRAPH_DEF_VERSION, def, op_def, {S({2, 10})}, {}, {},
+    InferenceContext c(TF_GRAPH_DEF_VERSION, &def, op_def, {S({2, 10})}, {}, {},
                        {});
     TF_EXPECT_OK(BiasAddGradShape(&c));
     ShapeHandle output = c.output(0);
@@ -559,7 +557,7 @@ TEST(CommonShapeFnsTest, BiasAddGradShapeTest) {
 
   {
     // Rank > 2
-    InferenceContext c(TF_GRAPH_DEF_VERSION, def, op_def, {S({5, 7, 2, 10})},
+    InferenceContext c(TF_GRAPH_DEF_VERSION, &def, op_def, {S({5, 7, 2, 10})},
                        {}, {}, {});
     TF_EXPECT_OK(BiasAddGradShape(&c));
     ShapeHandle output = c.output(0);
@@ -572,8 +570,8 @@ TEST(CommonShapeFnsTest, BiasAddGradShapeTest) {
                     .Input("a", 0, DT_FLOAT)
                     .Attr("data_format", "NCHW")
                     .Finalize(&def));
-    InferenceContext c(TF_GRAPH_DEF_VERSION, def, op_def, {S({2, 3, 4, 5})}, {},
-                       {}, {});
+    InferenceContext c(TF_GRAPH_DEF_VERSION, &def, op_def, {S({2, 3, 4, 5})},
+                       {}, {}, {});
     TF_EXPECT_OK(BiasAddGradShape(&c));
     ShapeHandle output = c.output(0);
     EXPECT_EQ(3, c.Value(c.Dim(output, 0)));
@@ -585,7 +583,7 @@ TEST(CommonShapeFnsTest, BiasAddGradShapeTest) {
                     .Input("a", 0, DT_FLOAT)
                     .Attr("data_format", "NCHW")
                     .Finalize(&def));
-    InferenceContext c(TF_GRAPH_DEF_VERSION, def, op_def,
+    InferenceContext c(TF_GRAPH_DEF_VERSION, &def, op_def,
                        {S({8, 6, 4, 2, 3, 4, 5})}, {}, {}, {});
     TF_EXPECT_OK(BiasAddGradShape(&c));
     ShapeHandle output = c.output(0);
@@ -598,8 +596,8 @@ TEST(CommonShapeFnsTest, BiasAddGradShapeTest) {
                     .Input("a", 0, DT_FLOAT)
                     .Attr("data_format", "NCHW")
                     .Finalize(&def));
-    InferenceContext c(TF_GRAPH_DEF_VERSION, def, op_def, {S({10, 11, 12})}, {},
-                       {}, {});
+    InferenceContext c(TF_GRAPH_DEF_VERSION, &def, op_def, {S({10, 11, 12})},
+                       {}, {}, {});
     TF_EXPECT_OK(BiasAddGradShape(&c));
     ShapeHandle output = c.output(0);
     EXPECT_EQ(11, c.Value(c.Dim(output, 0)));
@@ -607,7 +605,8 @@ TEST(CommonShapeFnsTest, BiasAddGradShapeTest) {
 
   {
     // Input rank not high enough
-    InferenceContext c(TF_GRAPH_DEF_VERSION, def, op_def, {S({3})}, {}, {}, {});
+    InferenceContext c(TF_GRAPH_DEF_VERSION, &def, op_def, {S({3})}, {}, {},
+                       {});
     EXPECT_FALSE(BiasAddGradShape(&c).ok());
   }
 
@@ -618,7 +617,7 @@ TEST(CommonShapeFnsTest, BiasAddGradShapeTest) {
                     .Attr("data_format", "NCHW")
                     .Finalize(&def));
     // NCHW format
-    InferenceContext c(TF_GRAPH_DEF_VERSION, def, op_def, {S({2, 3})}, {}, {},
+    InferenceContext c(TF_GRAPH_DEF_VERSION, &def, op_def, {S({2, 3})}, {}, {},
                        {});
     EXPECT_FALSE(BiasAddGradShape(&c).ok());
   }
@@ -706,27 +705,23 @@ TEST(CommonShapeFnsTest, Conv2DShapeTest) {
   // Tests for NCHW_VECT_C
   // 1x1 filter
   set_op({{1, 1, 1, 1}}, "VALID", "NCHW_VECT_C", "OIHW_VECT_I");
-  INFER_OK(op, "[1,1,2,2,4];[4,1,1,1,4]", "[d0_0,1,2,2,d0_4]");
+  INFER_OK(op, "[1,1,2,2,4];[4,1,1,1,4]", "[d0_0,1,2,2,4]");
 
   // 2x2 filter
   set_op({{1, 1, 1, 1}}, "VALID", "NCHW_VECT_C", "OIHW_VECT_I");
-  INFER_OK(op, "[1,1,2,2,4];[4,1,2,2,4]", "[d0_0,1,1,1,d0_4]");
+  INFER_OK(op, "[1,1,2,2,4];[4,1,2,2,4]", "[d0_0,1,1,1,4]");
 
   // 3x3 input, 1x1 filter, 2x2 stride
   set_op({{1, 1, 2, 2}}, "VALID", "NCHW_VECT_C", "OIHW_VECT_I");
-  INFER_OK(op, "[1,1,3,3,4];[8,1,1,1,4]", "[d0_0,2,2,2,d0_4]");
+  INFER_OK(op, "[1,1,3,3,4];[8,1,1,1,4]", "[d0_0,2,2,2,4]");
 
   // 3x3 input, 1x1 filter, 2x1 stride
   set_op({{1, 1, 2, 1}}, "VALID", "NCHW_VECT_C", "OIHW_VECT_I");
-  INFER_OK(op, "[1,1,3,3,4];[4,1,1,1,4]", "[d0_0,1,2,3,d0_4]");
+  INFER_OK(op, "[1,1,3,3,4];[4,1,1,1,4]", "[d0_0,1,2,3,4]");
 
   // 4x4 input, 2x1 filter, 1x2 stride
   set_op({{1, 1, 1, 2}}, "VALID", "NCHW_VECT_C", "OIHW_VECT_I");
-  INFER_OK(op, "[1,1,4,4,4];[4,1,2,1,4]", "[d0_0,1,3,2,d0_4]");
-
-  // int8x32 input.
-  set_op({{1, 1, 1, 2}}, "VALID", "NCHW_VECT_C", "OIHW_VECT_I");
-  INFER_OK(op, "[1,1,4,4,32];[32,1,2,1,32]", "[d0_0,1,3,2,d0_4]");
+  INFER_OK(op, "[1,1,4,4,4];[4,1,2,1,4]", "[d0_0,1,3,2,4]");
 
   // Some tests for "SAME" padding
 
@@ -1160,7 +1155,7 @@ TEST(CommonShapeFnsTest, AvgPool2DShapeTest) {
   INFER_OK(op, "[2,3,5,7,4]", "[d0_0,d0_1,4,6,4]");
   INFER_OK(op, "[5,7,?,?,4]", "[d0_0,d0_1,?,?,4]");
   INFER_OK(op, "[?,?,?,?,4]", "[d0_0,d0_1,?,?,4]");
-  INFER_ERROR("must be 4 or 32, but is 3", op, "[2,5,7,11,3]");
+  INFER_ERROR("Dimension must be 4 but is 3", op, "[2,5,7,11,3]");
 
   // Invalid rank for input
   INFER_ERROR("Shape must be rank", op, "[4,4]");
@@ -1197,7 +1192,7 @@ TEST(CommonShapeFnsTest, MaxPool2DShapeTest) {
   INFER_OK(op, "[2,3,5,7,4]", "[d0_0,d0_1,d0_2,d0_3,4]");
   INFER_OK(op, "[5,7,?,?,4]", "[d0_0,d0_1,d0_2,d0_3,4]");
   INFER_OK(op, "[?,?,?,?,4]", "[d0_0,d0_1,d0_2,d0_3,4]");
-  INFER_ERROR("must be 4 or 32, but is 8", op, "[2,3,5,7,8]");
+  INFER_ERROR("Dimension must be 4 but is 8", op, "[2,3,5,7,8]");
 }
 
 TEST(CommonShapeFnsTest, MaxPoolV22DShapeTest) {
@@ -1239,7 +1234,7 @@ TEST(CommonShapeFnsTest, MaxPoolV22DShapeTest) {
   INFER_OK(op, "[2,3,5,7,4];[4];[4]", "[d0_0,d0_1,d0_2,d0_3,4]");
   INFER_OK(op, "[5,7,?,?,4];[4];[4]", "[d0_0,d0_1,d0_2,d0_3,4]");
   INFER_OK(op, "[?,?,?,?,4];[4];[4]", "[d0_0,d0_1,d0_2,d0_3,4]");
-  INFER_ERROR("must be 4 or 32, but is 8", op, "[2,3,5,7,8];[4];[4]");
+  INFER_ERROR("Dimension must be 4 but is 8", op, "[2,3,5,7,8];[4];[4]");
 }
 
 TEST(CommonShapeFnsTest, Pool3DShapeTest) {
@@ -1358,7 +1353,7 @@ TEST(CommonShapeFnsTest, Reduce_ShapeFn) {
 
 TEST(CommonShapeFnsTest, ValidateSparseTensor_UnknownShapes) {
   NodeDef def;
-  InferenceContext c(TF_GRAPH_DEF_VERSION, def, MakeOpDef(3, 1),
+  InferenceContext c(TF_GRAPH_DEF_VERSION, &def, MakeOpDef(3, 1),
                      {Unknown(), Unknown(), Unknown()}, {}, {}, {});
   EXPECT_EQ(3, c.num_inputs());
   EXPECT_EQ(1, c.num_outputs());
@@ -1371,7 +1366,7 @@ TEST(CommonShapeFnsTest, ValidateSparseTensor_UnknownShapes) {
 
 TEST(CommonShapeFnsTest, ValidateSparseTensor_UnknownDims) {
   NodeDef def;
-  InferenceContext c(TF_GRAPH_DEF_VERSION, def, MakeOpDef(3, 1),
+  InferenceContext c(TF_GRAPH_DEF_VERSION, &def, MakeOpDef(3, 1),
                      {S({-1, -1}), S({-1}), S({-1})}, {}, {}, {});
   EXPECT_EQ(3, c.num_inputs());
   EXPECT_EQ(1, c.num_outputs());
@@ -1384,7 +1379,7 @@ TEST(CommonShapeFnsTest, ValidateSparseTensor_UnknownDims) {
 
 TEST(CommonShapeFnsTest, ValidateSparseTensor_InvalidIndicesRank) {
   NodeDef def;
-  InferenceContext c(TF_GRAPH_DEF_VERSION, def, MakeOpDef(3, 1),
+  InferenceContext c(TF_GRAPH_DEF_VERSION, &def, MakeOpDef(3, 1),
                      {S({-1}), S({-1}), S({-1})}, {}, {}, {});
   EXPECT_EQ(3, c.num_inputs());
   EXPECT_EQ(1, c.num_outputs());
@@ -1398,7 +1393,7 @@ TEST(CommonShapeFnsTest, ValidateSparseTensor_InvalidIndicesRank) {
 
 TEST(CommonShapeFnsTest, ValidateSparseTensor_InvalidNumElements) {
   NodeDef def;
-  InferenceContext c(TF_GRAPH_DEF_VERSION, def, MakeOpDef(3, 1),
+  InferenceContext c(TF_GRAPH_DEF_VERSION, &def, MakeOpDef(3, 1),
                      {S({5, 3}), S({4}), S({3})}, {}, {}, {});
   EXPECT_EQ(3, c.num_inputs());
   EXPECT_EQ(1, c.num_outputs());
@@ -1412,7 +1407,7 @@ TEST(CommonShapeFnsTest, ValidateSparseTensor_InvalidNumElements) {
 
 TEST(CommonShapeFnsTest, ValidateSparseTensor_InvalidRank) {
   NodeDef def;
-  InferenceContext c(TF_GRAPH_DEF_VERSION, def, MakeOpDef(3, 1),
+  InferenceContext c(TF_GRAPH_DEF_VERSION, &def, MakeOpDef(3, 1),
                      {S({5, 3}), S({5}), S({4})}, {}, {}, {});
   EXPECT_EQ(3, c.num_inputs());
   EXPECT_EQ(1, c.num_outputs());
@@ -1426,7 +1421,7 @@ TEST(CommonShapeFnsTest, ValidateSparseTensor_InvalidRank) {
 
 TEST(CommonShapeFnsTest, ValidateSparseTensor_UnknownNumIndexElements) {
   NodeDef def;
-  InferenceContext c(TF_GRAPH_DEF_VERSION, def, MakeOpDef(3, 1),
+  InferenceContext c(TF_GRAPH_DEF_VERSION, &def, MakeOpDef(3, 1),
                      {S({-1, 3}), S({5}), S({3})}, {}, {}, {});
   EXPECT_EQ(3, c.num_inputs());
   EXPECT_EQ(1, c.num_outputs());
@@ -1439,7 +1434,7 @@ TEST(CommonShapeFnsTest, ValidateSparseTensor_UnknownNumIndexElements) {
 
 TEST(CommonShapeFnsTest, ValidateSparseTensor_UnknownNumValueElements) {
   NodeDef def;
-  InferenceContext c(TF_GRAPH_DEF_VERSION, def, MakeOpDef(3, 1),
+  InferenceContext c(TF_GRAPH_DEF_VERSION, &def, MakeOpDef(3, 1),
                      {S({5, 3}), S({-1}), S({3})}, {}, {}, {});
   EXPECT_EQ(3, c.num_inputs());
   EXPECT_EQ(1, c.num_outputs());
@@ -1452,7 +1447,7 @@ TEST(CommonShapeFnsTest, ValidateSparseTensor_UnknownNumValueElements) {
 
 TEST(CommonShapeFnsTest, ValidateSparseTensor_UnknownIndexRank) {
   NodeDef def;
-  InferenceContext c(TF_GRAPH_DEF_VERSION, def, MakeOpDef(3, 1),
+  InferenceContext c(TF_GRAPH_DEF_VERSION, &def, MakeOpDef(3, 1),
                      {S({5, -1}), S({5}), S({3})}, {}, {}, {});
   EXPECT_EQ(3, c.num_inputs());
   EXPECT_EQ(1, c.num_outputs());
@@ -1465,7 +1460,7 @@ TEST(CommonShapeFnsTest, ValidateSparseTensor_UnknownIndexRank) {
 
 TEST(CommonShapeFnsTest, ValidateSparseTensor_UnknownShapeRank) {
   NodeDef def;
-  InferenceContext c(TF_GRAPH_DEF_VERSION, def, MakeOpDef(3, 1),
+  InferenceContext c(TF_GRAPH_DEF_VERSION, &def, MakeOpDef(3, 1),
                      {S({5, 3}), S({5}), S({-1})}, {}, {}, {});
   EXPECT_EQ(3, c.num_inputs());
   EXPECT_EQ(1, c.num_outputs());
@@ -1478,7 +1473,7 @@ TEST(CommonShapeFnsTest, ValidateSparseTensor_UnknownShapeRank) {
 
 TEST(CommonShapeFnsTest, ValidateSparseTensor) {
   NodeDef def;
-  InferenceContext c(TF_GRAPH_DEF_VERSION, def, MakeOpDef(3, 1),
+  InferenceContext c(TF_GRAPH_DEF_VERSION, &def, MakeOpDef(3, 1),
                      {S({5, 3}), S({5}), S({3})}, {}, {}, {});
   EXPECT_EQ(3, c.num_inputs());
   EXPECT_EQ(1, c.num_outputs());
@@ -1487,118 +1482,6 @@ TEST(CommonShapeFnsTest, ValidateSparseTensor) {
   auto values = c.input(1);
   auto shape = c.input(2);
   TF_EXPECT_OK(ValidateSparseTensor(&c, indices, values, shape));
-}
-
-TEST(CommonShapeFnsTest, ReduceScatterSuccess) {
-  OpRegistrationData op_reg_data;
-  TF_CHECK_OK(OpDefBuilder("XlaReduceScatter")
-                  .Input("input: float")
-                  .Input("group_assignment: int32")
-                  .Input("scatter_dimension: int32")
-                  .Output("output: float")
-                  .Finalize(&op_reg_data));
-  OpDef op_def = op_reg_data.op_def;
-
-  NodeDef def;
-  TF_CHECK_OK(NodeDefBuilder("test", "XlaReduceScatter")
-                  .Input("input", 0, DT_FLOAT)
-                  .Input("group_assignment", 0, DT_INT32)
-                  .Input("scatter_dimension", 0, DT_INT32)
-                  .Finalize(&def));
-  const Tensor scatter_dimension = Tensor(0);
-  InferenceContext c(TF_GRAPH_DEF_VERSION, def, op_def,
-                     {S({2, 2}), S({1, 2}), S({1})},
-                     {nullptr, nullptr, &scatter_dimension}, {}, {});
-  EXPECT_EQ(3, c.num_inputs());
-  EXPECT_EQ(1, c.num_outputs());
-
-  TF_EXPECT_OK(ReduceScatterShape(&c));
-  ShapeHandle output = c.output(0);
-  EXPECT_EQ(1, c.Value(c.Dim(output, 0)));
-  EXPECT_EQ(2, c.Value(c.Dim(output, 1)));
-}
-
-TEST(CommonShapeFnsTest, ReduceScatter_MissingScatterDimension) {
-  OpRegistrationData op_reg_data;
-  TF_CHECK_OK(OpDefBuilder("XlaReduceScatter")
-                  .Input("input: float")
-                  .Input("group_assignment: int32")
-                  .Input("scatter_dimension: int32")
-                  .Output("output: float")
-                  .Finalize(&op_reg_data));
-  OpDef op_def = op_reg_data.op_def;
-
-  NodeDef def;
-  TF_CHECK_OK(NodeDefBuilder("test", "XlaReduceScatter")
-                  .Input("input", 0, DT_FLOAT)
-                  .Input("group_assignment", 0, DT_INT32)
-                  .Input("scatter_dimension", 0, DT_INT32)
-                  .Finalize(&def));
-  InferenceContext c(TF_GRAPH_DEF_VERSION, def, op_def,
-                     {S({2, 2}), S({1, 2}), S({1})}, {}, {}, {});
-  EXPECT_EQ(3, c.num_inputs());
-  EXPECT_EQ(1, c.num_outputs());
-
-  TF_EXPECT_OK(ReduceScatterShape(&c));
-  ShapeHandle output = c.output(0);
-  EXPECT_FALSE(c.ValueKnown(c.Dim(output, 0)));
-  EXPECT_FALSE(c.ValueKnown(c.Dim(output, 1)));
-}
-
-TEST(CommonShapeFnsTest, ReduceScatter_NotEvenlyDivisible) {
-  OpRegistrationData op_reg_data;
-  TF_CHECK_OK(OpDefBuilder("XlaReduceScatter")
-                  .Input("input: float")
-                  .Input("group_assignment: int32")
-                  .Input("scatter_dimension: int32")
-                  .Output("output: float")
-                  .Finalize(&op_reg_data));
-  OpDef op_def = op_reg_data.op_def;
-
-  NodeDef def;
-  TF_CHECK_OK(NodeDefBuilder("test", "XlaReduceScatter")
-                  .Input("input", 0, DT_FLOAT)
-                  .Input("group_assignment", 0, DT_INT32)
-                  .Input("scatter_dimension", 0, DT_INT32)
-                  .Finalize(&def));
-  const Tensor scatter_dimension = Tensor(0);
-  InferenceContext c(TF_GRAPH_DEF_VERSION, def, op_def,
-                     {S({3, 3}), S({1, 2}), S({1})},
-                     {nullptr, nullptr, &scatter_dimension}, {}, {});
-  EXPECT_EQ(3, c.num_inputs());
-  EXPECT_EQ(1, c.num_outputs());
-  EXPECT_THAT(ReduceScatterShape(&c),
-              tensorflow::testing::StatusIs(
-                  error::INVALID_ARGUMENT,
-                  "Dimension size must be evenly divisible by 2 but is 3"));
-}
-
-TEST(CommonShapeFnsTest, ReduceScatter_INVALID_GROUP_ASSIGNMENT) {
-  OpRegistrationData op_reg_data;
-  TF_CHECK_OK(OpDefBuilder("XlaReduceScatter")
-                  .Input("input: float")
-                  .Input("group_assignment: int32")
-                  .Input("scatter_dimension: int32")
-                  .Output("output: float")
-                  .Finalize(&op_reg_data));
-  OpDef op_def = op_reg_data.op_def;
-
-  NodeDef def;
-  TF_CHECK_OK(NodeDefBuilder("test", "XlaReduceScatter")
-                  .Input("input", 0, DT_FLOAT)
-                  .Input("group_assignment", 0, DT_INT32)
-                  .Input("scatter_dimension", 0, DT_INT32)
-                  .Finalize(&def));
-  const Tensor scatter_dimension = Tensor(0);
-  InferenceContext c(TF_GRAPH_DEF_VERSION, def, op_def,
-                     {S({3, 3}), S({2}), S({1})},
-                     {nullptr, nullptr, &scatter_dimension}, {}, {});
-  EXPECT_EQ(3, c.num_inputs());
-  EXPECT_EQ(1, c.num_outputs());
-  EXPECT_THAT(ReduceScatterShape(&c),
-              tensorflow::testing::StatusIs(
-                  error::INVALID_ARGUMENT,
-                  "ReduceScatter group_assignment should be rank 2"));
 }
 
 }  // namespace shape_inference

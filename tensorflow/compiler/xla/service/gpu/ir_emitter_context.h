@@ -16,17 +16,11 @@ limitations under the License.
 #ifndef TENSORFLOW_COMPILER_XLA_SERVICE_GPU_IR_EMITTER_CONTEXT_H_
 #define TENSORFLOW_COMPILER_XLA_SERVICE_GPU_IR_EMITTER_CONTEXT_H_
 
-#include <string>
-#include <utility>
-#include <vector>
-
-#include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Module.h"
-#include "mlir/IR/MLIRContext.h"  // from @llvm-project
 #include "tensorflow/compiler/xla/service/buffer_assignment.h"
-#include "tensorflow/compiler/xla/service/gpu/gpu_device_info.h"
-#include "tensorflow/compiler/xla/service/gpu/gpu_executable.h"
+#include "tensorflow/compiler/xla/service/gpu/partition_assignment.h"
 #include "tensorflow/compiler/xla/service/name_uniquer.h"
+#include "tensorflow/core/platform/stream_executor_no_cuda.h"
 
 namespace xla {
 namespace gpu {
@@ -38,17 +32,13 @@ class IrEmitterContext {
  public:
   IrEmitterContext(const HloModule* hlo_module,
                    const BufferAssignment* buffer_assignment,
-                   std::string platform_name, GpuDeviceInfo gpu_device_info,
-                   se::CudaComputeCapability cuda_compute_capability,
-                   se::RocmComputeCapability rocm_compute_capability,
-                   mlir::MLIRContext* mlir_context, llvm::Module* llvm_module)
+                   const se::Platform* platform,
+                   const se::DeviceDescription* device_desc,
+                   llvm::Module* llvm_module)
       : hlo_module_(hlo_module),
         buffer_assignment_(buffer_assignment),
-        platform_name_(std::move(platform_name)),
-        gpu_device_info_(gpu_device_info),
-        cuda_compute_capability_(cuda_compute_capability),
-        rocm_compute_capability_(rocm_compute_capability),
-        mlir_context_(mlir_context),
+        platform_(platform),
+        device_desc_(device_desc),
         llvm_module_(llvm_module) {}
   // Disallow copy and assign.
   IrEmitterContext(const IrEmitterContext&) = delete;
@@ -59,50 +49,20 @@ class IrEmitterContext {
   const BufferAssignment& buffer_assignment() const {
     return *buffer_assignment_;
   }
-  absl::string_view platform_name() const { return platform_name_; }
-  GpuDeviceInfo gpu_device_info() const { return gpu_device_info_; }
-  se::CudaComputeCapability cuda_compute_capability() const {
-    return cuda_compute_capability_;
+  const se::Platform* platform() const { return platform_; }
+  const se::DeviceDescription& device_description() const {
+    return *device_desc_;
   }
-  se::RocmComputeCapability rocm_compute_capability() const {
-    return rocm_compute_capability_;
-  }
-  mlir::MLIRContext* mlir_context() { return mlir_context_; }
   llvm::Module* llvm_module() { return llvm_module_; }
   NameUniquer* name_uniquer() { return &name_uniquer_; }
-
-  std::vector<GpuExecutable::ConstantInfo>& constants() { return constants_; }
-
-  absl::Span<const BufferAllocation> allocations() const {
-    if (buffer_assignment_) {
-      return buffer_assignment_->Allocations();
-    }
-    return allocations_;
-  }
-
-  void set_allocations(absl::Span<const BufferAllocation> allocations) {
-    CHECK_EQ(nullptr, buffer_assignment_);
-    allocations_ = allocations;
-  }
-
-  // Emit a constant with a given number of element, given byte size of the
-  // element, given symbol name and content.
-  void emit_constant(int64_t num_elements, int64_t bytes_per_element,
-                     absl::string_view symbol_name, int allocation_idx,
-                     llvm::ArrayRef<uint8_t> content, llvm::IRBuilder<>* b);
 
  private:
   const HloModule* hlo_module_;
   const BufferAssignment* buffer_assignment_;
-  absl::Span<const BufferAllocation> allocations_;
-  std::string platform_name_;
-  GpuDeviceInfo gpu_device_info_;
-  se::CudaComputeCapability cuda_compute_capability_;
-  se::RocmComputeCapability rocm_compute_capability_;
-  mlir::MLIRContext* mlir_context_;
+  const se::Platform* platform_;
+  const se::DeviceDescription* device_desc_;
   llvm::Module* llvm_module_;
   NameUniquer name_uniquer_;
-  std::vector<GpuExecutable::ConstantInfo> constants_;
 };
 
 }  // namespace gpu

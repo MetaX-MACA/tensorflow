@@ -30,7 +30,8 @@ limitations under the License.
 #include "tensorflow/compiler/xla/tests/client_library_test_base.h"
 #include "tensorflow/compiler/xla/tests/literal_test_util.h"
 #include "tensorflow/compiler/xla/tests/test_macros.h"
-#include "tensorflow/tsl/platform/test.h"
+#include "tensorflow/core/platform/test.h"
+#include "tensorflow/core/platform/types.h"
 
 namespace xla {
 namespace {
@@ -200,10 +201,10 @@ XLA_TEST_F(SliceTest, StridedSliceR4WithOutputLayout) {
 }
 
 struct R1Spec {
-  int64_t input_dim0;
-  int64_t slice_start;
-  int64_t slice_limit;
-  int64_t slice_stride;
+  int64 input_dim0;
+  int64 slice_start;
+  int64 slice_limit;
+  int64 slice_stride;
 };
 
 // Parameterized test that generates R1 values, slices them according
@@ -216,9 +217,7 @@ class SliceR1Test : public ClientLibraryTestBase,
     // This can't be an std::vector, since you can't grab a Span of a
     // vector<bool>.
     absl::InlinedVector<NativeT, 1> input(spec.input_dim0);
-    for (size_t i = 0; i < input.size(); ++i) {
-      input[i] = static_cast<NativeT>(i);
-    }
+    std::iota(input.begin(), input.end(), NativeT());
     auto literal = LiteralUtil::CreateR1<NativeT>(input);
 
     XlaBuilder builder(TestName());
@@ -242,8 +241,7 @@ class SliceR1Test : public ClientLibraryTestBase,
 // A version of SliceR1Test used to label and disable 'large' tests
 class SliceR1LargeTest : public SliceR1Test {};
 
-std::string SliceR1TestDataToString(
-    const ::testing::TestParamInfo<R1Spec>& data) {
+string SliceR1TestDataToString(const ::testing::TestParamInfo<R1Spec>& data) {
   const R1Spec& spec = data.param;
   return absl::StrFormat("%d_%d_%d_%d", spec.input_dim0, spec.slice_start,
                          spec.slice_limit, spec.slice_stride);
@@ -253,39 +251,25 @@ XLA_TEST_P(SliceR1Test, DoIt_F32) { Run<float>(GetParam()); }
 
 XLA_TEST_P(SliceR1Test, DoIt_F64) { Run<double>(GetParam()); }
 
-XLA_TEST_P(SliceR1Test, DoIt_U32) { Run<uint32_t>(GetParam()); }
+XLA_TEST_P(SliceR1Test, DoIt_U32) { Run<uint32>(GetParam()); }
 
-XLA_TEST_P(SliceR1Test, DoIt_S32) { Run<int32_t>(GetParam()); }
+XLA_TEST_P(SliceR1Test, DoIt_S32) { Run<int32>(GetParam()); }
 
-XLA_TEST_P(SliceR1Test, DoIt_U64) { Run<uint64_t>(GetParam()); }
+XLA_TEST_P(SliceR1Test, DoIt_U64) { Run<uint64>(GetParam()); }
 
-XLA_TEST_P(SliceR1Test, DoIt_S64) { Run<int64_t>(GetParam()); }
+XLA_TEST_P(SliceR1Test, DoIt_S64) { Run<int64>(GetParam()); }
 
-// TODO(b/69425338): The following tests are disable on GPU because they use
-// too much GPU memory.
-XLA_TEST_P(SliceR1LargeTest, DISABLED_ON_GPU(DoIt_F32)) {
-  Run<float>(GetParam());
-}
+XLA_TEST_P(SliceR1LargeTest, DoIt_F32) { Run<float>(GetParam()); }
 
-XLA_TEST_P(SliceR1LargeTest, DISABLED_ON_GPU(DoIt_F64)) {
-  Run<double>(GetParam());
-}
+XLA_TEST_P(SliceR1LargeTest, DoIt_F64) { Run<double>(GetParam()); }
 
-XLA_TEST_P(SliceR1LargeTest, DISABLED_ON_GPU(DoIt_U32)) {
-  Run<uint32_t>(GetParam());
-}
+XLA_TEST_P(SliceR1LargeTest, DoIt_U32) { Run<uint32>(GetParam()); }
 
-XLA_TEST_P(SliceR1LargeTest, DISABLED_ON_GPU(DoIt_S32)) {
-  Run<int32_t>(GetParam());
-}
+XLA_TEST_P(SliceR1LargeTest, DoIt_S32) { Run<int32>(GetParam()); }
 
-XLA_TEST_P(SliceR1LargeTest, DISABLED_ON_GPU(DoIt_U64)) {
-  Run<uint64_t>(GetParam());
-}
+XLA_TEST_P(SliceR1LargeTest, DoIt_U64) { Run<uint64>(GetParam()); }
 
-XLA_TEST_P(SliceR1LargeTest, DISABLED_ON_GPU(DoIt_S64)) {
-  Run<int64_t>(GetParam());
-}
+XLA_TEST_P(SliceR1LargeTest, DoIt_S64) { Run<int64>(GetParam()); }
 
 XLA_TEST_P(SliceR1Test, DoIt_PRED) { Run<bool>(GetParam()); }
 
@@ -331,6 +315,8 @@ INSTANTIATE_TEST_CASE_P(
     SliceR1TestDataToString
 );
 
+// TODO(b/69425338): This uses too much memory on GPU.
+#ifndef XLA_TEST_BACKEND_GPU
 INSTANTIATE_TEST_CASE_P(
     SliceR1TestBigSlicesInstantiation,
     SliceR1LargeTest,
@@ -344,6 +330,7 @@ INSTANTIATE_TEST_CASE_P(
     ),
     SliceR1TestDataToString
 );
+#endif
 
 INSTANTIATE_TEST_CASE_P(
     SliceStridedR1TestInstantiation,
@@ -387,12 +374,12 @@ INSTANTIATE_TEST_CASE_P(
 // clang-format on
 
 struct R2Spec {
-  int64_t input_dim0;
-  int64_t input_dim1;
-  std::array<int64_t, 2> slice_starts;
-  std::array<int64_t, 2> slice_limits;
-  std::array<int64_t, 2> slice_strides;
-  std::array<int64_t, 2> layout;
+  int64 input_dim0;
+  int64 input_dim1;
+  std::array<int64, 2> slice_starts;
+  std::array<int64, 2> slice_limits;
+  std::array<int64, 2> slice_strides;
+  std::array<int64, 2> layout;
 };
 
 // Parameterized test that generates patterned R2 values, slices them according
@@ -402,7 +389,7 @@ class SliceR2Test : public ClientLibraryTestBase,
 
 XLA_TEST_P(SliceR2Test, DoIt) {
   const R2Spec& spec = GetParam();
-  Array2D<int32_t> input(spec.input_dim0, spec.input_dim1);
+  Array2D<int32> input(spec.input_dim0, spec.input_dim1);
   input.FillUnique();
   auto literal = LiteralUtil::CreateR2FromArray2DWithLayout(
       input, LayoutUtil::MakeLayout(spec.layout));
@@ -413,9 +400,9 @@ XLA_TEST_P(SliceR2Test, DoIt) {
 
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<GlobalData> arg,
                           client_->TransferToServer(literal));
-  std::unique_ptr<Array2D<int32_t>> expected = ReferenceUtil::Slice2D(
+  std::unique_ptr<Array2D<int32>> expected = ReferenceUtil::Slice2D(
       input, spec.slice_starts, spec.slice_limits, spec.slice_strides);
-  ComputeAndCompareR2<int32_t>(&builder, *expected, {arg.get()});
+  ComputeAndCompareR2<int32>(&builder, *expected, {arg.get()});
 }
 
 INSTANTIATE_TEST_CASE_P(
@@ -472,14 +459,14 @@ INSTANTIATE_TEST_CASE_P(
         ));
 
 struct R4Spec {
-  std::array<int64_t, 4> input_dims;
-  std::array<int64_t, 4> input_layout;  // minor-to-major
-  std::array<int64_t, 4> slice_starts;
-  std::array<int64_t, 4> slice_limits;
-  std::array<int64_t, 4> slice_strides;
+  std::array<int64, 4> input_dims;
+  std::array<int64, 4> input_layout;  // minor-to-major
+  std::array<int64, 4> slice_starts;
+  std::array<int64, 4> slice_limits;
+  std::array<int64, 4> slice_strides;
 };
 
-std::string R4SpecToString(const ::testing::TestParamInfo<R4Spec>& data) {
+string R4SpecToString(const ::testing::TestParamInfo<R4Spec>& data) {
   const R4Spec& spec = data.param;
   return absl::StrCat("input_", absl::StrJoin(spec.input_dims, "x"),
                       "__layout_", absl::StrJoin(spec.input_layout, ""),

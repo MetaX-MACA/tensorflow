@@ -24,14 +24,15 @@ limitations under the License.
 #include "tensorflow/compiler/xla/status_macros.h"
 #include "tensorflow/core/graph/algorithm.h"
 #include "tensorflow/core/graph/graph.h"
+#include "tensorflow/core/lib/core/error_codes.pb.h"
 #include "tensorflow/core/lib/core/errors.h"
 #include "tensorflow/core/lib/gtl/cleanup.h"
-#include "tensorflow/core/protobuf/error_codes.pb.h"
+#include "tensorflow/stream_executor/lib/statusor.h"
 
 namespace tensorflow {
 namespace {
 
-using tsl::StatusOr;
+using stream_executor::port::StatusOr;
 
 const char kIdentityNOp[] = "IdentityN";
 const char kIfOp[] = "If";
@@ -42,7 +43,7 @@ const char kRetvalOp[] = "_Retval";
 const int kMaxCallDepth = 100;
 
 Status AnalyzeResourceUsage(
-    const Graph* graph, const std::optional<std::string>& function_name,
+    const Graph* graph, const absl::optional<std::string>& function_name,
     const int call_depth, const absl::flat_hash_set<int>& resource_arg_indices,
     FunctionLibraryRuntime* lib_runtime,
     absl::flat_hash_map<ResourceUsageAnalysis::NodeInfo,
@@ -81,7 +82,7 @@ bool IsStackOrTensorArraySource(const Node& n) {
 }
 
 void PropagateFromStackOrTensorArraySourceOp(
-    const Node& n, const std::optional<std::string>& function_name,
+    const Node& n, const absl::optional<std::string>& function_name,
     absl::flat_hash_map<const Edge*, ResourceUsageAnalysis::NodeInfo>*
         user_to_source) {
   ResourceUsageAnalysis::NodeInfo src_node_info(function_name, n.name(),
@@ -96,7 +97,7 @@ void PropagateFromStackOrTensorArraySourceOp(
 }
 
 Status PropagateFromArgOp(
-    const Node& n, const std::optional<std::string>& function_name,
+    const Node& n, const absl::optional<std::string>& function_name,
     const absl::flat_hash_set<int>& resource_arg_indices,
     absl::flat_hash_map<const Edge*, ResourceUsageAnalysis::NodeInfo>*
         user_to_source) {
@@ -104,7 +105,7 @@ Status PropagateFromArgOp(
 
   int index;
   TF_RETURN_IF_ERROR(GetNodeAttr(n.attrs(), "index", &index));
-  if (!resource_arg_indices.contains(index)) return OkStatus();
+  if (!resource_arg_indices.contains(index)) return Status::OK();
 
   TF_RET_CHECK(function_name.has_value())
       << "ResourceUsageAnalysis does not support analyzing _Arg nodes "
@@ -122,12 +123,12 @@ Status PropagateFromArgOp(
     (*user_to_source)[o] = src_node_info;
   }
 
-  return OkStatus();
+  return Status::OK();
 }
 
 Status UpdateResourceUsageFromFunctionBodyAnalysis(
     const Node& call_node,
-    const std::optional<absl::string_view>& caller_function_name,
+    const absl::optional<absl::string_view>& caller_function_name,
     const FunctionBody& fbody,
     const absl::flat_hash_map<
         ResourceUsageAnalysis::NodeInfo,
@@ -140,7 +141,7 @@ Status UpdateResourceUsageFromFunctionBodyAnalysis(
         caller_source_to_path) {
   std::unordered_map<std::string, Node*> node_name_index =
       fbody.graph->BuildNodeNameIndex();
-  for (const auto& it : called_function_source_to_path) {
+  for (auto it : called_function_source_to_path) {
     ResourceUsageAnalysis::NodeInfo src_node_info = it.first;
 
     // If source is an _Arg, then the true source is actually corresponding
@@ -176,11 +177,11 @@ Status UpdateResourceUsageFromFunctionBodyAnalysis(
     }
   }
 
-  return OkStatus();
+  return Status::OK();
 }
 
 Status PropagateThroughCallOp(
-    const Node& n, const std::optional<std::string>& function_name,
+    const Node& n, const absl::optional<std::string>& function_name,
     const int call_depth, FunctionLibraryRuntime* lib_runtime,
     absl::flat_hash_map<const Edge*, ResourceUsageAnalysis::NodeInfo>*
         user_to_source,
@@ -219,7 +220,7 @@ Status PropagateThroughCallOp(
   TF_RETURN_IF_ERROR(UpdateResourceUsageFromFunctionBodyAnalysis(
       n, function_name, *fbody, called_function_source_to_path, user_to_source,
       source_to_path));
-  return OkStatus();
+  return Status::OK();
 }
 
 // Analyzes pass through values for Identity and IdentityN ops.
@@ -246,11 +247,11 @@ Status PropagateThroughIdentityOp(
     }
   }
 
-  return OkStatus();
+  return Status::OK();
 }
 
 Status AnalyzeResourceUsage(
-    const Graph* graph, const std::optional<std::string>& function_name,
+    const Graph* graph, const absl::optional<std::string>& function_name,
     const int call_depth, const absl::flat_hash_set<int>& resource_arg_indices,
     FunctionLibraryRuntime* lib_runtime,
     absl::flat_hash_map<ResourceUsageAnalysis::NodeInfo,
@@ -308,12 +309,12 @@ Status AnalyzeResourceUsage(
     }
   }
 
-  for (const auto& it : user_to_source) {
+  for (auto it : user_to_source) {
     (*source_to_path)[it.second].emplace(function_name, it.first->dst()->name(),
                                          it.first->dst()->type_string());
   }
 
-  return OkStatus();
+  return Status::OK();
 }
 
 }  // anonymous namespace

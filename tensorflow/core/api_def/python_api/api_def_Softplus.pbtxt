@@ -1,4 +1,9 @@
 op {
   graph_op_name: "Softplus"
-  visibility: HIDDEN
+  endpoint {
+    name: "math.softplus"
+  }
+  endpoint {
+    name: "nn.softplus"
+  }
 }

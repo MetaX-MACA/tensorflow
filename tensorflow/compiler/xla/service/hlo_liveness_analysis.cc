@@ -16,23 +16,22 @@ limitations under the License.
 #include "tensorflow/compiler/xla/service/hlo_liveness_analysis.h"
 
 #include <deque>
-#include <functional>
-#include <memory>
 
 #include "absl/container/flat_hash_set.h"
-#include "absl/functional/function_ref.h"
+#include "absl/memory/memory.h"
 #include "absl/strings/str_cat.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_computation.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_instruction.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_module.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_opcode.h"
+#include "tensorflow/compiler/xla/map_util.h"
 #include "tensorflow/compiler/xla/service/call_graph.h"
+#include "tensorflow/compiler/xla/service/hlo_computation.h"
+#include "tensorflow/compiler/xla/service/hlo_instruction.h"
+#include "tensorflow/compiler/xla/service/hlo_module.h"
+#include "tensorflow/compiler/xla/service/hlo_opcode.h"
 #include "tensorflow/compiler/xla/shape_util.h"
 #include "tensorflow/compiler/xla/status.h"
 #include "tensorflow/compiler/xla/types.h"
 #include "tensorflow/compiler/xla/util.h"
-#include "tensorflow/tsl/platform/errors.h"
-#include "tensorflow/tsl/platform/logging.h"
+#include "tensorflow/core/lib/core/errors.h"
+#include "tensorflow/core/platform/logging.h"
 
 namespace xla {
 namespace {
@@ -42,15 +41,17 @@ using Workset = absl::flat_hash_set<const HloInstruction*>;
 
 void AddToWorklist(const HloInstruction* instruction, Worklist* worklist,
                    Workset* workset) {
-  if (workset->insert(instruction).second) {
+  if (!workset->contains(instruction)) {
     worklist->push_back(instruction);
+    workset->insert(instruction);
     VLOG(3) << "ADD instruction: " << instruction->name();
   }
 }
 
-using VisitorFunction = absl::FunctionRef<void(const ShapeIndex& /*index*/)>;
+using VisitorFunction = std::function<void(const ShapeIndex& /*index*/)>;
 
-void ForEachLiveIndex(const ShapeTree<bool>& index_tree, VisitorFunction func) {
+void ForEachLiveIndex(const ShapeTree<bool>& index_tree,
+                      const VisitorFunction& func) {
   index_tree.ForEachElement([&](const ShapeIndex& shape_index, bool live) {
     if (live) {
       func(shape_index);
@@ -66,17 +67,18 @@ void MarkLiveAtIndex(const HloInstruction* instruction,
                      const ShapeIndex& shape_index,
                      HloLivenessAnalysis::HloIndexMap* live_index_map,
                      Worklist* worklist, Workset* workset) {
-  std::unique_ptr<ShapeTree<bool>>& liveness = (*live_index_map)[instruction];
-  if (liveness == nullptr) {
-    liveness = std::make_unique<ShapeTree<bool>>(instruction->shape(),
-                                                 /*init_value=*/false);
+  auto it = live_index_map->find(instruction);
+  if (it == live_index_map->end()) {
+    auto it_added = live_index_map->emplace(
+        std::piecewise_construct, std::forward_as_tuple(instruction),
+        std::forward_as_tuple(instruction->shape(), /*init_value=*/false));
+    it = it_added.first;
   }
-  bool& alive = *liveness->mutable_element(shape_index);
-  if (!alive) {
+  if (it->second.element(shape_index) == false) {
     AddToWorklist(instruction, worklist, workset);
-    alive = true;
+    *it->second.mutable_element(shape_index) = true;
     VLOG(3) << "MARK instruction: " << instruction->name()
-            << " shape_index: " << shape_index;
+            << " shape_index: " << shape_index.ToString();
   }
 }
 
@@ -85,21 +87,23 @@ void MarkLiveAtAllIndices(const HloInstruction* instruction,
                           HloLivenessAnalysis::HloIndexMap* live_index_map,
                           Worklist* worklist, Workset* workset) {
   bool add_to_worklist = false;
-
-  std::unique_ptr<ShapeTree<bool>>& liveness = (*live_index_map)[instruction];
-  if (liveness == nullptr) {
-    liveness = std::make_unique<ShapeTree<bool>>(instruction->shape(),
-                                                 /*init_value=*/true);
+  auto it = live_index_map->find(instruction);
+  if (it == live_index_map->end()) {
+    live_index_map->emplace(
+        std::piecewise_construct, std::forward_as_tuple(instruction),
+        std::forward_as_tuple(instruction->shape(), /*init_value=*/true));
     add_to_worklist = true;
   } else {
-    for (auto& entry : *liveness) {
-      if (!entry.second) {
-        add_to_worklist = true;
-        entry.second = true;
-        VLOG(3) << "MARK instruction: " << instruction->name()
-                << " shape_index: " << entry.first;
-      }
-    }
+    ShapeUtil::ForEachSubshape(
+        instruction->shape(),
+        [&](const Shape& sub_shape, const ShapeIndex& shape_index) {
+          if (it->second.element(shape_index) == false) {
+            add_to_worklist = true;
+            *it->second.mutable_element(shape_index) = true;
+            VLOG(3) << "MARK instruction: " << instruction->name()
+                    << " shape_index: " << shape_index.ToString();
+          }
+        });
   }
   if (add_to_worklist) {
     AddToWorklist(instruction, worklist, workset);
@@ -109,16 +113,16 @@ void MarkLiveAtAllIndices(const HloInstruction* instruction,
 // Propagates liveness through Tuple instructions.
 // *) For each tuple operand:
 //   *) For tuple output shape index associated with operand:
-//     *) Propagate live shape indices to tuple operand at the associated
+//     *) Propgate live shape indices to tuple operand at the associated
 //        shape index in the operands output, and add to worklist.
 void PropagateLivenessThroughTuple(
     const HloInstruction* instruction,
     HloLivenessAnalysis::HloIndexMap* live_index_map, Worklist* worklist,
     Workset* workset) {
   CHECK_EQ(instruction->opcode(), HloOpcode::kTuple);
-  for (int64_t operand_index = 0; operand_index < instruction->operand_count();
+  for (int64 operand_index = 0; operand_index < instruction->operand_count();
        ++operand_index) {
-    const ShapeTree<bool>& index_tree = *live_index_map->at(instruction);
+    const ShapeTree<bool>& index_tree = FindOrDie(*live_index_map, instruction);
     ForEachLiveIndex(index_tree, [&](const ShapeIndex& shape_index) {
       if (shape_index.empty() || shape_index[0] != operand_index) {
         return;
@@ -148,7 +152,7 @@ void PropagateLivenessThroughGTE(
   // Mark operand top-level index.
   MarkLiveAtIndex(instruction->operand(0), {}, live_index_map, worklist,
                   workset);
-  const ShapeTree<bool>& index_tree = *live_index_map->at(instruction);
+  const ShapeTree<bool>& index_tree = FindOrDie(*live_index_map, instruction);
   // Propagate live shape indices along GTE -> Tuple edge.
   ForEachLiveIndex(index_tree, [&](const ShapeIndex& shape_index) {
     ShapeIndex operand_shape_index(shape_index);
@@ -167,7 +171,7 @@ void PropagateLivenessThroughWhile(
     HloLivenessAnalysis::HloIndexMap* live_index_map, Worklist* worklist,
     Workset* workset) {
   CHECK_EQ(instruction->opcode(), HloOpcode::kWhile);
-  const ShapeTree<bool>& index_tree = *live_index_map->at(instruction);
+  const ShapeTree<bool>& index_tree = FindOrDie(*live_index_map, instruction);
 
   ForEachLiveIndex(index_tree, [&](const ShapeIndex& shape_index) {
     // Propagate liveness to while body computation root instruction.
@@ -194,11 +198,12 @@ void PropagateLivenessToParameterCallers(
   CHECK_EQ(instruction->opcode(), HloOpcode::kParameter);
   const CallGraphNode& call_graph_node =
       call_graph->GetNode(instruction->parent());
-  if (call_graph_node.context() == CallContext::kControlFlow) {
+  if (call_graph_node.context() == CallContext::kSequential) {
     for (const CallSite& callsite : call_graph_node.caller_callsites()) {
       if (callsite.instruction()->opcode() == HloOpcode::kWhile) {
         auto* xla_while = callsite.instruction();
-        const ShapeTree<bool>& index_tree = *live_index_map->at(instruction);
+        const ShapeTree<bool>& index_tree =
+            FindOrDie(*live_index_map, instruction);
         ForEachLiveIndex(index_tree, [&](const ShapeIndex& shape_index) {
           // Propagate liveness to while result{shape_index}
           MarkLiveAtIndex(xla_while, shape_index, live_index_map, worklist,
@@ -223,7 +228,7 @@ void PropagateLivenessThroughControlFlow(
     Workset* workset, CallGraph* call_graph) {
   const CallGraphNode& call_graph_node =
       call_graph->GetNode(instruction->parent());
-  if (call_graph_node.context() == CallContext::kControlFlow) {
+  if (call_graph_node.context() == CallContext::kSequential) {
     for (const CallSite& callsite : call_graph_node.caller_callsites()) {
       HloInstruction* caller = callsite.instruction();
       if (caller->opcode() == HloOpcode::kWhile) {
@@ -237,30 +242,6 @@ void PropagateLivenessThroughControlFlow(
         // conditional, we mark the predicate operand live as well.
         MarkLiveAtIndex(caller->operand(0), {}, live_index_map, worklist,
                         workset);
-        // Mark the caller instruction live.
-        MarkLiveAtIndex(caller, {}, live_index_map, worklist, workset);
-        // Propagate liveness to the caller computation.
-        const HloComputation* callee_comp = instruction->parent();
-        // Initialize 'operand_index' to skip predictate operand.
-        int64_t operand_index = 1;
-        for (auto* caller_comp : caller->called_computations()) {
-          if (callee_comp == caller_comp) {
-            MarkLiveAtIndex(caller->operand(operand_index), {}, live_index_map,
-                            worklist, workset);
-            if (instruction->opcode() == HloOpcode::kParameter) {
-              // If 'instruction' is a parameter, propagate live shape indices
-              // to the associated callsite's argument shape indices.
-              const ShapeTree<bool>& index_tree =
-                  *live_index_map->at(instruction);
-              ForEachLiveIndex(index_tree, [&](const ShapeIndex& shape_index) {
-                MarkLiveAtIndex(caller->operand(operand_index), shape_index,
-                                live_index_map, worklist, workset);
-              });
-            }
-            break;
-          }
-          ++operand_index;
-        }
       }
     }
   }
@@ -279,7 +260,7 @@ HloLivenessAnalysis::HloLivenessAnalysis(const HloModule& module)
 void HloLivenessAnalysis::RunAnalysis() {
   Worklist worklist;
   Workset workset;
-  // Add entry computation root instruction.
+  // Add entry compuation root instruction.
   MarkLiveAtAllIndices(module_.entry_computation()->root_instruction(),
                        &live_index_map_, &worklist, &workset);
   for (auto* computation : module_.computations()) {
@@ -329,8 +310,10 @@ void HloLivenessAnalysis::RunAnalysis() {
 
 bool HloLivenessAnalysis::IsLive(const HloInstruction* instruction,
                                  const ShapeIndex& shape_index) const {
-  auto it = live_index_map_.find(instruction);
-  return (it != live_index_map_.end()) && it->second->element(shape_index);
+  if (ContainsKey(live_index_map_, instruction)) {
+    return FindOrDie(live_index_map_, instruction).element(shape_index);
+  }
+  return false;
 }
 
 /* static */

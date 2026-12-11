@@ -16,12 +16,9 @@ limitations under the License.
 #include "tensorflow/compiler/xla/service/computation_layout.h"
 
 #include <algorithm>
-#include <string>
-#include <utility>
 
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
-#include "tensorflow/compiler/xla/printer.h"
 #include "tensorflow/compiler/xla/types.h"
 
 namespace xla {
@@ -34,8 +31,6 @@ ComputationLayout::ComputationLayout(const ProgramShape& program_shape,
   }
   if (ignore_layouts) {
     SetToDefaultLayout();
-  } else {
-    SetToDefaultLayoutIfEmpty();
   }
 }
 
@@ -46,60 +41,29 @@ void ComputationLayout::SetToDefaultLayout() {
   result_layout_.SetToDefaultLayout();
 }
 
-void ComputationLayout::SetToDefaultLayoutIfEmpty() {
-  for (auto& parameter_layout : parameter_layouts_) {
-    if (!parameter_layout.LayoutIsSet()) {
-      parameter_layout.SetToDefaultLayout();
-    }
-  }
-  if (!result_layout_.LayoutIsSet()) {
-    result_layout_.SetToDefaultLayout();
-  }
-}
-
 bool ComputationLayout::LayoutIsSet() const {
   return absl::c_all_of(parameter_layouts_,
                         [](const ShapeLayout& s) { return s.LayoutIsSet(); }) &&
          result_layout_.LayoutIsSet();
 }
 
-void ComputationLayout::Print(Printer* printer) const {
-  printer->Append("(");
-  if (!parameter_layouts_.empty()) {
-    parameter_layouts_[0].Print(printer);
-    for (int i = 1; i < parameter_layouts_.size(); ++i) {
-      printer->Append(",");
-      parameter_layouts_[i].Print(printer);
-    }
+string ComputationLayout::ToString() const {
+  std::vector<string> params;
+  for (auto& param_layout : parameter_layouts_) {
+    params.push_back(param_layout.ToString());
   }
-  printer->Append(")->");
-  result_layout_.Print(printer);
-}
-
-std::string ComputationLayout::ToString() const {
-  StringPrinter printer;
-  Print(&printer);
-  return std::move(printer).ToString();
+  return absl::StrCat("(", absl::StrJoin(params, ", "), ") => ",
+                      result_layout_.ToString());
 }
 
 ProgramShape ComputationLayout::ComputeProgramShape() const {
   ProgramShape program_shape;
-  for (int64_t i = 0; i < parameter_layouts_.size(); ++i) {
+  for (int64 i = 0; i < parameter_layouts_.size(); ++i) {
     *program_shape.add_parameters() = parameter_layouts_[i].shape();
     *program_shape.add_parameter_names() = absl::StrCat("p", i);
   }
   *program_shape.mutable_result() = result_layout_.shape();
   return program_shape;
-}
-
-bool ComputationLayout::operator==(const ComputationLayout& other) const {
-  return result_layout() == other.result_layout() &&
-         parameter_layouts() == other.parameter_layouts();
-}
-
-bool ComputationLayout::operator!=(const ComputationLayout& other) const {
-  return result_layout() != other.result_layout() ||
-         parameter_layouts() != other.parameter_layouts();
 }
 
 }  // namespace xla

@@ -1,3 +1,5 @@
+// 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
+
 /* Copyright 2017 The TensorFlow Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -15,303 +17,98 @@ limitations under the License.
 
 #include "tensorflow/compiler/xla/service/gpu/gpu_compiler.h"
 
-#include <algorithm>
-#include <any>
-#include <functional>
-#include <iterator>
-#include <memory>
-#include <optional>
-#include <string>
-#include <system_error>  // NOLINT
-#include <utility>
-#include <variant>
-#include <vector>
+#include <stdlib.h>
 
+#include <atomic>
+#include <functional>
+#include <mutex>  // NOLINT(build/c++11): only using std::call_once, not mutex.
+#include <utility>
+
+#include "absl/memory/memory.h"
+#include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
-#include "absl/types/variant.h"
-#include "llvm/AsmParser/Parser.h"
 #include "llvm/IR/DiagnosticInfo.h"
 #include "llvm/IR/DiagnosticPrinter.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Verifier.h"
-#include "llvm/Support/raw_ostream.h"
-#include "llvm/Transforms/Utils/SplitModule.h"
-#include "mlir/Dialect/Func/IR/FuncOps.h"  // from @llvm-project
-#include "mlir/IR/BuiltinOps.h"  // from @llvm-project
-#include "mlir/IR/Diagnostics.h"  // from @llvm-project
-#include "tensorflow/compiler/xla/hlo/ir/hlo_instruction.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_instructions.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_module.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_opcode.h"
-#include "tensorflow/compiler/xla/hlo/transforms/hlo_constant_splitter.h"
-#include "tensorflow/compiler/xla/mlir/backends/gpu/transforms/passes.h"
-#include "tensorflow/compiler/xla/mlir/runtime/transforms/compilation_pipeline_gpu.h"
-#include "tensorflow/compiler/xla/mlir_hlo/transforms/gpu_passes.h"
-#include "tensorflow/compiler/xla/runtime/jit_executable.h"
+#include "tensorflow/compiler/xla/protobuf_util.h"
 #include "tensorflow/compiler/xla/service/algebraic_simplifier.h"
-#include "tensorflow/compiler/xla/service/all_gather_broadcast_reorder.h"
-#include "tensorflow/compiler/xla/service/all_gather_combiner.h"
-#include "tensorflow/compiler/xla/service/all_reduce_combiner.h"
-#include "tensorflow/compiler/xla/service/all_reduce_contiguous.h"
-#include "tensorflow/compiler/xla/service/all_reduce_folder.h"
-#include "tensorflow/compiler/xla/service/all_reduce_promotion.h"
-#include "tensorflow/compiler/xla/service/all_reduce_reassociate.h"
-#include "tensorflow/compiler/xla/service/all_to_all_decomposer.h"
-#include "tensorflow/compiler/xla/service/async_collective_creator.h"
 #include "tensorflow/compiler/xla/service/batchnorm_expander.h"
-#include "tensorflow/compiler/xla/service/bitcast_dtypes_expander.h"
-#include "tensorflow/compiler/xla/service/broadcast_canonicalizer.h"
 #include "tensorflow/compiler/xla/service/buffer_assignment.h"
 #include "tensorflow/compiler/xla/service/call_inliner.h"
-#include "tensorflow/compiler/xla/service/collectives_schedule_linearizer.h"
-#include "tensorflow/compiler/xla/service/comparison_expander.h"
-#include "tensorflow/compiler/xla/service/conditional_canonicalizer.h"
 #include "tensorflow/compiler/xla/service/conditional_simplifier.h"
-#include "tensorflow/compiler/xla/service/convert_mover.h"
-#include "tensorflow/compiler/xla/service/convolution_4d_expander.h"
-#include "tensorflow/compiler/xla/service/convolution_pred_expander.h"
-#include "tensorflow/compiler/xla/service/copy_insertion.h"
+#include "tensorflow/compiler/xla/service/convolution_group_converter.h"
 #include "tensorflow/compiler/xla/service/dot_decomposer.h"
-#include "tensorflow/compiler/xla/service/dot_merger.h"
 #include "tensorflow/compiler/xla/service/dump.h"
-#include "tensorflow/compiler/xla/service/dynamic_dimension_simplifier.h"
 #include "tensorflow/compiler/xla/service/dynamic_index_splitter.h"
-#include "tensorflow/compiler/xla/service/dynamic_padder.h"
-#include "tensorflow/compiler/xla/service/eigh_expander.h"
 #include "tensorflow/compiler/xla/service/flatten_call_graph.h"
-#include "tensorflow/compiler/xla/service/float_normalization.h"
-#include "tensorflow/compiler/xla/service/gather_expander.h"
-#include "tensorflow/compiler/xla/service/gather_simplifier.h"
-#include "tensorflow/compiler/xla/service/gpu/alias_passthrough_params.h"
-#include "tensorflow/compiler/xla/service/gpu/all_reduce_blueconnect.h"
-#include "tensorflow/compiler/xla/service/gpu/compile_module_to_llvm_ir.h"
-#include "tensorflow/compiler/xla/service/gpu/conv_layout_normalization.h"
-#include "tensorflow/compiler/xla/service/gpu/dot_dimension_sorter.h"
+#include "tensorflow/compiler/xla/service/gpu/cudnn_batchnorm_rewriter.h"
 #include "tensorflow/compiler/xla/service/gpu/fusion_merger.h"
-#include "tensorflow/compiler/xla/service/gpu/gemm_broadcast_folding_rewriter.h"
-#include "tensorflow/compiler/xla/service/gpu/gemm_rewriter.h"
-#include "tensorflow/compiler/xla/service/gpu/gemm_rewriter_triton.h"
-#include "tensorflow/compiler/xla/service/gpu/gpu_async_collective_annotator.h"
 #include "tensorflow/compiler/xla/service/gpu/gpu_constants.h"
-#include "tensorflow/compiler/xla/service/gpu/gpu_conv_algorithm_picker.h"
-#include "tensorflow/compiler/xla/service/gpu/gpu_conv_rewriter.h"
-#include "tensorflow/compiler/xla/service/gpu/gpu_device_info.h"
+#include "tensorflow/compiler/xla/service/gpu/gpu_copy_insertion.h"
 #include "tensorflow/compiler/xla/service/gpu/gpu_executable.h"
-#include "tensorflow/compiler/xla/service/gpu/gpu_float_support.h"
-#include "tensorflow/compiler/xla/service/gpu/gpu_hlo_cost_analysis.h"
 #include "tensorflow/compiler/xla/service/gpu/gpu_hlo_schedule.h"
+#include "tensorflow/compiler/xla/service/gpu/gpu_hlo_support_checker.h"
 #include "tensorflow/compiler/xla/service/gpu/gpu_layout_assignment.h"
-#include "tensorflow/compiler/xla/service/gpu/gpu_reduce_scatter_creator.h"
 #include "tensorflow/compiler/xla/service/gpu/gpu_sanitize_constant_names.h"
 #include "tensorflow/compiler/xla/service/gpu/gpu_scatter_expander.h"
-#include "tensorflow/compiler/xla/service/gpu/gpu_serializable_autotuner.h"
-#include "tensorflow/compiler/xla/service/gpu/gpu_shape_verifier.h"
-#include "tensorflow/compiler/xla/service/gpu/hlo_fusion_stats.h"
-#include "tensorflow/compiler/xla/service/gpu/horizontal_input_fusion.h"
-#include "tensorflow/compiler/xla/service/gpu/horizontal_loop_fusion.h"
 #include "tensorflow/compiler/xla/service/gpu/instruction_fusion.h"
 #include "tensorflow/compiler/xla/service/gpu/ir_emission_utils.h"
 #include "tensorflow/compiler/xla/service/gpu/ir_emitter_context.h"
 #include "tensorflow/compiler/xla/service/gpu/ir_emitter_unnested.h"
-#include "tensorflow/compiler/xla/service/gpu/matmul_utils.h"
-#include "tensorflow/compiler/xla/service/gpu/metrics.h"
-#include "tensorflow/compiler/xla/service/gpu/move_copy_to_users.h"
+#include "tensorflow/compiler/xla/service/gpu/llvm_gpu_backend/gpu_backend_lib.h"
 #include "tensorflow/compiler/xla/service/gpu/multi_output_fusion.h"
-#include "tensorflow/compiler/xla/service/gpu/reduction_degenerate_dim_remover.h"
-#include "tensorflow/compiler/xla/service/gpu/reduction_dimension_grouper.h"
-#include "tensorflow/compiler/xla/service/gpu/reduction_layout_normalizer.h"
-#include "tensorflow/compiler/xla/service/gpu/reduction_splitter.h"
-#include "tensorflow/compiler/xla/service/gpu/runtime_intrinsics.h"
-#include "tensorflow/compiler/xla/service/gpu/scatter_slice_simplifier.h"
-#include "tensorflow/compiler/xla/service/gpu/topk_specializer.h"
-#include "tensorflow/compiler/xla/service/gpu/tree_reduction_rewriter.h"
+#include "tensorflow/compiler/xla/service/gpu/partition_assignment.h"
+#include "tensorflow/compiler/xla/service/gpu/stream_assignment.h"
+#include "tensorflow/compiler/xla/service/gpu/stream_executor_util.h"
+#include "tensorflow/compiler/xla/service/gpu/target_constants.h"
+#include "tensorflow/compiler/xla/service/gpu/thunk_schedule.h"
 #include "tensorflow/compiler/xla/service/gpu/variadic_op_splitter.h"
-#include "tensorflow/compiler/xla/service/hlo_computation_deduplicator.h"
+#include "tensorflow/compiler/xla/service/hlo_computation.h"
 #include "tensorflow/compiler/xla/service/hlo_constant_folding.h"
 #include "tensorflow/compiler/xla/service/hlo_cse.h"
+#include "tensorflow/compiler/xla/service/hlo_dataflow_analysis.h"
 #include "tensorflow/compiler/xla/service/hlo_dce.h"
+#include "tensorflow/compiler/xla/service/hlo_element_type_converter.h"
+#include "tensorflow/compiler/xla/service/hlo_get_dimension_size_rewriter.h"
+#include "tensorflow/compiler/xla/service/hlo_instruction.h"
 #include "tensorflow/compiler/xla/service/hlo_pass_fix.h"
 #include "tensorflow/compiler/xla/service/hlo_pass_pipeline.h"
+#include "tensorflow/compiler/xla/service/hlo_proto_util.h"
+#include "tensorflow/compiler/xla/service/hlo_subcomputation_unification.h"
 #include "tensorflow/compiler/xla/service/hlo_verifier.h"
-#include "tensorflow/compiler/xla/service/layout_normalization.h"
 #include "tensorflow/compiler/xla/service/llvm_ir/llvm_util.h"
-#include "tensorflow/compiler/xla/service/logistic_expander.h"
-#include "tensorflow/compiler/xla/service/loop_schedule_linearizer.h"
-#include "tensorflow/compiler/xla/service/operand_upcaster.h"
-#include "tensorflow/compiler/xla/service/qr_expander.h"
-#include "tensorflow/compiler/xla/service/real_imag_expander.h"
-#include "tensorflow/compiler/xla/service/reduce_decomposer.h"
-#include "tensorflow/compiler/xla/service/reduce_scatter_combiner.h"
-#include "tensorflow/compiler/xla/service/reduce_scatter_reassociate.h"
-#include "tensorflow/compiler/xla/service/reshape_decomposer.h"
+#include "tensorflow/compiler/xla/service/mem_wasted_on_passthrough_params.h"
+#include "tensorflow/compiler/xla/service/reduce_precision_insertion.h"
 #include "tensorflow/compiler/xla/service/reshape_mover.h"
-#include "tensorflow/compiler/xla/service/result_caster.h"
-#include "tensorflow/compiler/xla/service/rng_bit_generator_expander.h"
 #include "tensorflow/compiler/xla/service/rng_expander.h"
-#include "tensorflow/compiler/xla/service/scatter_simplifier.h"
-#include "tensorflow/compiler/xla/service/sharding_propagation.h"
-#include "tensorflow/compiler/xla/service/sharding_remover.h"
-#include "tensorflow/compiler/xla/service/simplify_fp_conversions.h"
 #include "tensorflow/compiler/xla/service/slice_sinker.h"
 #include "tensorflow/compiler/xla/service/slow_operation_alarm.h"
 #include "tensorflow/compiler/xla/service/sort_simplifier.h"
-#include "tensorflow/compiler/xla/service/spmd/collective_permute_motion.h"
-#include "tensorflow/compiler/xla/service/spmd/stateful_rng_spmd_partitioner.h"
 #include "tensorflow/compiler/xla/service/stable_sort_expander.h"
-#include "tensorflow/compiler/xla/service/stochastic_convert_decomposer.h"
-#include "tensorflow/compiler/xla/service/topk_rewriter.h"
 #include "tensorflow/compiler/xla/service/transpose_folding.h"
 #include "tensorflow/compiler/xla/service/tuple_simplifier.h"
-#include "tensorflow/compiler/xla/service/while_loop_all_reduce_code_motion.h"
 #include "tensorflow/compiler/xla/service/while_loop_constant_sinking.h"
 #include "tensorflow/compiler/xla/service/while_loop_simplifier.h"
 #include "tensorflow/compiler/xla/service/while_loop_trip_count_annotator.h"
 #include "tensorflow/compiler/xla/service/zero_sized_hlo_elimination.h"
 #include "tensorflow/compiler/xla/status_macros.h"
-#include "tensorflow/compiler/xla/stream_executor/cuda/cuda_platform_id.h"
-#include "tensorflow/compiler/xla/stream_executor/device_description.h"
-#include "tensorflow/compiler/xla/stream_executor/device_description.pb.h"
-#include "tensorflow/compiler/xla/stream_executor/dnn.h"
-#include "tensorflow/compiler/xla/stream_executor/rocm/rocm_platform_id.h"
-#include "tensorflow/compiler/xla/stream_executor/stream_executor.h"
-#include "tensorflow/compiler/xla/stream_executor/stream_executor_pimpl.h"
+#include "tensorflow/compiler/xla/types.h"
 #include "tensorflow/compiler/xla/util.h"
-#include "tensorflow/compiler/xla/xla_data.pb.h"
-#include "tensorflow/tsl/platform/blocking_counter.h"
-#include "tensorflow/tsl/platform/casts.h"
-#include "tensorflow/tsl/platform/env.h"
-#include "tensorflow/tsl/platform/errors.h"
-#include "tensorflow/tsl/platform/statusor.h"
-#include "tensorflow/tsl/platform/threadpool.h"
-#include "tensorflow/tsl/profiler/lib/traceme.h"
-
-#if GOOGLE_CUDA
-#include "tensorflow/compiler/xla/service/gpu/gemm_algorithm_picker.h"
-#include "tensorflow/compiler/xla/service/gpu/triton_autotuner.h"
-#endif  // GOOGLE_CUDA
+#include "tensorflow/core/lib/core/status.h"
+#include "tensorflow/core/lib/gtl/cleanup.h"
+#include "tensorflow/core/lib/io/path.h"
+#include "tensorflow/core/platform/env.h"
+#include "tensorflow/core/platform/logging.h"
+#include "tensorflow/core/platform/regexp.h"
+#include "tensorflow/core/platform/stream_executor_no_cuda.h"
+#include "tensorflow/core/platform/subprocess.h"
+#include "tensorflow/core/platform/tracing.h"
+#include "tensorflow/core/profiler/lib/traceme.h"
 
 namespace xla {
 namespace gpu {
-namespace {
-
-bool ConvIsLowerable(HloInstruction* conv) {
-  return GpuConvRewriter::ConvIsLowerable(conv);
-}
-
-// CollectivesScheduleLinearizer enforces a total ordering between collectives
-// to work around (1) divergence in initial HLOs across executables that are
-// communicating with each other using HLO collectives, and (2) divergence in
-// executables introduced due to auto tuning, specifically the use of extra
-// scratch space for convolutions.
-// We always apply this pass when not using SPMD (where initial HLO divergence
-// may be possible). This function decided whether to apply this pass when using
-// SPMD partitioning. When using SPMD, if convolutions are present in the code
-// and we are using "online" autotuning (i.e., not AOT) we need to use the pass,
-// else we do not need to enable the pass.
-bool RequiresCollectiveScheduleLinearizer(const HloModule* module) {
-  for (const HloComputation* comp : module->MakeNonfusionComputations()) {
-    for (const HloInstruction* inst : comp->instructions()) {
-      if (GpuConvAlgorithmPicker::IsCandidate(inst)) {
-        return true;
-      }
-    }
-  }
-  // No convolution auto-tuning candidates found in the module.
-  return false;
-}
-
-// Depending on xla_gpu_force_compilation_parallelism setting either return an
-// existing thread pool, or none, or create a new one.
-tsl::thread::ThreadPool* GetThreadPool(
-    tsl::thread::ThreadPool* existing_thread_pool,
-    std::optional<tsl::thread::ThreadPool>& overriding_thread_pool,
-    int xla_gpu_force_compilation_parallelism) {
-  switch (xla_gpu_force_compilation_parallelism) {
-    case 0:
-      return existing_thread_pool;
-    case 1:
-      return nullptr;
-    default:
-      overriding_thread_pool.emplace(tsl::Env::Default(), "",
-                                     xla_gpu_force_compilation_parallelism);
-      return &*overriding_thread_pool;
-  }
-}
-}  // end anonymous namespace
-
-StatusOr<std::unique_ptr<Executable>>
-GpuXlaRuntimeAotCompilationResult::LoadExecutable(
-    Compiler* compiler, se::StreamExecutor* executor) const {
-  XlaRuntimeExecutableProto xla_runtime_executable =
-      xla_runtime_gpu_executable_.xla_runtime_executable();
-  TF_ASSIGN_OR_RETURN(HloModuleConfig hlo_module_config,
-                      HloModule::CreateModuleConfigFromProto(
-                          xla_runtime_executable.hlo_module_proto(),
-                          GetDebugOptionsFromFlags()));
-  TF_ASSIGN_OR_RETURN(
-      std::unique_ptr<HloModule> hlo_module,
-      HloModule::CreateFromProto(xla_runtime_executable.hlo_module_proto(),
-                                 hlo_module_config));
-  auto gpu_compiler = tensorflow::down_cast<GpuCompiler*>(compiler);
-
-  std::vector<GpuExecutable::ConstantInfo> constants;
-  for (auto& cst : xla_runtime_gpu_executable_.constants()) {
-    GpuExecutable::ConstantInfo constant = {
-        cst.symbol_name(),
-        {cst.content().begin(), cst.content().end()},
-        cst.allocation_index()};
-    constants.push_back(std::move(constant));
-  }
-
-  return GpuExecutable::LoadFromObjFile(
-      std::move(hlo_module), xla_runtime_executable.obj_file(),
-      xla_runtime_executable.mlir_module(),
-      xla_runtime_gpu_executable_.entry_func_attrs(),
-      GetDebugOptionsFromFlags(), xla_runtime_gpu_executable_.gpu_asm_text(),
-      xla_runtime_gpu_executable_.gpu_binary(), std::move(constants),
-      gpu_compiler->GetGpuVersion(executor), executor);
-}
-
-GpuTargetConfig::GpuTargetConfig(const se::GpuTargetConfigProto& proto)
-    : gpu_device_info(proto.gpu_device_info()),
-      platform_name(proto.platform_name()),
-      dnn_version_info(proto.dnn_version_info()) {
-  if (proto.has_cuda_compute_capability()) {
-    stream_executor::CudaComputeCapability cuda_compute_capability(
-        proto.cuda_compute_capability());
-    gpu_version = cuda_compute_capability;
-  } else {
-    CHECK(proto.has_rocm_compute_capability());
-    stream_executor::RocmComputeCapability rocm_compute_capability(
-        proto.rocm_compute_capability());
-    gpu_version = rocm_compute_capability;
-  }
-
-  device_description_str = proto.device_description_str();
-}
-
-se::GpuTargetConfigProto GpuTargetConfig::ToProto() const {
-  se::GpuTargetConfigProto proto;
-  *proto.mutable_gpu_device_info() = gpu_device_info.ToProto();
-
-  if (std::holds_alternative<se::CudaComputeCapability>(gpu_version)) {
-    auto cuda_compute_capability =
-        std::get<se::CudaComputeCapability>(gpu_version);
-    *proto.mutable_cuda_compute_capability() =
-        cuda_compute_capability.ToProto();
-  } else {
-    auto rocm_compute_capability =
-        std::get<se::RocmComputeCapability>(gpu_version);
-    *proto.mutable_rocm_compute_capability() =
-        rocm_compute_capability.ToProto();
-  }
-
-  proto.set_platform_name(platform_name);
-  *proto.mutable_dnn_version_info() = dnn_version_info.ToProto();
-  proto.set_device_description_str(device_description_str);
-  return proto;
-}
 
 GpuCompiler::GpuCompiler(se::Platform::Id platform_id,
                          const char* target_triple, const char* data_layout)
@@ -321,257 +118,96 @@ GpuCompiler::GpuCompiler(se::Platform::Id platform_id,
       pointer_size_(llvm::DataLayout(data_layout)
                         .getPointerSize(0 /* default address space */)) {}
 
-namespace {
-// Adds the HloVerifier for GPU to the given pipeline.
-void AddHloVerifier(HloPassPipeline* pipeline, HloVerifierOpts&& opts = {},
-                    bool debug_only = false) {
-  std::unique_ptr<TargetVerifierMetadata> verifier_metadata =
-      std::make_unique<GpuVerifierMetadata>(std::move(opts));
-  if (debug_only) {
-    pipeline->AddInvariantCheckerDebug<HloVerifier>(
-        std::move(verifier_metadata), "hlo verifier (debug)");
-  } else {
-    pipeline->AddInvariantChecker<HloVerifier>(std::move(verifier_metadata),
-                                               "hlo verifier");
-  }
-}
-}  // namespace
-
 // Runs optimization passes on the given HLO module.
-Status GpuCompiler::OptimizeHloModule(HloModule* hlo_module,
-                                      se::StreamExecutor* stream_exec,
-                                      const CompileOptions& options,
-                                      const GpuTargetConfig& gpu_target_config,
-                                      const AutotuneResults* autotune_results) {
-  const DebugOptions& debug_options = hlo_module->config().debug_options();
-
-  AlgebraicSimplifierOptions layout_insensitive_algsimp_opts({},
-                                                             ConvIsLowerable);
-
-  // GPU only supports canonical convolutions.
-  layout_insensitive_algsimp_opts.set_supports_non_canonical_dots(false);
-
-  // "slow" minmax means we propagate nan.
-  layout_insensitive_algsimp_opts.set_minmax_propagate_nan(
-      !debug_options.xla_gpu_enable_fast_min_max());
-
-  // Always simplify reduce(transpose(x)) and reduce(reshape(x)), even when
-  // the transpose/reshape has multiple users.  This helps int8 models, which
-  // tend to have lots of transpose+reshape's (converting between NCHW and
-  // NCHW_VECT_C).  Without this, those reshape+transposes can get materialized
-  // out, which is really bad for perf.
-  layout_insensitive_algsimp_opts
-      .set_unconditionally_simplify_reduce_of_transpose_or_reshape(true);
-
-  if (gpu_target_config.platform_name == "ROCM") {
-    layout_insensitive_algsimp_opts.set_enable_conv_operand_swap(false);
-  }
-
-  HloPassPipeline pre_spmd_pipeline("pre-spmd-partitioner");
-  // Run some IR cleanup passes before running the SPMD partitioning
-  // passes.
-  pre_spmd_pipeline.AddPass<CallInliner>();
-  pre_spmd_pipeline.AddPass<ZeroSizedHloElimination>();
-  pre_spmd_pipeline.AddPass<ConditionalCanonicalizer>();
-  // The SPMD partitioner would mess up the sort+slice structure, so we need to
-  // rewrite Topk before that happens.
-  pre_spmd_pipeline.AddPass<TopkRewriter>(
-      [](const HloSortInstruction*, int64_t) { return true; });
-
-  TF_RETURN_IF_ERROR(pre_spmd_pipeline.Run(hlo_module).status());
-
-  const int64_t num_partitions = hlo_module->config().num_partitions();
-  if (num_partitions > 1) {
-    if (!hlo_module->config().use_spmd_partitioning()) {
-      return InvalidArgument(
-          "num_partitions=%d but SPMD partitioning not enabled.",
-          num_partitions);
-    }
-    HloPassPipeline spmd_pipeline("spmd-partitioner");
-    HloPassPipeline& spmd_simplify =
-        spmd_pipeline.AddPass<HloPassFix<HloPassPipeline>>("spmd-simplify");
-
-    spmd_simplify.AddPass<AlgebraicSimplifier>(layout_insensitive_algsimp_opts);
-
-    spmd_simplify.AddPass<SortSimplifier>();
-    spmd_simplify.AddPass<TupleSimplifier>();
-    spmd_simplify.AddPass<ScatterSimplifier>();
-    spmd_simplify.AddPass<ScatterExpander>(
-        ScatterExpander::kEliminateSimpleScatters);
-    spmd_simplify.AddPass<GatherSimplifier>();
-    spmd_simplify.AddPass<GatherExpander>(
-        GatherExpander::kEliminateSimpleGathers);
-    spmd_simplify.AddPass<WhileLoopConstantSinking>();
-    spmd_simplify.AddPass<WhileLoopSimplifier>();
-
-    spmd_simplify.AddPass<ReshapeMover>();
-    spmd_simplify.AddPass<HloConstantFolding>();
-    spmd_simplify.AddPass<ConditionalSimplifier>();
-    spmd_simplify.AddPass<HloDCE>();
-
-    spmd_pipeline.AddPass<HloConstantSplitter>();
-    spmd_pipeline.AddPass<ShardingPropagation>(
-        /*is_spmd=*/true, /*propagate_metadata=*/false,
-        hlo_module->config().allow_spmd_sharding_propagation_to_output());
-    spmd_pipeline.AddPass<spmd::StatefulRngSpmdPartitioner>(
-        num_partitions, hlo_module->config().replica_count());
-    spmd_pipeline.AddPass<CollectivePermuteMotion>();
-    TF_RETURN_IF_ERROR(spmd_pipeline.Run(hlo_module).status());
-  } else {
-    HloPassPipeline sharding_removal_pipeline("sharding-removal");
-    // Remove redundant sharding ops when partition_count == 1.
-    sharding_removal_pipeline.AddPass<ShardingRemover>();
-    sharding_removal_pipeline.AddPass<HloDCE>();
-    TF_RETURN_IF_ERROR(sharding_removal_pipeline.Run(hlo_module).status());
-  }
-
+Status GpuCompiler::OptimizeHloModule(
+    HloModule* hlo_module, se::StreamExecutor* stream_exec,
+    se::DeviceMemoryAllocator* device_allocator) {
   {
     HloPassPipeline pipeline("optimization");
-    AddHloVerifier(&pipeline);
-    pipeline.AddPass<TopkSpecializer>();
-    pipeline.AddPass<TopkDecomposer>();
-    pipeline.AddPass<AllToAllDecomposer>();
-
-    HloPredicate upcaster_filter = [&](const HloInstruction* instr) {
-      return !stream_exec->GetDeviceDescription()
-                  .cuda_compute_capability()
-                  .IsAtLeast(se::CudaComputeCapability::VOLTA) ||
-             !gpu::IsMatrixMultiplication(*instr);
-    };
-
-    pipeline.AddPass<OperandUpcaster>(upcaster_filter);
-    pipeline.AddPass<ResultCaster>(upcaster_filter);
+    pipeline.AddInvariantChecker<HloVerifier>(/*layout_sensitive=*/false,
+                                              /*allow_mixed_precision=*/false);
 
     // Expand random number generation.
     pipeline.AddPass<RngExpander>();
-    pipeline.AddPass<RngBitGeneratorExpander>(RandomAlgorithm::RNG_PHILOX);
-
-    // Comparison total order expander
-    pipeline.AddPass<ComparisonExpander>();
 
     // Remove zero-sized HLO from the input so that other passes don't have to
     // handle it.
     pipeline.AddPass<ZeroSizedHloElimination>();
 
-    if (debug_options.xla_gpu_deterministic_ops()) {
-      // Scatter can be indeterministic if indices are not unique or a non
-      // associative combiner function is used. Eliminate these Scatter ops.
-      pipeline.AddPass<ScatterExpander>(
-          ScatterExpander::kEliminateIndeterminisitcScatters);
-    }
-    // Scatters unsupported on XLA:GPU are eliminated.
     pipeline.AddPass<GpuScatterExpander>();
 
-    // TODO(phawkins): replace QR and Eigh decompositions with calls to
-    // cuSOLVER.
-    pipeline.AddPass<QrExpander>();
-    pipeline.AddPass<EighExpander>();
-
     pipeline.AddPass<DynamicIndexSplitter>();
+    pipeline.AddPass<GpuHloSupportChecker>();
+    ReducePrecisionInsertion::AddPasses(
+        &pipeline, hlo_module->config().debug_options(),
+        ReducePrecisionInsertion::PassTiming::BEFORE_OPTIMIZATION);
 
     // TODO(b/64094172): make Call work on GPU instead of inlining.
     pipeline.AddPass<CallInliner>();
-
-    pipeline.AddPass<DotDimensionSorter>();
+    auto cost_model = [](HloInstruction* conv) {
+      // We need a cost model for GPUs. Currently, do nothing.
+      return false;
+    };
     pipeline.AddPass<DotDecomposer>();
-
-    pipeline.AddPass<StochasticConvertDecomposer>();
-
-    pipeline.AddPass<Convolution4DExpander>();
-
-    // Replace PRED convolutions with F16.
-    pipeline.AddPass<ConvolutionPredExpander>();
-
+    pipeline.AddPass<ConvolutionGroupConverter>(
+        cost_model,
+        /*convert_batch_groups_only=*/true);
     // Expand the sort op to support stable sorting if required.
     pipeline.AddPass<StableSortExpander>();
+    // Convert BF16 operations to F32 operations so that the GPU backend can
+    // support BF16 operations without directly implementing a BF16 lowering for
+    // most ops.
+    pipeline.AddPass<HloElementTypeConverter>(BF16, F32);
 
-    pipeline.AddPass<BatchNormExpander>(
-        /*rewrite_training_op=*/true,
-        /*rewrite_inference_op=*/true,
-        /*rewrite_grad_op=*/true);
+    {
+      auto& pass =
+          pipeline.AddPass<HloPassFix<HloPassPipeline>>("simplification");
+      pass.AddInvariantChecker<HloVerifier>(/*layout_sensitive=*/false,
+                                            /*allow_mixed_precision=*/false);
 
-    pipeline.AddPass<LogisticExpander>();
-    pipeline.AddPass<ConditionalCanonicalizer>();
-    pipeline.AddPass<DynamicDimensionSimplifier>();
-
-    DynamicPadderOptions dynamic_padder_options;
-
-    switch (hlo_module->config().debug_options().xla_gpu_shape_checks()) {
-      case DebugOptions::IGNORE:
-        dynamic_padder_options.shape_check_mode =
-            DynamicDimensionInference::ShapeCheckMode::kIgnore;
-        break;
-      case DebugOptions::RUNTIME: {
-        dynamic_padder_options.shape_check_mode =
-            DynamicDimensionInference::ShapeCheckMode::kRuntime;
-        dynamic_padder_options.assertion_generator = [&](HloInstruction* inst) {
-          auto created = Cast<HloCustomCallInstruction>(
-              inst->parent()->AddInstruction(HloInstruction::CreateCustomCall(
-                  ShapeUtil::MakeTokenShape(), {inst},
-                  kXlaGpuAssertCustomCallTag,
-                  "Buffers have different size at runtime",
-                  API_VERSION_STATUS_RETURNING)));
-          created->set_custom_call_has_side_effect(true);
-        };
-        break;
+      // If cudnn batchnorms are enabled, rewrite batchnorm HLOs to cudnn calls
+      // where possible.  Not every batchnorm op can be implemented as a call to
+      // cudnn, so decompose any remaining batchnorm ops into a soup of HLOs.
+      if (hlo_module->config().debug_options().xla_gpu_use_cudnn_batchnorm()) {
+        pass.AddPass<CudnnBatchNormRewriter>();
       }
-      case DebugOptions::COMPILE_TIME:
-        dynamic_padder_options.shape_check_mode =
-            DynamicDimensionInference::ShapeCheckMode::kCompileTime;
-        break;
-      default:
-        LOG(FATAL) << "Unreachable";
-    }
+      pass.AddPass<BatchNormExpander>(
+          /*rewrite_training_op=*/true,
+          /*rewrite_inference_op=*/true,
+          /*rewrite_grad_op=*/true);
 
-    pipeline.AddPass<DynamicPadder>(dynamic_padder_options);
-
-    // Build simplification pipeline.  The passes in here are run to a fixed
-    // point.
-    [&, &pipeline =
-            pipeline.AddPass<HloPassFix<HloPassPipeline>>("simplification")] {
-      AddHloVerifier(&pipeline, HloVerifierOpts{}, /*debug_only=*/true);
+      pipeline.AddPass<HloGetDimensionSizeRewriter>();
 
       // BatchNormExpander can create zero-sized ops, so zero-sized HLO
       // elimination has to come after that pass.
       pipeline.AddPass<ZeroSizedHloElimination>();
 
-      pipeline.AddPass<GatherSimplifier>();
-      pipeline.AddPass<GatherExpander>(GatherExpander::kEliminateSimpleGathers);
-      pipeline.AddPass<ScatterSimplifier>();
-      pipeline.AddPass<ScatterExpander>(
-          ScatterExpander::kEliminateSimpleScatters);
-      pipeline.AddPass<ScatterSliceSimplifier>();
-      pipeline.AddPass<AlgebraicSimplifier>(layout_insensitive_algsimp_opts);
-      pipeline.AddPass<BitcastDtypesExpander>();
-      // AlgebraicSimplifier may add contracting dimensions to a dot.
-      pipeline.AddPass<DotDimensionSorter>();
-      pipeline.AddPass<DotDecomposer>();
-      // Only merge "smallish" dots.  This threshold was not set carefully, but
-      // so far we know that 1mb is too small.
-      pipeline.AddPass<DotMerger>(/*max_size_to_merge=*/int64_t{16} << 20);
-      pipeline.AddPass<SortSimplifier>();
-      pipeline.AddPass<TupleSimplifier>();
-      pipeline.AddPass<WhileLoopConstantSinking>();
-      pipeline.AddPass<WhileLoopSimplifier>();
-      pipeline.AddPass<SliceSinker>();
-      pipeline.AddPass<ReshapeMover>();
-      pipeline.AddPass<HloConstantFolding>();
-      pipeline.AddPass<ConditionalSimplifier>();
-      pipeline.AddPass<RealImagExpander>();
-      pipeline.AddPass<TransposeFolding>(CanFoldTransposeOperandIntoDot);
-      pipeline.AddPass<HloCSE>(/*is_layout_sensitive=*/false);
-      pipeline.AddPass<HloDCE>();
-    }();
+      AlgebraicSimplifierOptions options;
+      pass.AddPass<AlgebraicSimplifier>(options);
+      pass.AddPass<SortSimplifier>();
+      pass.AddPass<TupleSimplifier>();
+      pass.AddPass<WhileLoopConstantSinking>();
+      pass.AddPass<WhileLoopSimplifier>();
 
-    // ConvertMover and ReshapeMover fight with each other: ConvertMover wants
-    // to move some converts down the graph, but ReshapeMover wants to move them
-    // up the graph.  As a compromise, let ReshapeMover run to a fixed point,
-    // and then run ConvertMover + algsimp to a fixed point.
-    [&, &pipeline =
-            pipeline.AddPass<HloPassFix<HloPassPipeline>>("simplification-2")] {
-      pipeline.AddPass<ConvertMover>();
-      pipeline.AddPass<AlgebraicSimplifier>(layout_insensitive_algsimp_opts);
-    }();
+      // TODO(b/134075051): Re-enable after b/134075051 is fixed.
+      // pass.AddPass<SliceSinker>();
+
+      pass.AddPass<HloDCE>();
+      pass.AddPass<ReshapeMover>();
+      pass.AddPass<HloConstantFolding>();
+      pass.AddPass<ConditionalSimplifier>();
+    }
+
+    pipeline.AddPass<TransposeFolding>(
+        [](const HloInstruction& dot,
+           const TransposeFolding::OperandIndices& candidate_operands) {
+          return IsMatrixMultiplication(dot)
+                     ? candidate_operands
+                     : TransposeFolding::OperandIndices{};
+        },
+        TransposeFolding::NeverFoldTranspose);
+    pipeline.AddPass<HloCSE>(/*is_layout_sensitive=*/false);
+    pipeline.AddPass<HloDCE>();
 
     // Run WhileLoopTripCountAnnotator at the end of the simplification
     // pipeline, before layout assignment and fusion.  This pass does some
@@ -583,60 +219,13 @@ Status GpuCompiler::OptimizeHloModule(HloModule* hlo_module,
     // annotations added by this pass may not be correct after the
     // modifications.
     pipeline.AddPass<WhileLoopTripCountAnnotator>();
-    pipeline.AddPass<HloComputationDeduplicator>(
-        /*mark_fusion_duplications=*/false);
     TF_RETURN_IF_ERROR(pipeline.Run(hlo_module).status());
-  }
-
-  // Optimize collectives generated by SPMD partitioning. Enable these passes
-  // otherwise as well so that all collectives can get these optimizations.
-  {
-    HloPassPipeline collectives_pipeline("collective-optimizations");
-    collectives_pipeline.AddPass<AllReduceFolder>();
-    collectives_pipeline.AddPass<ReduceScatterCreator>();
-    collectives_pipeline.AddPass<AllReduceReassociate>(
-        debug_options.xla_gpu_enable_reassociation_for_converted_ar());
-    collectives_pipeline.AddPass<ReduceScatterReassociate>();
-    collectives_pipeline.AddPass<WhileLoopAllReduceCodeMotion>(
-        /*enable_reduce_scatter=*/hlo_module->config()
-            .debug_options()
-            .xla_gpu_enable_while_loop_reduce_scatter_code_motion());
-
-    // Run algebraic simplifier to reshape(broadcast) into a broadcast when
-    // the reshape is just adding a unit dimension. This will help with the
-    // AllGatherBroadcastReorder pass.
-    collectives_pipeline.AddPass<AlgebraicSimplifier>(
-        layout_insensitive_algsimp_opts);
-
-    collectives_pipeline.AddPass<AllGatherBroadcastReorder>();
-
-    // promote 16 bit integer all-reduce and reduce-scatter to 32-bit.
-    const std::pair<PrimitiveType, PrimitiveType> ar_promoted_types[] = {
-        {U16, U32}, {S16, S32}};
-    collectives_pipeline.AddPass<AllReducePromotion>(ar_promoted_types);
-    // Remove dead computations left over after ar/rs promotion.
-    collectives_pipeline.AddPass<HloDCE>();
-
-    TF_RETURN_IF_ERROR(collectives_pipeline.Run(hlo_module).status());
   }
 
   // Run target-specific HLO optimization passes for convolution
   // canonicalization.
-  GpuVersion gpu_version = gpu_target_config.gpu_version;
-  se::dnn::VersionInfo dnn_version = gpu_target_config.dnn_version_info;
-  if (stream_exec != nullptr) {
-    gpu_version = GetGpuVersion(stream_exec);
-    se::dnn::DnnSupport* dnn = stream_exec->AsDnn();
-    if (dnn == nullptr) {
-      return tsl::errors::FailedPrecondition(
-          "DNN library initialization failed."
-          " Look at the errors above for more details.");
-    }
-    TF_ASSIGN_OR_RETURN(dnn_version, dnn->GetVersion());
-  }
-
   TF_RETURN_IF_ERROR(OptimizeHloConvolutionCanonicalization(
-      hlo_module, gpu_version, dnn_version, options.device_allocator));
+      hlo_module, stream_exec, device_allocator));
 
   {
     // Run layout assignment in a separate pipeline from
@@ -646,139 +235,56 @@ Status GpuCompiler::OptimizeHloModule(HloModule* hlo_module,
     // run, meaning, the pipeline that contains layout assignment cannot contain
     // a layout-sensitive verifier!
     HloPassPipeline pipeline("layout assignment");
-    // Layout assignment uses alias analysis, which requires the call graph to
-    // be flattened.
-    pipeline.AddPass<FlattenCallGraph>();
-    ChannelLayoutConstraints layout_constraints;
     pipeline.AddPass<GpuLayoutAssignment>(
-        hlo_module->mutable_entry_computation_layout(), stream_exec,
-        &layout_constraints);
+        hlo_module->mutable_entry_computation_layout(),
+        LayoutAssignment::InstructionCanChangeLayout, stream_exec);
     TF_RETURN_IF_ERROR(pipeline.Run(hlo_module).status());
   }
 
   // Run target-specific HLO optimization passes after layout assignment.
-  TF_RETURN_IF_ERROR(OptimizeHloPostLayoutAssignment(
-      hlo_module, stream_exec, options, gpu_target_config, autotune_results));
-
-  const GpuDeviceInfo& gpu_device_info = gpu_target_config.gpu_device_info;
+  TF_RETURN_IF_ERROR(OptimizeHloPostLayoutAssignment(hlo_module, stream_exec,
+                                                     device_allocator));
 
   {
     HloPassFix<HloPassPipeline> fusion("fusion");
     // We try to split variadic ops with many parameters into several such ops
     // to avoid exceeding the parameter space.
     fusion.AddPass<VariadicOpSplitter>();
-    AddHloVerifier(
-        &fusion,
-        HloVerifierOpts{}.MakeLayoutSensitive().WithInstructionCanChangeLayout(
-            LayoutAssignment::InstructionCanChangeLayout),
-        /*debug_only=*/true);
-    fusion.AddPass<GpuInstructionFusion>(/*may_duplicate=*/false,
-                                         gpu_device_info);
-    fusion.AddPass<GpuInstructionFusion>(/*may_duplicate=*/true,
-                                         gpu_device_info);
-    fusion.AddPass<FusionMerger>(gpu_device_info, ShapeSizeBytesFunction());
-    fusion.AddPass<GpuMultiOutputFusion>(gpu_device_info,
-                                         ShapeSizeBytesFunction());
+    /* TODO(b/117531509): Use LayoutAssignment::InstructionCanChangeLayout after
+     * fixing the ticket. */
+    fusion.AddInvariantChecker<HloVerifier>(
+        /*layout_sensitive=*/true,
+        /*allow_mixed_precision=*/false,
+        LayoutAssignment::InstructionCanChangeLayout);
+    fusion.AddPass<GpuInstructionFusion>(/*may_duplicate=*/false);
+    fusion.AddPass<GpuInstructionFusion>(/*may_duplicate=*/true);
+    fusion.AddPass<FusionMerger>();
+    fusion.AddPass<GpuMultiOutputFusion>();
     fusion.AddPass<HloCSE>(/*is_layout_sensitive=*/true,
                            /*only_fusion_computations=*/true);
     fusion.AddPass<HloDCE>();
     TF_RETURN_IF_ERROR(fusion.Run(hlo_module).status());
+
+    HloPassPipeline reduce_pipeline("reduce-precision");
+    /* TODO(b/117531509): Use LayoutAssignment::InstructionCanChangeLayout after
+     * fixing the ticket. */
+    reduce_pipeline.AddInvariantChecker<HloVerifier>(
+        /*is_layout_sensitive=*/true, /*allow_mixed_precision=*/false,
+        LayoutAssignment::InstructionCanChangeLayout);
+    ReducePrecisionInsertion::AddPasses(
+        &reduce_pipeline, hlo_module->config().debug_options(),
+        ReducePrecisionInsertion::PassTiming::AFTER_FUSION);
+    StatusOr<bool> reduce_result = reduce_pipeline.Run(hlo_module);
+    TF_RETURN_IF_ERROR(reduce_result.status());
+
+    if (reduce_result.ValueOrDie()) {
+      // Do another fusion pass, with the expectation that we may be able to
+      // fuse the new ReducePrecision operations.
+      TF_RETURN_IF_ERROR(fusion.Run(hlo_module).status());
+    }
   }
 
-  {
-    HloPassFix<HloPassPipeline> horizontal_fusion("horizontal fusion");
-    horizontal_fusion.AddPass<GpuHorizontalLoopFusion>();
-    horizontal_fusion.AddPass<GpuHorizontalInputFusion>(gpu_device_info);
-    horizontal_fusion.AddPass<HloCSE>(/*is_layout_sensitive=*/true,
-                                      /*only_fusion_computations=*/true);
-    horizontal_fusion.AddPass<HloDCE>();
-    TF_RETURN_IF_ERROR(horizontal_fusion.Run(hlo_module).status());
-  }
-
-  if (VLOG_IS_ON(2)) {
-    HloFusionStatsVisitor stats;
-    TF_RETURN_IF_ERROR(hlo_module->entry_computation()->Accept(&stats));
-    VLOG(2) << stats.ToString();
-  }
-
-  {
-    HloPassPipeline pipeline("post-fusion optimization");
-    pipeline.AddPass<AllGatherCombiner>(
-        /*combine_threshold_in_bytes=*/1024 * 1024 * 1024,
-        /*combine_threshold_count=*/256);
-    pipeline.AddPass<AllReduceCombiner>(
-        debug_options.xla_gpu_all_reduce_combine_threshold_bytes(),
-        /*combine_threshold_count=*/256);
-    pipeline.AddPass<ReduceScatterCombiner>(
-        /*combine_threshold_in_bytes=*/30 * 1024 * 1024,
-        /*combine_threshold_count=*/256);
-
-    if (debug_options.xla_gpu_all_reduce_contiguous()) {
-      pipeline.AddPass<AllReduceContiguous>();
-    }
-
-    int32_t blueconnect_num_devices_per_host =
-        debug_options.xla_gpu_all_reduce_blueconnect_num_devices_per_host();
-    if (blueconnect_num_devices_per_host > 0) {
-      pipeline.AddPass<AllReduceBlueConnect>(blueconnect_num_devices_per_host);
-    }
-
-    {
-      // Convert all collectives to their async form, and then annotate the ones
-      // thet actually need to run asynchronously with an GPU specific backend
-      // config.
-      AsyncCollectiveCreator::CollectiveCreatorConfig config;
-      config.convert_all_reduce = HloPredicateTrue;
-      config.convert_collective_permute = HloPredicateTrue;
-      config.convert_all_gather = HloPredicateTrue;
-      config.convert_reduce_scatter = HloPredicateTrue;
-      config.convert_all_to_all = HloPredicateTrue;
-      pipeline.AddPass<AsyncCollectiveCreator>(std::move(config));
-
-      auto convert_to_async = [&debug_options](const HloInstruction* inst) {
-        switch (inst->opcode()) {
-          case HloOpcode::kAllReduceStart:
-            return debug_options.xla_gpu_enable_async_all_reduce();
-          case HloOpcode::kAllGatherStart:
-            return debug_options.xla_gpu_enable_async_all_gather();
-          case HloOpcode::kCollectivePermuteStart:
-            return debug_options.xla_gpu_enable_async_collective_permute();
-          case HloOpcode::kAsyncStart: {
-            auto async_inst = Cast<HloAsyncInstruction>(inst);
-            switch (async_inst->async_wrapped_opcode()) {
-              case HloOpcode::kReduceScatter:
-                return debug_options.xla_gpu_enable_async_reduce_scatter();
-              case HloOpcode::kAllToAll:
-                return debug_options.xla_gpu_enable_async_all_to_all();
-              default:
-                return false;
-            }
-          }
-          default:
-            return false;
-        }
-      };
-      pipeline.AddPass<GpuAsyncCollectiveAnnotator>(convert_to_async);
-    }
-
-    if (!hlo_module->config().use_spmd_partitioning()) {
-      pipeline.AddPass<CollectivesScheduleLinearizer>();
-    }
-
-    AlgebraicSimplifierOptions options = layout_insensitive_algsimp_opts;
-    options.set_is_layout_sensitive(true);
-    pipeline.AddPass<AlgebraicSimplifier>(options);
-
-    // This invocation is used to populate deduplicated_name for fusions that
-    // are considered duplicates according to the comparator in this pass.
-    // Currently, the pass doesn't actually deduplicate the fusions.
-    pipeline.AddPass<HloComputationDeduplicator>(
-        /*mark_fusion_duplications=*/true);
-
-    TF_RETURN_IF_ERROR(pipeline.Run(hlo_module).status());
-  }
-
-  return OkStatus();
+  return Status::OK();
 }
 
 // Modifies the given HLO module so that it will be accepted by IrEmitter.
@@ -790,11 +296,12 @@ Status GpuCompiler::PrepareHloModuleForIrEmitting(HloModule* hlo_module) {
   // (b/27180329). Therefore, in that case, we set the output to be a copy of
   // the parameter.
   HloPassPipeline pipeline("GPU-ir-emit-prepare");
-  AddHloVerifier(
-      &pipeline,
-      HloVerifierOpts{}.MakeLayoutSensitive().WithInstructionCanChangeLayout(
-          LayoutAssignment::InstructionCanChangeLayout),
-      /*debug_only=*/true);
+  /* TODO(b/117531509): Use LayoutAssignment::InstructionCanChangeLayout after
+   * fixing the ticket. */
+  pipeline.AddInvariantChecker<HloVerifier>(
+      /*layout_sensitive=*/true,
+      /*allow_mixed_precision=*/false,
+      LayoutAssignment::InstructionCanChangeLayout);
 
   // Copy insertion should be performed immediately before IR emission to avoid
   // inserting unnecessary copies (later pass adds an instruction which
@@ -803,823 +310,171 @@ Status GpuCompiler::PrepareHloModuleForIrEmitting(HloModule* hlo_module) {
   // (and sometime after) copy insertion, to avoid dead code from interfering
   // with the rewrites.
   pipeline.AddPass<HloDCE>();
-  if (hlo_module->config().alias_passthrough_params()) {
-    pipeline.AddPass<AliasPassthroughParams>();
+  pipeline.AddPass<FlattenCallGraph>();
+  // The following pass LOGs memory waste. Add it when VLOGing is enabled only.
+  if (VLOG_IS_ON(2)) {
+    pipeline.AddPass<MemWastedOnPassthroughParams>();
   }
-  pipeline.AddPass<LoopScheduleLinearizer>(GetCanShareBuffer());
-  pipeline.AddPass<CopyInsertion>(GetCanShareBuffer());
-  // We are using a sub-pipeline here, so that the verifier only runs after both
-  // GpuHorizontalLoopFusion and HloDCE.
-  auto& sub_pipeline =
-      pipeline.AddPass<HloPassPipeline>("horizontal-loop-fusion-for-copy");
-  // To fuse the copy.
-  sub_pipeline.AddPass<GpuHorizontalLoopFusion>("copy_");
-  sub_pipeline.AddPass<HloDCE>();
+  pipeline.AddPass<GpuCopyInsertion>(GetCanShareBuffer());
   pipeline.AddPass<GpuSanitizeConstantNames>();
   return pipeline.Run(hlo_module).status();
 }
 
-Status GpuCompiler::OptimizeHloPostLayoutAssignment(
-    HloModule* hlo_module, se::StreamExecutor* stream_exec,
-    const CompileOptions& options, const GpuTargetConfig& gpu_target_config,
-    const AutotuneResults* autotune_results) {
-  const DebugOptions& debug_options = hlo_module->config().debug_options();
-
-  {
-    HloPassPipeline pipeline("hlo normalization");
-
-    // The LayoutAssignment pass may leave behind kCopy instructions which are
-    // duplicate or NOPs, so remove them with algebraic simplification and CSE.
-    AlgebraicSimplifierOptions options;
-    options.set_supports_non_canonical_dots(false);
-    options.set_is_layout_sensitive(true);
-    options.set_enable_conv_operand_swap(false);
-    // "slow" minmax means we propagate nan.
-    options.set_minmax_propagate_nan(
-        !debug_options.xla_gpu_enable_fast_min_max());
-    pipeline.AddPass<HloPassFix<AlgebraicSimplifier>>(options);
-
-    // GemmRewriter assumes that all transposes are folded into gemms, but,
-    // since commit 7d529df, this is not always true at this point.
-    // Therefore, rerun transpose folding.
-    pipeline.AddPass<TransposeFolding>(CanFoldTransposeOperandIntoDot,
-                                       TransposeFolding::NeverFoldTranspose);
-
-    pipeline.AddPass<ReshapeDecomposer>();
-    pipeline.AddPass<ReduceDecomposer>([&](const HloInstruction* r) {
-      return IsReductionFromOrToContiguousDimensions(*r);
-    });
-    pipeline.AddPass<HloPassFix<MoveCopyToUsers>>();
-
-    const stream_executor::CudaComputeCapability& compute_capability =
-        std::get<se::CudaComputeCapability>(gpu_target_config.gpu_version);
-
-    // Rewrite GEMMs into custom calls.
-    if (debug_options.xla_gpu_enable_triton_gemm() &&
-        compute_capability.IsAtLeast(se::CudaComputeCapability::VOLTA)) {
-      pipeline.AddPass<GemmRewriterTriton>(compute_capability);
-    }
-    pipeline.AddPass<GemmRewriter>(compute_capability);
-
-    // Rewrite GEMMs with broadcasted inputs as strided GEMMs.
-    pipeline.AddPass<GemmBroadcastFoldingRewriter>();
-
-    if (debug_options.xla_gpu_normalize_layouts()) {
-      pipeline.AddPass<LayoutNormalization>(&NormalizeLayoutForGpuCustomCalls);
-      pipeline.AddPass<HloPassFix<AlgebraicSimplifier>>(options);
-    }
-    pipeline.AddPass<BroadcastCanonicalizer>();
-
-    pipeline.AddPass<ReductionDegenerateDimRemover>();
-    pipeline.AddPass<ReductionLayoutNormalizer>();
-    pipeline.AddPass<ReductionDimensionGrouper>();
-    pipeline.AddPass<HloPassFix<ReductionSplitter>>();
-    pipeline.AddPass<HloPassFix<GpuTreeReductionRewriter>>(compute_capability);
-    TF_RETURN_IF_ERROR(pipeline.Run(hlo_module).status());
-  }
-
-  HloPassPipeline pipeline("post-layout_assignment");
-  AddHloVerifier(&pipeline,
-                 HloVerifierOpts{}
-                     .MakeLayoutSensitive()
-                     .WithInstructionCanChangeLayout(
-                         LayoutAssignment::InstructionCanChangeLayout)
-                     .VerifyBroadcastDimensionsOrder()
-                     .VerifyReshapeIsBitcast(),
-                 /*debug_only=*/true);
-
-  AutotuningConfig autotune_config =
-      stream_exec ? AutotuningConfig{DeviceConfig{stream_exec,
-                                                  options.device_allocator}}
-                  : AutotuningConfig{DevicelessConfig{
-                        gpu_target_config.device_description_str}};
-
-  // Linearize collective schedule under SPMD partitioning if online autotuning
-  // of convolutions is enabled.
-  const bool enable_collecive_schedule_linearizer_for_spmd =
-      hlo_module->config().use_spmd_partitioning() &&
-      autotune_config.is_online() &&
-      GpuConvAlgorithmPicker::IsEnabled(hlo_module);
-
-  if (enable_collecive_schedule_linearizer_for_spmd) {
-    pipeline.AddPass<CollectivesScheduleLinearizer>(
-        RequiresCollectiveScheduleLinearizer);
-  }
-
-  if (autotune_config.is_offline()) {
-    GpuConvAlgorithmPicker::ClearAutotuneResults();
-    TF_RETURN_IF_ERROR(
-        GpuConvAlgorithmPicker::LoadAutotuneResults(*autotune_results));
-#if GOOGLE_CUDA
-    GemmAlgorithmPicker::ClearAutotuneResults();
-    TF_RETURN_IF_ERROR(
-        GemmAlgorithmPicker::LoadAutotuneResults(*autotune_results));
-    TritonAutotuner::ClearAutotuneResults();
-    TF_RETURN_IF_ERROR(TritonAutotuner::LoadAutotuneResults(*autotune_results));
-#endif  // GOOGLE_CUDA
-  }
-  if (GpuConvAlgorithmPicker::IsEnabled(hlo_module)) {
-    pipeline.AddPass<GpuConvAlgorithmPicker>(autotune_config);
-  }
-#if GOOGLE_CUDA
-  pipeline.AddPass<GemmAlgorithmPicker>(autotune_config);
-  const HloModuleConfig& module_config = hlo_module->config();
-  std::optional<tsl::thread::ThreadPool> overriding_thread_pool;
-  tsl::thread::ThreadPool* thread_pool = GetThreadPool(
-      options.thread_pool, overriding_thread_pool,
-      module_config.debug_options().xla_gpu_force_compilation_parallelism());
-  pipeline.AddPass<TritonAutotuner>(autotune_config, thread_pool);
-#endif  // GOOGLE_CUDA
-
-  GpuFloatSupport bf16_support(BF16);
-  pipeline.AddPass<FloatNormalization>(&bf16_support);
-  GpuFloatSupport f8e5m2_support(F8E5M2);
-  pipeline.AddPass<FloatNormalization>(&f8e5m2_support);
-  GpuFloatSupport f8e4m3fn_support(F8E4M3FN);
-  pipeline.AddPass<FloatNormalization>(&f8e4m3fn_support);
-
-  // Remove `f32 -> bf16 -> f32` casts inserted by bf16 normalization.
-  if (debug_options.xla_gpu_simplify_all_fp_conversions()) {
-    pipeline.AddPass<SimplifyFPConversions>();
-  }
-
-  // Clean up new_tuple described above.
-  pipeline.AddPass<TupleSimplifier>();
-
-  {
-    // The LayoutAssignment pass may leave behind kCopy instructions which are
-    // duplicate or NOPs, so remove them with algebraic simplification and CSE.
-    AlgebraicSimplifierOptions options;
-    options.set_supports_non_canonical_dots(false);
-    options.set_is_layout_sensitive(true);
-    options.set_enable_conv_operand_swap(false);
-    // "slow" minmax means we propagate nan.
-    options.set_minmax_propagate_nan(
-        !hlo_module->config().debug_options().xla_gpu_enable_fast_min_max());
-    pipeline.AddPass<HloPassFix<AlgebraicSimplifier>>(options);
-  }
-
-  pipeline.AddPass<HloCSE>(/*is_layout_sensitive=*/true);
-  TF_RETURN_IF_ERROR(pipeline.Run(hlo_module).status());
-
-  return OkStatus();
-}
-
 StatusOr<std::unique_ptr<HloModule>> GpuCompiler::RunHloPasses(
     std::unique_ptr<HloModule> module, se::StreamExecutor* stream_exec,
-    const CompileOptions& options) {
+    se::DeviceMemoryAllocator* device_allocator) {
   // We dump the post-optimization HLO in RunBackend so no need to dump it here.
-  XLA_SCOPED_LOGGING_TIMER(
-      absl::StrCat("GpuCompiler::RunHloPasses for ", module->name()));
-  uint64_t start_usecs = tsl::Env::Default()->NowMicros();
-  tsl::profiler::TraceMe activity(
+  XLA_SCOPED_LOGGING_TIMER("GpuCompiler::RunHloPasses");
+  tensorflow::profiler::TraceMe activity(
       [&] { return absl::StrCat("HLO Transforms:", module->name()); },
-      tsl::profiler::TraceMeLevel::kInfo);
-
-  GpuTargetConfig gpu_target_config = GetGpuTargetConfig(stream_exec);
-  TF_RETURN_IF_ERROR(OptimizeHloModule(module.get(), stream_exec, options,
-                                       gpu_target_config,
-                                       /*autotune_results=*/nullptr));
-
-  TF_RETURN_IF_ERROR(PrepareHloModuleForIrEmitting(module.get()));
-
-  uint64_t end_usecs = tsl::Env::Default()->NowMicros();
-
-  // This won't record values for calls that error out (because if they error
-  // out we have no way of telling how far through the process we got).
-  RecordHloPassesDuration(end_usecs - start_usecs);
-
-  return std::move(module);
-}
-
-StatusOr<std::unique_ptr<HloModule>> GpuCompiler::RunHloPassesWithoutDevice(
-    std::unique_ptr<HloModule> module, const CompileOptions& options,
-    const GpuTargetConfig& gpu_target_config,
-    const AutotuneResults& autotune_results) {
-  // We dump the post-optimization HLO in RunBackend so no need to dump it here.
-  XLA_SCOPED_LOGGING_TIMER(
-      absl::StrCat("GpuCompiler::RunHloPasses for ", module->name()));
-  uint64_t start_usecs = tsl::Env::Default()->NowMicros();
-  tsl::profiler::TraceMe activity(
-      [&] { return absl::StrCat("HLO Transforms:", module->name()); },
-      tsl::profiler::TraceMeLevel::kInfo);
-  TF_RETURN_IF_ERROR(OptimizeHloModule(module.get(), nullptr, options,
-                                       gpu_target_config, &autotune_results));
-
-  TF_RETURN_IF_ERROR(PrepareHloModuleForIrEmitting(module.get()));
-
-  uint64_t end_usecs = tsl::Env::Default()->NowMicros();
-
-  // This won't record values for calls that error out (because if they error
-  // out we have no way of telling how far through the process we got).
-  RecordHloPassesDuration(end_usecs - start_usecs);
-
-  return std::move(module);
-}
-
-StatusOr<std::unique_ptr<BufferAssignment>> GpuCompiler::AssignBuffers(
-    HloModule* hlo_module, se::StreamExecutor* stream_exec) {
-  const GpuDeviceInfo gpu_device_info = GetGpuDeviceInfo(stream_exec);
+      tensorflow::profiler::TraceMeLevel::kInfo);
   TF_RETURN_IF_ERROR(
-      ScheduleGpuModule(hlo_module, pointer_size_, gpu_device_info));
+      OptimizeHloModule(module.get(), stream_exec, device_allocator));
 
-  auto buffer_size_bytes_function =
-      [this](const BufferValue& buffer_value) -> int64_t {
-    return GetSizeOfShape(buffer_value.shape(), pointer_size_);
+  TF_RETURN_IF_ERROR(PrepareHloModuleForIrEmitting(module.get()));
+
+  return std::move(module);
+}
+
+StatusOr<std::unique_ptr<Executable>> GpuCompiler::RunBackend(
+    std::unique_ptr<HloModule> module, se::StreamExecutor* stream_exec,
+    se::DeviceMemoryAllocator* device_allocator) {
+  XLA_SCOPED_LOGGING_TIMER("GpuCompiler::RunBackend");
+  auto slow_compile_alarm = SlowCompilationAlarm();
+
+  TF_RET_CHECK(stream_exec != nullptr);
+
+  llvm::LLVMContext llvm_context;
+  std::string buffer;
+  llvm::raw_string_ostream error(buffer);
+  llvm::DiagnosticPrinterRawOStream printer(error);
+  auto DiagnosticHandler = [](const llvm::DiagnosticInfo& diag_info,
+                              void* Context) {
+    auto printer = static_cast<llvm::DiagnosticPrinterRawOStream*>(Context);
+    diag_info.print(*printer);
   };
+  llvm_context.setDiagnosticHandlerCallBack(DiagnosticHandler, &printer);
 
+  llvm::Module llvm_module(module->name().c_str(), llvm_context);
+  // Set the target triple and the data layout.
+  llvm_module.setTargetTriple(target_triple_);
+  llvm_module.setDataLayout(data_layout_);
+
+  // Determine the HLO schedule, which is an ordering of HLO instructions.  This
+  // is used by buffer assignment to enable buffer reuse, and the same ordering
+  // must also be used to determine the thunk launch schedule.
+  std::unique_ptr<StreamAssignment> stream_assignment = AssignStreams(*module);
   TF_ASSIGN_OR_RETURN(
-      std::unique_ptr<BufferAssignment> assignment,
+      std::unique_ptr<GpuHloSchedule> hlo_schedule,
+      GpuHloSchedule::Build(*module, *stream_assignment, pointer_size_));
+
+  // Run buffer analysis on the HLO graph. This analysis figures out which
+  // temporary buffers are required to run the computation.
+  TF_ASSIGN_OR_RETURN(
+      std::unique_ptr<BufferAssignment> buffer_assignment,
       BufferAssigner::Run(
-          hlo_module,
-          std::make_unique<SequentialHloOrdering>(hlo_module->schedule()),
-          buffer_size_bytes_function,
+          module.get(), hlo_schedule->ConsumeHloOrdering(),
+          BufferSizeBytesFunction(),
           /*color_alignment=*/
           [](LogicalBuffer::Color) { return kXlaAllocatedBufferAlignBytes; },
           /*allocate_buffers_for_constants=*/true,
           /*colorer=*/BufferAssigner::DefaultColorer(),
           /*must_not_live_out=*/{}, GetCanShareBuffer()));
+  DumpHloModuleIfEnabled(*module, *buffer_assignment, "after_optimizations");
 
-  return std::move(assignment);
-}
+  IrEmitterContext ir_emitter_context(
+      module.get(), buffer_assignment.get(), stream_exec->platform(),
+      &stream_exec->GetDeviceDescription(), &llvm_module);
 
-using OutputInfoMap =
-    absl::flat_hash_map<ShapeIndex, GpuExecutable::OutputInfo>;
+  HloComputation* entry_computation = module->entry_computation();
+  IrEmitterUnnested ir_emitter(module->config(), entry_computation,
+                               &ir_emitter_context);
 
-static void NullDiagnosticHandler(const llvm::DiagnosticInfo& diag_info,
-                                  void* context) {
-  std::string error_string;
-  llvm::raw_string_ostream string_printer(error_string);
-  llvm::DiagnosticPrinterRawOStream diagnostic_printer(string_printer);
-  diag_info.print(diagnostic_printer);
+  TF_RETURN_IF_ERROR(ir_emitter.EmitConstantGlobals());
 
-  VLOG(5) << error_string;
-}
-
-StatusOr<std::pair<std::string, std::vector<uint8_t>>>
-GpuCompiler::CompileToTargetBinary(const HloModuleConfig& module_config,
-                                   std::unique_ptr<llvm::Module> llvm_module,
-                                   GpuVersion gpu_version,
-                                   se::StreamExecutor* stream_exec,
-                                   const CompileOptions& options,
-                                   const HloModule* debug_module) {
-  using BackendCompileResult = std::pair<std::string, std::vector<uint8_t>>;
-
-  const auto compile_single_module =
-      [this, gpu_version, &module_config, debug_module](
-          llvm::Module* llvm_module, bool relocatable,
-          std::optional<int> shard_number) -> StatusOr<BackendCompileResult> {
-    {
-      XLA_SCOPED_LOGGING_TIMER(absl::StrCat(
-          "GpuCompiler::RunBackend - Running LLVM verifier for ",
-          (debug_module != nullptr ? debug_module->name() : "(unknown)")));
-
-      llvm_module->getContext().setDiagnosticHandlerCallBack(
-          NullDiagnosticHandler, nullptr);
-
-      std::string err;
-      llvm::raw_string_ostream err_stream(err);
-
-      // verifyModule() returns true if the module is broken.
-      TF_RET_CHECK(!llvm::verifyModule(*llvm_module, &err_stream))
-          << "Invalid LLVM IR before optimizations:\n"
-          << err_stream.str()
-          << "\nThis probably indicates a bug in the HLO -> LLVM IR "
-             "lowering. Rerun with --xla_dump_to to get the IR"
-          << (debug_module
-                  ? absl::StrCat(" and looks for files with name containing: *",
-                                 FilenameFor(*debug_module, "", ""), "*")
-                  : ".");
-    }
-    StatusOr<std::pair<std::string, std::vector<uint8_t>>> result =
-        CompileTargetBinary(module_config, llvm_module, gpu_version,
-                            relocatable, debug_module);
-
-    if (!result.ok()) {
-      return result;
-    }
-
-    const bool should_dump =
-        DumpingEnabledForHloModule(debug_module ? debug_module->name() : "",
-                                   module_config.debug_options());
-
-    if (should_dump) {
-      if (debug_module) {
-        if (shard_number.has_value()) {
-          llvm_ir::DumpIrIfEnabled(*debug_module, *llvm_module,
-                                   /*optimized=*/true,
-                                   std::to_string(*shard_number));
-        } else {
-          llvm_ir::DumpIrIfEnabled(*debug_module, *llvm_module,
-                                   /*optimized=*/true);
-        }
-      } else {
-        LOG(ERROR)
-            << "Dumping is not implemented since the file name cannot be "
-               "inferred. Please implement (potentially MLIR) module -> "
-               "filename heuristic.";
-      }
-    }
-
-    if (user_post_optimization_hook_) {
-      user_post_optimization_hook_(*llvm_module);
-    }
-
-    // Write PTX to IR dump directory, if IR dumping was requested.
-    if (should_dump) {
-      absl::string_view ptx = result->first;
-      if (debug_module) {
-        if (shard_number.has_value()) {
-          DumpToFileInDirOrStdout(*debug_module, "",
-                                  std::to_string(*shard_number) + ".ptx", ptx);
-        } else {
-          DumpToFileInDirOrStdout(*debug_module, "", "ptx", ptx);
-        }
-      } else {
-        LOG(ERROR)
-            << "Dumping is not implemented since the file name cannot be "
-               "inferred. Please implement (potentially MLIR) module -> "
-               "filename heuristic.";
-      }
-    }
-
-    return result;
-  };
-
-  std::optional<tsl::thread::ThreadPool> overriding_thread_pool;
-  tsl::thread::ThreadPool* thread_pool = GetThreadPool(
-      options.thread_pool, overriding_thread_pool,
-      module_config.debug_options().xla_gpu_force_compilation_parallelism());
-
-  if (!thread_pool) {
-    return compile_single_module(llvm_module.get(), /*relocatable=*/false,
-                                 /*shard_number=*/std::nullopt);
+  {
+    XLA_SCOPED_LOGGING_TIMER("GpuCompiler::RunBackend - IR emission");
+    TF_RETURN_IF_ERROR(entry_computation->Accept(&ir_emitter));
   }
-
-  // Test whether LinkModules is supported.
-  TF_ASSIGN_OR_RETURN(bool can_use_link_modules,
-                      CanUseLinkModules(module_config));
-  if (!can_use_link_modules) {
-    return compile_single_module(llvm_module.get(), /*relocatable=*/false,
-                                 /*shard_number=*/std::nullopt);
-  }
-
-  std::vector<std::unique_ptr<llvm::Module>> llvm_modules;
-  int num_functions = 0;
-  for (llvm::Function& func : llvm_module->functions()) {
-    if (!func.isDeclaration() &&
-        func.getLinkage() == llvm::GlobalValue::LinkageTypes::ExternalLinkage) {
-      num_functions++;
-    }
-  }
-
-  // Record the name of some constant global variables and their initializers.
-  // We'll change the linkage type of these variables from external to internal
-  // to ensure constant-folding works properly after calling llvm::SplitModule.
-  llvm::DenseMap<llvm::StringRef, llvm::Constant*> const_initializer_map;
-  for (llvm::GlobalVariable& gv : llvm_module->globals()) {
-    if (gv.hasName() && gv.isConstant() && gv.hasInitializer() &&
-        gv.hasExternalLinkage()) {
-      llvm::Constant* initializer = gv.getInitializer();
-      unsigned int num_elements = 0;
-      if (auto* caz =
-              llvm::dyn_cast<llvm::ConstantAggregateZero>(initializer)) {
-        num_elements = caz->getElementCount().getFixedValue();
-      } else if (auto* cds = llvm::dyn_cast<llvm::ConstantDataSequential>(
-                     initializer)) {
-        num_elements = cds->getNumElements();
-      }
-      if (num_elements > 0) {
-        const_initializer_map[gv.getName()] = initializer;
-      }
-    }
-  }
-
-  llvm::SplitModule(
-      *llvm_module,
-      std::max<unsigned>(
-          1, std::min<unsigned>(thread_pool->NumThreads(), num_functions)),
-      [&](std::unique_ptr<llvm::Module> module) {
-        // Change the linkage type of some global constant variables to internal
-        for (llvm::GlobalVariable& gv : module->globals()) {
-          if (gv.hasName() && gv.isConstant() && !gv.hasInitializer() &&
-              const_initializer_map.count(gv.getName()) != 0) {
-            gv.setInitializer(const_initializer_map[gv.getName()]);
-            gv.setLinkage(llvm::GlobalValue::InternalLinkage);
-          }
-        }
-        llvm_modules.push_back(std::move(module));
-      },
-      /*PreserveLocals=*/true);
-
-  std::vector<StatusOr<BackendCompileResult>> compile_results(
-      llvm_modules.size());
-  tsl::BlockingCounter counter(llvm_modules.size());
-  for (int i = 0; i < llvm_modules.size(); i++) {
-    thread_pool->Schedule(
-        [&compile_results, compile_single_module, i, &llvm_modules, &counter] {
-          llvm::Module* original_module = llvm_modules[i].get();
-          llvm::LLVMContext context;
-
-          std::unique_ptr<llvm::Module> new_llvm_module;
-          // Switch to a new context by dumping and re-parsing LLVM IR. Each
-          // thread has its own context to avoid race conditions.
-          {
-            std::string ir = llvm_ir::DumpToString(original_module);
-            llvm::SMDiagnostic err;
-            new_llvm_module = llvm::parseAssemblyString(ir, err, context);
-            if (!new_llvm_module) {
-              std::string err_string;
-              llvm::raw_string_ostream os(err_string);
-              err.print(/*ProgName=*/nullptr, os, /*ShowColors=*/false);
-              LOG(FATAL) << "Failed to parse IR: " << err_string;
-            }
-          }
-
-          compile_results[i] = compile_single_module(
-              new_llvm_module.get(), /*relocatable=*/true, /*shard_number=*/i);
-          counter.DecrementCount();
-        });
-  }
-  counter.Wait();
-
-  std::string ptx_snippets;
-  std::vector<std::vector<uint8_t>> submodule_compile_results;
-  for (auto& maybe_result : compile_results) {
-    TF_ASSIGN_OR_RETURN(auto result, maybe_result);
-    if (result.second.empty()) {
-      continue;
-    }
-    ptx_snippets += result.first;
-    ptx_snippets += "\n";
-    submodule_compile_results.push_back(result.second);
-  }
-
-  auto maybe_backend_result =
-      this->LinkModules(stream_exec, std::move(submodule_compile_results),
-                        module_config.debug_options());
-  if (!maybe_backend_result.ok()) {
-    LOG(ERROR) << "The CUDA linking API did not work. Please use "
-                  "XLA_FLAGS=--xla_gpu_force_compilation_parallelism=1 to "
-                  "bypass it, but expect to get longer compilation time due to "
-                  "the lack of multi-threading. Original error: "
-               << maybe_backend_result.status();
-    return maybe_backend_result.status();
-  }
-
-  return std::make_pair(ptx_snippets, std::move(*maybe_backend_result));
-}
-
-StatusOr<std::unique_ptr<Executable>> GpuCompiler::RunBackend(
-    std::unique_ptr<HloModule> module, se::StreamExecutor* stream_exec,
-    const CompileOptions& options) {
-  VLOG(1) << "Starting to compile HLO module " << module->name();
-  XLA_SCOPED_LOGGING_TIMER(
-      absl::StrCat("GpuCompiler::RunBackend for ", module->name()));
-  std::string slow_compilation_msg =
-      absl::StrCat("Compiling module ", module->name());
-  auto slow_compile_alarm = SlowCompilationAlarm(slow_compilation_msg);
-
-  TF_RET_CHECK(stream_exec != nullptr);
-
-  llvm::LLVMContext llvm_context;
-
-  const GpuDeviceInfo gpu_device_info = GetGpuDeviceInfo(stream_exec);
-
-  if (module->config().hlo_profiling_enabled() || VLOG_IS_ON(1)) {
-    HloCostAnalysis::Options options{ShapeSizeBytesFunction()};
-    options.set_bytes_per_second(
-        stream_exec->GetDeviceDescription().memory_bandwidth());
-    GpuHloCostAnalysis cost_analysis(options);
-    TF_RETURN_IF_ERROR(module->entry_computation()->Accept(&cost_analysis));
-    VLOG(1) << "HLO memory read+written: "
-            << tsl::strings::HumanReadableNumBytes(
-                   cost_analysis.bytes_accessed());
-    if (module->config().hlo_profiling_enabled()) {
-      LOG(ERROR) << "--xla_hlo_profile for GPU is unsupported.";
-    }
-  }
-
-  CompileModuleResults compile_module_results;
-  TF_RETURN_IF_ERROR(CompileModuleToLlvmIrImpl(
-      module.get(), &llvm_context, target_triple_, data_layout_,
-      stream_exec->platform()->Name(), stream_exec->platform()->id(),
-      gpu_device_info,
-      stream_exec->GetDeviceDescription().cuda_compute_capability(),
-      stream_exec->GetDeviceDescription().rocm_compute_capability(),
-      GetCanShareBuffer(), pointer_size_, &compile_module_results,
-      stream_exec));
 
   if (user_pre_optimization_hook_) {
-    user_pre_optimization_hook_(*compile_module_results.llvm_module);
+    user_pre_optimization_hook_(llvm_module);
   }
-  std::string ir_module_string_before_opt;
+  string ir_module_string_before_opt;
   const bool embed_ir_in_executable =
       module->config().debug_options().xla_embed_ir_in_executable();
   if (embed_ir_in_executable) {
-    ir_module_string_before_opt =
-        llvm_ir::DumpToString(compile_module_results.llvm_module.get());
+    ir_module_string_before_opt = llvm_ir::DumpModuleToString(llvm_module);
   }
 
-  llvm_ir::DumpIrIfEnabled(*module, *compile_module_results.llvm_module,
-                           /*optimized=*/false);
-
-  using BackendCompileResult = std::pair<std::string, std::vector<uint8_t>>;
-  TF_ASSIGN_OR_RETURN(
-      BackendCompileResult backend_result,
-      CompileToTargetBinary(
-          module->config(), std::move(compile_module_results.llvm_module),
-          GetGpuVersion(stream_exec), stream_exec, options, module.get()));
-  if (DumpingEnabledForHloModule(*module) &&
-      std::holds_alternative<GpuExecutable::OwnedThunkSequence>(
-          compile_module_results.executable)) {
-    const ThunkSequence& thunk_sequence =
-        *std::get<GpuExecutable::OwnedThunkSequence>(
-            compile_module_results.executable);
-    DumpToFileInDirOrStdout(*module, "", "thunk_sequence.txt",
-                            thunk_sequence.ToString());
+  llvm_ir::DumpIrIfEnabled(*module, llvm_module, /*optimized=*/false);
+  if(auto isDumpIrToLog = std::getenv("TF_XLA_DUMP_IR_TO_LOG")){
+    LOG(WARNING) << "GpuCompiler::LLVM IR: "<<llvm_ir::DumpModuleToString(llvm_module);
   }
 
-  auto buffer_assignment_proto = std::make_unique<BufferAssignmentProto>(
-      compile_module_results.buffer_assignment->ToProto());
+  {
+    XLA_SCOPED_LOGGING_TIMER("GpuCompiler::RunBackend - Running LLVM verifier");
 
-  // Make it shared to be captured in the following lambda.
-  std::shared_ptr<const BufferAssignment> buffer_assignment(
-      std::move(compile_module_results.buffer_assignment));
+    std::string err;
+    llvm::raw_string_ostream err_stream(err);
+
+    // verifyModule() returns true if the module is broken.
+    TF_RET_CHECK(!llvm::verifyModule(llvm_module, &err_stream))
+        << "Invalid LLVM IR before optimizations:\n"
+        << err_stream.str()
+        << "\nThis probably indicates a bug in the HLO -> LLVM IR lowering. "
+           "Rerun with --xla_dump_to to get the IR. ";
+  }
 
   GpuVersion gpu_version = GetGpuVersion(stream_exec);
-  TF_ASSIGN_OR_RETURN(
-      auto gpu_executable,
-      GpuExecutable::Create(
-          {std::move(backend_result.first), std::move(backend_result.second),
-           gpu_version, std::move(compile_module_results.executable),
-           compile_module_results.entry_func_attrs,
-           std::move(compile_module_results.constants),
-           std::move(compile_module_results.output_info),
-           compile_module_results.module_name,
-           compile_module_results.output_shape,
-           std::move(compile_module_results.allocations),
-           module->config()
-               .debug_options()
-               .xla_gpu_enable_persistent_temp_buffers(),
-           std::move(buffer_assignment_proto),
-           [buffer_assignment] { return buffer_assignment->ToVerboseString(); },
-           std::move(module)}));
+
+  using BackendCompileResult = std::pair<std::string, std::vector<uint8>>;
+  TF_ASSIGN_OR_RETURN(BackendCompileResult backend_result,
+                      CompileTargetBinary(module.get(), &llvm_module,
+                                          gpu_version, stream_exec));
+
+  auto thunk_schedule = absl::make_unique<ThunkSchedule>(
+      ir_emitter.ConsumeThunkSequence(), std::move(stream_assignment),
+      hlo_schedule->ThunkLaunchOrder());
+  if (DumpingEnabledForHloModule(*module)) {
+    DumpToFileInDirOrStdout(*module, "thunk_schedule",
+                            thunk_schedule->ToString());
+  }
+
+  std::unique_ptr<HloProfileIndexMap> profile_index_map;
+  std::unique_ptr<HloProfilePrinterData> profile_printer;
+
+  if (module->config().hlo_profiling_enabled() || VLOG_IS_ON(1)) {
+    HloCostAnalysis cost_analysis(ShapeSizeBytesFunction());
+    cost_analysis.set_bytes_per_second(
+        stream_exec->GetDeviceDescription().memory_bandwidth());
+    TF_RETURN_IF_ERROR(module->entry_computation()->Accept(&cost_analysis));
+    VLOG(1) << "HLO memory read+written: "
+            << tensorflow::strings::HumanReadableNumBytes(
+                   cost_analysis.bytes_accessed());
+    if (module->config().hlo_profiling_enabled()) {
+      profile_index_map = absl::make_unique<HloProfileIndexMap>(*module);
+      profile_printer = CreateHloProfilePrinterData(
+          *profile_index_map, cost_analysis, entry_computation->name());
+    }
+  }
+
+  auto* gpu_executable = new GpuExecutable(
+      backend_result.first, backend_result.second, gpu_version,
+      std::move(thunk_schedule), std::move(module),
+      std::move(buffer_assignment), std::move(profile_printer),
+      std::move(profile_index_map));
   if (embed_ir_in_executable) {
     DCHECK_NE("", ir_module_string_before_opt);
     gpu_executable->set_ir_module_string(ir_module_string_before_opt);
   }
-
-  // Dump computation proto state and buffer assignment for
-  // CompiledMemoryAnalysis.
-  auto hlo_proto = std::make_unique<HloProto>();
-  *hlo_proto->mutable_hlo_module() = gpu_executable->module().ToProto();
-  *hlo_proto->mutable_buffer_assignment() = buffer_assignment->ToProto();
-  gpu_executable->set_hlo_proto(std::move(hlo_proto));
-  gpu_executable->set_debug_info(buffer_assignment->GetStats().ToString());
-  return static_cast<std::unique_ptr<Executable>>(std::move(gpu_executable));
+  return std::unique_ptr<Executable>(gpu_executable);
 }
 
 StatusOr<std::vector<std::unique_ptr<AotCompilationResult>>>
 GpuCompiler::CompileAheadOfTime(std::unique_ptr<HloModuleGroup> module_group,
                                 const AotCompilationOptions& options) {
-  CHECK(options.PlatformId() == se::cuda::kCudaPlatformId);
-
-  std::vector<std::unique_ptr<HloModule>> modules =
-      module_group->ConsumeModules();
-  std::vector<std::unique_ptr<AotCompilationResult>> results;
-
-  std::any target_config = options.target_config();
-  auto* gpu_target_config = std::any_cast<GpuTargetConfig>(&target_config);
-  CHECK(gpu_target_config != nullptr || options.executor() != nullptr);
-
-  for (const auto& module : modules) {
-    llvm::LLVMContext llvm_context;
-
-    // Compile the module
-    CompileModuleResults compile_module_results;
-
-    const std::any& target_config = options.target_config();
-    auto* gpu_target_config = std::any_cast<GpuTargetConfig>(&target_config);
-
-    if (gpu_target_config) {
-      // CUDA "CC" major value, -1 if not available.
-      se::CudaComputeCapability cuda_compute_capability{-1, -1};
-      // ROCm gfx arch,  "gfx000" if not available.
-      se::RocmComputeCapability rocm_compute_capability{"gfx000"};
-      if (auto* cuda = std::get_if<se::CudaComputeCapability>(
-              &gpu_target_config->gpu_version)) {
-        cuda_compute_capability = *cuda;
-      } else {
-        rocm_compute_capability =
-            std::get<se::RocmComputeCapability>(gpu_target_config->gpu_version);
-      }
-
-      TF_RETURN_IF_ERROR(CompileModuleToLlvmIrImpl(
-          module.get(), &llvm_context, target_triple_, data_layout_,
-          gpu_target_config->platform_name, options.PlatformId(),
-          gpu_target_config->gpu_device_info, cuda_compute_capability,
-          rocm_compute_capability, GetCanShareBuffer(), pointer_size_,
-          &compile_module_results));
-    } else {
-      CHECK(options.executor() != nullptr);
-      auto stream_exec = options.executor();
-      const stream_executor::DeviceDescription& device_description =
-          stream_exec->GetDeviceDescription();
-      TF_RETURN_IF_ERROR(CompileModuleToLlvmIrImpl(
-          module.get(), &llvm_context, target_triple_, data_layout_,
-          stream_exec->platform()->Name(), options.PlatformId(),
-          GetGpuDeviceInfo(stream_exec),
-          device_description.cuda_compute_capability(),
-          device_description.rocm_compute_capability(), GetCanShareBuffer(),
-          pointer_size_, &compile_module_results));
-    }
-
-    if (user_pre_optimization_hook_) {
-      user_pre_optimization_hook_(*compile_module_results.llvm_module);
-    }
-
-    using BackendCompileResult = std::pair<std::string, std::vector<uint8_t>>;
-    BackendCompileResult backend_result;
-    if (gpu_target_config) {
-      TF_ASSIGN_OR_RETURN(
-          backend_result,
-          CompileToTargetBinary(
-              module->config(), std::move(compile_module_results.llvm_module),
-              gpu_target_config->gpu_version, options.executor(),
-              {options.device_allocator()}, module.get()));
-    } else {
-      TF_ASSIGN_OR_RETURN(
-          backend_result,
-          CompileToTargetBinary(
-              module->config(), std::move(compile_module_results.llvm_module),
-              GetGpuVersion(options.executor()), options.executor(),
-              {options.device_allocator()}, module.get()));
-    }
-
-    auto& compiled_executable = compile_module_results.executable;
-
-    if (!std::holds_alternative<GpuExecutable::OwnedGpuRuntimeProgram>(
-            compiled_executable)) {
-      return InternalError("Gpu runtime program was not provided");
-    }
-
-    // TODO(ezhulenev): Unify AOT compilation with GpuRuntimeExecutable::Create
-    // (see `gpu/runtime/executable.h`).
-
-    const auto& program =
-        std::get<GpuExecutable::OwnedGpuRuntimeProgram>(compiled_executable);
-
-    // Options for the default XLA runtime compilation pipeline.
-    runtime::CompilationPipelineOptions copts;
-
-    // Populate mapping from XLA (SE) enums/structs type id to symbol names.
-    copts.populate_type_id_names = RegisterXlaGpuTypeIdNames;
-
-    // For passing LMHLO attributes as XLA (SE) enums/structs to custom calls.
-    copts.populate_attr_encodings = RegisterXlaGpuAttrEncoding;
-
-    // Options for constructing XLA runtime JitExecutable.
-    runtime::JitExecutable::Options opts;
-    opts.specialization = runtime::JitExecutable::Specialization::kDisabled;
-    opts.compiler.register_dialects =
-        runtime::RegisterDefaultXlaGpuRuntimeDialects;
-
-    // Register XLA Gpu runtime custom calls with the linker.
-    opts.compiler.symbols_binding = runtime::ToSymbolsBinding(
-        RegisterXlaGpuRuntimeCustomCalls, RegisterXlaGpuTypeIdNames);
-
-    opts.compiler.create_compilation_pipeline =
-        [copts](xla::runtime::PassManager& passes) {
-          runtime::CreateDefaultXlaGpuRuntimeCompilationPipeline(passes, copts);
-        };
-
-    // Instantiate new JitExecutable from the MLIR source.
-    auto jit_executable = runtime::JitExecutable::Instantiate(
-        program->module, program->entry_point, opts);
-    if (!jit_executable.ok())
-      return InternalError("Failed to compile XLA program: %s",
-                           jit_executable.status().message());
-
-    // For static shapes we can always serialize only the default executable.
-    runtime::Executable& executable = jit_executable->DefaultExecutable().get();
-
-    // Check if XLA runtime executable saved the compilation result.
-    std::unique_ptr<llvm::MemoryBuffer> obj_file = executable.obj_file();
-    if (!obj_file)
-      return InternalError("XLA runtime executable didn't save the obj file");
-
-    std::string data(obj_file->getBuffer().data(),
-                     obj_file->getBuffer().size());
-
-    results.emplace_back(std::make_unique<GpuXlaRuntimeAotCompilationResult>(
-        module->ToProto(), data, program->module,
-        compile_module_results.entry_func_attrs, backend_result.first,
-        backend_result.second, compile_module_results.constants));
-  }
-  return std::move(results);
-}
-
-HloCostAnalysis::ShapeSizeFunction GpuCompiler::ShapeSizeBytesFunction() const {
-  // Capture just the pointer size, not the entire GpuCompiler object.
-  return [pointer_size = pointer_size_](const Shape& shape) {
-    return GetSizeOfShape(shape, pointer_size);
-  };
-}
-
-StatusOr<std::unique_ptr<AotCompilationResult>> GpuCompiler::Export(
-    Executable* executable) const {
-  auto* gpu_executable = tensorflow::down_cast<GpuExecutable*>(executable);
-  if (!gpu_executable) return Internal("GpuExecutable is null");
-  HloModuleProto module_proto = gpu_executable->module().ToProto();
-  TF_ASSIGN_OR_RETURN(auto obj_file, gpu_executable->GetObjFile());
-  TF_ASSIGN_OR_RETURN(auto mlir_module, gpu_executable->GetMlirModule());
-  xla::EntryFunctionAttributes entry_func_attrs =
-      gpu_executable->entry_func_attrs();
-  auto text = gpu_executable->text();
-  auto binary = gpu_executable->binary();
-
-  std::unique_ptr<AotCompilationResult> result =
-      std::make_unique<xla::gpu::GpuXlaRuntimeAotCompilationResult>(
-          module_proto, obj_file, mlir_module, entry_func_attrs, text, binary,
-          gpu_executable->constants());
-  return result;
-}
-
-StatusOr<std::unique_ptr<Executable>> CompileLmhloToExecutable(
-    GpuCompiler* compiler, mlir::ModuleOp module, std::string module_name,
-    const HloModuleConfig& module_config,
-    const Compiler::CompileOptions& options,
-    absl::string_view entry_function_name, se::StreamExecutor* stream_exec,
-    std::unique_ptr<llvm::Module> llvm_module,
-    IrEmitterContext* ir_emitter_context) {
-  mlir::func::FuncOp entry_function =
-      mlir::cast<mlir::func::FuncOp>(module.lookupSymbol(llvm::StringRef(
-          entry_function_name.data(), entry_function_name.size())));
-
-  std::vector<BufferAllocation> allocations;
-  OutputInfoMap output_info;
-  Shape output_shape;
-  EntryFunctionAttributes entry_func_attrs;
-  TF_RETURN_IF_ERROR(GetMlirAllocationInfo(entry_function, &allocations,
-                                           &output_info, &output_shape,
-                                           &entry_func_attrs));
-
-  TF_RET_CHECK(!allocations.empty());
-
-  ir_emitter_context->set_allocations(allocations);
-
-  TF_ASSIGN_OR_RETURN(auto ir_emitter, IrEmitterUnnested::Create(
-                                           module_config, ir_emitter_context));
-  TF_RETURN_IF_ERROR(ir_emitter->EmitLmhloRegion(&entry_function.getBody()));
-
-  bool supports_runtime_managed_constants =
-      // TODO(b/218907125): Implement this feature for ROCm as well.
-      compiler->PlatformId() != se::rocm::kROCmPlatformId;
-  if (supports_runtime_managed_constants) {
-    // Remove these globals from the generated code to indicate that XLA is
-    // responsible for allocating and initializing them.
-    RemoveUnusedAndUninitializedGlobals(ir_emitter_context->llvm_module(),
-                                        ir_emitter_context->constants());
-  }
-
-  bool enable_persistent_temp_buffers =
-      module_config.debug_options().xla_gpu_enable_persistent_temp_buffers();
-  using BackendCompileResult = std::pair<std::string, std::vector<uint8_t>>;
-  TF_ASSIGN_OR_RETURN(BackendCompileResult backend_result,
-                      compiler->CompileToTargetBinary(
-                          module_config, std::move(llvm_module),
-                          compiler->GetGpuVersion(stream_exec), stream_exec,
-                          options, /*debug_module=*/nullptr));
-
-  if (IsXlaRuntimeExecutableEnabled(module_config)) {
-    std::vector<int64_t> buffer_sizes;
-    llvm::transform(
-        allocations, std::back_inserter(buffer_sizes),
-        [](const BufferAllocation& allocation) { return allocation.size(); });
-    TF_ASSIGN_OR_RETURN(
-        auto executable,
-        LowerToJitRt(module, entry_function.getName(), buffer_sizes,
-                     module_config, ir_emitter->ConsumeThunkSequence()));
-
-    GpuVersion gpu_version = compiler->GetGpuVersion(stream_exec);
-    return GpuExecutable::Create(
-        {std::move(backend_result.first), std::move(backend_result.second),
-         gpu_version, std::move(executable), entry_func_attrs,
-         std::move(ir_emitter_context->constants()), std::move(output_info),
-         module_name, output_shape, std::move(allocations),
-         enable_persistent_temp_buffers});
-  }
-
-  auto thunk_sequence = ir_emitter->ConsumeThunkSequence();
-
-  GpuVersion gpu_version = compiler->GetGpuVersion(stream_exec);
-  return GpuExecutable::Create(
-      {std::move(backend_result.first), std::move(backend_result.second),
-       gpu_version, std::move(thunk_sequence), entry_func_attrs,
-       std::move(ir_emitter_context->constants()), std::move(output_info),
-       module_name, output_shape, std::move(allocations),
-       enable_persistent_temp_buffers});
+  return Unimplemented("not yet implemented: GpuCompiler::CompileAheadOfTime");
 }
 
 }  // namespace gpu

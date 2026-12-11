@@ -17,8 +17,6 @@ syntax = "proto2";
 
 package tflite.evaluation;
 
-import "tensorflow/lite/tools/evaluation/proto/preprocessing_steps.proto";
-
 option cc_enable_arenas = true;
 option java_multiple_files = true;
 option java_package = "tflite.evaluation";
@@ -91,12 +89,20 @@ message ProcessMetrics {
 
 // Parameters that define how images are preprocessed.
 //
-// Next ID: 3
+// Next ID: 5
 message ImagePreprocessingParams {
   // Required.
-  repeated ImagePreprocessingStepParams steps = 1;
+  optional int32 image_height = 1;
+  // Required.
+  optional int32 image_width = 2;
   // Same as tflite::TfLiteType.
-  required int32 output_type = 2;
+  optional int32 output_type = 3;
+  // Fraction for central-cropping.
+  // A central cropping-fraction of 0.875 is considered best for Inception
+  // models, hence the default value. See:
+  // https://github.com/tensorflow/tpu/blob/master/models/experimental/inception/inception_preprocessing.py#L296
+  // Set to 0 to disable cropping.
+  optional float cropping_fraction = 4 [default = 0.875];
 }
 
 // Parameters that control TFLite inference.
@@ -110,9 +116,6 @@ message TfliteInferenceParams {
     NONE = 0;
     NNAPI = 1;
     GPU = 2;
-    HEXAGON = 3;
-    XNNPACK = 4;
-    COREML = 5;
   }
   optional Delegate delegate = 2;
   // Number of threads available to the TFLite Interpreter.
@@ -201,7 +204,7 @@ message InferenceProfilerMetrics {
 // Proto containing information about all the objects (predicted or
 // ground-truth) contained in an image.
 //
-// Next ID: 4
+// Next ID: 3
 message ObjectDetectionResult {
   // One instance of an object detected in an image.
   // Next ID: 4
@@ -229,10 +232,8 @@ message ObjectDetectionResult {
   }
 
   repeated ObjectInstance objects = 1;
-  // Filename of the image.
+  // Required for ground-truth data, to compare against inference results.
   optional string image_name = 2;
-  // Unique id for the image.
-  optional int64 image_id = 3;
 }
 
 // Proto containing ground-truth ObjectsSets for all images in a COCO validation
@@ -293,7 +294,9 @@ message ObjectDetectionParams {
   // Required.
   // Model's outputs should be same as a TFLite-compatible SSD model.
   // Refer:
-  // https://www.tensorflow.org/lite/examples/object_detection/overview#output_signature
+  // https://www.tensorflow.org/lite/models/object_detection/overview#output
+  // TODO(b/133772912): Generalize support for other types of object detection
+  // models.
   optional TfliteInferenceParams inference_params = 1;
   // Optional. Used to match ground-truth categories with model output.
   // SSD Mobilenet V1 Model trained on COCO assumes class 0 is background class

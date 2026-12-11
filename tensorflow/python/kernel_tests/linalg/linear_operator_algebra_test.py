@@ -14,6 +14,10 @@
 # ==============================================================================
 """Tests for registration mechanisms."""
 
+from __future__ import absolute_import
+from __future__ import division
+from __future__ import print_function
+
 from tensorflow.python.framework import tensor_shape
 from tensorflow.python.ops.linalg import cholesky_registrations  # pylint: disable=unused-import
 from tensorflow.python.ops.linalg import linear_operator
@@ -63,14 +67,14 @@ class AdjointTest(test.TestCase):
     class CustomLinOp(linear_operator.LinearOperator):
       pass
 
-    with self.assertRaisesRegex(TypeError, "must be callable"):
+    with self.assertRaisesRegexp(TypeError, "must be callable"):
       linear_operator_algebra.RegisterAdjoint(CustomLinOp)("blah")
 
     # First registration is OK
     linear_operator_algebra.RegisterAdjoint(CustomLinOp)(lambda a: None)
 
     # Second registration fails
-    with self.assertRaisesRegex(ValueError, "has already been registered"):
+    with self.assertRaisesRegexp(ValueError, "has already been registered"):
       linear_operator_algebra.RegisterAdjoint(CustomLinOp)(lambda a: None)
 
   def testExactAdjointRegistrationsAllMatch(self):
@@ -98,10 +102,10 @@ class CholeskyTest(test.TestCase):
     def _cholesky(a):  # pylint: disable=unused-argument,unused-variable
       return "OK"
 
-    with self.assertRaisesRegex(ValueError, "positive definite"):
+    with self.assertRaisesRegexp(ValueError, "positive definite"):
       CustomLinOp(dtype=None, is_self_adjoint=True).cholesky()
 
-    with self.assertRaisesRegex(ValueError, "self adjoint"):
+    with self.assertRaisesRegexp(ValueError, "self adjoint"):
       CustomLinOp(dtype=None, is_positive_definite=True).cholesky()
 
     custom_linop = CustomLinOp(
@@ -113,14 +117,14 @@ class CholeskyTest(test.TestCase):
     class CustomLinOp(linear_operator.LinearOperator):
       pass
 
-    with self.assertRaisesRegex(TypeError, "must be callable"):
+    with self.assertRaisesRegexp(TypeError, "must be callable"):
       linear_operator_algebra.RegisterCholesky(CustomLinOp)("blah")
 
     # First registration is OK
     linear_operator_algebra.RegisterCholesky(CustomLinOp)(lambda a: None)
 
     # Second registration fails
-    with self.assertRaisesRegex(ValueError, "has already been registered"):
+    with self.assertRaisesRegexp(ValueError, "has already been registered"):
       linear_operator_algebra.RegisterCholesky(CustomLinOp)(lambda a: None)
 
   def testExactCholeskyRegistrationsAllMatch(self):
@@ -157,7 +161,7 @@ class MatmulTest(test.TestCase):
     class CustomLinOp(linear_operator.LinearOperator):
       pass
 
-    with self.assertRaisesRegex(TypeError, "must be callable"):
+    with self.assertRaisesRegexp(TypeError, "must be callable"):
       linear_operator_algebra.RegisterMatmul(CustomLinOp, CustomLinOp)("blah")
 
     # First registration is OK
@@ -165,7 +169,7 @@ class MatmulTest(test.TestCase):
         CustomLinOp, CustomLinOp)(lambda a: None)
 
     # Second registration fails
-    with self.assertRaisesRegex(ValueError, "has already been registered"):
+    with self.assertRaisesRegexp(ValueError, "has already been registered"):
       linear_operator_algebra.RegisterMatmul(
           CustomLinOp, CustomLinOp)(lambda a: None)
 
@@ -206,7 +210,7 @@ class SolveTest(test.TestCase):
     class CustomLinOp(linear_operator.LinearOperator):
       pass
 
-    with self.assertRaisesRegex(TypeError, "must be callable"):
+    with self.assertRaisesRegexp(TypeError, "must be callable"):
       linear_operator_algebra.RegisterSolve(CustomLinOp, CustomLinOp)("blah")
 
     # First registration is OK
@@ -214,7 +218,7 @@ class SolveTest(test.TestCase):
         CustomLinOp, CustomLinOp)(lambda a: None)
 
     # Second registration fails
-    with self.assertRaisesRegex(ValueError, "has already been registered"):
+    with self.assertRaisesRegexp(ValueError, "has already been registered"):
       linear_operator_algebra.RegisterSolve(
           CustomLinOp, CustomLinOp)(lambda a: None)
 
@@ -243,7 +247,7 @@ class InverseTest(test.TestCase):
     def _inverse(a):  # pylint: disable=unused-argument,unused-variable
       return "OK"
 
-    with self.assertRaisesRegex(ValueError, "singular"):
+    with self.assertRaisesRegexp(ValueError, "singular"):
       CustomLinOp(dtype=None, is_non_singular=False).inverse()
 
     self.assertEqual("OK", CustomLinOp(
@@ -254,14 +258,14 @@ class InverseTest(test.TestCase):
     class CustomLinOp(linear_operator.LinearOperator):
       pass
 
-    with self.assertRaisesRegex(TypeError, "must be callable"):
+    with self.assertRaisesRegexp(TypeError, "must be callable"):
       linear_operator_algebra.RegisterInverse(CustomLinOp)("blah")
 
     # First registration is OK
     linear_operator_algebra.RegisterInverse(CustomLinOp)(lambda a: None)
 
     # Second registration fails
-    with self.assertRaisesRegex(ValueError, "has already been registered"):
+    with self.assertRaisesRegexp(ValueError, "has already been registered"):
       linear_operator_algebra.RegisterInverse(CustomLinOp)(lambda a: None)
 
   def testExactRegistrationsAllMatch(self):

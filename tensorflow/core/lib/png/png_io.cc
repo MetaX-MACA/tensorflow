@@ -53,7 +53,7 @@ static void Convert8to16(const uint8* p8, int num_comps, int p8_row_bytes,
   // enforced to < 29 bits in decode_png_op.cc, but height*row_bytes is
   // height*width*channels*(8bit?1:2) which is therefore only constrained to <
   // 33 bits.
-  int64_t height = static_cast<int64_t>(height_in);
+  int64 height = static_cast<int64>(height_in);
 
   // Adjust pointers to copy backwards
   width *= num_comps;
@@ -105,15 +105,14 @@ void StringReader(png_structp png_ptr, png_bytep data, png_size_t length) {
   }
 }
 
-template <typename T>
 void StringWriter(png_structp png_ptr, png_bytep data, png_size_t length) {
-  T* const s = absl::bit_cast<T*>(png_get_io_ptr(png_ptr));
+  string* const s = absl::bit_cast<string*>(png_get_io_ptr(png_ptr));
   s->append(absl::bit_cast<const char*>(data), length);
 }
 
 void StringWriterFlush(png_structp png_ptr) {}
 
-char* check_metadata_string(const std::string& s) {
+char* check_metadata_string(const string& s) {
   const char* const c_string = s.c_str();
   const size_t length = s.size();
   if (strlen(c_string) != length) {
@@ -138,7 +137,7 @@ void CommonFreeDecode(DecodeContext* context) {
 
 bool DecodeHeader(StringPiece png_string, int* width, int* height,
                   int* components, int* channel_bit_depth,
-                  std::vector<std::pair<std::string, std::string> >* metadata) {
+                  std::vector<std::pair<string, string> >* metadata) {
   DecodeContext context;
   // Ask for 16 bits even if there may be fewer.  This assures that sniffing
   // the metadata will succeed in all cases.
@@ -341,11 +340,10 @@ bool CommonFinishDecode(png_bytep data, int row_bytes, DecodeContext* context) {
   return ok;
 }
 
-template <typename T>
 bool WriteImageToBuffer(
     const void* image, int width, int height, int row_bytes, int num_channels,
-    int channel_bits, int compression, T* png_string,
-    const std::vector<std::pair<std::string, std::string> >* metadata) {
+    int channel_bits, int compression, string* png_string,
+    const std::vector<std::pair<string, string> >* metadata) {
   CHECK_NOTNULL(image);
   CHECK_NOTNULL(png_string);
   // Although this case is checked inside png.cc and issues an error message,
@@ -386,7 +384,7 @@ bool WriteImageToBuffer(
       return false;
   }
 
-  png_set_write_fn(png_ptr, png_string, StringWriter<T>, StringWriterFlush);
+  png_set_write_fn(png_ptr, png_string, StringWriter, StringWriterFlush);
   if (compression < 0) compression = Z_DEFAULT_COMPRESSION;
   png_set_compression_level(png_ptr, compression);
   png_set_compression_mem_level(png_ptr, MAX_MEM_LEVEL);
@@ -419,15 +417,6 @@ bool WriteImageToBuffer(
   png_destroy_write_struct(&png_ptr, &info_ptr);
   return true;
 }
-
-template bool WriteImageToBuffer<std::string>(
-    const void* image, int width, int height, int row_bytes, int num_channels,
-    int channel_bits, int compression, std::string* png_string,
-    const std::vector<std::pair<std::string, std::string> >* metadata);
-template bool WriteImageToBuffer<tstring>(
-    const void* image, int width, int height, int row_bytes, int num_channels,
-    int channel_bits, int compression, tstring* png_string,
-    const std::vector<std::pair<std::string, std::string> >* metadata);
 
 }  // namespace png
 }  // namespace tensorflow

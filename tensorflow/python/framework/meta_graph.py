@@ -14,12 +14,16 @@
 # ==============================================================================
 
 """MetaGraph and related functions."""
+from __future__ import absolute_import
+from __future__ import division
+from __future__ import print_function
+
 import copy
-from packaging import version as packaging_version  # pylint: disable=g-bad-import-order
+from distutils import version as distutils_version  # pylint: disable=g-bad-import-order
 import os.path
 import re
-import sys
 
+import six
 from google.protobuf.any_pb2 import Any
 from google.protobuf import text_format
 
@@ -28,15 +32,13 @@ from tensorflow.core.framework import graph_pb2
 from tensorflow.core.framework import op_def_pb2
 from tensorflow.core.protobuf import meta_graph_pb2
 from tensorflow.core.protobuf import saver_pb2
-from tensorflow.python.client import pywrap_tf_session as c_api
+from tensorflow.python import pywrap_tensorflow
 from tensorflow.python.eager import context
-from tensorflow.python.framework import byte_swap_tensor as bst
 from tensorflow.python.framework import error_interpolation
 from tensorflow.python.framework import graph_io
 from tensorflow.python.framework import importer
 from tensorflow.python.framework import op_def_registry
 from tensorflow.python.framework import ops
-from tensorflow.python.framework import tensor
 from tensorflow.python.framework import versions
 from tensorflow.python.lib.io import file_io
 from tensorflow.python.platform import tf_logging as logging
@@ -80,7 +82,7 @@ def _node_def(from_node_def, export_scope, unbound_inputs, clear_devices=False):
       node_def.input[i] = ops.strip_name_scope(v, export_scope)
   node_def.name = compat.as_bytes(
       ops.strip_name_scope(from_node_def.name, export_scope))
-  for k, v in from_node_def.attr.items():
+  for k, v in six.iteritems(from_node_def.attr):
     if k == "_class":
       new_s = [compat.as_bytes(
           ops.strip_name_scope(s, export_scope)) for s in v.list.s
@@ -115,10 +117,9 @@ def _read_file(filename):
   """
   graph_def = graph_pb2.GraphDef()
   if not file_io.file_exists(filename):
-    raise IOError(f"File {filename} does not exist.")
+    raise IOError("File %s does not exist." % filename)
   # First try to read it as a binary file.
-  with file_io.FileIO(filename, "rb") as f:
-    file_content = f.read()
+  file_content = file_io.FileIO(filename, "rb").read()
   try:
     graph_def.ParseFromString(file_content)
     return graph_def
@@ -129,7 +130,7 @@ def _read_file(filename):
   try:
     text_format.Merge(file_content, graph_def)
   except text_format.ParseError as e:
-    raise IOError(f"Cannot parse file {filename}: {str(e)}.")
+    raise IOError("Cannot parse file %s: %s." % (filename, str(e)))
 
   return graph_def
 
@@ -160,17 +161,12 @@ def ops_used_by_graph_def(graph_def):
       functions_to_process.append(name_to_function[op])
     used_ops.add(op)
 
-  def process_node(node):
-    mark_op_as_used(node.op)
-    if node.op in ["PartitionedCall", "StatefulPartitionedCall"]:
-      mark_op_as_used(node.attr["f"].func.name)
-
   for node in graph_def.node:
-    process_node(node)
+    mark_op_as_used(node.op)
   while functions_to_process:
     fun = functions_to_process.pop()
     for node in fun.node_def:
-      process_node(node)
+      mark_op_as_used(node.op)
 
   return [op for op in used_ops if op not in name_to_function]
 
@@ -188,17 +184,29 @@ def stripped_op_list_for_graph(graph_def):
 
   Returns:
     An `OpList` of ops used by the graph.
+
+  Raises:
+    ValueError: If an unregistered op is used.
   """
-  # This is similar to StrippedOpListForGraph in C++, but unlike its
-  # C++ counterpart, this version does not require all ops to be registered.
-  # This is done to support Prelu fusion in tfjs.
+  # This is the Python equivalent of StrippedOpListForGraph in C++.
+  # Unfortunately, since the Python op registry can differ from that in C++, we
+  # can't remove the duplication using swig (at least naively).
+  # TODO(irving): Support taking graphs directly.
+
   used_ops = ops_used_by_graph_def(graph_def)
-  op_defs = []
-  for op in sorted(used_ops):
-    op_def = op_def_registry.get(op)
-    if op_def is not None:
-      op_defs.append(op_def)
-  return op_def_pb2.OpList(op=op_defs)
+
+  # Verify that all used ops are registered.
+  registered_ops = op_def_registry.get_registered_ops()
+  # These internal ops used by functions are not registered, so we need to
+  # whitelist them.  # TODO(irving): Do something better here.
+  op_whitelist = ("_Arg", "_Retval", "_ListToArray", "_ArrayToList")
+  for op in used_ops:
+    if op not in registered_ops and op not in op_whitelist:
+      raise ValueError("Op %s is used by the graph, but is not registered" % op)
+
+  # Build the stripped op list in sorted order
+  return op_def_pb2.OpList(op=[registered_ops[op] for op in sorted(used_ops)
+                               if op in registered_ops])
 
 
 def _get_kind_name(item):
@@ -210,9 +218,9 @@ def _get_kind_name(item):
   Returns:
     The string representation of the kind in CollectionDef.
   """
-  if isinstance(item, (str, bytes)):
+  if isinstance(item, (six.string_types, six.binary_type)):
     kind = "bytes_list"
-  elif isinstance(item, int):
+  elif isinstance(item, six.integer_types):
     kind = "int64_list"
   elif isinstance(item, float):
     kind = "float_list"
@@ -231,6 +239,31 @@ SAVE_AND_RESTORE_OPS = ["SaveV2",
                         "LegacyRestore", "LegacyRestoreSlice"]
 
 
+def _op_name(tensor_name):
+  """Extract the Op name from a Tensor name.
+
+  The Op name is everything before a colon, if present,
+  not including any ^ prefix denoting a control dependency.
+
+  Args:
+    tensor_name: the full name of a Tensor in the graph.
+  Returns:
+    The name of the Op of which the given Tensor is an output.
+  Raises:
+    ValueError: if tensor_name is None or empty.
+  """
+  if not tensor_name:
+    raise ValueError("Tensor name cannot be empty or None.")
+
+  # Control dependency inputs start with ^.
+  if tensor_name.startswith("^"):
+    tensor_name = tensor_name[1:]
+  if ":" in tensor_name:
+    op_name, _ = tensor_name.split(":")
+    return op_name
+  return tensor_name
+
+
 def _get_scope(node_name):
   """Extract the scope name from a node name.
 
@@ -245,8 +278,7 @@ def _get_scope(node_name):
     ValueError: if tensor_name is None or empty
   """
   if not node_name:
-    raise ValueError(
-        f"Node name cannot be empty or None. Received: {node_name}.")
+    raise ValueError("Node name cannot be empty or None.")
 
   # Control dependency inputs start with ^.
   if node_name.startswith("^"):
@@ -277,30 +309,28 @@ def _find_extraneous_saver_nodes(graph_def, saver_def):
   # but it seems unnecessarily complex given the name scope solution.
 
   # load the graph DAG in minimal form, without initializing a full Graph object
-  nodes = {
-      node_def.name: (
-          set(tensor.get_op_name(x) for x in node_def.input), node_def.op)
-      for node_def in graph_def.node
-  }
+  nodes = {node_def.name:
+           (set([_op_name(x) for x in node_def.input]), node_def.op)
+           for node_def in graph_def.node}
 
   retain_scope_save = None
   retain_scope_restore = None
   # It's possible to have no saver if the graph has no Variables
   if saver_def is not None:
-    save_op_name = tensor.get_op_name(saver_def.save_tensor_name)
-    restore_op_name = tensor.get_op_name(saver_def.restore_op_name)
+    save_op_name = _op_name(saver_def.save_tensor_name)
+    restore_op_name = _op_name(saver_def.restore_op_name)
 
     # The save and restore scopes should always be the same, but if they differ
     # for some reason, we retain them both to be safe.
     retain_scope_restore = _get_scope(restore_op_name) + "/"
     retain_scope_save = _get_scope(save_op_name) + "/"
 
-  all_saver_node_names = set(
-      name for name, (_, op) in nodes.items() if op in SAVE_AND_RESTORE_OPS)
+  all_saver_node_names = set([name for name, (_, op) in nodes.items()
+                              if op in SAVE_AND_RESTORE_OPS])
 
-  all_saver_scopes = (
-      set(_get_scope(x) for x in all_saver_node_names) - all_saver_node_names)
-  all_saver_scopes = set(x + "/" for x in all_saver_scopes)
+  all_saver_scopes = (set([_get_scope(x) for x in all_saver_node_names])
+                      - all_saver_node_names)
+  all_saver_scopes = set([x + "/" for x in all_saver_scopes])
 
   extraneous_scopes = all_saver_scopes - set([retain_scope_save,
                                               retain_scope_restore])
@@ -330,7 +360,7 @@ def _should_include_node(node_or_node_name, export_scope, exclude_nodes):
   Returns:
     `True` if the node should be included.
   """
-  if not isinstance(node_or_node_name, str):
+  if not isinstance(node_or_node_name, six.string_types):
     try:
       node_name = node_or_node_name.name
     except AttributeError:
@@ -363,10 +393,9 @@ def add_collection_def(meta_graph_def, key, graph=None,
       ignoring the current values (if set).
   """
   if graph and not isinstance(graph, ops.Graph):
-    raise TypeError(
-        f"graph must be of type Graph. Received type: {type(graph)}.")
+    raise TypeError("graph must be of type Graph, not %s", type(graph))
 
-  if not isinstance(key, str) and not isinstance(key, bytes):
+  if not isinstance(key, six.string_types) and not isinstance(key, bytes):
     logging.warning("Only collections with string type keys will be "
                     "serialized. This key has %s", type(key))
     return
@@ -428,9 +457,9 @@ def _is_default_attr_value(op_def, attr_name, attr_value):
     if attr_def.name == attr_name:
       if not attr_def.HasField("default_value"):
         return False
-      # c_api.EqualAttrValueWrapper returns an empty string
+      # pywrap_tensorflow.EqualAttrValueWrapper returns an empty string
       # if both arguments represent an equivalent AttrValue instance.
-      return not c_api.EqualAttrValueWrapper(
+      return not pywrap_tensorflow.EqualAttrValueWrapper(
           attr_value.SerializeToString(),
           attr_def.default_value.SerializeToString())
   return False
@@ -453,14 +482,14 @@ def strip_graph_default_valued_attrs(meta_graph_def):
   for function_def in meta_graph_def.graph_def.library.function:
     op_name_to_function[function_def.signature.name] = function_def
 
+  # Get all registered ops.
+  registered_ops = op_def_registry.get_registered_ops()
+
   def _strip_node_default_valued_attrs(node_def):
     """Removes default valued attributes from a single node def."""
-    if node_def.op in op_name_to_function:
+    if node_def.op in op_name_to_function or node_def.op not in registered_ops:
       return
-
-    op_def = op_def_registry.get(node_def.op)
-    if op_def is None:
-      return
+    op_def = registered_ops[node_def.op]
 
     attrs_to_strip = set()
     for attr_name, attr_value in node_def.attr.items():
@@ -520,21 +549,17 @@ def create_meta_graph_def(meta_info_def=None,
   # pylint: enable=line-too-long
   # Type check.
   if graph and not isinstance(graph, ops.Graph):
-    raise TypeError(
-        f"graph must be of type Graph. Received type: {type(graph)}.")
+    raise TypeError("graph must be of type Graph, not %s", type(graph))
   if meta_info_def and not isinstance(meta_info_def,
                                       meta_graph_pb2.MetaGraphDef.MetaInfoDef):
-    raise TypeError(
-        "meta_info_def must be of type MetaInfoDef. "
-        f"Received type: {type(meta_info_def)}.")
+    raise TypeError("meta_info_def must be of type MetaInfoDef, not %s",
+                    type(meta_info_def))
   if graph_def and not isinstance(graph_def, graph_pb2.GraphDef):
-    raise TypeError(
-        "graph_def must be of type GraphDef. "
-        f"Received type: {type(graph_def)}.")
+    raise TypeError("graph_def must be of type GraphDef, not %s",
+                    type(graph_def))
   if saver_def and not isinstance(saver_def, saver_pb2.SaverDef):
-    raise TypeError(
-        f"saver_def must be of type SaverDef. "
-        f"Received type: {type(saver_def)}.")
+    raise TypeError("saver_def must be of type SaverDef, not %s",
+                    type(saver_def))
 
   # Sets graph to default graph if it's not passed in.
   graph = graph or ops.get_default_graph()
@@ -608,14 +633,11 @@ def read_meta_graph_file(filename):
   """
   meta_graph_def = meta_graph_pb2.MetaGraphDef()
   if not file_io.file_exists(filename):
-    raise IOError(f"File does not exist. Received: {filename}.")
+    raise IOError("File %s does not exist." % filename)
   # First try to read it as a binary file.
-  with file_io.FileIO(filename, "rb") as f:
-    file_content = f.read()
+  file_content = file_io.FileIO(filename, "rb").read()
   try:
     meta_graph_def.ParseFromString(file_content)
-    if sys.byteorder == "big":
-      bst.swap_tensor_content_in_graph_function(meta_graph_def, "little", "big")
     return meta_graph_def
   except Exception:  # pylint: disable=broad-except
     pass
@@ -623,10 +645,8 @@ def read_meta_graph_file(filename):
   # Next try to read it as a text file.
   try:
     text_format.Merge(file_content.decode("utf-8"), meta_graph_def)
-    if sys.byteorder == "big":
-      bst.swap_tensor_content_in_graph_function(meta_graph_def, "little", "big")
   except text_format.ParseError as e:
-    raise IOError(f"Cannot parse file {filename}: {str(e)}.")
+    raise IOError("Cannot parse file %s: %s." % (filename, str(e)))
 
   return meta_graph_def
 
@@ -758,10 +778,9 @@ def import_scoped_meta_graph_with_return_elements(
             sorted([compat.as_str(v) for v in field.value]) !=
             sorted(input_map)):
           raise ValueError("Graph contains unbound inputs: %s. Must "
-                           "provide these inputs through input_map." % ",".join(
-                               compat.as_str(v)
-                               for v in field.value
-                               if not input_map or v not in input_map))
+                           "provide these inputs through input_map." %
+                           ",".join([compat.as_str(v) for v in field.value
+                                     if not input_map or v not in input_map]))
         break
 
   # Sets graph to default graph if it's not passed in.
@@ -796,7 +815,8 @@ def import_scoped_meta_graph_with_return_elements(
       variables_have_trainable = True
     else:
       variables_have_trainable = (
-          packaging_version.parse(tf_version) >= packaging_version.parse("1.9"))
+          distutils_version.LooseVersion(tf_version)
+          >= distutils_version.LooseVersion("1.9"))
 
     # Sort collections so we see TRAINABLE_VARIABLES first and can default these
     # variables to trainable if the value is not set in their VariableDef.
@@ -995,9 +1015,7 @@ def export_scoped_meta_graph(filename=None,
                 output.get_shape().as_proto() for output in value.outputs])
           bytesize += value.node_def.ByteSize()
           if bytesize >= (1 << 31) or bytesize < 0:
-            raise ValueError(
-                "GraphDef cannot be larger than 2GB. "
-                f"Received size: {bytesize}.")
+            raise ValueError("GraphDef cannot be larger than 2GB.")
 
       graph._copy_functions_to_graph_def(graph_def, bytesize)  # pylint: disable=protected-access
 
@@ -1037,7 +1055,7 @@ def export_scoped_meta_graph(filename=None,
       name, _ = os.path.splitext(filename)
       debug_filename = "{name}{ext}".format(name=name, ext=".debug")
 
-      # Gets the operation from the graph by the name. Excludes variable nodes,
+      # Gets the operation from the graph by the name. Exludes variable nodes,
       # so only the nodes in the frozen models are included.
       # TODO(liufengdb): fix this for functions.
       ops_to_export = []
@@ -1081,10 +1099,7 @@ def copy_scoped_meta_graph(from_scope, to_scope,
 
   if from_graph == to_graph and from_scope == to_scope:
     raise ValueError("'from_scope' and 'to_scope' need to be different "
-                     "when performing copy in the same graph. "
-                     f"Received: 'from_graph': {from_graph}, "
-                     f"'to_graph': {to_graph}, "
-                     f"'from_scope': {from_scope}, 'to_scope': {to_scope}.")
+                     "when performing copy in the same graph.")
 
   orig_meta_graph, var_list = export_scoped_meta_graph(
       export_scope=from_scope, graph=from_graph)

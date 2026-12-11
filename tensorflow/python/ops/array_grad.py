@@ -14,19 +14,21 @@
 # ==============================================================================
 """Gradients for operators defined in array_ops.py."""
 
-from tensorflow.compiler.tf2xla.ops import gen_xla_ops
-from tensorflow.python import pywrap_tfe
+from __future__ import absolute_import
+from __future__ import division
+from __future__ import print_function
+
+import warnings
+
+from tensorflow.python import pywrap_tensorflow
 from tensorflow.python.eager import context
 from tensorflow.python.framework import constant_op
 from tensorflow.python.framework import dtypes
-from tensorflow.python.framework import indexed_slices as indexed_slices_lib
 from tensorflow.python.framework import ops
 from tensorflow.python.framework import sparse_tensor
-from tensorflow.python.framework import tensor_shape
 from tensorflow.python.framework import tensor_util
 from tensorflow.python.ops import array_ops
-from tensorflow.python.ops import array_ops_stack
-from tensorflow.python.ops import cond
+from tensorflow.python.ops import control_flow_ops
 from tensorflow.python.ops import control_flow_util
 from tensorflow.python.ops import gen_array_ops
 from tensorflow.python.ops import gen_math_ops
@@ -38,14 +40,13 @@ from tensorflow.python.ops import sparse_ops
 @ops.RegisterGradient("Pack")
 def _PackGrad(op, grad):
   """Gradient for pack op."""
-  return array_ops_stack.unstack(
-      grad, num=op.get_attr("N"), axis=op.get_attr("axis"))
+  return array_ops.unstack(grad, num=op.get_attr("N"), axis=op.get_attr("axis"))
 
 
 @ops.RegisterGradient("Unpack")
 def _UnpackGrad(op, *grads):
   """Gradient for unpack op."""
-  return array_ops_stack.stack(grads, axis=op.get_attr("axis"))
+  return array_ops.stack(grads, axis=op.get_attr("axis"))
 
 
 def _ConcatGradHelper(op, grad, start_value_index, end_value_index, dim_index):
@@ -53,11 +54,11 @@ def _ConcatGradHelper(op, grad, start_value_index, end_value_index, dim_index):
 
   Args:
     op: An operation.
-    grad: `Tensor` or `IndexedSlices` representing the gradients with respect to
-      each output of the op.
+    grad: `Tensor` or `IndexedSlices` representing the gradients with respect
+      to each output of the op.
     start_value_index: An integer index of the first value in the op.inputs.
     end_value_index: An integer index of the last value in the op.inputs.
-    dim_index: An integer index of concat_dim or axis parameter in op.inputs.
+    dim_index: An interger index of concat_dim or axis parameter in op.inputs.
 
   Returns:
     Tensors representing the partial gradients with respect to each input
@@ -75,11 +76,10 @@ def _ConcatGradHelper(op, grad, start_value_index, end_value_index, dim_index):
     # with 0's everywhere and 1 in the concat dim position.
     # Note: Can't use sparse_to_dense since it isn't GPU-capable (for now)
     mask = array_ops.concat([
-        array_ops.zeros(
-            array_ops.expand_dims(concat_dim, 0), dtype=dtypes.int32), [1],
-        array_ops.zeros(shape_of_shape - concat_dim - 1, dtype=dtypes.int32)
+        array_ops.fill(array_ops.expand_dims(concat_dim, 0), 0), [1],
+        array_ops.fill(shape_of_shape - concat_dim - 1, 0)
     ], 0)
-    begin = array_ops.zeros(shape_of_shape, dtype=dtypes.int32)
+    begin = array_ops.fill(shape_of_shape, 0)
     return mask, begin
 
   def _ExtractInputShapes(inputs):
@@ -116,8 +116,8 @@ def _ConcatGradHelper(op, grad, start_value_index, end_value_index, dim_index):
       non_neg_concat_dim = (
           concat_dim._numpy().item(0) % input_values[0]._rank())  # pylint: disable=protected-access
       # All inputs are guaranteed to be EagerTensors in eager mode
-      sizes = pywrap_tfe.TFE_Py_TensorShapeSlice(input_values,
-                                                 non_neg_concat_dim)
+      sizes = pywrap_tensorflow.TFE_Py_TensorShapeSlice(input_values,
+                                                        non_neg_concat_dim)
       out_grads = array_ops.split(grad, sizes, non_neg_concat_dim)
     else:
       if constant_op.is_constant(concat_dim):
@@ -147,14 +147,14 @@ def _ConcatGradHelper(op, grad, start_value_index, end_value_index, dim_index):
         # extract the size of each input along the concat dimension
         sizes = array_ops.squeeze(
             array_ops.slice(
-                array_ops_stack.stack(sizes, axis=1), [non_neg_concat_dim, 0],
+                array_ops.stack(sizes, axis=1), [non_neg_concat_dim, 0],
                 [1, -1]))
         out_grads = array_ops.split(grad, sizes, non_neg_concat_dim)
       else:
         offset = gen_array_ops.concat_offset(non_neg_concat_dim, sizes)
         for (begin, size) in zip(offset, sizes):
           out_grads.append(array_ops.slice(grad, begin, size))
-  elif isinstance(grad, indexed_slices_lib.IndexedSlices):
+  elif isinstance(grad, ops.IndexedSlices):
     # Using mod here for convenience since concat_dim is already verified
     # in concat implementation to be within the allowed [-rank, rank) range.
     non_neg_concat_dim = concat_dim % array_ops.rank(input_values[0])
@@ -182,8 +182,7 @@ def _ConcatGradHelper(op, grad, start_value_index, end_value_index, dim_index):
         new_values = array_ops.slice(
             grad.values, begin,
             array_ops.concat([[-1], array_ops.slice(size, [1], [-1])], 0))
-        out_grads.append(
-            indexed_slices_lib.IndexedSlices(new_values, grad.indices, size))
+        out_grads.append(ops.IndexedSlices(new_values, grad.indices, size))
         # Lint complains begin = begin + ...
         begin = math_ops.add(begin, size * mask)
     else:
@@ -204,14 +203,13 @@ def _ConcatGradHelper(op, grad, start_value_index, end_value_index, dim_index):
             axis=[1])
         new_indices = array_ops.gather(grad.indices, indices_to_select) - start
         new_values = array_ops.gather(grad.values, indices_to_select)
-        out_grads.append(
-            indexed_slices_lib.IndexedSlices(new_values, new_indices, size))
+        out_grads.append(ops.IndexedSlices(new_values, new_indices, size))
         start = end
   else:
     raise TypeError("Expected Tensor or IndexedSlices, got %s" % type(grad))
 
-  return (out_grads + [None] if end_value_index <= dim_index else [None] +
-          out_grads)
+  return (out_grads + [None]
+          if end_value_index <= dim_index else [None] + out_grads)
 
 
 @ops.RegisterGradient("Concat")
@@ -248,17 +246,12 @@ def _SliceGrad(op, grad):
   input_vec = op.inputs[0]
   begin_vec = op.inputs[1]
   input_rank = array_ops.rank(input_vec)
-  index_dtype = begin_vec.dtype
-  slice_size = array_ops.shape(op.outputs[0], out_type=index_dtype)
-  if control_flow_util.GraphOrParentsInXlaContext(ops.get_default_graph()):
-    return gen_xla_ops.xla_dynamic_update_slice(array_ops.zeros_like(input_vec),
-                                                grad, begin_vec), None, None
+  slice_size = array_ops.shape(op.outputs[0])
 
-  shape = array_ops_stack.stack([input_rank, 1])
+  shape = array_ops.stack([input_rank, 1])
   before_pad = array_ops.reshape(begin_vec, shape)
   after_pad = array_ops.reshape(
-      array_ops.shape(input_vec, out_type=index_dtype) - slice_size - begin_vec,
-      shape)
+      array_ops.shape(input_vec) - slice_size - begin_vec, shape)
   paddings = array_ops.concat([before_pad, after_pad], 1)
   return array_ops.pad(grad, paddings), None, None
 
@@ -275,15 +268,6 @@ def _StridedSliceGrad(op, grad):
   # We could choose any of {begin|end|strides}.dtype since they are required to
   # be the same.
   x = array_ops.shape(op.inputs[0], out_type=begin.dtype)
-
-  x_static = tensor_util.constant_value(x)
-  x = x_static if x_static is not None else x
-  begin_static = tensor_util.constant_value(begin)
-  begin = begin_static if begin_static is not None else begin
-  end_static = tensor_util.constant_value(end)
-  end = end_static if end_static is not None else end
-  strides_static = tensor_util.constant_value(strides)
-  strides = strides_static if strides_static is not None else strides
 
   return array_ops.strided_slice_grad(
       x,
@@ -315,41 +299,6 @@ def _StridedSliceGradGrad(op, grad):
       ellipsis_mask=op.get_attr("ellipsis_mask"),
       new_axis_mask=op.get_attr("new_axis_mask"),
       shrink_axis_mask=op.get_attr("shrink_axis_mask"))
-
-
-@ops.RegisterGradient("TensorStridedSliceUpdate")
-def _TensorStridedSliceUpdateGrad(op, grad):  # pylint:disable=missing-function-docstring
-  begin = op.inputs[1]
-  end = op.inputs[2]
-  strides = op.inputs[3]
-  begin_mask = op.get_attr("begin_mask")
-  end_mask = op.get_attr("end_mask")
-  ellipsis_mask = op.get_attr("ellipsis_mask")
-  new_axis_mask = op.get_attr("new_axis_mask")
-  shrink_axis_mask = op.get_attr("shrink_axis_mask")
-  def Apply(f, *args):
-    return f(*args,
-             begin_mask=begin_mask,
-             end_mask=end_mask,
-             shrink_axis_mask=shrink_axis_mask,
-             new_axis_mask=new_axis_mask,
-             ellipsis_mask=ellipsis_mask)
-  dy = Apply(array_ops.strided_slice,
-             grad, begin, end, strides)
-  dx = Apply(array_ops.tensor_strided_slice_update,
-             grad, begin, end, strides, array_ops.zeros_like(dy))
-
-  # The value is potentially broadcast to the shape of the strided slice, so we
-  # may need to adjust dy.
-  slice_shape = array_ops.shape(dy, out_type=begin.dtype)
-  value_shape = array_ops.shape(op.inputs[4], out_type=slice_shape.dtype)
-
-  _, reduction_axes = gen_array_ops.broadcast_gradient_args(
-      slice_shape, value_shape)
-  dy_reshaped = math_ops.reduce_sum(dy, axis=reduction_axes, keepdims=True)
-  dy = array_ops.reshape(dy_reshaped, value_shape)
-
-  return dx, None, None, None, dy
 
 
 @ops.RegisterGradient("Split")
@@ -391,12 +340,6 @@ def _MatrixDiagV2Grad(op, grad):
       grad, k=op.inputs[1]), None, None, None, None
 
 
-@ops.RegisterGradient("MatrixDiagV3")
-def _MatrixDiagV3Grad(op, grad):
-  return array_ops.matrix_diag_part(
-      grad, k=op.inputs[1], align=op.get_attr("align")), None, None, None, None
-
-
 @ops.RegisterGradient("MatrixDiagPart")
 def _MatrixDiagPartGrad(op, grad):
   matrix_shape = op.inputs[0].get_shape()[-2:]
@@ -418,25 +361,8 @@ def _MatrixDiagPartV2Grad(op, grad):
         num_cols=matrix_shape[1]), None, None
   else:
     return array_ops.matrix_set_diag(
-        array_ops.zeros_like(op.inputs[0]), grad, k=op.inputs[1]), None, None
-
-
-@ops.RegisterGradient("MatrixDiagPartV3")
-def _MatrixDiagPartV3Grad(op, grad):
-  """Gradient for MatrixDiagPartV3."""
-  matrix_shape = op.inputs[0].get_shape()[-2:]
-  align = op.get_attr("align")
-  if matrix_shape.is_fully_defined():
-    return array_ops.matrix_diag(
-        grad,
-        k=op.inputs[1],
-        num_rows=matrix_shape[0],
-        num_cols=matrix_shape[1],
-        align=align), None, None
-  else:
-    return array_ops.matrix_set_diag(
-        array_ops.zeros_like(op.inputs[0]), grad, k=op.inputs[1],
-        align=align), None, None
+        array_ops.zeros_like(op.inputs[0]), grad,
+        k=op.inputs[1]), None, None
 
 
 @ops.RegisterGradient("MatrixSetDiag")
@@ -456,15 +382,16 @@ def _MatrixSetDiagGrad(op, grad):
       matrix_shape = array_ops.slice(grad_shape, [grad_rank - 2], [2])
       min_dim = math_ops.reduce_min(matrix_shape)
       diag_shape = array_ops.concat([batch_shape, [min_dim]], 0)
-  grad_input = array_ops.matrix_set_diag(
-      grad, array_ops.zeros(diag_shape, dtype=grad.dtype))
+  grad_input = array_ops.matrix_set_diag(grad,
+                                         array_ops.zeros(
+                                             diag_shape, dtype=grad.dtype))
   grad_diag = array_ops.matrix_diag_part(grad)
   return (grad_input, grad_diag)
 
 
 @ops.RegisterGradient("MatrixSetDiagV2")
 def _MatrixSetDiagGradV2(op, grad):
-  """Gradient for MatrixSetDiagV2."""
+  """Gradient for MatrixSetDiag."""
   diag_shape = op.inputs[1].get_shape()
   if not diag_shape.is_fully_defined():
     # Need to know the values of `d_lower` and `d_upper` to infer diag_shape.
@@ -474,16 +401,16 @@ def _MatrixSetDiagGradV2(op, grad):
     diag_index = array_ops.reshape(op.inputs[2], [-1])  # Converts to vector.
     d_lower = diag_index[0]
     d_upper = diag_index[-1]  # Works both when len(diag_index) is 1 and 2.
-    y_offset = cond.cond(
+    y_offset = control_flow_ops.cond(
         math_ops.less(d_upper, 0), lambda: d_upper, lambda: 0)
-    x_offset = cond.cond(
+    x_offset = control_flow_ops.cond(
         math_ops.greater(d_lower, 0), lambda: -d_lower, lambda: 0)
 
     max_diag_len = math_ops.minimum(matrix_shape[0] + y_offset,
                                     matrix_shape[1] + x_offset)
     # pylint: disable=g-long-lambda
     # pyformat: disable
-    postfix = cond.cond(
+    postfix = control_flow_ops.cond(
         math_ops.equal(d_lower, d_upper),
         lambda: ops.convert_to_tensor([max_diag_len]),
         lambda: ops.convert_to_tensor([d_upper - d_lower + 1,
@@ -495,46 +422,6 @@ def _MatrixSetDiagGradV2(op, grad):
   grad_input = array_ops.matrix_set_diag(
       grad, array_ops.zeros(diag_shape, dtype=grad.dtype), k=op.inputs[2])
   grad_diag = array_ops.matrix_diag_part(grad, k=op.inputs[2])
-  return (grad_input, grad_diag, None)
-
-
-@ops.RegisterGradient("MatrixSetDiagV3")
-def _MatrixSetDiagGradV3(op, grad):
-  """Gradient for MatrixSetDiagV3."""
-  diag_shape = op.inputs[1].get_shape()
-  align = op.get_attr("align")
-  if not diag_shape.is_fully_defined():
-    # Need to know the values of `d_lower` and `d_upper` to infer diag_shape.
-    grad_shape = array_ops.shape(grad)
-    batch_shape = grad_shape[:-2]
-    matrix_shape = grad_shape[-2:]
-    diag_index = array_ops.reshape(op.inputs[2], [-1])  # Converts to vector.
-    d_lower = diag_index[0]
-    d_upper = diag_index[-1]  # Works both when len(diag_index) is 1 and 2.
-    y_offset = cond.cond(
-        math_ops.less(d_upper, 0), lambda: d_upper, lambda: 0)
-    x_offset = cond.cond(
-        math_ops.greater(d_lower, 0), lambda: -d_lower, lambda: 0)
-
-    max_diag_len = math_ops.minimum(matrix_shape[0] + y_offset,
-                                    matrix_shape[1] + x_offset)
-    # pylint: disable=g-long-lambda
-    # pyformat: disable
-    postfix = cond.cond(
-        math_ops.equal(d_lower, d_upper),
-        lambda: ops.convert_to_tensor([max_diag_len]),
-        lambda: ops.convert_to_tensor([d_upper - d_lower + 1,
-                                       max_diag_len]))
-    # pyformat: enable
-    # pylint: enable=g-long-lambda
-    diag_shape = array_ops.concat([batch_shape, postfix], 0)
-
-  grad_input = array_ops.matrix_set_diag(
-      grad,
-      array_ops.zeros(diag_shape, dtype=grad.dtype),
-      k=op.inputs[2],
-      align=align)
-  grad_diag = array_ops.matrix_diag_part(grad, k=op.inputs[2], align=align)
   return (grad_input, grad_diag, None)
 
 
@@ -560,45 +447,41 @@ ops.NotDifferentiable("OnesLike")
 
 @ops.RegisterGradient("PreventGradient")
 def _PreventGradientGrad(op, _):
-  raise LookupError("Gradient explicitly disabled. Reason: %s" %
-                    op.get_attr("message"))
-
-
-def _IndexedSlicesToTensorNoWarning(indexed_slices):
-  """Converts an IndexedSlices to a Tensor without sparse->dense warnings."""
-  if not isinstance(indexed_slices, indexed_slices_lib.IndexedSlices):
-    # If it is not IndexedSlices, it's better be a tensor.
-    return indexed_slices
-  if indexed_slices.dense_shape is None:
-    raise ValueError(
-        "Tensor conversion requested for IndexedSlices without dense_shape: %s"
-        % str(indexed_slices))
-  return math_ops.unsorted_segment_sum(indexed_slices.values,
-                                       indexed_slices.indices,
-                                       indexed_slices.dense_shape[0])
+  raise LookupError(
+      "Gradient explicitly disabled. Reason: %s" % op.get_attr("message"))
 
 
 @ops.RegisterGradient("Gather")
 def _GatherGrad(op, grad):
   """Gradient for Gather op."""
   # params can be large, so colocate the shape calculation with it.
+  #
+  # params can be very large for sparse model, array_ops.shape raises
+  # exception on the Windows platform when any dimension is larger than
+  # int32. params_shape is not used in optimizer apply_sparse gradients,
+  # so it's fine to convert it back to int32 regardless of truncation.
   params = op.inputs[0]
   with ops.colocate_with(params):
-    params_shape = array_ops.shape(params)
+    params_shape = array_ops.shape(params, out_type=ops.dtypes.int64)
+    params_shape = math_ops.cast(params_shape, dtypes.int32)
 
   # Build appropriately shaped IndexedSlices
   indices = op.inputs[1]
   size = array_ops.expand_dims(array_ops.size(indices), 0)
   values_shape = array_ops.concat([size, params_shape[1:]], 0)
-  values = array_ops.reshape(
-      _IndexedSlicesToTensorNoWarning(grad), values_shape)
+  with warnings.catch_warnings():
+    warnings.filterwarnings(
+        "ignore",
+        message="Converting sparse IndexedSlices to a dense Tensor.*")
+    values = array_ops.reshape(grad, values_shape)
   indices = array_ops.reshape(indices, size)
-  return [indexed_slices_lib.IndexedSlices(values, indices, params_shape), None]
+  return [ops.IndexedSlices(values, indices, params_shape), None]
 
 
 def _GetBatchIndices(params_shape, indices, batch_dims):
   """Addds the batch offsets to the given indices and returns the results."""
   batch_indices = indices
+  indices_ndims = indices.shape.ndims
   indices_dtype = indices.dtype.base_dtype
   casted_params_shape = math_ops.cast(params_shape, indices_dtype)
   accum_dim_value = array_ops.ones((), dtype=indices_dtype)
@@ -609,17 +492,15 @@ def _GetBatchIndices(params_shape, indices, batch_dims):
     step = array_ops.ones((), dtype=indices_dtype)
     dim_indices = math_ops.range(start, dim_value, step)
     dim_indices *= accum_dim_value
-    dim_shape = array_ops.concat([
-        array_ops.tile([1], [dim - 1]), [dim_value],
-        array_ops.tile([1], [array_ops.rank(indices) - dim])
-    ], axis=0)
+    dim_shape = array_ops.stack(
+        [1] * (dim - 1) + [dim_value] + [1] * (indices_ndims - dim), axis=0)
     batch_indices += array_ops.reshape(dim_indices, dim_shape)
 
   return batch_indices
 
 
-def _BatchGatherGrad(params_shape, values, indices, batch_dims,
-                     gather_dim_size):
+def _BatchGatherGrad(
+    params_shape, values, indices, batch_dims, gather_dim_size):
   """Returns the gradient of GatherV2 with batch dimensions."""
 
   # Axis is the first non-batch dimension.
@@ -634,8 +515,12 @@ def _BatchGatherGrad(params_shape, values, indices, batch_dims,
     gather_dim_size *= batch_size
 
     indices = _GetBatchIndices(params_shape, indices, batch_dims)
-    values = array_ops.reshape(
-        _IndexedSlicesToTensorNoWarning(values), flat_values_shape)
+
+    with warnings.catch_warnings():
+      warnings.filterwarnings(
+          "ignore",
+          message="Converting sparse IndexedSlices to a dense Tensor.*")
+      values = array_ops.reshape(values, flat_values_shape)
 
   indices = array_ops.reshape(indices, indices_size)
   params_grad = math_ops.unsorted_segment_sum(values, indices, gather_dim_size)
@@ -669,31 +554,25 @@ def _GatherV2Grad(op, grad):
   batch_dims = int(op.get_attr("batch_dims"))
 
   if batch_dims < 0:
-    if indices.shape.ndims is None:
-      raise ValueError(
-          f"Currently, it is unsupported to take the gradient of tf.gather "
-          f"when batch_dims < 0 and the rank of the indices is unknown. Please "
-          f"pass a positive batch_dims or use tf.ensure_shape to update the "
-          f"shape of indices when calling tf.gather. Got "
-          f"batch_dims={batch_dims} and indices={indices}")
     batch_dims += indices.shape.ndims
 
   # For axis 0 gathers, build an appropriately shaped IndexedSlices.
   if axis_static == 0:
     if context.executing_eagerly():
-      with ops.device(indices_size.device):
-        params_tail_shape = array_ops.identity(params_shape)[1:]
+      params_tail_shape = params_shape.cpu()[1:]
     else:
       params_tail_shape = params_shape[1:]
     values_shape = array_ops.concat([indices_size, params_tail_shape], 0)
-    values = array_ops.reshape(
-        _IndexedSlicesToTensorNoWarning(grad), values_shape)
+    with warnings.catch_warnings():
+      warnings.filterwarnings(
+          "ignore",
+          message="Converting sparse IndexedSlices to a dense Tensor.*")
+      values = array_ops.reshape(grad, values_shape)
     indices = array_ops.reshape(indices, indices_size)
-    params_grad = indexed_slices_lib.IndexedSlices(values, indices,
-                                                   params_shape)
+    params_grad = ops.IndexedSlices(values, indices, params_shape)
   else:
     # Handle axis by transposing the axis dimension to be the first non-batch
-    # dimension, compute the gradient and transpose the result back.
+    # dimension, compute the gradiend and transpose the result back.
     outer_shape = params_shape[:axis]
     inner_shape = params_shape[axis:][1:]
     values_shape = array_ops.concat([outer_shape, [-1], inner_shape], 0)
@@ -705,26 +584,28 @@ def _GatherV2Grad(op, grad):
     batch_axis_indices = math_ops.range(batch_dims, axis_dims)
     inner_axes_indices = math_ops.range(axis_dims + 1, values_dims)
 
-    values = array_ops.reshape(
-        _IndexedSlicesToTensorNoWarning(grad), values_shape)
+    with warnings.catch_warnings():
+      warnings.filterwarnings(
+          "ignore",
+          message="Converting sparse IndexedSlices to a dense Tensor.*")
+      values = array_ops.reshape(grad, values_shape)
 
     # Move values[axis] up to values[batch_dims]
-    transpose_dims = array_ops.concat([
-        outer_batches_indices, [axis_dims], batch_axis_indices,
-        inner_axes_indices
-    ], 0)
+    transpose_dims = array_ops.concat(
+        [outer_batches_indices, [axis_dims], batch_axis_indices,
+         inner_axes_indices],
+        0)
     values_transpose = array_ops.transpose(values, transpose_dims)
-    params_shape_transpose = array_ops.gather(params_shape, transpose_dims)
 
-    params_grad = _BatchGatherGrad(params_shape_transpose, values_transpose,
-                                   indices, batch_dims, params_shape[axis])
+    params_grad = _BatchGatherGrad(params_shape, values_transpose, indices,
+                                   batch_dims, params_shape[axis])
 
     # Inverts the above transpose by moving dimension batch_dims back to its
     # original position.
-    invert_transpose_dims = array_ops.concat([
-        outer_batches_indices, batch_axis_indices + 1, [batch_dims],
-        inner_axes_indices
-    ], 0)
+    invert_transpose_dims = array_ops.concat(
+        [outer_batches_indices, batch_axis_indices + 1, [batch_dims],
+         inner_axes_indices],
+        0)
     params_grad = array_ops.transpose(params_grad, invert_transpose_dims)
 
   return [params_grad, None, None]
@@ -736,8 +617,8 @@ def _GatherNdGrad(op, grad):
   indices = op.inputs[1]
   ref_shape = array_ops.shape(ref, out_type=indices.dtype)
   if indices.shape.ndims == 2 and indices.shape.dims[-1].value == 1:
-    ref_grad = indexed_slices_lib.IndexedSlices(
-        grad, array_ops.squeeze(indices, axis=-1), ref_shape)
+    ref_grad = ops.IndexedSlices(grad, array_ops.squeeze(indices, axis=-1),
+                                 ref_shape)
   else:
     ref_grad = array_ops.scatter_nd(indices, grad, ref_shape)
   return [ref_grad, None]
@@ -749,8 +630,8 @@ def _ResourceGatherNdGrad(op, grad):  # pylint: disable=missing-docstring
   indices = op.inputs[1]
   ref_shape = gen_resource_variable_ops.variable_shape(ref, indices.dtype)
   if indices.shape.ndims == 2 and indices.shape.dims[-1].value == 1:
-    ref_grad = indexed_slices_lib.IndexedSlices(
-        grad, array_ops.squeeze(indices, axis=-1), ref_shape)
+    ref_grad = ops.IndexedSlices(grad, array_ops.squeeze(indices, axis=-1),
+                                 ref_shape)
   else:
     ref_grad = array_ops.scatter_nd(indices, grad, ref_shape)
   return [ref_grad, None]
@@ -765,25 +646,10 @@ def _CheckNumericsGrad(op, grad):
       op.get_attr("message"))
 
 
-@ops.RegisterGradient("CheckNumericsV2")
-def _CheckNumericsV2Grad(op, grad):
-  """Gradient for check_numerics op."""
-  return array_ops.check_numerics_v2(
-      grad,
-      "Not a number (NaN) or infinity (Inf) values detected in gradient. %s" %
-      op.get_attr("message"))
-
-
 @ops.RegisterGradient("PlaceholderWithDefault")
 @ops.RegisterGradient("Identity")
 def _IdGrad(_, grad):
   return grad
-
-
-@ops.RegisterGradient("_EagerConst")
-def _EagerConstGrad(_, grad):
-  raise AssertionError(
-      "This op should never interact with gradient APIs. Please file a bug.")
 
 
 @ops.RegisterGradient("RefIdentity")
@@ -801,11 +667,11 @@ ops.NotDifferentiable("StopGradient")
 
 @ops.RegisterGradient("Reshape")
 def _ReshapeGrad(op, grad):
-  return [
-      array_ops.reshape(
-          _IndexedSlicesToTensorNoWarning(grad), array_ops.shape(op.inputs[0])),
-      None
-  ]
+  with warnings.catch_warnings():
+    warnings.filterwarnings(
+        "ignore",
+        message="Converting sparse IndexedSlices to a dense Tensor.*")
+    return [array_ops.reshape(grad, array_ops.shape(op.inputs[0])), None]
 
 
 ops.NotDifferentiable("InvertPermutation")
@@ -813,8 +679,11 @@ ops.NotDifferentiable("InvertPermutation")
 
 def _ReshapeToInput(op, grad):
   """Reshapes the gradient to the shape of the original input."""
-  return array_ops.reshape(
-      _IndexedSlicesToTensorNoWarning(grad), array_ops.shape(op.inputs[0]))
+  with warnings.catch_warnings():
+    warnings.filterwarnings(
+        "ignore",
+        message="Converting sparse IndexedSlices to a dense Tensor.*")
+    return array_ops.reshape(grad, array_ops.shape(op.inputs[0]))
 
 
 @ops.RegisterGradient("ExpandDims")
@@ -866,14 +735,15 @@ def _TileGrad(op, grad):
   #   split_shape = [2, 20, 3, 30, 4, 40]
   #   axes = [0, 2, 4]
   split_shape = array_ops.reshape(
-      array_ops.transpose(array_ops_stack.stack([op.inputs[1], input_shape])),
-      [-1])
+      array_ops.transpose(array_ops.stack([op.inputs[1], input_shape])), [-1])
   axes = math_ops.range(0, array_ops.size(split_shape), 2)
   # Sum reduces grad along the first dimension for IndexedSlices
-  if isinstance(grad, indexed_slices_lib.IndexedSlices):
+  if isinstance(grad, ops.IndexedSlices):
     input_shape_0 = math_ops.cast(input_shape[0], grad.indices.dtype)
     grad = math_ops.unsorted_segment_sum(
-        grad.values, math_ops.mod(grad.indices, input_shape_0), input_shape_0)
+        grad.values,
+        math_ops.mod(grad.indices, input_shape_0),
+        input_shape_0)
     split_shape = array_ops.concat([[1], split_shape[1:]], axis=0)
   input_grad = math_ops.reduce_sum(array_ops.reshape(grad, split_shape), axes)
   # Fix shape inference
@@ -893,10 +763,10 @@ def _PadGrad(op, grad):
   a = op.inputs[1]  # [Rank(x), 2]
   # Takes a slice of a. The 1st column. [Rank(x), 1].
   pad_before = array_ops.slice(a, [0, 0],
-                               array_ops_stack.stack([array_ops.rank(x), 1]))
+                               array_ops.stack([array_ops.rank(x), 1]))
   # Make it a 1-D tensor.
   begin = array_ops.reshape(pad_before, [-1])
-  sizes = array_ops.shape(x, out_type=begin.dtype)
+  sizes = array_ops.shape(x)
   x_grad = array_ops.slice(grad, begin, sizes)
   if len(op.inputs) == 3:
     return x_grad, None, None
@@ -1023,45 +893,63 @@ def _QuantizeAndDequantizeV3Grad(_, grad):
 @ops.RegisterGradient("ExtractImagePatches")
 def _ExtractImagePatchesGrad(op, grad):
   input_bhwc = array_ops.shape(op.inputs[0], out_type=dtypes.int64)
-  batch_size, rows_in, cols_in, channels = array_ops_stack.unstack(input_bhwc)
-
-  output_bhwc = array_ops.shape(op.outputs[0], out_type=dtypes.int64)
-  rows_out, cols_out = array_ops_stack.unstack(output_bhwc[1:3])
-
-  _, ksize_r, ksize_c, _ = op.get_attr("ksizes")
+  batch_size, rows_in, cols_in, channels = input_bhwc[0], input_bhwc[1], \
+                                           input_bhwc[2], input_bhwc[3]
 
   # Create indices matrix for input tensor.
   # Note that 0 is preserved for padding location,
   # so indices for input start from 1 to 1 + rows_in * cols_in.
-  input_indices_num = rows_in * cols_in
-  # XLA version of extract_image_patches does not support int64,
-  # using float32 instead.
-  input_idx = array_ops.reshape(
-      math_ops.range(1, input_indices_num + 1, dtype=ops.dtypes.float32),
-      (1, rows_in, cols_in, 1),
-  )
+  input_indices_num = 1 + rows_in * cols_in
+  input_idx = array_ops.reshape(math_ops.range(1, input_indices_num,
+                                               dtype=ops.dtypes.int64),
+                                (1, rows_in, cols_in, 1))
   input_idx_patched = gen_array_ops.extract_image_patches(
-      input_idx, op.get_attr("ksizes"), op.get_attr("strides"),
-      op.get_attr("rates"), op.get_attr("padding"))
-  input_idx_patched = math_ops.cast(input_idx_patched, dtypes.int64)
+      input_idx,
+      op.get_attr("ksizes"),
+      op.get_attr("strides"),
+      op.get_attr("rates"),
+      op.get_attr("padding"))
 
-  grad_expanded = array_ops.transpose(
-      array_ops.reshape(
-          _IndexedSlicesToTensorNoWarning(grad),
-          (batch_size, rows_out, cols_out, ksize_r, ksize_c, channels)),
-      (1, 2, 3, 4, 0, 5))
+  # Create indices matrix for output tensor.
+  output_bhwc = array_ops.shape(op.outputs[0], out_type=dtypes.int64)
+  rows_out, cols_out = output_bhwc[1], output_bhwc[2]
+  _, ksize_r, ksize_c, _ = op.get_attr("ksizes")
+  # Indices for output start from 0.
+  output_indices_num = rows_out * cols_out * ksize_r * ksize_c
+  output_idx = array_ops.reshape(math_ops.range(output_indices_num,
+                                                dtype=ops.dtypes.int64),
+                                 (1, rows_out, cols_out, ksize_r * ksize_c))
+
+  # Construct mapping table for indices: (input -> output).
+  idx_matrix = array_ops.concat(
+      [array_ops.expand_dims(input_idx_patched, axis=-1),
+       array_ops.expand_dims(output_idx, axis=-1)],
+      axis=-1)
+  idx_map = array_ops.reshape(idx_matrix, (-1, 2))
+
+  sp_shape = (input_indices_num, output_indices_num)
+  sp_mat_full = sparse_tensor.SparseTensor(
+      idx_map,
+      array_ops.ones([output_indices_num], dtype=grad.dtype),
+      sp_shape)
+  # Remove all padding locations [0, :].
+  sp_mat = sparse_ops.sparse_slice(sp_mat_full,
+                                   (1, 0),
+                                   (input_indices_num - 1, output_indices_num))
+
+  with warnings.catch_warnings():
+    warnings.filterwarnings(
+        "ignore",
+        message="Converting sparse IndexedSlices to a dense Tensor.*")
+    grad_expanded = array_ops.transpose(
+        array_ops.reshape(
+            grad, (batch_size, rows_out, cols_out, ksize_r, ksize_c, channels)),
+        (1, 2, 3, 4, 0, 5))
   grad_flat = array_ops.reshape(grad_expanded, (-1, batch_size * channels))
 
-  # Shift all input indices back. Padding locations will have "-1" value
-  # which is fortunately ignored by segmented sum.
-  segment_ids = array_ops.reshape(input_idx_patched, [-1]) - 1
-  grad_out = math_ops.unsorted_segment_sum(
-      grad_flat, segment_ids, num_segments=input_indices_num
-  )
+  jac = sparse_ops.sparse_tensor_dense_matmul(sp_mat, grad_flat)
 
-  grad_out = array_ops.reshape(
-      grad_out, (rows_in, cols_in, batch_size, channels)
-  )
+  grad_out = array_ops.reshape(jac, (rows_in, cols_in, batch_size, channels))
   grad_out = array_ops.transpose(grad_out, (2, 0, 1, 3))
 
   return [grad_out]
@@ -1114,11 +1002,14 @@ def _ExtractVolumePatchesGrad(op, grad):
   sp_mat = sparse_ops.sparse_slice(sp_mat_full, (1, 0),
                                    (input_indices_num - 1, output_indices_num))
 
-  grad_expanded = array_ops.transpose(
-      array_ops.reshape(
-          _IndexedSlicesToTensorNoWarning(grad),
-          (batch_size, planes_out, rows_out, cols_out, ksize_p, ksize_r,
-           ksize_c, channels)), (1, 2, 3, 4, 5, 6, 0, 7))
+  with warnings.catch_warnings():
+    warnings.filterwarnings(
+        "ignore",
+        message="Converting sparse IndexedSlices to a dense Tensor.*")
+    grad_expanded = array_ops.transpose(
+        array_ops.reshape(grad, (batch_size, planes_out, rows_out, cols_out,
+                                 ksize_p, ksize_r, ksize_c, channels)),
+        (1, 2, 3, 4, 5, 6, 0, 7))
   grad_flat = array_ops.reshape(grad_expanded, (-1, batch_size * channels))
 
   jac = sparse_ops.sparse_tensor_dense_matmul(sp_mat, grad_flat)
@@ -1155,37 +1046,6 @@ def _TensorScatterAddGrad(op, grad):
   return [tensor_grad, None, updates_grad]
 
 
-def _TensorScatterMinOrMaxGrad(op, grad):
-  """Gradient for TensorScatterMin and TensorScatterMax."""
-  indices = op.inputs[1]
-  x = op.inputs[0]
-  y = op.inputs[2]
-  output = op.outputs[0]
-  x_indicators = math_ops.cast(math_ops.equal(x, output), grad.dtype)
-  y_output = array_ops.gather_nd(output, indices)
-  y_indicators = math_ops.cast(math_ops.equal(y, y_output), grad.dtype)
-  ys_indicators = array_ops.scatter_nd(
-      indices, y_indicators, array_ops.shape(x, out_type=indices.dtype))
-  indicators = x_indicators + ys_indicators  # All elements are >= 1.
-  # If there are multiple minimum or maximum elements then the gradient will be
-  # divided between them.
-  x_grad = grad * x_indicators / indicators
-  y_grad = array_ops.gather_nd(grad / indicators, indices) * y_indicators
-  return [x_grad, None, y_grad]
-
-
-@ops.RegisterGradient("TensorScatterMax")
-def _TensorScatterMaxGrad(op, grad):
-  """Gradient for TensorScatterMax op."""
-  return _TensorScatterMinOrMaxGrad(op, grad)
-
-
-@ops.RegisterGradient("TensorScatterMin")
-def _TensorScatterMinGrad(op, grad):
-  """Gradient for TensorScatterMin op."""
-  return _TensorScatterMinOrMaxGrad(op, grad)
-
-
 @ops.RegisterGradient("TensorScatterSub")
 def _TensorScatterSubGrad(op, grad):
   indices = op.inputs[1]
@@ -1205,20 +1065,11 @@ def _ScatterNdNonAliasingAddGrad(op, grad):
 def _BroadcastToGrad(op, grad):
   input_value = op.inputs[0]
   broadcast_shape = op.inputs[1]
-  shape_dtype = dtypes.int32
-  if isinstance(broadcast_shape, ops.Tensor):
-    shape_dtype = broadcast_shape.dtype
-
-  input_value_shape = array_ops.shape(input_value, out_type=shape_dtype)
-  if not isinstance(broadcast_shape, ops.EagerTensor):
-    broadcast_shape_static = tensor_shape.TensorShape(
-        tensor_util.try_evaluate_constant(broadcast_shape))
-    if broadcast_shape_static.is_fully_defined():
-      broadcast_shape = constant_op.constant(
-          broadcast_shape_static.as_list(), dtype=shape_dtype)
-  _, reduction_axes = gen_array_ops.broadcast_gradient_args(
-      broadcast_shape, input_value_shape)
-  updates_grad_reshaped = math_ops.reduce_sum(
-      grad, axis=reduction_axes, keepdims=True)
+  input_value_shape = array_ops.shape(input_value)
+  _, reduction_axes = gen_array_ops.broadcast_gradient_args(broadcast_shape,
+                                                            input_value_shape)
+  updates_grad_reshaped = math_ops.reduce_sum(grad,
+                                              axis=reduction_axes,
+                                              keepdims=True)
   updates_grad = array_ops.reshape(updates_grad_reshaped, input_value_shape)
   return [updates_grad, None]

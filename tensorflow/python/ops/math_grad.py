@@ -1,3 +1,5 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
+
 # Copyright 2015 The TensorFlow Authors. All Rights Reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -13,8 +15,14 @@
 # limitations under the License.
 # ==============================================================================
 """Gradients for operators defined in math_ops.py."""
-import numpy as np
+from __future__ import absolute_import
+from __future__ import division
+from __future__ import print_function
 
+import numpy as np
+import os
+
+from tensorflow.python import pywrap_tensorflow as c_api
 from tensorflow.python.compat import compat
 from tensorflow.python.eager import context
 from tensorflow.python.framework import constant_op
@@ -25,12 +33,20 @@ from tensorflow.python.ops import array_ops
 from tensorflow.python.ops import gen_array_ops
 from tensorflow.python.ops import gen_math_ops
 from tensorflow.python.ops import math_ops
-from tensorflow.python.ops import special_math_ops
+from tensorflow.python.ops import sort_ops
+from tensorflow.python.util import object_identity
 
 
 def _safe_shape_div(x, y):
   """Divides `x / y` assuming `x, y >= 0`, treating `0 / 0 = 0`."""
   return x // math_ops.maximum(y, 1)
+
+
+def _deterministic_segment_sum(values, segment_ids):
+  if os.environ.get("TF_DETERMINISTIC_OPS"):
+    with ops.device("/cpu:0"):
+      return math_ops.segment_sum(values, segment_ids)
+  return math_ops.segment_sum(values, segment_ids)
 
 
 @ops.RegisterGradient("ArgMax")
@@ -45,19 +61,8 @@ def _ArgMinGrad(op, grad):
   return [None, None]
 
 
-@ops.RegisterGradient("EuclideanNorm")
-def _EuclideanNormGrad(op, grad):
-  """Gradient for EuclideanNorm."""
-
-  output = op.outputs[0]
-
-  if not op.get_attr("keep_dims"):
-    output_shape_kept_dims = math_ops.reduced_shape(
-        array_ops.shape(op.inputs[0]), op.inputs[1])
-    output = array_ops.reshape(output, output_shape_kept_dims)
-    grad = array_ops.reshape(grad, output_shape_kept_dims)
-
-  return math_ops.truediv(op.inputs[0], output / grad), None
+# TODO(rmlarsen): Implement gradient.
+ops.NotDifferentiable("EuclideanNorm")
 
 
 def SmartBroadcastGradientArgs(x, y, grad):
@@ -120,9 +125,11 @@ def SmartBroadcastGradientArgs(x, y, grad):
     rx, ry = array_ops.broadcast_gradient_args(x_shape_tuple, y_shape_tuple)
     # TODO(mrry): If this becomes a bottleneck, add a multi-output version of
     # `TF_TryEvaluateConstant()`.
-    rx_value = tuple(tensor_util.try_evaluate_constant(rx))
+    rx_value = tuple(c_api.TF_TryEvaluateConstant_wrapper(
+        rx.graph._c_graph, rx._as_tf_output()))  # pylint: disable=protected-access
     assert rx_value is not None
-    ry_value = tuple(tensor_util.try_evaluate_constant(ry))
+    ry_value = tuple(c_api.TF_TryEvaluateConstant_wrapper(
+        ry.graph._c_graph, ry._as_tf_output()))  # pylint: disable=protected-access
     assert ry_value is not None
     g._bcast_grad_args_cache[(x_shape_tuple, y_shape_tuple)] = (  # pylint: disable=protected-access
         rx_value, ry_value)
@@ -181,11 +188,9 @@ def _SumGrad(op, grad):
 
           # Compute and cache `output_shape_kept_dims` and `tile_scaling`.
           def EvaluateAsTuple(t):
-            if tensor_util.is_tf_type(t):
-              value = tensor_util.try_evaluate_constant(t)
-              assert value is not None
-            else:
-              value = t
+            value = c_api.TF_TryEvaluateConstant_wrapper(
+                t.graph._c_graph, t._as_tf_output())  # pylint: disable=protected-access
+            assert value is not None
             return tuple(value)
 
           output_shape_kept_dims = EvaluateAsTuple(
@@ -199,27 +204,22 @@ def _SumGrad(op, grad):
         return [array_ops.tile(grad, tile_scaling), None]
 
   input_shape = array_ops.shape(op.inputs[0])
-
-  if not op.get_attr("keep_dims"):
-    with ops.colocate_with(input_shape):
-      # TODO(apassos) remove this once device placement for eager ops makes
-      # more sense.
-      output_shape_kept_dims = math_ops.reduced_shape(input_shape,
-                                                      op.inputs[1])
-    grad = array_ops.reshape(grad, output_shape_kept_dims)
-  return [array_ops.broadcast_to(grad, input_shape), None]
+  # TODO(apassos) remove this once device placement for eager ops makes more
+  # sense.
+  with ops.colocate_with(input_shape):
+    output_shape_kept_dims = math_ops.reduced_shape(input_shape, op.inputs[1])
+    tile_scaling = _safe_shape_div(input_shape, output_shape_kept_dims)
+  grad = array_ops.reshape(grad, output_shape_kept_dims)
+  return [array_ops.tile(grad, tile_scaling), None]
 
 
 def _MinOrMaxGrad(op, grad):
   """Gradient for Min or Max. Amazingly it's precisely the same code."""
   input_shape = array_ops.shape(op.inputs[0])
+  output_shape_kept_dims = math_ops.reduced_shape(input_shape, op.inputs[1])
   y = op.outputs[0]
-  if not op.get_attr("keep_dims"):
-    output_shape_kept_dims = math_ops.reduced_shape(input_shape, op.inputs[1])
-    y = array_ops.reshape(y, output_shape_kept_dims)
-    grad = array_ops.reshape(grad, output_shape_kept_dims)
-  else:
-    output_shape_kept_dims = array_ops.shape(y)
+  y = array_ops.reshape(y, output_shape_kept_dims)
+  grad = array_ops.reshape(grad, output_shape_kept_dims)
 
   # Compute the number of selected (maximum or minimum) elements in each
   # reduction dimension. If there are multiple minimum or maximum elements
@@ -275,11 +275,10 @@ def _ProdGrad(op, grad):
   reduction_indices = array_ops.reshape(op.inputs[1], [-1])
 
   # Expand grad to full input shape
-  if not op.get_attr("keep_dims"):
-    output_shape_kept_dims = math_ops.reduced_shape(input_shape, op.inputs[1])
-    grad = array_ops.reshape(grad, output_shape_kept_dims)
-
-  grad = array_ops.broadcast_to(grad, input_shape)
+  output_shape_kept_dims = math_ops.reduced_shape(input_shape, op.inputs[1])
+  tile_scaling = _safe_shape_div(input_shape, output_shape_kept_dims)
+  grad = array_ops.reshape(grad, output_shape_kept_dims)
+  grad = array_ops.tile(grad, tile_scaling)
 
   # Pack all reduced dimensions into a single one, so we can perform the
   # cumprod ops. If the reduction dims list is empty, it defaults to float32,
@@ -290,7 +289,7 @@ def _ProdGrad(op, grad):
     reduction_indices = (reduction_indices + rank) % rank
     reduced = math_ops.cast(reduction_indices, dtypes.int32)
     idx = math_ops.range(0, rank)
-    other, _ = gen_array_ops.list_diff(idx, reduced, dtypes.int32)
+    other, _ = array_ops.setdiff1d(idx, reduced)
     perm = array_ops.concat([reduced, other], 0)
     reduced_num = math_ops.reduce_prod(array_ops.gather(input_shape, reduced))
     other_num = math_ops.reduce_prod(array_ops.gather(input_shape, other))
@@ -323,10 +322,9 @@ def _SegmentMeanGrad(op, grad):
   input_rank = array_ops.rank(op.inputs[0])
   ones_shape = array_ops.concat([
       array_ops.shape(op.inputs[1]),
-      array_ops.ones(
-          array_ops.expand_dims(input_rank - 1, 0), dtype=dtypes.int32)
+      array_ops.fill(array_ops.expand_dims(input_rank - 1, 0), 1)
   ], 0)
-  ones = array_ops.ones(ones_shape, dtype=grad.dtype)
+  ones = array_ops.fill(ones_shape, constant_op.constant(1, dtype=grad.dtype))
   scaled_grad = math_ops.divide(grad, math_ops.segment_sum(ones, op.inputs[1]))
   return array_ops.gather(scaled_grad, op.inputs[1]), None
 
@@ -334,26 +332,29 @@ def _SegmentMeanGrad(op, grad):
 @ops.RegisterGradient("SparseSegmentSum")
 def _SparseSegmentSumGrad(op, grad):
   """Gradient for SparseSegmentSum."""
-  dim0 = array_ops.shape(op.inputs[0])[0]
-  if compat.forward_compatible(2021, 6, 10):
-    return (math_ops.sparse_segment_sum_grad(grad, op.inputs[1], op.inputs[2],
-                                             dim0), None, None)
-  else:
-    return (math_ops.unsorted_segment_sum(
-        array_ops.gather(grad, op.inputs[2]), op.inputs[1], dim0), None, None)
+  input_rows = array_ops.shape(op.inputs[0])[0]
+  del input_rows
+  values = array_ops.gather(grad, op.inputs[2])
+  sort_order = sort_ops.argsort(op.inputs[1], stable=True)
+  sorted_indices = array_ops.gather(op.inputs[1], sort_order)
+  sorted_values = array_ops.gather(values, sort_order)
+  unique_indices, segment_ids = array_ops.unique(sorted_indices)
+  summed_values = _deterministic_segment_sum(sorted_values, segment_ids)
+  return (summed_values, None, None)
 
 
 @ops.RegisterGradient("SparseSegmentSumWithNumSegments")
 def _SparseSegmentSumWithNumSegmentsGrad(op, grad):
   """Gradient for SparseSegmentSumWithNumSegments."""
-  dim0 = array_ops.shape(op.inputs[0])[0]
-  if compat.forward_compatible(2021, 6, 10):
-    return (math_ops.sparse_segment_sum_grad(grad, op.inputs[1], op.inputs[2],
-                                             dim0), None, None, None)
-  else:
-    return (math_ops.unsorted_segment_sum(
-        array_ops.gather(grad, op.inputs[2]), op.inputs[1],
-        dim0), None, None, None)
+  input_rows = array_ops.shape(op.inputs[0])[0]
+  del input_rows
+  values = array_ops.gather(grad, op.inputs[2])
+  sort_order = sort_ops.argsort(op.inputs[1], stable=True)
+  sorted_indices = array_ops.gather(op.inputs[1], sort_order)
+  sorted_values = array_ops.gather(values, sort_order)
+  unique_indices, segment_ids = array_ops.unique(sorted_indices)
+  summed_values = _deterministic_segment_sum(sorted_values, segment_ids)
+  return (summed_values, None, None, None)
 
 
 @ops.RegisterGradient("SparseSegmentMean")
@@ -400,7 +401,7 @@ def _SegmentMinOrMaxGrad(op, grad):
   # divided evenly among the selected elements in that segment.
   weighted_grads = math_ops.divide(grad, num_selected)
   gathered_grads = array_ops.gather(weighted_grads, op.inputs[1])
-  return array_ops.where_v2(is_selected, gathered_grads, zeros), None
+  return array_ops.where(is_selected, gathered_grads, zeros), None
 
 
 @ops.RegisterGradient("SegmentMin")
@@ -413,46 +414,6 @@ def _SegmentMinGrad(op, grad):
 def _SegmentMaxGrad(op, grad):
   """Gradient for SegmentMax."""
   return _SegmentMinOrMaxGrad(op, grad)
-
-
-@ops.RegisterGradient("SegmentProd")
-def _SegmentProdGrad(op, grad):
-  """Gradient for SegmentProd.
-
-  The gradient can be expressed for each segment by dividing the segment's
-  product by each element of the segment input tensor, but this approach can't
-  deal with zeros in the input.
-  Unlike reduce_prod we can't use cumsum here as individual segments may have
-  a different number of elements. Therefore we consider three cases:
-  1) A segment input contains no zeros and we can safely divide by the input
-     tensor.
-  2) A segment contains exactly one zero. Then the gradient of each input of
-     the segment is zero except for the 0-input, there the gradient is
-     the product of the remaining segment entries.
-  3) A segment contains at least two zeros. The gradient is zero for all
-     segment inputs.
-  """
-  data = op.inputs[0]
-  segment_ids = op.inputs[1]
-  is_zero = math_ops.equal(data, 0)
-  num_zeros = gen_math_ops.segment_sum(
-      math_ops.cast(is_zero, dtype=dtypes.int32), segment_ids)
-  # handle case 3 and set the gradient to 0 for segments with more than one
-  # 0 as input
-  grad = array_ops.where_v2(
-      math_ops.greater(num_zeros, 1), array_ops.zeros_like(grad), grad)
-  # replace all zeros with ones and compute the segment_prod
-  non_zero_data = array_ops.where_v2(is_zero, array_ops.ones_like(data), data)
-  non_zero_prod = gen_math_ops.segment_prod(non_zero_data, segment_ids)
-  gathered_prod = array_ops.gather(op.outputs[0], segment_ids)
-  gathered_non_zero_prod = array_ops.gather(non_zero_prod, segment_ids)
-  prod_divided_by_el = gathered_prod / non_zero_data
-  # Now fetch the individual results for segments containing 0 and those that
-  # don't.
-  partial_derivative = array_ops.where_v2(is_zero, gathered_non_zero_prod,
-                                          prod_divided_by_el)
-  gathered_grad = array_ops.gather(grad, segment_ids)
-  return gathered_grad * partial_derivative, None
 
 
 def _GatherDropNegatives(params,
@@ -474,20 +435,15 @@ def _GatherDropNegatives(params,
     is_positive = math_ops.greater_equal(ids, 0)
     # tf.where(condition, x, y) requires condition to have the same shape as x
     # and y.
-    is_positive_shape = array_ops.shape(is_positive)
-    broadcastable_shape = array_ops.concat(
-        [is_positive_shape,
-         array_ops.ones([array_ops.rank(gathered)
-                         - array_ops.rank(is_positive)],
-                        dtype=is_positive_shape.dtype)],
-        axis=0)
-    is_positive = array_ops.reshape(is_positive, broadcastable_shape)
+    # todo(philjd): remove this if tf.where supports broadcasting (#9284)
+    for _ in range(gathered.shape.ndims - is_positive.shape.ndims):
+      is_positive = array_ops.expand_dims(is_positive, -1)
     is_positive = (
         is_positive & array_ops.ones_like(gathered, dtype=dtypes.bool))
   # replace gathered params of negative indices with 0
   zero_slice = array_ops.zeros_like(gathered)
-  return (array_ops.where_v2(is_positive, gathered,
-                             zero_slice), zero_clipped_indices, is_positive)
+  return (array_ops.where(is_positive, gathered, zero_slice),
+          zero_clipped_indices, is_positive)
 
 
 def _UnsortedSegmentMinOrMaxGrad(op, grad):
@@ -505,7 +461,7 @@ def _UnsortedSegmentMinOrMaxGrad(op, grad):
   gathered_grads, _, _ = _GatherDropNegatives(weighted_grads, None,
                                               zero_clipped_indices, is_positive)
   zeros = array_ops.zeros_like(gathered_grads)
-  return array_ops.where_v2(is_selected, gathered_grads, zeros), None, None
+  return array_ops.where(is_selected, gathered_grads, zeros), None, None
 
 
 @ops.RegisterGradient("UnsortedSegmentSum")
@@ -550,11 +506,11 @@ def _UnsortedSegmentProdGrad(op, grad):
       math_ops.cast(is_zero, dtype=dtypes.int32), op.inputs[1], op.inputs[2])
   # handle case 3 and set the gradient to 0 for segments with more than one
   # 0 as input
-  grad = array_ops.where_v2(
+  grad = array_ops.where(
       math_ops.greater(num_zeros, 1), array_ops.zeros_like(grad), grad)
   # replace all zeros with ones and compute the unsorted_segment_prod
-  non_zero_data = array_ops.where_v2(is_zero, array_ops.ones_like(op.inputs[0]),
-                                     op.inputs[0])
+  non_zero_data = array_ops.where(is_zero, array_ops.ones_like(op.inputs[0]),
+                                  op.inputs[0])
   non_zero_prod = gen_math_ops.unsorted_segment_prod(non_zero_data,
                                                      op.inputs[1], op.inputs[2])
   # clip the indices for gather to be positive
@@ -567,8 +523,8 @@ def _UnsortedSegmentProdGrad(op, grad):
   # don't. is_zero will also fetch results for entries with negative index
   # but the following gather_drop_negatives sets the corresponding entry in
   # grad to 0 for these
-  partial_derivative = array_ops.where_v2(is_zero, gathered_non_zero_prod,
-                                          prod_divided_by_el)
+  partial_derivative = array_ops.where(is_zero, gathered_non_zero_prod,
+                                       prod_divided_by_el)
   gathered_grad = _GatherDropNegatives(grad, op.inputs[1],
                                        zero_clipped_indices)[0]
   return gathered_grad * partial_derivative, None, None
@@ -641,8 +597,12 @@ def _SqrtGradGrad(op, grad):
   a = op.inputs[0]
   y = op.outputs[0]  # y = 0.5 * b / conj(a)
   with ops.control_dependencies([grad]):
-    ga = grad / a
-    return -math_ops.conj(ga) * y, 0.5 * ga  # pylint: disable=invalid-unary-operand-type
+    if compat.forward_compatible(2019, 9, 14):
+      ga = gen_math_ops.xdivy(grad, a)
+      return -gen_math_ops.mul_no_nan(y, math_ops.conj(ga)), 0.5 * ga
+    else:
+      ga = grad / a
+      return -math_ops.conj(ga) * y, 0.5 * ga
 
 
 @ops.RegisterGradient("Rsqrt")
@@ -671,7 +631,10 @@ def _ExpGrad(op, grad):
   y = op.outputs[0]  # y = e^x
   with ops.control_dependencies([grad]):
     y = math_ops.conj(y)
-    return grad * y
+    if compat.forward_compatible(2019, 9, 14):
+      return math_ops.mul_no_nan(y, grad)
+    else:
+      return grad * y
 
 
 @ops.RegisterGradient("Expm1")
@@ -681,7 +644,10 @@ def _Expm1Grad(op, grad):
   with ops.control_dependencies([grad]):
     x = math_ops.conj(x)
     y = math_ops.exp(x)
-    return grad * y
+    if compat.forward_compatible(2019, 9, 14):
+      return math_ops.mul_no_nan(y, grad)
+    else:
+      return grad * y
 
 
 @ops.RegisterGradient("Log")
@@ -690,7 +656,10 @@ def _LogGrad(op, grad):
   x = op.inputs[0]
   with ops.control_dependencies([grad]):
     x = math_ops.conj(x)
-    return grad * math_ops.reciprocal(x)
+    if compat.forward_compatible(2019, 9, 14):
+      return gen_math_ops.xdivy(grad, x)
+    else:
+      return grad * math_ops.reciprocal(x)
 
 
 @ops.RegisterGradient("Log1p")
@@ -699,7 +668,10 @@ def _Log1pGrad(op, grad):
   x = op.inputs[0]
   with ops.control_dependencies([grad]):
     x = math_ops.conj(x)
-    return grad * math_ops.reciprocal(1 + x)
+    if compat.forward_compatible(2019, 9, 14):
+      return gen_math_ops.xdivy(grad, 1 + x)
+    else:
+      return grad * math_ops.reciprocal(1 + x)
 
 
 @ops.RegisterGradient("Xlogy")
@@ -715,23 +687,6 @@ def _XLogyGrad(op, grad):
         math_ops.not_equal(x, math_ops.cast(0., dtype=x.dtype)), dtype=x.dtype)
     partial_x = gen_math_ops.xlogy(not_zero_x, y)
     partial_y = gen_math_ops.xdivy(x, y)
-    return (array_ops.reshape(math_ops.reduce_sum(partial_x * grad, rx), sx),
-            array_ops.reshape(math_ops.reduce_sum(partial_y * grad, ry), sy))
-
-
-@ops.RegisterGradient("Xlog1py")
-def _XLog1pyGrad(op, grad):
-  """Returns gradient of xlog1py(x, y) with respect to x and y."""
-  x = op.inputs[0]
-  y = op.inputs[1]
-  sx = array_ops.shape(x)
-  sy = array_ops.shape(y)
-  rx, ry = gen_array_ops.broadcast_gradient_args(sx, sy)
-  with ops.control_dependencies([grad]):
-    not_zero_x = math_ops.cast(
-        math_ops.not_equal(x, math_ops.cast(0., dtype=x.dtype)), dtype=x.dtype)
-    partial_x = gen_math_ops.xlog1py(not_zero_x, y)
-    partial_y = gen_math_ops.xdivy(x, y + 1.)
     return (array_ops.reshape(math_ops.reduce_sum(partial_x * grad, rx), sx),
             array_ops.reshape(math_ops.reduce_sum(partial_y * grad, ry), sy))
 
@@ -795,7 +750,10 @@ def _AcoshGrad(op, grad):
   y = op.outputs[0]
   with ops.control_dependencies([grad]):
     y = math_ops.conj(y)
-    return grad / math_ops.sinh(y)
+    if compat.forward_compatible(2019, 9, 14):
+      return math_ops.xdivy(grad, math_ops.sinh(y))
+    else:
+      return grad / math_ops.sinh(y)
 
 
 @ops.RegisterGradient("Atanh")
@@ -839,31 +797,16 @@ def _ErfcGrad(op, grad):
     return grad * minus_two_over_root_pi * math_ops.exp(-math_ops.square(x))
 
 
-@ops.RegisterGradient("Erfinv")
-def _ErfinvGrad(op, grad):
-  """Returns grad * sqrt(pi) / 2 * exp(erfinv(x)**2)."""
-  root_pi_over_two = constant_op.constant(np.sqrt(np.pi) / 2, dtype=grad.dtype)
-  with ops.control_dependencies([grad]):
-    return grad * root_pi_over_two * math_ops.exp(
-        math_ops.square(op.outputs[0]))
-
-
-@ops.RegisterGradient("Ndtri")
-def _NdtriGrad(op, grad):
-  """Returns grad * sqrt(2 * pi) * exp(ndtri(x)**2 / 2)."""
-  root_two_pi = constant_op.constant(np.sqrt(2 * np.pi), dtype=grad.dtype)
-  with ops.control_dependencies([grad]):
-    return grad * root_two_pi * math_ops.exp(
-        math_ops.square(op.outputs[0]) / 2.)
-
-
 @ops.RegisterGradient("Lgamma")
 def _LgammaGrad(op, grad):
   """Returns grad * digamma(x)."""
   x = op.inputs[0]
   with ops.control_dependencies([grad]):
     x = math_ops.conj(x)
-    return grad * math_ops.digamma(x)
+    if compat.forward_compatible(2019, 9, 14):
+      return math_ops.mul_no_nan(math_ops.digamma(x), grad)
+    else:
+      return grad * math_ops.digamma(x)
 
 
 @ops.RegisterGradient("Digamma")
@@ -873,60 +816,10 @@ def _DigammaGrad(op, grad):
   with ops.control_dependencies([grad]):
     x = math_ops.conj(x)
     partial_x = math_ops.polygamma(array_ops.constant(1, dtype=x.dtype), x)
-    return grad * partial_x
-
-
-@ops.RegisterGradient("Dawsn")
-def _DawsnGrad(op, grad):
-  """Compute gradient of dawsn(x) with respect to its argument."""
-  x = op.inputs[0]
-  y = op.outputs[0]
-  with ops.control_dependencies([grad]):
-    return grad * (1. - 2 * x * y)
-
-
-@ops.RegisterGradient("Expint")
-def _ExpintGrad(op, grad):
-  """Compute gradient of expint(x) with respect to its argument."""
-  x = op.inputs[0]
-  with ops.control_dependencies([grad]):
-    return grad * math_ops.exp(x) / x
-
-
-@ops.RegisterGradient("FresnelCos")
-def _FresnelCosGrad(op, grad):
-  """Compute gradient of fresnel_cos(x) with respect to its argument."""
-  x = op.inputs[0]
-  with ops.control_dependencies([grad]):
-    return grad * math_ops.cos((np.pi  / 2.) * math_ops.square(x))
-
-
-@ops.RegisterGradient("FresnelSin")
-def _FresnelSinGrad(op, grad):
-  """Compute gradient of fresnel_sin(x) with respect to its argument."""
-  x = op.inputs[0]
-  with ops.control_dependencies([grad]):
-    return grad * math_ops.sin((np.pi  / 2.) * math_ops.square(x))
-
-
-@ops.RegisterGradient("Spence")
-def _SpenceGrad(op, grad):
-  """Compute gradient of spence(x) with respect to its argument."""
-  x = op.inputs[0]
-  with ops.control_dependencies([grad]):
-    partial_x = math_ops.log(x) / (1 - x)
-    partial_x = array_ops.where(
-        math_ops.equal(x, 1.), -array_ops.ones_like(x), partial_x)  # pylint: disable=invalid-unary-operand-type
-    return grad * partial_x
-
-
-@ops.RegisterGradient("BesselI0")
-def _BesselI0Grad(op, grad):
-  """Compute gradient of bessel_i0(x) with respect to its argument."""
-  x = op.inputs[0]
-  with ops.control_dependencies([grad]):
-    partial_x = special_math_ops.bessel_i1(x)
-    return grad * partial_x
+    if compat.forward_compatible(2019, 9, 14):
+      return math_ops.mul_no_nan(partial_x, grad)
+    else:
+      return grad * partial_x
 
 
 @ops.RegisterGradient("BesselI0e")
@@ -935,25 +828,11 @@ def _BesselI0eGrad(op, grad):
   x = op.inputs[0]
   y = op.outputs[0]
   with ops.control_dependencies([grad]):
-    partial_x = (special_math_ops.bessel_i1e(x) - math_ops.sign(x) * y)
-    return grad * partial_x
-
-
-@ops.RegisterGradient("BesselI1")
-def _BesselI1Grad(op, grad):
-  """Compute gradient of bessel_i1(x) with respect to its argument."""
-  x = op.inputs[0]
-  y = op.outputs[0]
-  with ops.control_dependencies([grad]):
-    # For x = 0, the correct gradient is 1.0.
-    # However, the main branch gives NaN because of the division by x, so
-    # we impute the gradient manually.
-    # An alternative solution is to express the gradient via bessel_i0 and
-    # bessel_i2, but the latter is not yet implemented in Eigen.
-    dy_dx = array_ops.where_v2(
-        math_ops.equal(x, 0.), math_ops.cast(1., x.dtype),
-        special_math_ops.bessel_i0(x) - math_ops.div(y, x))
-    return grad * dy_dx
+    partial_x = (math_ops.bessel_i1e(x) - math_ops.sign(x) * y)
+    if compat.forward_compatible(2019, 9, 14):
+      return math_ops.mul_no_nan(partial_x, grad)
+    else:
+      return grad * partial_x
 
 
 @ops.RegisterGradient("BesselI1e")
@@ -967,102 +846,17 @@ def _BesselI1eGrad(op, grad):
     # we impute the gradient manually.
     # An alternative solution is to express the gradient via bessel_i0e and
     # bessel_i2e, but the latter is not yet implemented in Eigen.
-    dy_dx = array_ops.where_v2(
-        math_ops.equal(x, 0.), math_ops.cast(0.5, x.dtype),
-        special_math_ops.bessel_i0e(x) - y *
-        (math_ops.sign(x) + math_ops.reciprocal(x)))
-    return grad * dy_dx
-
-
-@ops.RegisterGradient("BesselK0")
-def _BesselK0Grad(op, grad):
-  """Compute gradient of bessel_k0(x) with respect to its argument."""
-  x = op.inputs[0]
-  with ops.control_dependencies([grad]):
-    partial_x = -special_math_ops.bessel_k1(x)
-    return grad * partial_x
-
-
-@ops.RegisterGradient("BesselK0e")
-def _BesselK0eGrad(op, grad):
-  """Compute gradient of bessel_k0e(x) with respect to its argument."""
-  x = op.inputs[0]
-  y = op.outputs[0]
-  with ops.control_dependencies([grad]):
-    partial_x = (y - special_math_ops.bessel_k1e(x))
-    return grad * partial_x
-
-
-@ops.RegisterGradient("BesselK1")
-def _BesselK1Grad(op, grad):
-  """Compute gradient of bessel_k1(x) with respect to its argument."""
-  x = op.inputs[0]
-  y = op.outputs[0]
-  with ops.control_dependencies([grad]):
-    # At 0., this is NaN which is fine since the derivative is undefined
-    # at 0.
-    partial_x = -special_math_ops.bessel_k0(x) - math_ops.div(y, x)
-    return grad * partial_x
-
-
-@ops.RegisterGradient("BesselK1e")
-def _BesselK1eGrad(op, grad):
-  """Compute gradient of bessel_k1e(x) with respect to its argument."""
-  x = op.inputs[0]
-  y = op.outputs[0]
-  with ops.control_dependencies([grad]):
-    # At 0., this is NaN which is fine since the derivative is undefined
-    # at 0.
-    partial_x = (
-        y * (1. - math_ops.reciprocal(x)) - special_math_ops.bessel_k0e(x))
-    return grad * partial_x
-
-
-@ops.RegisterGradient("BesselJ0")
-def _BesselJ0Grad(op, grad):
-  """Compute gradient of bessel_j0(x) with respect to its argument."""
-  x = op.inputs[0]
-  with ops.control_dependencies([grad]):
-    partial_x = -special_math_ops.bessel_j1(x)
-    return grad * partial_x
-
-
-@ops.RegisterGradient("BesselJ1")
-def _BesselJ1Grad(op, grad):
-  """Compute gradient of bessel_j1(x) with respect to its argument."""
-  x = op.inputs[0]
-  y = op.outputs[0]
-  with ops.control_dependencies([grad]):
-    # For x = 0, the correct gradient is 0.5.
-    # However, the main branch gives NaN because of the division by x, so
-    # we impute the gradient manually.
-    # An alternative solution is to express the gradient via bessel_i0e and
-    # bessel_i2e, but the latter is not yet implemented in Eigen.
-    dy_dx = array_ops.where_v2(
-        math_ops.equal(x, 0.), math_ops.cast(0.5, x.dtype),
-        special_math_ops.bessel_j0(x) - math_ops.div(y, x))
-    return grad * dy_dx
-
-
-@ops.RegisterGradient("BesselY0")
-def _BesselY0Grad(op, grad):
-  """Compute gradient of bessel_y0(x) with respect to its argument."""
-  x = op.inputs[0]
-  with ops.control_dependencies([grad]):
-    partial_x = -special_math_ops.bessel_y1(x)
-    return grad * partial_x
-
-
-@ops.RegisterGradient("BesselY1")
-def _BesselY1Grad(op, grad):
-  """Compute gradient of bessel_y1(x) with respect to its argument."""
-  x = op.inputs[0]
-  y = op.outputs[0]
-  with ops.control_dependencies([grad]):
-    # At 0., this is NaN which is fine since the derivative is undefined
-    # at 0.
-    partial_x = special_math_ops.bessel_y0(x) - math_ops.div(y, x)
-    return grad * partial_x
+    eps = np.finfo(x.dtype.as_numpy_dtype).eps
+    zeros = array_ops.zeros_like(x)
+    x_is_not_tiny = math_ops.abs(x) > eps
+    safe_x = array_ops.where(x_is_not_tiny, x, eps + zeros)
+    dy_dx = math_ops.bessel_i0e(safe_x) - y * (
+        math_ops.sign(safe_x) + math_ops.reciprocal(safe_x))
+    dy_dx = array_ops.where(x_is_not_tiny, dy_dx, 0.5 + zeros)
+    if compat.forward_compatible(2019, 9, 14):
+      return math_ops.mul_no_nan(dy_dx, grad)
+    else:
+      return grad * dy_dx
 
 
 @ops.RegisterGradient("Igamma")
@@ -1080,8 +874,15 @@ def _IgammaGrad(op, grad):
     # and Gamma'(a) can grow large.
     partial_x = math_ops.exp(-x + (a - 1) * math_ops.log(x) -
                              math_ops.lgamma(a))
-    return (array_ops.reshape(math_ops.reduce_sum(partial_a * grad, ra), sa),
-            array_ops.reshape(math_ops.reduce_sum(partial_x * grad, rx), sx))
+    if compat.forward_compatible(2019, 9, 14):
+      return (array_ops.reshape(
+          math_ops.reduce_sum(math_ops.mul_no_nan(partial_a, grad), ra), sa),
+              array_ops.reshape(
+                  math_ops.reduce_sum(math_ops.mul_no_nan(partial_x, grad), rx),
+                  sx))
+    else:
+      return (array_ops.reshape(math_ops.reduce_sum(partial_a * grad, ra), sa),
+              array_ops.reshape(math_ops.reduce_sum(partial_x * grad, rx), sx))
 
 
 @ops.RegisterGradient("Igammac")
@@ -1108,15 +909,21 @@ def _BetaincGrad(op, grad):
   log_beta = (
       gen_math_ops.lgamma(a) + gen_math_ops.lgamma(b) -
       gen_math_ops.lgamma(a + b))
-  # We use xlog1py and xlogy since the derivatives should tend to
-  # zero one of the tails when a is 1. or b is 1.
-  partial_x = math_ops.exp(math_ops.xlog1py(b - 1, -x) +
-                           math_ops.xlogy(a - 1, x) - log_beta)
+  partial_x = math_ops.exp((b - 1) * math_ops.log(1 - x) +
+                           (a - 1) * math_ops.log(x) - log_beta)
 
-  return (
-      None,  # da
-      None,  # db
-      array_ops.reshape(math_ops.reduce_sum(partial_x * grad, rx), sx))
+  # TODO(b/36815900): Mark None return values as NotImplemented
+  if compat.forward_compatible(2019, 9, 14):
+    return (
+        None,  # da
+        None,  # db
+        array_ops.reshape(
+            math_ops.reduce_sum(math_ops.mul_no_nan(partial_x, grad), rx), sx))
+  else:
+    return (
+        None,  # da
+        None,  # db
+        array_ops.reshape(math_ops.reduce_sum(partial_x * grad, rx), sx))
 
 
 @ops.RegisterGradient("Zeta")
@@ -1133,9 +940,16 @@ def _ZetaGrad(op, grad):
   with ops.control_dependencies([grad]):
     x = math_ops.conj(x)
     q = math_ops.conj(q)
-    partial_q = -x * math_ops.zeta(x + 1, q)  # pylint: disable=invalid-unary-operand-type
-    return (None,
-            array_ops.reshape(math_ops.reduce_sum(partial_q * grad, rq), sq))
+    partial_q = -x * math_ops.zeta(x + 1, q)
+    # TODO(b/36815900): Mark None return values as NotImplemented
+    if compat.forward_compatible(2019, 9, 14):
+      return (None,
+              array_ops.reshape(
+                  math_ops.reduce_sum(math_ops.mul_no_nan(partial_q, grad), rq),
+                  sq))
+    else:
+      return (None,
+              array_ops.reshape(math_ops.reduce_sum(partial_q * grad, rq), sq))
 
 
 @ops.RegisterGradient("Polygamma")
@@ -1153,8 +967,15 @@ def _PolygammaGrad(op, grad):
     n = math_ops.conj(n)
     x = math_ops.conj(x)
     partial_x = math_ops.polygamma(n + 1, x)
-    return (None,
-            array_ops.reshape(math_ops.reduce_sum(partial_x * grad, rx), sx))
+    # TODO(b/36815900): Mark None return values as NotImplemented
+    if compat.forward_compatible(2019, 9, 14):
+      return (None,
+              array_ops.reshape(
+                  math_ops.reduce_sum(math_ops.mul_no_nan(partial_x, grad), rx),
+                  sx))
+    else:
+      return (None,
+              array_ops.reshape(math_ops.reduce_sum(partial_x * grad, rx), sx))
 
 
 @ops.RegisterGradient("Sigmoid")
@@ -1179,7 +1000,7 @@ def _SigmoidGradGrad(op, grad):
 def _SignGrad(op, _):
   """Returns 0."""
   x = op.inputs[0]
-  return array_ops.zeros_like(x)
+  return array_ops.zeros(array_ops.shape(x), dtype=x.dtype)
 
 
 @ops.RegisterGradient("Sin")
@@ -1208,7 +1029,10 @@ def _TanGrad(op, grad):
     x = math_ops.conj(x)
     secx = math_ops.reciprocal(math_ops.cos(x))
     secx2 = math_ops.square(secx)
-    return secx2 * grad
+    if compat.forward_compatible(2019, 9, 14):
+      return math_ops.mul_no_nan(secx2, grad)
+    else:
+      return secx2 * grad
 
 
 @ops.RegisterGradient("Asin")
@@ -1220,8 +1044,11 @@ def _AsinGrad(op, grad):
     x2 = math_ops.square(x)
     one = constant_op.constant(1, dtype=grad.dtype)
     den = math_ops.sqrt(math_ops.subtract(one, x2))
-    inv = math_ops.reciprocal(den)
-    return grad * inv
+    if compat.forward_compatible(2019, 9, 14):
+      return math_ops.xdivy(grad, den)
+    else:
+      inv = math_ops.reciprocal(den)
+      return grad * inv
 
 
 @ops.RegisterGradient("Acos")
@@ -1233,8 +1060,11 @@ def _AcosGrad(op, grad):
     x2 = math_ops.square(x)
     one = constant_op.constant(1, dtype=grad.dtype)
     den = math_ops.sqrt(math_ops.subtract(one, x2))
-    inv = math_ops.reciprocal(den)
-    return -grad * inv
+    if compat.forward_compatible(2019, 9, 14):
+      return -math_ops.xdivy(grad, den)
+    else:
+      inv = math_ops.reciprocal(den)
+      return -grad * inv
 
 
 @ops.RegisterGradient("Atan")
@@ -1255,7 +1085,10 @@ def _Atan2Grad(op, grad):
   y = op.inputs[0]
   x = op.inputs[1]
   with ops.control_dependencies([grad]):
-    grad_inv = grad / (math_ops.square(x) + math_ops.square(y))
+    if compat.forward_compatible(2019, 9, 14):
+      grad_inv = math_ops.xdivy(grad, (math_ops.square(x) + math_ops.square(y)))
+    else:
+      grad_inv = grad / (math_ops.square(x) + math_ops.square(y))
     return x * grad_inv, -y * grad_inv
 
 
@@ -1414,12 +1247,20 @@ def _DivGrad(op, grad):
   rx, ry = gen_array_ops.broadcast_gradient_args(sx, sy)
   x = math_ops.conj(x)
   y = math_ops.conj(y)
-  # pylint: disable=invalid-unary-operand-type
-  return (
-      array_ops.reshape(math_ops.reduce_sum(math_ops.divide(grad, y), rx), sx),
-      array_ops.reshape(
-          math_ops.reduce_sum(grad * math_ops.divide(math_ops.divide(-x, y), y),
-                              ry), sy))
+  if compat.forward_compatible(2019, 9, 14):
+    return (array_ops.reshape(
+        math_ops.reduce_sum(math_ops.xdivy(grad, y), rx), sx),
+            array_ops.reshape(
+                math_ops.reduce_sum(
+                    math_ops.mul_no_nan(
+                        math_ops.divide(math_ops.divide(-x, y), y), grad), ry),
+                sy))
+  else:
+    return (array_ops.reshape(
+        math_ops.reduce_sum(math_ops.divide(grad, y), rx), sx),
+            array_ops.reshape(
+                math_ops.reduce_sum(
+                    grad * math_ops.divide(math_ops.divide(-x, y), y), ry), sy))
 
 
 @ops.RegisterGradient("FloorDiv")
@@ -1459,11 +1300,21 @@ def _RealDivGrad(op, grad):
   rx, ry = gen_array_ops.broadcast_gradient_args(sx, sy)
   x = math_ops.conj(x)
   y = math_ops.conj(y)
-  return (array_ops.reshape(
-      math_ops.reduce_sum(math_ops.realdiv(grad, y), rx), sx),
-          array_ops.reshape(
-              math_ops.reduce_sum(
-                  grad * math_ops.realdiv(math_ops.realdiv(-x, y), y), ry), sy))  # pylint: disable=invalid-unary-operand-type
+  if compat.forward_compatible(2019, 9, 14):
+    return (array_ops.reshape(
+        math_ops.reduce_sum(math_ops.xdivy(grad, y), rx), sx),
+            array_ops.reshape(
+                math_ops.reduce_sum(
+                    math_ops.mul_no_nan(
+                        math_ops.realdiv(math_ops.realdiv(-x, y), y), grad),
+                    ry), sy))
+  else:
+    return (array_ops.reshape(
+        math_ops.reduce_sum(math_ops.realdiv(grad, y), rx), sx),
+            array_ops.reshape(
+                math_ops.reduce_sum(
+                    grad * math_ops.realdiv(math_ops.realdiv(-x, y), y), ry),
+                sy))
 
 
 @ops.RegisterGradient("DivNoNan")
@@ -1476,14 +1327,21 @@ def _DivNoNanGrad(op, grad):
   rx, ry = gen_array_ops.broadcast_gradient_args(sx, sy)
   x = math_ops.conj(x)
   y = math_ops.conj(y)
-  return (
-      array_ops.reshape(
-          math_ops.reduce_sum(math_ops.div_no_nan(grad, y), rx), sx),
-      array_ops.reshape(
-          math_ops.reduce_sum(
-              grad * math_ops.div_no_nan(math_ops.div_no_nan(-x, y), y),  # pylint: disable=invalid-unary-operand-type
-              ry),
-          sy))
+  if compat.forward_compatible(2019, 9, 14):
+    return (array_ops.reshape(
+        math_ops.reduce_sum(math_ops.div_no_nan(grad, y), rx), sx),
+            array_ops.reshape(
+                math_ops.reduce_sum(
+                    math_ops.mul_no_nan(
+                        math_ops.div_no_nan(math_ops.div_no_nan(-x, y), y),
+                        grad), ry), sy))
+  else:
+    return (array_ops.reshape(
+        math_ops.reduce_sum(math_ops.div_no_nan(grad, y), rx), sx),
+            array_ops.reshape(
+                math_ops.reduce_sum(
+                    grad * math_ops.div_no_nan(math_ops.div_no_nan(-x, y), y),
+                    ry), sy))
 
 
 @ops.RegisterGradient("Pow")
@@ -1491,6 +1349,7 @@ def _PowGrad(op, grad):
   """Returns grad * (y*x^(y-1), z*log(x))."""
   x = op.inputs[0]
   y = op.inputs[1]
+  use_mul_no_nan = compat.forward_compatible(2019, 9, 14)
   skip_input_indices = None
   try:
     skip_input_indices = op.skip_input_indices
@@ -1500,7 +1359,10 @@ def _PowGrad(op, grad):
         y):
       x = math_ops.conj(x)
       y = math_ops.conj(y)
-      return grad * y * math_ops.pow(x, y - 1), None
+      if use_mul_no_nan:
+        return gen_math_ops.mul_no_nan(y * math_ops.pow(x, y - 1), grad), None
+      else:
+        return grad * y * math_ops.pow(x, y - 1), None
 
   except AttributeError:
     # No gradient skipping, so do the full gradient computation
@@ -1512,7 +1374,10 @@ def _PowGrad(op, grad):
   y = math_ops.conj(y)
 
   if skip_input_indices is None or 0 not in skip_input_indices:
-    gx = grad * y * math_ops.pow(x, y - 1)
+    if use_mul_no_nan:
+      gx = gen_math_ops.mul_no_nan(y * math_ops.pow(x, y - 1), grad)
+    else:
+      gx = grad * y * math_ops.pow(x, y - 1)
     if must_reduce_x:
       gx = array_ops.reshape(math_ops.reduce_sum(gx, rx), sx)
   else:
@@ -1530,7 +1395,10 @@ def _PowGrad(op, grad):
       mask = x > 0
     safe_x = array_ops.where(mask, x, array_ops.ones_like(x))
     log_x = array_ops.where(mask, math_ops.log(safe_x), array_ops.zeros_like(x))
-    gy = grad * z * log_x
+    if use_mul_no_nan:
+      gy = gen_math_ops.mul_no_nan(z * log_x, grad)
+    else:
+      gy = grad * z * log_x
     if must_reduce_y:
       gy = array_ops.reshape(math_ops.reduce_sum(gy, ry), sy)
   else:
@@ -1544,7 +1412,7 @@ def _MaximumMinimumGradInputOnly(op, grad, selector_op):
   y = op.inputs[1]
   zeros = array_ops.zeros_like(grad)
   xmask = selector_op(x, y)
-  xgrad = array_ops.where_v2(xmask, grad, zeros)
+  xgrad = array_ops.where(xmask, grad, zeros)
   ygrad = None  # Return None for ygrad since the config allows that.
   return (xgrad, ygrad)
 
@@ -1564,21 +1432,23 @@ def _MaximumMinimumGrad(op, grad, selector_op):
     # No gradient skipping, so do the full gradient computation
     pass
   x = op.inputs[0]
+  gdtype = grad.dtype
   sx = array_ops.shape(x)
   sy = array_ops.shape(y)
-  zeros = array_ops.zeros_like(grad)
+  gradshape = array_ops.shape(grad)
+  zeros = array_ops.zeros(gradshape, gdtype)
   xmask = selector_op(x, y)
   rx, ry = gen_array_ops.broadcast_gradient_args(sx, sy)
   if skip_input_indices is not None and 0 in skip_input_indices:
     gx = None
   else:
-    xgrad = array_ops.where_v2(xmask, grad, zeros)
+    xgrad = array_ops.where(xmask, grad, zeros)
     gx = array_ops.reshape(math_ops.reduce_sum(xgrad, rx), sx)
 
   if skip_input_indices is not None and 1 in skip_input_indices:
     gy = None
   else:
-    ygrad = array_ops.where_v2(xmask, zeros, grad)
+    ygrad = array_ops.where(xmask, zeros, grad)
     gy = array_ops.reshape(math_ops.reduce_sum(ygrad, ry), sy)
 
   return (gx, gy)
@@ -1586,13 +1456,13 @@ def _MaximumMinimumGrad(op, grad, selector_op):
 
 @ops.RegisterGradient("Maximum")
 def _MaximumGrad(op, grad):
-  """Returns grad*(x >= y, x < y) with type of grad."""
+  """Returns grad*(x > y, x <= y) with type of grad."""
   return _MaximumMinimumGrad(op, grad, math_ops.greater_equal)
 
 
 @ops.RegisterGradient("Minimum")
 def _MinimumGrad(op, grad):
-  """Returns grad*(x <= y, x > y) with type of grad."""
+  """Returns grad*(x < y, x >= y) with type of grad."""
   return _MaximumMinimumGrad(op, grad, math_ops.less_equal)
 
 
@@ -1753,19 +1623,19 @@ def _SparseMatMulGrad(op, grad):
 
   t_a = op.get_attr("transpose_a")
   t_b = op.get_attr("transpose_b")
-  is_sparse = {}
-  is_sparse[op.inputs[0].ref()] = op.get_attr("a_is_sparse")
-  is_sparse[op.inputs[1].ref()] = op.get_attr("b_is_sparse")
+  is_sparse = object_identity.ObjectIdentityDictionary()
+  is_sparse[op.inputs[0]] = op.get_attr("a_is_sparse")
+  is_sparse[op.inputs[1]] = op.get_attr("b_is_sparse")
   # Use heuristic to figure out if grad might be sparse
-  is_sparse[grad.ref()] = not context.executing_eagerly() and (
+  is_sparse[grad] = not context.executing_eagerly() and (
       grad.op.type == "ReluGrad")
 
   def _SparseMatMul(t1, t2, out_dtype, transpose_a=False, transpose_b=False):
     """Helper function to create SparseMatMul op."""
 
-    assert t1.ref() in is_sparse and t2.ref() in is_sparse
-    t1_sparse = is_sparse[t1.ref()]
-    t2_sparse = is_sparse[t2.ref()]
+    assert t1 in is_sparse and t2 in is_sparse
+    t1_sparse = is_sparse[t1]
+    t2_sparse = is_sparse[t2]
     if transpose_b:
       t2 = array_ops.transpose(t2)
       transpose_b = False
@@ -1847,7 +1717,6 @@ def _BatchMatMul(op, grad):
 
 
 @ops.RegisterGradient("BatchMatMulV2")
-@ops.RegisterGradient("BatchMatMulV3")
 def _BatchMatMulV2(op, grad):
   """Returns the gradient of x and y given the gradient of x * y."""
   x = op.inputs[0]
@@ -1870,25 +1739,18 @@ def _BatchMatMulV2(op, grad):
       grad_x = math_ops.matmul(y, grad, adjoint_a=True, adjoint_b=True)
       grad_y = math_ops.matmul(grad, x, adjoint_a=True, adjoint_b=True)
 
-  # Possibly reduce along the broadcasted batch dimensions, if broadcasting
-  # is required.
+  # Reduce along the broadcasted batch dimensions, if broadcasting is required.
   shape_x_static = x.get_shape()
   shape_y_static = y.get_shape()
-  output_may_have_non_empty_batch_shape = (
-      (shape_x_static.rank is None or shape_x_static.rank > 2) or
-      (shape_y_static.rank is None or shape_y_static.rank > 2))
-  batch_shapes_match = (
-      shape_x_static[:-2].is_fully_defined() and
-      shape_y_static[:-2].is_fully_defined() and
-      shape_x_static[:-2] == shape_y_static[:-2])
-  if (not output_may_have_non_empty_batch_shape) or batch_shapes_match:
-    return grad_x, grad_y
+  if not (shape_x_static.is_fully_defined() and
+          shape_y_static.is_fully_defined() and
+          shape_x_static == shape_y_static):
+    sx = array_ops.shape(x)
+    sy = array_ops.shape(y)
+    rx, ry = gen_array_ops.broadcast_gradient_args(sx[:-2], sy[:-2])
+    grad_x = array_ops.reshape(math_ops.reduce_sum(grad_x, rx), sx)
+    grad_y = array_ops.reshape(math_ops.reduce_sum(grad_y, ry), sy)
 
-  sx = array_ops.shape(x)
-  sy = array_ops.shape(y)
-  rx, ry = gen_array_ops.broadcast_gradient_args(sx[:-2], sy[:-2])
-  grad_x = array_ops.reshape(math_ops.reduce_sum(grad_x, rx), sx)
-  grad_y = array_ops.reshape(math_ops.reduce_sum(grad_y, ry), sy)
   return grad_x, grad_y
 
 
@@ -1990,10 +1852,11 @@ def _CumprodGrad(op, grad):
   exclusive = op.get_attr("exclusive")
   reverse = op.get_attr("reverse")
 
+  # TODO This fails when x contains 0 and should be fixed
   prod = math_ops.cumprod(x, axis, exclusive=exclusive, reverse=reverse)
   out = math_ops.cumsum(
       prod * grad, axis, exclusive=exclusive, reverse=not reverse)
-  return [math_ops.div_no_nan(out, x), None]
+  return [out / x, None]
 
 
 @ops.RegisterGradient("CumulativeLogsumexp")

@@ -14,12 +14,12 @@ limitations under the License.
 ==============================================================================*/
 #include <memory>
 
-#include "tensorflow/core/data/stats_utils.h"
 #include "tensorflow/core/framework/dataset.h"
 #include "tensorflow/core/framework/partial_tensor_shape.h"
 #include "tensorflow/core/framework/stats_aggregator.h"
 #include "tensorflow/core/framework/tensor.h"
 #include "tensorflow/core/graph/graph_def_builder.h"
+#include "tensorflow/core/kernels/data/stats_utils.h"
 #include "tensorflow/core/lib/core/refcount.h"
 #include "tensorflow/core/lib/random/random.h"
 
@@ -36,11 +36,11 @@ class StatsAggregatorWithTagAndPrefix : public StatsAggregator {
       : wrapped_(stats_aggregator), tag_(tag), prefix_(prefix) {}
 
   void AddToHistogram(const string& name, gtl::ArraySlice<double> values,
-                      int64_t steps) override {
+                      int64 steps) override {
     wrapped_->AddToHistogram(TaggedName(name), values, steps);
   }
 
-  void AddScalar(const string& name, float value, int64_t steps) override {
+  void AddScalar(const string& name, float value, int64 steps) override {
     wrapped_->AddScalar(TaggedName(name), value, steps);
   }
 
@@ -49,7 +49,7 @@ class StatsAggregatorWithTagAndPrefix : public StatsAggregator {
   }
 
   void IncrementCounter(const string& name, const string& label,
-                        int64_t val) override {
+                        int64 val) override {
     if (!prefix_.empty()) {
       wrapped_->IncrementCounter(
           strings::StrCat(prefix_, "/", TaggedName(name)), label, val);
@@ -88,9 +88,9 @@ class SetStatsAggregatorDatasetOp : public UnaryDatasetOpKernel {
     core::RefCountPtr<StatsAggregatorResource> resource;
     OP_REQUIRES_OK(ctx,
                    LookupResource(ctx, HandleFromInput(ctx, 1), &resource));
-    tstring tag;
+    string tag;
     OP_REQUIRES_OK(ctx, ParseScalarArgument(ctx, "tag", &tag));
-    tstring prefix;
+    string prefix;
     OP_REQUIRES_OK(ctx, ParseScalarArgument(ctx, "counter_prefix", &prefix));
 
     *output =
@@ -121,7 +121,7 @@ class SetStatsAggregatorDatasetOp : public UnaryDatasetOpKernel {
 
     std::unique_ptr<IteratorBase> MakeIteratorInternal(
         const string& prefix) const override {
-      return std::make_unique<Iterator>(Iterator::Params{
+      return absl::make_unique<Iterator>(Iterator::Params{
           this, strings::StrCat(prefix, "::SetStatsAggregator")});
     }
 
@@ -136,15 +136,7 @@ class SetStatsAggregatorDatasetOp : public UnaryDatasetOpKernel {
       return "SetStatsAggregatorDatasetOp::Dataset";
     }
 
-    int64_t CardinalityInternal(CardinalityOptions options) const override {
-      return input_->Cardinality(options);
-    }
-
-    Status InputDatasets(
-        std::vector<const DatasetBase*>* inputs) const override {
-      inputs->push_back(input_);
-      return OkStatus();
-    }
+    int64 Cardinality() const override { return input_->Cardinality(); }
 
     Status CheckExternalState() const override {
       return input_->CheckExternalState();
@@ -165,7 +157,7 @@ class SetStatsAggregatorDatasetOp : public UnaryDatasetOpKernel {
       TF_RETURN_IF_ERROR(b->AddDataset(
           this, {input_graph_node, resource_handle_node, tag_node, prefix_node},
           output));
-      return OkStatus();
+      return Status::OK();
     }
 
    private:
@@ -175,20 +167,13 @@ class SetStatsAggregatorDatasetOp : public UnaryDatasetOpKernel {
           : DatasetIterator<Dataset>(params) {}
 
       Status Initialize(IteratorContext* ctx) override {
-        IteratorContext iter_ctx = ContextWithAggregator(ctx);
-        return dataset()->input_->MakeIterator(&iter_ctx, this, prefix(),
-                                               &input_impl_);
+        return dataset()->input_->MakeIterator(ctx, prefix(), &input_impl_);
       }
 
       Status GetNextInternal(IteratorContext* ctx,
                              std::vector<Tensor>* out_tensors,
                              bool* end_of_sequence) override {
         mutex_lock l(mu_);
-        IteratorContext iter_ctx = ContextWithAggregator(ctx);
-        return input_impl_->GetNext(&iter_ctx, out_tensors, end_of_sequence);
-      }
-
-      IteratorContext ContextWithAggregator(IteratorContext* ctx) {
         StatsAggregatorResource* resource =
             dataset()->stats_aggregator_resource_;
         IteratorContext::Params params(ctx);
@@ -197,7 +182,7 @@ class SetStatsAggregatorDatasetOp : public UnaryDatasetOpKernel {
                                                 dataset()->tag_,
                                                 dataset()->prefix_));
         IteratorContext iter_ctx(std::move(params));
-        return iter_ctx;
+        return input_impl_->GetNext(&iter_ctx, out_tensors, end_of_sequence);
       }
 
      protected:
@@ -207,28 +192,27 @@ class SetStatsAggregatorDatasetOp : public UnaryDatasetOpKernel {
                                          /*ratio=*/1);
       }
 
-      Status SaveInternal(SerializationContext* ctx,
-                          IteratorStateWriter* writer) override {
-        mutex_lock l(mu_);
-        return SaveInput(ctx, writer, input_impl_);
+      Status SaveInternal(IteratorStateWriter* writer) override {
+        return errors::Unimplemented(dataset()->DebugString(),
+                                     " does not support checkpointing");
       }
 
       Status RestoreInternal(IteratorContext* ctx,
                              IteratorStateReader* reader) override {
-        mutex_lock l(mu_);
-        return RestoreInput(ctx, reader, input_impl_);
+        return errors::Unimplemented(dataset()->DebugString(),
+                                     " does not support checkpointing");
       }
 
      private:
       mutex mu_;
-      std::unique_ptr<IteratorBase> input_impl_ TF_GUARDED_BY(mu_);
+      std::unique_ptr<IteratorBase> input_impl_ GUARDED_BY(mu_);
     };
 
     const DatasetBase* const input_;
     const Tensor resource_handle_;
     StatsAggregatorResource* stats_aggregator_resource_;
-    tstring tag_;
-    tstring prefix_;
+    string tag_;
+    string prefix_;
   };
 };
 

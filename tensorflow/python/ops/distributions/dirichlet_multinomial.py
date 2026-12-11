@@ -14,6 +14,10 @@
 # ==============================================================================
 """The DirichletMultinomial distribution class."""
 
+from __future__ import absolute_import
+from __future__ import division
+from __future__ import print_function
+
 from tensorflow.python.framework import dtypes
 from tensorflow.python.framework import ops
 from tensorflow.python.ops import array_ops
@@ -310,11 +314,9 @@ class DirichletMultinomial(distribution.Distribution):
       """)
   def _covariance(self):
     x = self._variance_scale_term() * self._mean()
-    # pylint: disable=invalid-unary-operand-type
     return array_ops.matrix_set_diag(
-        -math_ops.matmul(
-            x[..., array_ops.newaxis],
-            x[..., array_ops.newaxis, :]),  # outer prod
+        -math_ops.matmul(x[..., array_ops.newaxis],
+                         x[..., array_ops.newaxis, :]),  # outer prod
         self._variance())
 
   def _variance(self):

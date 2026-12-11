@@ -16,12 +16,10 @@ limitations under the License.
 #include "tensorflow/lite/delegates/gpu/gl/compiler/fuse_inline.h"
 
 #include <algorithm>
-#include <any>
 #include <iterator>
 #include <string>
 #include <vector>
 
-#include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/any.h"
@@ -40,9 +38,9 @@ TransformResult FuseAutoOutputWithInline::ApplyToNodesSequence(
   Node* node1 = sequence.front();
   Node* node2 = sequence.back();
   auto& attr1 =
-      std::any_cast<CompiledNodeAttributes&>(node1->operation.attributes);
+      absl::any_cast<CompiledNodeAttributes&>(node1->operation.attributes);
   auto& attr2 =
-      std::any_cast<CompiledNodeAttributes&>(node2->operation.attributes);
+      absl::any_cast<CompiledNodeAttributes&>(node2->operation.attributes);
 
   if (attr1.code.output != IOStructure::AUTO ||
       graph->FindInputs(node2->id).size() != 1 ||
@@ -57,7 +55,7 @@ TransformResult FuseAutoOutputWithInline::ApplyToNodesSequence(
   }
 
   // Check if the code was not fused yet, and wrap source code into {}.
-  if (!absl::StrContains(node1->operation.type, '+')) {
+  if (node1->operation.type.find('+') == std::string::npos) {
     attr1.code.source_code =
         absl::StrCat("\n{\n", attr1.code.source_code, "\n}\n");
   }

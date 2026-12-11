@@ -17,17 +17,14 @@ limitations under the License.
 
 #include <memory>
 
-#include "grpcpp/grpcpp.h"
 #include "tensorflow/core/platform/types.h"
-#include "tensorflow/tsl/profiler/protobuf/profiler_service.grpc.pb.h"
-#include "tensorflow/tsl/profiler/rpc/profiler_server.h"
 
 namespace tensorflow {
-namespace profiler {
 
-using tsl::profiler::ProfilerServer;  // NOLINT
+class Thread;
 
-}  // namespace profiler
+std::unique_ptr<Thread> StartProfilerServer(int32 port);
+
 }  // namespace tensorflow
 
 #endif  // TENSORFLOW_CORE_PROFILER_RPC_PROFILER_SERVER_H_

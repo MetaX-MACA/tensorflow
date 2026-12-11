@@ -16,11 +16,11 @@ limitations under the License.
 #include "tensorflow/compiler/xla/service/slice_sinker.h"
 
 #include <algorithm>
-#include <optional>
 #include <utility>
 #include <vector>
 
 #include "absl/algorithm/container.h"
+#include "absl/types/optional.h"
 #include "absl/types/span.h"
 #include "tensorflow/compiler/xla/shape_util.h"
 
@@ -92,7 +92,7 @@ bool IsSimilarOperationOnSlices(const HloInstruction* operation_on_slices,
   }
 
   const HloInstruction* operand_slice0 = candidate->operand(0);
-  for (int64_t i = 0; i < candidate->operand_count(); ++i) {
+  for (int64 i = 0; i < candidate->operand_count(); ++i) {
     const HloInstruction* operand_slice = candidate->operand(i);
     if (operand_slice->opcode() != HloOpcode::kSlice ||
         operand_slice->operand(0) !=
@@ -122,12 +122,12 @@ bool IsSimilarOperationOnSlices(const HloInstruction* operation_on_slices,
 //
 // to
 //   p = f32[20] parameter(0)
-//   x = f32[9] slice(p), slice=[0:9]
+//   x = f32[9] slice(p), slice=[0:8]
 //   xx = add(x,x)
 //   aa = f32[8] slice(xx), slice=[0:8]
 //   bb = f32[7] slice(xx), slice=[2:9]
 bool ShouldTransform(const std::vector<HloInstruction*>& operations_on_slices) {
-  int64_t sum = 0;
+  int64 sum = 0;
   for (HloInstruction* user : operations_on_slices) {
     sum += ShapeUtil::ElementsIn(user->shape());
   }
@@ -138,7 +138,7 @@ bool ShouldTransform(const std::vector<HloInstruction*>& operations_on_slices) {
 // Returns a group of elementwise operations on slices that are similar to the
 // given operations_on_slices. See IsSimilarOperationOnSlices for what are
 // considered similar operation on slices.
-std::optional<std::vector<HloInstruction*>> FindElementwiseOperationGroup(
+absl::optional<std::vector<HloInstruction*>> FindElementwiseOperationGroup(
     const HloInstruction* operation_on_slices) {
   std::vector<HloInstruction*> operations;
   const HloInstruction* slice_source0 =
@@ -157,8 +157,8 @@ std::optional<std::vector<HloInstruction*>> FindElementwiseOperationGroup(
     }
   }
 
-  return ShouldTransform(operations) ? std::make_optional(operations)
-                                     : std::nullopt;
+  return ShouldTransform(operations) ? absl::make_optional(operations)
+                                     : absl::nullopt;
 }
 
 // Generates a new elementwise operation using the slice_sources as operands,
@@ -187,7 +187,7 @@ Status SinkSlices(const std::vector<HloInstruction*>& slice_sources,
              << " to replace: " << user->ToString();
     TF_RETURN_IF_ERROR(user->ReplaceAllUsesWith(user_slice));
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 }  // namespace
@@ -233,17 +233,15 @@ Status SinkSlices(const std::vector<HloInstruction*>& slice_sources,
 //     from the same bigger tensors.
 // (4) The accumulated size of the group of operations is not less than the size
 //     of such a bigger tensor. This is a heuristic to ensure that the
-//     transformation never causes us to do more elementwise operations.
+// transformation never causes us to do more elementwise operations.
 //
 // This pass currently doesn't transform non-elementwise instructions. We may
 // extend this pass to transform non-elementwise instructions, such as dot,
 // broadcast and reduce in the future.
-StatusOr<bool> SliceSinker::Run(
-    HloModule* module,
-    const absl::flat_hash_set<absl::string_view>& execution_threads) {
+StatusOr<bool> SliceSinker::Run(HloModule* module) {
   bool changed = false;
 
-  for (HloComputation* computation : module->computations(execution_threads)) {
+  for (HloComputation* computation : module->computations()) {
     for (HloInstruction* instruction :
          computation->MakeInstructionPostOrder()) {
       // When processing instruction A in this loop, we may transform A along
@@ -263,7 +261,7 @@ StatusOr<bool> SliceSinker::Run(
 
       // Try to find a group of elementwise operations that are similar to
       // the current instruction. This checks conditions (2)-(4).
-      std::optional<std::vector<HloInstruction*>> similar_operations =
+      absl::optional<std::vector<HloInstruction*>> similar_operations =
           FindElementwiseOperationGroup(instruction);
       if (!similar_operations.has_value()) {
         continue;

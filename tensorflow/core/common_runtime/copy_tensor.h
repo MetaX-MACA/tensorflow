@@ -55,17 +55,18 @@ class CopyTensor {
    public:
     Registration(DeviceType sender_device_type, DeviceType receiver_device_type,
                  CopyFunction copy_function) {
-      TF_QCHECK_OK(Register(sender_device_type, receiver_device_type,
-                            copy_function, /*is_pluggable_device=*/false));
+      TF_QCHECK_OK(
+          Register(sender_device_type, receiver_device_type, copy_function));
     }
   };
 
+ private:
   // Register a function for copying between two specific DeviceTypes.
   // Note: This should only be called via the constructor of
-  // CopyTensor::Registration or from PluggableDevice implementation.
+  // CopyTensor::Registration.
   static Status Register(DeviceType sender_device_type,
                          DeviceType receiver_device_type,
-                         CopyFunction copy_function, bool is_pluggable_device);
+                         CopyFunction copy_function);
 };
 
 void CopyDeviceToHost(const Tensor* input, Allocator* cpu_allocator,

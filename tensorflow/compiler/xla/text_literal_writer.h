@@ -20,7 +20,8 @@ limitations under the License.
 #include "tensorflow/compiler/xla/literal.h"
 #include "tensorflow/compiler/xla/types.h"
 #include "tensorflow/compiler/xla/xla_data.pb.h"
-#include "tensorflow/tsl/platform/status.h"
+#include "tensorflow/core/lib/core/status.h"
+#include "tensorflow/core/platform/macros.h"
 
 namespace xla {
 
@@ -39,8 +40,7 @@ class TextLiteralWriter {
   static Status WriteToPath(const Literal& literal, absl::string_view path);
 
  private:
-  TextLiteralWriter(const TextLiteralWriter&) = delete;
-  TextLiteralWriter& operator=(const TextLiteralWriter&) = delete;
+  TF_DISALLOW_COPY_AND_ASSIGN(TextLiteralWriter);
 };
 
 }  // namespace xla

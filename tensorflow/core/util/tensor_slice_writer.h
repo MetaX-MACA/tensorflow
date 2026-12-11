@@ -32,6 +32,7 @@ limitations under the License.
 #include "tensorflow/core/platform/logging.h"
 #include "tensorflow/core/platform/macros.h"
 #include "tensorflow/core/platform/types.h"
+#include "tensorflow/core/util/saved_tensor_slice.pb_text.h"
 #include "tensorflow/core/util/saved_tensor_slice.pb.h"
 #include "tensorflow/core/util/saved_tensor_slice_util.h"
 
@@ -46,7 +47,7 @@ class TensorSliceWriter {
    public:
     virtual ~Builder() {}
     virtual void Add(StringPiece key, StringPiece value) = 0;
-    virtual Status Finish(int64_t* file_size) = 0;
+    virtual Status Finish(int64* file_size) = 0;
   };
   typedef std::function<Status(const string&, Builder**)> CreateBuilderFunction;
 
@@ -63,14 +64,12 @@ class TensorSliceWriter {
   // Allocate "num_elements" elements in "ss" and save the data in "data"
   // there.
   template <typename T>
-  static Status SaveData(const T* data, int64_t num_elements, SavedSlice* ss);
+  static Status SaveData(const T* data, int64 num_elements, SavedSlice* ss);
 
   static size_t MaxBytesPerElement(DataType dt);
 
  private:
-  static size_t MaxBytesPerElementOrZero(DataType dt);
-
-  static constexpr size_t kMaxMessageBytes = 1LL << 31;
+  static const size_t kMaxMessageBytes = 1LL << 31;
   // Filling in the TensorProto in a SavedSlice will add the following
   // header bytes, in addition to the data:
   // - 1 byte: TensorProto tag and wire format
@@ -79,7 +78,7 @@ class TensorSliceWriter {
   // - <= 5 bytes: *_val length
   // However, we add 1KB of slack, to be conservative and guard
   // against other additions to the TensorProto.
-  static constexpr size_t kTensorProtoHeaderBytes = 1 << 10;
+  static const size_t kTensorProtoHeaderBytes = 1 << 10;
 
   const string filename_;
   const CreateBuilderFunction create_builder_;
@@ -112,7 +111,7 @@ Status TensorSliceWriter::Add(const string& name, const TensorShape& shape,
     // The same tensor has been registered -- we verify that the shapes and the
     // type agree.
     const SavedSliceMeta& ssm = sts_.meta().tensor(index);
-    CHECK_EQ(name, ssm.name()) << ssm.ShortDebugString();
+    CHECK_EQ(name, ssm.name()) << ProtoShortDebugString(ssm);
     TensorShape ssm_shape(ssm.shape());
     if (!shape.IsSameSize(ssm_shape)) {
       return errors::Internal(
@@ -158,21 +157,15 @@ Status TensorSliceWriter::Add(const string& name, const TensorShape& shape,
     data_.insert(key_value);
   }
   ++slices_;
-  return OkStatus();
+  return Status::OK();
 }
 
 template <typename T>
-Status TensorSliceWriter::SaveData(const T* data, int64_t num_elements,
+Status TensorSliceWriter::SaveData(const T* data, int64 num_elements,
                                    SavedSlice* ss) {
-  size_t max_bytes_per_element =
-      MaxBytesPerElementOrZero(DataTypeToEnum<T>::value);
-  if (max_bytes_per_element == 0) {
-    return errors::InvalidArgument(
-        "Tensor slice serialization not implemented for dtype ",
-        DataTypeToEnum<T>::value);
-  }
-  size_t size_bound = ss->ByteSize() + kTensorProtoHeaderBytes +
-                      (max_bytes_per_element * num_elements);
+  size_t size_bound =
+      ss->ByteSize() + kTensorProtoHeaderBytes +
+      (MaxBytesPerElement(DataTypeToEnum<T>::value) * num_elements);
   if (size_bound > kMaxMessageBytes) {
     return errors::InvalidArgument(
         "Tensor slice is too large to serialize (conservative estimate: ",
@@ -181,11 +174,11 @@ Status TensorSliceWriter::SaveData(const T* data, int64_t num_elements,
   Fill(data, num_elements, ss->mutable_data());
   DCHECK_GE(ss->ByteSize(), 0);
   DCHECK_LE(ss->ByteSize(), size_bound);
-  return OkStatus();
+  return Status::OK();
 }
 
 template <>
-Status TensorSliceWriter::SaveData(const tstring* data, int64_t num_elements,
+Status TensorSliceWriter::SaveData(const tstring* data, int64 num_elements,
                                    SavedSlice* ss);
 
 // Create a table builder that will write to "filename" in

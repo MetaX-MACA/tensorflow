@@ -27,7 +27,7 @@ limitations under the License.
 #include "tensorflow/lite/delegates/gpu/common/model_builder.h"
 #include "tensorflow/lite/delegates/gpu/common/model_transformer.h"
 #include "tensorflow/lite/delegates/gpu/common/status.h"
-#include "tensorflow/lite/delegates/gpu/common/transformations/model_transformations.h"
+#include "tensorflow/lite/delegates/gpu/common/transformations/general_transformations.h"
 
 namespace tflite {
 namespace gpu {
@@ -80,24 +80,25 @@ class Delegate {
       options_.compile_options.precision_loss_allowed = 0;
       options_.compile_options.inference_priority = TfLiteGpuInferencePriority::
           TFLITE_GPU_INFERENCE_PRIORITY_MAX_PRECISION;
-      options_.egl_display = EGL_NO_DISPLAY;
-      options_.egl_context = EGL_NO_CONTEXT;
+      options_.egl_display = eglGetCurrentDisplay();
+      options_.egl_context = eglGetCurrentContext();
       options_.serialized_binary_cache_data = nullptr;
       options_.serialized_binary_cache_size = 0;
     }
   }
 
-  absl::Status Prepare(TfLiteContext* context,
-                       const TfLiteDelegateParams* delegate_params) {
+  Status Prepare(TfLiteContext* context,
+                 const TfLiteDelegateParams* delegate_params) {
     // Extract TFLite delegate execution plan from the context and convert it
-    // into GraphFloat32.
+    // into FlowGraph32.
     GraphFloat32 graph;
     RETURN_IF_ERROR(BuildModel(context, delegate_params, &graph));
 
     // Apply general transformations on the graph.
-    ModelTransformer transformer(&graph);
-    if (!ApplyModelTransformations(&transformer)) {
-      return absl::InternalError("Graph transformations failed");
+    NullTransformationReporter reporter;
+    ModelTransformer transformer(&graph, &reporter);
+    if (!ApplyGeneralTransformations(&transformer)) {
+      return InternalError("Graph general transformations failed");
     }
 
     InferenceEnvironmentOptions env_options;
@@ -107,100 +108,49 @@ class Delegate {
         options_.serialized_binary_cache_data,
         options_.serialized_binary_cache_size};
     InferenceEnvironmentProperties properties;
-    absl::Status status =
+    Status status =
         NewInferenceEnvironment(env_options, &environment_, &properties);
     if (!properties.is_opencl_available) {
-      TF_LITE_KERNEL_LOG(context, "TfLiteGpuDelegate: OpenCL is not available");
+      context->ReportError(context,
+                           "TfLiteGpuDelegate: OpenCL is not available");
     }
     if (!properties.is_gl_sharing_supported) {
-      TF_LITE_KERNEL_LOG(context,
-                         "TfLiteGpuDelegate: GL sharing is not supported");
+      context->ReportError(context,
+                           "TfLiteGpuDelegate: GL sharing is not supported");
     }
     if (!properties.is_cl_to_gl_fast_sync_supported) {
-      TF_LITE_KERNEL_LOG(
+      context->ReportError(
           context, "TfLiteGpuDelegate: fast CL to GL sync is not supported");
     }
     if (!properties.is_gl_to_cl_fast_sync_supported) {
-      TF_LITE_KERNEL_LOG(
+      context->ReportError(
           context, "TfLiteGpuDelegate: fast GL to CL sync is not supported");
     }
     RETURN_IF_ERROR(status);
 
-    std::vector<uint32_t> input_refs;
-    {
-      const auto& inputs = graph.inputs();
-      input_refs.reserve(inputs.size());
-      for (auto input : inputs) {
-        input_refs.push_back(input->tensor.ref);
-      }
-    }
-    std::vector<uint32_t> output_refs;
-    {
-      const auto& outputs = graph.outputs();
-      output_refs.reserve(outputs.size());
-      for (auto output : outputs) {
-        output_refs.push_back(output->tensor.ref);
-      }
-    }
-
     InferenceOptions options;
-    options.usage = InferenceUsage::FAST_SINGLE_ANSWER;
-    if (options_.compile_options.precision_loss_allowed == 0) {
-      options.priority1 = InferencePriority::MAX_PRECISION;
-      switch (options_.compile_options.inference_priority) {
-        case TfLiteGpuInferencePriority::
-            TFLITE_GPU_INFERENCE_PRIORITY_MAX_PRECISION:
-          options.priority2 = InferencePriority::MIN_MEMORY_USAGE;
-          options.priority3 = InferencePriority::MIN_LATENCY;
-          break;
-        case TfLiteGpuInferencePriority::
-            TFLITE_GPU_INFERENCE_PRIORITY_MIN_LATENCY:
-          options.priority2 = InferencePriority::MIN_LATENCY;
-          options.priority3 = InferencePriority::MIN_MEMORY_USAGE;
-          break;
-        case TfLiteGpuInferencePriority::
-            TFLITE_GPU_INFERENCE_PRIORITY_MIN_MEMORY_USAGE:
-          options.priority2 = InferencePriority::MIN_MEMORY_USAGE;
-          options.priority3 = InferencePriority::MIN_LATENCY;
-          break;
-      }
-    } else {
-      switch (options_.compile_options.inference_priority) {
-        case TfLiteGpuInferencePriority::
-            TFLITE_GPU_INFERENCE_PRIORITY_MAX_PRECISION:
-          options.priority1 = InferencePriority::MIN_LATENCY;
-          options.priority2 = InferencePriority::MAX_PRECISION;
-          options.priority3 = InferencePriority::MIN_MEMORY_USAGE;
-          break;
-        case TfLiteGpuInferencePriority::
-            TFLITE_GPU_INFERENCE_PRIORITY_MIN_LATENCY:
-          options.priority1 = InferencePriority::MIN_LATENCY;
-          options.priority2 = InferencePriority::MIN_MEMORY_USAGE;
-          options.priority3 = InferencePriority::MAX_PRECISION;
-          break;
-        case TfLiteGpuInferencePriority::
-            TFLITE_GPU_INFERENCE_PRIORITY_MIN_MEMORY_USAGE:
-          options.priority1 = InferencePriority::MIN_MEMORY_USAGE;
-          options.priority2 = InferencePriority::MIN_LATENCY;
-          options.priority3 = InferencePriority::MAX_PRECISION;
-          break;
-      }
-    }
+    options.priority = ToPriority(options_.compile_options.inference_priority);
+    options.allow_precision_loss =
+        options_.compile_options.precision_loss_allowed != 0;
     std::unique_ptr<InferenceBuilder> builder;
     RETURN_IF_ERROR(
-        environment_->NewInferenceBuilder(options, std::move(graph), &builder));
+        environment_->NewInferenceBuilder(options, graph, &builder));
 
     // At this point tflite didn't allocate tensors yet, therefore, collect
     // indices and set all input and output tensors from tflite later.
-    input_indices_.reserve(input_refs.size());
-    for (auto tensor_index : input_refs) {
+    auto inputs = graph.inputs();
+    input_indices_.reserve(inputs.size());
+    for (auto input : inputs) {
+      auto tensor_index = input->tensor.ref;
       int object_index = input_indices_.size();
       input_indices_.push_back(tensor_index);
       RETURN_IF_ERROR(
           builder->SetInputObjectDef(object_index, GetObjectDef(tensor_index)));
     }
-    output_indices_.reserve(output_refs.size());
-    for (auto tensor_index : output_refs) {
+    auto outputs = graph.outputs();
+    output_indices_.reserve(outputs.size());
+    for (auto output : outputs) {
+      auto tensor_index = output->tensor.ref;
       int object_index = output_indices_.size();
       output_indices_.push_back(tensor_index);
       RETURN_IF_ERROR(builder->SetOutputObjectDef(object_index,
@@ -210,7 +160,7 @@ class Delegate {
     return builder->Build(&runner_);
   }
 
-  absl::Status SetInputsAndOutputs(TfLiteContext* context) {
+  Status SetInputsAndOutputs(TfLiteContext* context) {
     int i = 0;
     for (auto index : input_indices_) {
       RETURN_IF_ERROR(
@@ -221,10 +171,10 @@ class Delegate {
       RETURN_IF_ERROR(
           runner_->SetOutputObject(i++, GetTensorObject(index, context)));
     }
-    return absl::OkStatus();
+    return OkStatus();
   }
 
-  absl::Status Invoke(TfLiteContext* context) {
+  Status Invoke(TfLiteContext* context) {
     RETURN_IF_ERROR(SetInputsAndOutputs(context));
     return runner_->Run();
   }
@@ -319,8 +269,8 @@ TfLiteStatus DelegatePrepare(TfLiteContext* context, TfLiteDelegate* delegate) {
         // for whatever reason forbids that.
         const auto status = gpu_delegate->Prepare(context, params);
         if (!status.ok()) {
-          TF_LITE_KERNEL_LOG(context, "TfLiteGpuDelegate Init: %s",
-                             std::string(status.message()).c_str());
+          context->ReportError(context, "TfLiteGpuDelegate Init: %s",
+                               status.error_message().c_str());
           return nullptr;
         }
         return gpu_delegate;
@@ -330,7 +280,7 @@ TfLiteStatus DelegatePrepare(TfLiteContext* context, TfLiteDelegate* delegate) {
       // .prepare
       [](TfLiteContext* context, TfLiteNode* node) -> TfLiteStatus {
         if (!node->user_data) {
-          TF_LITE_KERNEL_LOG(
+          context->ReportError(
               context,
               "TfLiteGpuDelegate Prepare: delegate is not initialized");
           return kTfLiteError;
@@ -344,8 +294,8 @@ TfLiteStatus DelegatePrepare(TfLiteContext* context, TfLiteDelegate* delegate) {
       [](TfLiteContext* context, TfLiteNode* node) -> TfLiteStatus {
         const auto status = GetDelegate(node)->Invoke(context);
         if (!status.ok()) {
-          TF_LITE_KERNEL_LOG(context, "TfLiteGpuDelegate Invoke: %s",
-                             std::string(status.message()).c_str());
+          context->ReportError(context, "TfLiteGpuDelegate Invoke: %s",
+                               status.error_message().c_str());
           return kTfLiteError;
         }
         return kTfLiteOk;

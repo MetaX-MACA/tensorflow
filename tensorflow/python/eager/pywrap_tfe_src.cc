@@ -1,3 +1,5 @@
+// 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
+
 /* Copyright 2017 The TensorFlow Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -13,25 +15,17 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include <atomic>
 #include <cstring>
-#include <unordered_map>
+#include <thread>
 
-#include "absl/debugging/leak_check.h"
 #include "absl/strings/str_cat.h"
-#include "absl/strings/str_replace.h"
 #include "absl/types/variant.h"
 #include "tensorflow/c/c_api.h"
 #include "tensorflow/c/c_api_internal.h"
 #include "tensorflow/c/eager/c_api.h"
 #include "tensorflow/c/eager/c_api_internal.h"
 #include "tensorflow/c/eager/tape.h"
-#include "tensorflow/c/eager/tfe_context_internal.h"
-#include "tensorflow/c/eager/tfe_op_internal.h"
-#include "tensorflow/c/eager/tfe_tensorhandle_internal.h"
-#include "tensorflow/c/safe_ptr.h"
 #include "tensorflow/c/tf_status.h"
-#include "tensorflow/core/framework/types.pb.h"
 #include "tensorflow/core/lib/core/errors.h"
 #include "tensorflow/core/lib/gtl/cleanup.h"
 #include "tensorflow/core/lib/gtl/compactptrset.h"
@@ -39,83 +33,18 @@ limitations under the License.
 #include "tensorflow/core/lib/gtl/flatset.h"
 #include "tensorflow/core/lib/strings/strcat.h"
 #include "tensorflow/core/lib/strings/stringprintf.h"
-#include "tensorflow/core/platform/casts.h"
-#include "tensorflow/core/platform/errors.h"
 #include "tensorflow/core/platform/mutex.h"
 #include "tensorflow/core/platform/protobuf.h"
-#include "tensorflow/core/platform/status.h"
-#include "tensorflow/core/platform/statusor.h"
 #include "tensorflow/core/platform/types.h"
-#include "tensorflow/core/profiler/lib/traceme.h"
-#include "tensorflow/core/util/managed_stack_trace.h"
-#include "tensorflow/python/eager/pywrap_gradient_exclusions.h"
 #include "tensorflow/python/eager/pywrap_tensor.h"
 #include "tensorflow/python/eager/pywrap_tfe.h"
-#include "tensorflow/python/lib/core/py_util.h"
-#include "tensorflow/python/lib/core/safe_pyobject_ptr.h"
-#include "tensorflow/python/util/stack_trace.h"
+#include "tensorflow/python/lib/core/safe_ptr.h"
 #include "tensorflow/python/util/util.h"
 
-using tensorflow::Status;
 using tensorflow::string;
 using tensorflow::strings::Printf;
 
 namespace {
-// NOTE: Items are retrieved from and returned to these unique_ptrs, and they
-// act as arenas. This is important if the same thread requests 2 items without
-// releasing one.
-// The following sequence of events on the same thread will still succeed:
-// - GetOp <- Returns existing.
-// - GetOp <- Allocates and returns a new pointer.
-// - ReleaseOp <- Sets the item in the unique_ptr.
-// - ReleaseOp <- Sets the item in the unique_ptr, deleting the old one.
-// This occurs when a PyFunc kernel is run. This behavior makes it safe in that
-// case, as well as the case where python decides to reuse the underlying
-// C++ thread in 2 python threads case.
-struct OpDeleter {
-  void operator()(TFE_Op* op) const { TFE_DeleteOp(op); }
-};
-thread_local std::unordered_map<TFE_Context*,
-                                std::unique_ptr<TFE_Op, OpDeleter>>
-    thread_local_eager_operation_map;                             // NOLINT
-thread_local std::unique_ptr<TF_Status> thread_local_tf_status =  // NOLINT
-    nullptr;
-
-std::unique_ptr<TFE_Op, OpDeleter> ReleaseThreadLocalOp(TFE_Context* ctx) {
-  auto it = thread_local_eager_operation_map.find(ctx);
-  if (it == thread_local_eager_operation_map.end()) {
-    return nullptr;
-  }
-  return std::move(it->second);
-}
-
-TFE_Op* GetOp(TFE_Context* ctx, const char* op_or_function_name,
-              const char* raw_device_name, TF_Status* status) {
-  auto op = ReleaseThreadLocalOp(ctx);
-  if (!op) {
-    op.reset(tensorflow::wrap(tensorflow::unwrap(ctx)->CreateOperation()));
-  }
-  status->status =
-      tensorflow::unwrap(op.get())->Reset(op_or_function_name, raw_device_name);
-  if (!status->status.ok()) {
-    op.reset();
-  }
-  return op.release();
-}
-
-void ReturnOp(TFE_Context* ctx, TFE_Op* op) {
-  if (op) {
-    tensorflow::unwrap(op)->Clear();
-    thread_local_eager_operation_map[ctx].reset(op);
-  }
-}
-
-TF_Status* ReleaseThreadLocalStatus() {
-  if (thread_local_tf_status == nullptr) {
-    return nullptr;
-  }
-  return thread_local_tf_status.release();
-}
 
 struct InputInfo {
   InputInfo(int i, bool is_list) : i(i), is_list(is_list) {}
@@ -125,26 +54,25 @@ struct InputInfo {
 };
 
 // Takes in output gradients, returns input gradients.
-typedef std::function<PyObject*(PyObject*, const std::vector<int64_t>&)>
+typedef std::function<PyObject*(PyObject*,
+                                const std::vector<tensorflow::int64>&)>
     PyBackwardFunction;
 
 using AttrToInputsMap =
     tensorflow::gtl::FlatMap<string,
                              tensorflow::gtl::InlinedVector<InputInfo, 4>>;
 
+tensorflow::mutex all_attr_to_input_maps_lock(tensorflow::LINKER_INITIALIZED);
 tensorflow::gtl::FlatMap<string, AttrToInputsMap*>* GetAllAttrToInputsMaps() {
   static auto* all_attr_to_input_maps =
       new tensorflow::gtl::FlatMap<string, AttrToInputsMap*>;
   return all_attr_to_input_maps;
 }
 
-// This function doesn't use a lock, since we depend on the GIL directly.
-AttrToInputsMap* GetAttrToInputsMapHoldingGIL(const tensorflow::OpDef& op_def) {
-#if PY_MAJOR_VERSION >= 3 && PY_MINOR_VERSION >= 4
-  DCHECK(PyGILState_Check())
-      << "This function needs to hold the GIL when called.";
-#endif
+AttrToInputsMap* GetAttrToInputsMap(const tensorflow::OpDef& op_def) {
+  tensorflow::mutex_lock l(all_attr_to_input_maps_lock);
   auto* all_attr_to_input_maps = GetAllAttrToInputsMaps();
+
   auto* output =
       tensorflow::gtl::FindPtrOrNull(*all_attr_to_input_maps, op_def.name());
   if (output != nullptr) {
@@ -170,44 +98,11 @@ AttrToInputsMap* GetAttrToInputsMapHoldingGIL(const tensorflow::OpDef& op_def) {
   return retval;
 }
 
-// This function doesn't use a lock, since we depend on the GIL directly.
-tensorflow::gtl::FlatMap<
-    string, tensorflow::gtl::FlatMap<string, tensorflow::DataType>*>*
-GetAllAttrToDefaultsMaps() {
-  static auto* all_attr_to_defaults_maps = new tensorflow::gtl::FlatMap<
-      string, tensorflow::gtl::FlatMap<string, tensorflow::DataType>*>;
-  return all_attr_to_defaults_maps;
-}
-
-tensorflow::gtl::FlatMap<string, tensorflow::DataType>*
-GetAttrToDefaultsMapHoldingGIL(const tensorflow::OpDef& op_def) {
-#if PY_MAJOR_VERSION >= 3 && PY_MINOR_VERSION >= 4
-  DCHECK(PyGILState_Check())
-      << "This function needs to hold the GIL when called.";
-#endif
-  auto* all_attr_to_defaults_maps = GetAllAttrToDefaultsMaps();
-  auto* output =
-      tensorflow::gtl::FindPtrOrNull(*all_attr_to_defaults_maps, op_def.name());
-  if (output != nullptr) {
-    return output;
-  }
-
-  auto* new_map = new tensorflow::gtl::FlatMap<string, tensorflow::DataType>;
-
-  for (const auto& attr : op_def.attr()) {
-    if (attr.type() == "type" && attr.has_default_value()) {
-      new_map->insert({attr.name(), attr.default_value().type()});
-    }
-  }
-
-  (*all_attr_to_defaults_maps)[op_def.name()] = new_map;
-
-  return new_map;
-}
-
 struct FastPathOpExecInfo {
   TFE_Context* ctx;
   const char* device_name;
+  // The op def of the main op being executed.
+  const tensorflow::OpDef* op_def;
 
   bool run_callbacks;
   bool run_post_exec_callbacks;
@@ -225,7 +120,6 @@ struct FastPathOpExecInfo {
   // DTypes can come from another input that has the same attr. So build that
   // map.
   const AttrToInputsMap* attr_to_inputs_map;
-  const tensorflow::gtl::FlatMap<string, tensorflow::DataType>* default_dtypes;
   tensorflow::gtl::FlatMap<string, tensorflow::DataType> cached_dtypes;
 };
 
@@ -247,7 +141,7 @@ struct FastPathOpExecInfo {
 
 #if PY_MAJOR_VERSION >= 3
 PARSE_VALUE(ParseIntValue, int, PyLong_Check, PyLong_AsLong)
-PARSE_VALUE(ParseInt64Value, int64_t, PyLong_Check, PyLong_AsLongLong)
+PARSE_VALUE(ParseInt64Value, int64_t, PyLong_Check, PyLong_AsLong)
 #else
 PARSE_VALUE(ParseIntValue, int, PyInt_Check, PyInt_AsLong)
 #endif
@@ -257,13 +151,6 @@ PARSE_VALUE(ParseFloatValue, float, PyFloat_Check, PyFloat_AsDouble)
 #if PY_MAJOR_VERSION < 3
 bool ParseInt64Value(const string& key, PyObject* py_value, TF_Status* status,
                      int64_t* value) {
-  if (py_value == nullptr) {
-    TF_SetStatus(status, TF_INVALID_ARGUMENT,
-                 tensorflow::strings::StrCat(
-                     "Expecting int or long value for attr ", key, "."))
-        .c_str();
-    return false;
-  }
   if (PyInt_Check(py_value)) {
     *value = static_cast<int64_t>(PyInt_AsLong(py_value));
     return true;
@@ -295,7 +182,7 @@ bool IsInteger(PyObject* py_value) {
 #if PY_MAJOR_VERSION >= 3
   return PyLong_Check(py_value);
 #else
-  return PyInt_Check(py_value) || PyLong_Check(py_value);
+  return PyInt_Check(py_value);
 #endif
 }
 
@@ -310,7 +197,6 @@ bool ParseDimensionValue(const string& key, PyObject* py_value,
   tensorflow::Safe_PyObjectPtr dimension_value(
       PyObject_GetAttrString(py_value, "_value"));
   if (dimension_value == nullptr) {
-    PyErr_Clear();
     TF_SetStatus(
         status, TF_INVALID_ARGUMENT,
         tensorflow::strings::StrCat("Expecting a Dimension for attr ", key,
@@ -355,16 +241,8 @@ bool ParseStringValue(const string& key, PyObject* py_value, TF_Status* status,
 
 bool ParseBoolValue(const string& key, PyObject* py_value, TF_Status* status,
                     unsigned char* value) {
-  if (PyBool_Check(py_value)) {
-    *value = PyObject_IsTrue(py_value);
-    return true;
-  }
-  TF_SetStatus(
-      status, TF_INVALID_ARGUMENT,
-      tensorflow::strings::StrCat("Expecting bool value for attr ", key,
-                                  ", got ", py_value->ob_type->tp_name)
-          .c_str());
-  return false;
+  *value = PyObject_IsTrue(py_value);
+  return true;
 }
 
 // The passed in py_value is expected to be an object of the python type
@@ -390,10 +268,11 @@ bool ParseTypeValue(const string& key, PyObject* py_value, TF_Status* status,
   return ParseIntValue(key, py_type_enum.get(), status, value);
 }
 
-bool SetOpAttrList(TFE_Context* ctx, TFE_Op* op, const char* key,
-                   PyObject* py_list, TF_AttrType type,
-                   tensorflow::gtl::FlatMap<string, int64_t>* attr_list_sizes,
-                   TF_Status* status) {
+bool SetOpAttrList(
+    TFE_Context* ctx, TFE_Op* op, const char* key, PyObject* py_list,
+    TF_AttrType type,
+    tensorflow::gtl::FlatMap<string, tensorflow::int64>* attr_list_sizes,
+    TF_Status* status) {
   if (!PySequence_Check(py_list)) {
     TF_SetStatus(
         status, TF_INVALID_ARGUMENT,
@@ -405,24 +284,11 @@ bool SetOpAttrList(TFE_Context* ctx, TFE_Op* op, const char* key,
   const int num_values = PySequence_Size(py_list);
   if (attr_list_sizes != nullptr) (*attr_list_sizes)[key] = num_values;
 
-#define SEQUENCE_ITEM_NULL_CHECK(c_type, item)                           \
-  if (!item) {                                                           \
-    TF_SetStatus(status, TF_INVALID_ARGUMENT,                            \
-                 tensorflow::strings::StrCat(                            \
-                     "Expecting sequence of " #c_type " for attr ", key, \
-                     ", got ", py_list->ob_type->tp_name)                \
-                     .c_str());                                          \
-    return false;                                                        \
-  }
-
-#define PARSE_LIST(c_type, parse_fn)                                    \
-  std::unique_ptr<c_type[]> values(new c_type[num_values]);             \
-  for (int i = 0; i < num_values; ++i) {                                \
-    tensorflow::Safe_PyObjectPtr py_value(PySequence_ITEM(py_list, i)); \
-    SEQUENCE_ITEM_NULL_CHECK(c_type, py_value);                         \
-    if (!parse_fn(key, py_value.get(), status, &values[i])) {           \
-      return false;                                                     \
-    }                                                                   \
+#define PARSE_LIST(c_type, parse_fn)                                      \
+  std::unique_ptr<c_type[]> values(new c_type[num_values]);               \
+  for (int i = 0; i < num_values; ++i) {                                  \
+    tensorflow::Safe_PyObjectPtr py_value(PySequence_ITEM(py_list, i));   \
+    if (!parse_fn(key, py_value.get(), status, &values[i])) return false; \
   }
 
   if (type == TF_ATTR_STRING) {
@@ -431,7 +297,6 @@ bool SetOpAttrList(TFE_Context* ctx, TFE_Op* op, const char* key,
     for (int i = 0; i < num_values; ++i) {
       tensorflow::StringPiece value;
       tensorflow::Safe_PyObjectPtr py_value(PySequence_ITEM(py_list, i));
-      SEQUENCE_ITEM_NULL_CHECK(string, py_value);
       if (!ParseStringValue(key, py_value.get(), status, &value)) return false;
       values[i] = value.data();
       lengths[i] = value.size();
@@ -509,7 +374,7 @@ bool SetOpAttrList(TFE_Context* ctx, TFE_Op* op, const char* key,
     }
     TFE_OpSetAttrShapeList(op, key, dims.get(), num_dims.get(), num_values,
                            status);
-    if (!status->status.ok()) return false;
+    if (TF_GetCode(status) != TF_OK) return false;
   } else if (type == TF_ATTR_FUNC) {
     std::unique_ptr<const TFE_Op*[]> funcs(new const TFE_Op*[num_values]);
     for (int i = 0; i < num_values; ++i) {
@@ -540,10 +405,10 @@ bool SetOpAttrList(TFE_Context* ctx, TFE_Op* op, const char* key,
         }
       }
       funcs[i] = TFE_NewOp(ctx, func_name.data(), status);
-      if (!status->status.ok()) return false;
+      if (TF_GetCode(status) != TF_OK) return false;
     }
     TFE_OpSetAttrFunctionList(op, key, funcs.get(), num_values);
-    if (!status->status.ok()) return false;
+    if (TF_GetCode(status) != TF_OK) return false;
   } else {
     TF_SetStatus(status, TF_UNIMPLEMENTED,
                  tensorflow::strings::StrCat("Attr ", key,
@@ -559,9 +424,9 @@ TFE_Op* GetFunc(TFE_Context* ctx, const tensorflow::NameAttrList& func,
                 TF_Status* status) {
   TFE_Op* func_op = TFE_NewOp(ctx, func.name().data(), status);
   for (const auto& attr : func.attr()) {
-    if (!status->status.ok()) return nullptr;
+    if (TF_GetCode(status) != TF_OK) return nullptr;
     SetOpAttrValueScalar(ctx, func_op, attr.second, attr.first.data(), status);
-    if (!status->status.ok()) return nullptr;
+    if (TF_GetCode(status) != TF_OK) return nullptr;
   }
   return func_op;
 }
@@ -569,7 +434,7 @@ TFE_Op* GetFunc(TFE_Context* ctx, const tensorflow::NameAttrList& func,
 void SetOpAttrListDefault(
     TFE_Context* ctx, TFE_Op* op, const tensorflow::OpDef::AttrDef& attr,
     const char* key, TF_AttrType type,
-    tensorflow::gtl::FlatMap<string, int64_t>* attr_list_sizes,
+    tensorflow::gtl::FlatMap<string, tensorflow::int64>* attr_list_sizes,
     TF_Status* status) {
   if (type == TF_ATTR_STRING) {
     int num_values = attr.default_value().list().s_size();
@@ -661,10 +526,11 @@ void SetOpAttrListDefault(
   }
 }
 
-bool SetOpAttrScalar(TFE_Context* ctx, TFE_Op* op, const char* key,
-                     PyObject* py_value, TF_AttrType type,
-                     tensorflow::gtl::FlatMap<string, int64_t>* attr_list_sizes,
-                     TF_Status* status) {
+bool SetOpAttrScalar(
+    TFE_Context* ctx, TFE_Op* op, const char* key, PyObject* py_value,
+    TF_AttrType type,
+    tensorflow::gtl::FlatMap<string, tensorflow::int64>* attr_list_sizes,
+    TF_Status* status) {
   if (type == TF_ATTR_STRING) {
     tensorflow::StringPiece value;
     if (!ParseStringValue(key, py_value, status, &value)) return false;
@@ -710,19 +576,16 @@ bool SetOpAttrScalar(TFE_Context* ctx, TFE_Op* op, const char* key,
       for (int i = 0; i < num_dims; ++i) {
         tensorflow::Safe_PyObjectPtr inner_py_value(
             PySequence_ITEM(py_value, i));
-        // If an error is generated when iterating through object, we can
-        // sometimes get a nullptr.
         if (inner_py_value.get() == Py_None) {
           dims[i] = -1;
-        } else if (inner_py_value.get() == nullptr ||
-                   !ParseDimensionValue(key, inner_py_value.get(), status,
+        } else if (!ParseDimensionValue(key, inner_py_value.get(), status,
                                         &dims[i])) {
           return false;
         }
       }
       TFE_OpSetAttrShape(op, key, dims.get(), num_dims, status);
     }
-    if (!status->status.ok()) return false;
+    if (TF_GetCode(status) != TF_OK) return false;
   } else if (type == TF_ATTR_FUNC) {
     // Allow:
     // (1) String function name, OR
@@ -763,7 +626,7 @@ bool SetOpAttrScalar(TFE_Context* ctx, TFE_Op* op, const char* key,
 void SetOpAttrScalarDefault(
     TFE_Context* ctx, TFE_Op* op, const tensorflow::AttrValue& default_value,
     const char* attr_name,
-    tensorflow::gtl::FlatMap<string, int64_t>* attr_list_sizes,
+    tensorflow::gtl::FlatMap<string, tensorflow::int64>* attr_list_sizes,
     TF_Status* status) {
   SetOpAttrValueScalar(ctx, op, default_value, attr_name, status);
   if (default_value.value_case() == tensorflow::AttrValue::kI) {
@@ -794,7 +657,7 @@ void SetOpAttrs(TFE_Context* ctx, TFE_Op* op, PyObject* attrs, int start_index,
 #endif
     unsigned char is_list = 0;
     const TF_AttrType type = TFE_OpGetAttrType(op, key, &is_list, out_status);
-    if (!out_status->status.ok()) return;
+    if (TF_GetCode(out_status) != TF_OK) return;
     if (is_list != 0) {
       if (!SetOpAttrList(ctx, op, key, py_value, type, nullptr, out_status))
         return;
@@ -812,11 +675,11 @@ void SetOpAttrs(TFE_Context* ctx, TFE_Op* op, PyObject* attrs, int start_index,
 void SetOpAttrWithDefaults(
     TFE_Context* ctx, TFE_Op* op, const tensorflow::OpDef::AttrDef& attr,
     const char* attr_name, PyObject* attr_value,
-    tensorflow::gtl::FlatMap<string, int64_t>* attr_list_sizes,
+    tensorflow::gtl::FlatMap<string, tensorflow::int64>* attr_list_sizes,
     TF_Status* status) {
   unsigned char is_list = 0;
   const TF_AttrType type = TFE_OpGetAttrType(op, attr_name, &is_list, status);
-  if (!status->status.ok()) return;
+  if (TF_GetCode(status) != TF_OK) return;
   if (attr_value == Py_None) {
     if (is_list != 0) {
       SetOpAttrListDefault(ctx, op, attr, attr_name, type, attr_list_sizes,
@@ -846,7 +709,7 @@ PyObject* GetPythonObjectFromInt(int num) {
 
 // Python subclass of Exception that is created on not ok Status.
 tensorflow::mutex exception_class_mutex(tensorflow::LINKER_INITIALIZED);
-PyObject* exception_class TF_GUARDED_BY(exception_class_mutex) = nullptr;
+PyObject* exception_class GUARDED_BY(exception_class_mutex) = nullptr;
 
 // Python subclass of Exception that is created to signal fallback.
 PyObject* fallback_exception_class = nullptr;
@@ -857,34 +720,10 @@ PyObject* gradient_function = nullptr;
 // Python function that returns output gradients given input gradients.
 PyObject* forward_gradient_function = nullptr;
 
-static std::atomic<int64_t> _uid = ATOMIC_VAR_INIT(int64_t{0});
-
-// This struct is responsible for marking thread_local storage as destroyed.
-// Access to the `alive` field in already-destroyed ThreadLocalDestructionMarker
-// is safe because it's a trivial type, so long as nobody creates a new
-// thread_local in the space where now-destroyed marker used to be.
-// Hopefully creating new thread_locals while destructing a thread is rare.
-struct ThreadLocalDestructionMarker {
-  ~ThreadLocalDestructionMarker() { alive = false; }
-  bool alive = true;
-};
+tensorflow::mutex _uid_mutex(tensorflow::LINKER_INITIALIZED);
+tensorflow::int64 _uid GUARDED_BY(_uid_mutex) = 0;
 
 }  // namespace
-
-TF_Status* GetStatus() {
-  TF_Status* maybe_status = ReleaseThreadLocalStatus();
-  if (maybe_status) {
-    TF_SetStatus(maybe_status, TF_OK, "");
-    return maybe_status;
-  } else {
-    return TF_NewStatus();
-  }
-}
-
-void ReturnStatus(TF_Status* status) {
-  TF_SetStatus(status, TF_OK, "");
-  thread_local_tf_status.reset(status);
-}
 
 void TFE_Py_Execute(TFE_Context* ctx, const char* device_name,
                     const char* op_name, TFE_InputTensorHandles* inputs,
@@ -901,42 +740,34 @@ void TFE_Py_ExecuteCancelable(TFE_Context* ctx, const char* device_name,
                               TFE_CancellationManager* cancellation_manager,
                               TFE_OutputTensorHandles* outputs,
                               TF_Status* out_status) {
-  tensorflow::profiler::TraceMe activity(
-      "TFE_Py_ExecuteCancelable", tensorflow::profiler::TraceMeLevel::kInfo);
-
-  TFE_Op* op = GetOp(ctx, op_name, device_name, out_status);
-
-  auto cleaner = tensorflow::gtl::MakeCleanup([ctx, op] { ReturnOp(ctx, op); });
-  if (!out_status->status.ok()) return;
-
-  tensorflow::unwrap(op)->SetStackTrace(tensorflow::GetStackTrace(
-      tensorflow::StackTrace::kStackTraceInitialSize));
-
-  for (int i = 0; i < inputs->size() && out_status->status.ok(); ++i) {
-    TFE_OpAddInput(op, inputs->at(i), out_status);
+  TFE_Op* op = TFE_NewOp(ctx, op_name, out_status);
+  if (TF_GetCode(out_status) != TF_OK) return;
+  TFE_OpSetDevice(op, device_name, out_status);
+  if (TF_GetCode(out_status) == TF_OK) {
+    for (int i = 0; i < inputs->size() && TF_GetCode(out_status) == TF_OK;
+         ++i) {
+      TFE_OpAddInput(op, inputs->at(i), out_status);
+    }
   }
-  if (cancellation_manager && out_status->status.ok()) {
+  if (cancellation_manager && TF_GetCode(out_status) == TF_OK) {
     TFE_OpSetCancellationManager(op, cancellation_manager, out_status);
   }
-  if (out_status->status.ok()) {
+  if (TF_GetCode(out_status) == TF_OK) {
     SetOpAttrs(ctx, op, attrs, 0, out_status);
   }
   Py_BEGIN_ALLOW_THREADS;
-
-  int num_outputs = outputs->size();
-
-  if (out_status->status.ok()) {
+  if (TF_GetCode(out_status) == TF_OK) {
+    int num_outputs = outputs->size();
     TFE_Execute(op, outputs->data(), &num_outputs, out_status);
-  }
-
-  if (out_status->status.ok()) {
     outputs->resize(num_outputs);
-  } else {
-    out_status->status = tensorflow::errors::CreateWithUpdatedMessage(
-        out_status->status, tensorflow::strings::StrCat(TF_Message(out_status),
-                                                        " [Op:", op_name, "]"));
   }
-
+  if (TF_GetCode(out_status) != TF_OK) {
+    TF_SetStatus(out_status, TF_GetCode(out_status),
+                 tensorflow::strings::StrCat(TF_Message(out_status),
+                                             " [Op:", op_name, "]")
+                     .c_str());
+  }
+  TFE_DeleteOp(op);
   Py_END_ALLOW_THREADS;
 }
 
@@ -992,14 +823,14 @@ PyObject* TFE_Py_RegisterGradientFunction(PyObject* e) {
   }
 }
 
-PyObject* TFE_Py_RegisterJVPFunction(PyObject* e) {
+PyObject* TFE_Py_RegisterForwardGradientFunction(PyObject* e) {
   if (forward_gradient_function != nullptr) {
     Py_DECREF(forward_gradient_function);
   }
   if (!PyCallable_Check(e)) {
     forward_gradient_function = nullptr;
     PyErr_SetString(PyExc_TypeError,
-                    "TFE_Py_RegisterJVPFunction: "
+                    "TFE_Py_RegisterForwardGradientFunction: "
                     "Registered object should be function.");
     return nullptr;
   } else {
@@ -1023,64 +854,14 @@ void RaiseFallbackException(const char* message) {
           .data());
 }
 
-// Format and return `status`' error message with the attached stack trace if
-// available. `status` must have an error.
-std::string FormatErrorStatusStackTrace(const tensorflow::Status& status) {
-  tensorflow::DCheckPyGilState();
-  DCHECK(!status.ok());
-
-  std::vector<tensorflow::StackFrame> stack_trace =
-      tensorflow::errors::GetStackTrace(status);
-
-  if (stack_trace.empty()) return std::string(status.message());
-
-  PyObject* linecache = PyImport_ImportModule("linecache");
-  PyObject* getline =
-      PyObject_GetAttr(linecache, PyUnicode_FromString("getline"));
-  DCHECK(getline);
-
-  std::ostringstream result;
-  result << "Exception originated from\n\n";
-
-  for (const tensorflow::StackFrame& stack_frame : stack_trace) {
-    PyObject* line_str_obj = PyObject_CallFunction(
-        getline, const_cast<char*>("si"), stack_frame.file_name.c_str(),
-        stack_frame.line_number);
-    tensorflow::StringPiece line_str = TFE_GetPythonString(line_str_obj);
-    tensorflow::str_util::RemoveWhitespaceContext(&line_str);
-    result << "  File \"" << stack_frame.file_name << "\", line "
-           << stack_frame.line_number << ", in " << stack_frame.function_name
-           << '\n';
-
-    if (!line_str.empty()) result << "    " << line_str << '\n';
-    Py_XDECREF(line_str_obj);
-  }
-
-  Py_DecRef(getline);
-  Py_DecRef(linecache);
-
-  result << '\n' << status.message();
-  return result.str();
-}
-
-namespace tensorflow {
-
 int MaybeRaiseExceptionFromTFStatus(TF_Status* status, PyObject* exception) {
-  if (status->status.ok()) return 0;
+  if (TF_GetCode(status) == TF_OK) return 0;
   const char* msg = TF_Message(status);
   if (exception == nullptr) {
     tensorflow::mutex_lock l(exception_class_mutex);
     if (exception_class != nullptr) {
-      tensorflow::Safe_PyObjectPtr payloads(PyDict_New());
-      for (const auto& payload :
-           tensorflow::errors::GetPayloads(status->status)) {
-        PyDict_SetItem(payloads.get(),
-                       PyBytes_FromString(payload.first.c_str()),
-                       PyBytes_FromString(payload.second.c_str()));
-      }
-      tensorflow::Safe_PyObjectPtr val(Py_BuildValue(
-          "siO", FormatErrorStatusStackTrace(status->status).c_str(),
-          TF_GetCode(status), payloads.get()));
+      tensorflow::Safe_PyObjectPtr val(
+          Py_BuildValue("si", msg, TF_GetCode(status)));
       if (PyErr_Occurred()) {
         // NOTE: This hides the actual error (i.e. the reason `status` was not
         // TF_OK), but there is nothing we can do at this point since we can't
@@ -1099,24 +880,14 @@ int MaybeRaiseExceptionFromTFStatus(TF_Status* status, PyObject* exception) {
   return -1;
 }
 
-}  // namespace tensorflow
-
 int MaybeRaiseExceptionFromStatus(const tensorflow::Status& status,
                                   PyObject* exception) {
   if (status.ok()) return 0;
-  const char* msg = tsl::NullTerminatedMessage(status);
+  const char* msg = status.error_message().c_str();
   if (exception == nullptr) {
     tensorflow::mutex_lock l(exception_class_mutex);
     if (exception_class != nullptr) {
-      tensorflow::Safe_PyObjectPtr payloads(PyDict_New());
-      for (const auto& element : tensorflow::errors::GetPayloads(status)) {
-        PyDict_SetItem(payloads.get(),
-                       PyBytes_FromString(element.first.c_str()),
-                       PyBytes_FromString(element.second.c_str()));
-      }
-      tensorflow::Safe_PyObjectPtr val(
-          Py_BuildValue("siO", FormatErrorStatusStackTrace(status).c_str(),
-                        status.code(), payloads.get()));
+      tensorflow::Safe_PyObjectPtr val(Py_BuildValue("si", msg, status.code()));
       PyErr_SetObject(exception_class, val.get());
       return -1;
     } else {
@@ -1140,19 +911,20 @@ const char* TFE_GetPythonString(PyObject* o) {
 #endif
 }
 
-int64_t get_uid() { return _uid++; }
+int64_t get_uid() {
+  tensorflow::mutex_lock l(_uid_mutex);
+  return _uid++;
+}
 
 PyObject* TFE_Py_UID() { return PyLong_FromLongLong(get_uid()); }
 
 void TFE_DeleteContextCapsule(PyObject* context) {
   TFE_Context* ctx =
       reinterpret_cast<TFE_Context*>(PyCapsule_GetPointer(context, nullptr));
-  auto op = ReleaseThreadLocalOp(ctx);
-  op.reset();
   TFE_DeleteContext(ctx);
 }
 
-static int64_t MakeInt(PyObject* integer) {
+static tensorflow::int64 MakeInt(PyObject* integer) {
 #if PY_MAJOR_VERSION >= 3
   return PyLong_AsLong(integer);
 #else
@@ -1160,7 +932,7 @@ static int64_t MakeInt(PyObject* integer) {
 #endif
 }
 
-static int64_t FastTensorId(PyObject* tensor) {
+static tensorflow::int64 FastTensorId(PyObject* tensor) {
   if (EagerTensor_CheckExact(tensor)) {
     return PyEagerTensor_ID(tensor);
   }
@@ -1168,47 +940,36 @@ static int64_t FastTensorId(PyObject* tensor) {
   if (id_field == nullptr) {
     return -1;
   }
-  int64_t id = MakeInt(id_field);
+  tensorflow::int64 id = MakeInt(id_field);
   Py_DECREF(id_field);
   return id;
 }
 
-namespace tensorflow {
-DataType PyTensor_DataType(PyObject* tensor) {
+static tensorflow::DataType FastTensorDtype(PyObject* tensor) {
   if (EagerTensor_CheckExact(tensor)) {
     return PyEagerTensor_Dtype(tensor);
-  } else {
-#if PY_MAJOR_VERSION < 3
-    // Python 2.x:
-    static PyObject* dtype_attr = PyString_InternFromString("dtype");
-    static PyObject* type_enum_attr = PyString_InternFromString("_type_enum");
-#else
-    // Python 3.x:
-    static PyObject* dtype_attr = PyUnicode_InternFromString("dtype");
-    static PyObject* type_enum_attr = PyUnicode_InternFromString("_type_enum");
-#endif
-    Safe_PyObjectPtr dtype_field(PyObject_GetAttr(tensor, dtype_attr));
-    if (!dtype_field) {
-      return DT_INVALID;
-    }
-
-    Safe_PyObjectPtr enum_field(
-        PyObject_GetAttr(dtype_field.get(), type_enum_attr));
-    if (!enum_field) {
-      return DT_INVALID;
-    }
-
-    return static_cast<DataType>(MakeInt(enum_field.get()));
   }
+  PyObject* dtype_field = PyObject_GetAttrString(tensor, "dtype");
+  if (dtype_field == nullptr) {
+    return tensorflow::DT_INVALID;
+  }
+  PyObject* enum_field = PyObject_GetAttrString(dtype_field, "_type_enum");
+  Py_DECREF(dtype_field);
+  if (dtype_field == nullptr) {
+    return tensorflow::DT_INVALID;
+  }
+  tensorflow::int64 id = MakeInt(enum_field);
+  Py_DECREF(enum_field);
+  return static_cast<tensorflow::DataType>(id);
 }
-}  // namespace tensorflow
 
 class PyTapeTensor {
  public:
-  PyTapeTensor(int64_t id, tensorflow::DataType dtype,
+  PyTapeTensor(tensorflow::int64 id, tensorflow::DataType dtype,
                const tensorflow::TensorShape& shape)
       : id_(id), dtype_(dtype), shape_(shape) {}
-  PyTapeTensor(int64_t id, tensorflow::DataType dtype, PyObject* shape)
+  PyTapeTensor(tensorflow::int64 id, tensorflow::DataType dtype,
+               PyObject* shape)
       : id_(id), dtype_(dtype), shape_(shape) {
     Py_INCREF(absl::get<1>(shape_));
   }
@@ -1228,20 +989,12 @@ class PyTapeTensor {
   }
   PyObject* GetShape() const;
   PyObject* GetPyDType() const { return PyLong_FromLong(dtype_); }
-  int64_t GetID() const { return id_; }
+  tensorflow::int64 GetID() const { return id_; }
   tensorflow::DataType GetDType() const { return dtype_; }
 
-  PyObject* OnesLike() const;
-  PyObject* ZerosLike() const;
-
  private:
-  int64_t id_;
+  tensorflow::int64 id_;
   tensorflow::DataType dtype_;
-
-  // Note that if shape_.index() == 1, meaning shape_ contains a PyObject, that
-  // PyObject is the tensor itself. This is used to support tf.shape(tensor) for
-  // partially-defined shapes and tf.zeros_like(tensor) for variant-dtype
-  // tensors.
   absl::variant<tensorflow::TensorShape, PyObject*> shape_;
 };
 
@@ -1267,38 +1020,28 @@ class PyVSpace : public tensorflow::eager::VSpace<PyObject, PyBackwardFunction,
     if (zeros_fn_ == nullptr) {
       return tensorflow::errors::InvalidArgument("invalid vspace");
     }
-    zeros_like_fn_ = PyObject_GetAttrString(py_vspace_, "zeros_like_fn");
-    if (zeros_like_fn_ == nullptr) {
-      return tensorflow::errors::InvalidArgument("invalid vspace");
-    }
     ones_fn_ = PyObject_GetAttrString(py_vspace_, "ones_fn");
     if (ones_fn_ == nullptr) {
-      return tensorflow::errors::InvalidArgument("invalid vspace");
-    }
-    ones_like_fn_ = PyObject_GetAttrString(py_vspace_, "ones_like_fn");
-    if (ones_like_fn_ == nullptr) {
       return tensorflow::errors::InvalidArgument("invalid vspace");
     }
     graph_shape_fn_ = PyObject_GetAttrString(py_vspace_, "graph_shape_fn");
     if (graph_shape_fn_ == nullptr) {
       return tensorflow::errors::InvalidArgument("invalid vspace");
     }
-    return ::tensorflow::OkStatus();
+    return tensorflow::Status::OK();
   }
 
   ~PyVSpace() override {
     Py_XDECREF(num_elements_);
     Py_XDECREF(aggregate_fn_);
     Py_XDECREF(zeros_fn_);
-    Py_XDECREF(zeros_like_fn_);
     Py_XDECREF(ones_fn_);
-    Py_XDECREF(ones_like_fn_);
     Py_XDECREF(graph_shape_fn_);
 
     Py_DECREF(py_vspace_);
   }
 
-  int64_t NumElements(PyObject* tensor) const final {
+  tensorflow::int64 NumElements(PyObject* tensor) const final {
     if (EagerTensor_CheckExact(tensor)) {
       return PyEagerTensor_NumElements(tensor);
     }
@@ -1310,7 +1053,7 @@ class PyVSpace : public tensorflow::eager::VSpace<PyObject, PyBackwardFunction,
       // The caller detects whether a python exception has been raised.
       return -1;
     }
-    int64_t r = MakeInt(result);
+    tensorflow::int64 r = MakeInt(result);
     Py_DECREF(result);
     return r;
   }
@@ -1333,51 +1076,45 @@ class PyVSpace : public tensorflow::eager::VSpace<PyObject, PyBackwardFunction,
     return result;
   }
 
-  int64_t TensorId(PyObject* tensor) const final {
+  tensorflow::int64 TensorId(PyObject* tensor) const final {
     return FastTensorId(tensor);
   }
 
   void MarkAsResult(PyObject* gradient) const final { Py_INCREF(gradient); }
 
-  PyObject* Ones(PyObject* shape, PyObject* dtype) const {
+  PyObject* Zeros(const PyTapeTensor& tensor) const final {
     if (PyErr_Occurred()) {
       return nullptr;
     }
-    PyObject* arg_list = Py_BuildValue("OO", shape, dtype);
-    PyObject* result = PyEval_CallObject(ones_fn_, arg_list);
-    Py_DECREF(arg_list);
-    return result;
-  }
-
-  PyObject* OnesLike(PyObject* tensor) const {
+    PyObject* py_shape = tensor.GetShape();
     if (PyErr_Occurred()) {
       return nullptr;
     }
-    return PyObject_CallFunctionObjArgs(ones_like_fn_, tensor, NULL);
-  }
-
-  // Builds a tensor filled with ones with the same shape and dtype as `t`.
-  Status BuildOnesLike(const PyTapeTensor& t,
-                       PyObject** result) const override {
-    *result = t.OnesLike();
-    return ::tensorflow::OkStatus();
-  }
-
-  PyObject* Zeros(PyObject* shape, PyObject* dtype) const {
+    PyObject* py_dtype = tensor.GetPyDType();
     if (PyErr_Occurred()) {
+      Py_DECREF(py_shape);
       return nullptr;
     }
-    PyObject* arg_list = Py_BuildValue("OO", shape, dtype);
+    PyObject* arg_list = Py_BuildValue("OO", py_shape, py_dtype);
     PyObject* result = PyEval_CallObject(zeros_fn_, arg_list);
     Py_DECREF(arg_list);
-    return result;
+    Py_DECREF(py_dtype);
+    Py_DECREF(py_shape);
+    return reinterpret_cast<PyObject*>(result);
   }
 
-  PyObject* ZerosLike(PyObject* tensor) const {
+  PyObject* Ones(const PyTapeTensor& tensor) const final {
     if (PyErr_Occurred()) {
       return nullptr;
     }
-    return PyObject_CallFunctionObjArgs(zeros_like_fn_, tensor, NULL);
+    PyObject* py_shape = tensor.GetShape();
+    PyObject* py_dtype = tensor.GetPyDType();
+    PyObject* arg_list = Py_BuildValue("OO", py_shape, py_dtype);
+    PyObject* result = PyEval_CallObject(ones_fn_, arg_list);
+    Py_DECREF(arg_list);
+    Py_DECREF(py_dtype);
+    Py_DECREF(py_shape);
+    return result;
   }
 
   PyObject* GraphShape(PyObject* tensor) const {
@@ -1388,10 +1125,10 @@ class PyVSpace : public tensorflow::eager::VSpace<PyObject, PyBackwardFunction,
   }
 
   tensorflow::Status CallBackwardFunction(
-      const string& op_type, PyBackwardFunction* backward_function,
-      const std::vector<int64_t>& unneeded_gradients,
+      PyBackwardFunction* backward_function,
+      const std::vector<tensorflow::int64>& unneeded_gradients,
       tensorflow::gtl::ArraySlice<PyObject*> output_gradients,
-      absl::Span<PyObject*> result) const final {
+      std::vector<PyObject*>* result) const final {
     PyObject* grads = PyTuple_New(output_gradients.size());
     for (int i = 0; i < output_gradients.size(); ++i) {
       if (output_gradients[i] == nullptr) {
@@ -1407,6 +1144,7 @@ class PyVSpace : public tensorflow::eager::VSpace<PyObject, PyBackwardFunction,
     if (py_result == nullptr) {
       return tensorflow::errors::Internal("gradient function threw exceptions");
     }
+    result->clear();
     PyObject* seq =
         PySequence_Fast(py_result, "expected a sequence of gradients");
     if (seq == nullptr) {
@@ -1414,26 +1152,20 @@ class PyVSpace : public tensorflow::eager::VSpace<PyObject, PyBackwardFunction,
           "gradient function did not return a list");
     }
     int len = PySequence_Fast_GET_SIZE(seq);
-    if (len != result.size()) {
-      return tensorflow::errors::Internal(
-          "Recorded operation '", op_type,
-          "' returned too few gradients. Expected ", result.size(),
-          " but received ", len);
-    }
-    PyObject** seq_array = PySequence_Fast_ITEMS(seq);
     VLOG(1) << "Gradient length is " << len;
+    result->reserve(len);
     for (int i = 0; i < len; ++i) {
-      PyObject* item = seq_array[i];
+      PyObject* item = PySequence_Fast_GET_ITEM(seq, i);
       if (item == Py_None) {
-        result[i] = nullptr;
+        result->push_back(nullptr);
       } else {
         Py_INCREF(item);
-        result[i] = item;
+        result->push_back(item);
       }
     }
     Py_DECREF(seq);
     Py_DECREF(py_result);
-    return ::tensorflow::OkStatus();
+    return tensorflow::Status::OK();
   }
 
   void DeleteGradient(PyObject* tensor) const final { Py_XDECREF(tensor); }
@@ -1448,9 +1180,7 @@ class PyVSpace : public tensorflow::eager::VSpace<PyObject, PyBackwardFunction,
   PyObject* num_elements_;
   PyObject* aggregate_fn_;
   PyObject* zeros_fn_;
-  PyObject* zeros_like_fn_;
   PyObject* ones_fn_;
-  PyObject* ones_like_fn_;
   PyObject* graph_shape_fn_;
 };
 PyVSpace* py_vspace = nullptr;
@@ -1495,55 +1225,37 @@ PyObject* PyTapeTensor::GetShape() const {
   return py_vspace->GraphShape(absl::get<1>(shape_));
 }
 
-PyObject* PyTapeTensor::OnesLike() const {
-  if (shape_.index() == 1) {
-    PyObject* tensor = absl::get<1>(shape_);
-    return py_vspace->OnesLike(tensor);
-  }
-  PyObject* py_shape = GetShape();
-  PyObject* dtype_field = GetPyDType();
-  PyObject* result = py_vspace->Ones(py_shape, dtype_field);
-  Py_DECREF(dtype_field);
-  Py_DECREF(py_shape);
-  return result;
-}
-
-PyObject* PyTapeTensor::ZerosLike() const {
-  if (GetDType() == tensorflow::DT_RESOURCE) {
-    // Gradient functions for ops which return resource tensors accept
-    // None. This is the behavior of py_vspace->Zeros, but checking here avoids
-    // issues with ZerosLike.
-    Py_RETURN_NONE;
-  }
-  if (shape_.index() == 1) {
-    PyObject* tensor = absl::get<1>(shape_);
-    return py_vspace->ZerosLike(tensor);
-  }
-  PyObject* py_shape = GetShape();
-  PyObject* dtype_field = GetPyDType();
-  PyObject* result = py_vspace->Zeros(py_shape, dtype_field);
-  Py_DECREF(dtype_field);
-  Py_DECREF(py_shape);
-  return result;
-}
-
-// Keeps track of all variables that have been accessed during execution.
-class VariableWatcher {
+class GradientTape
+    : public tensorflow::eager::GradientTape<PyObject, PyBackwardFunction,
+                                             PyTapeTensor> {
  public:
-  VariableWatcher() {}
+  explicit GradientTape(bool persistent, bool watch_accessed_variables)
+      : tensorflow::eager::GradientTape<PyObject, PyBackwardFunction,
+                                        PyTapeTensor>(persistent),
+        watch_accessed_variables_(watch_accessed_variables) {}
 
-  ~VariableWatcher() {
+  virtual ~GradientTape() {
     for (const IdAndVariable& v : watched_variables_) {
       Py_DECREF(v.variable);
     }
   }
 
-  int64_t WatchVariable(PyObject* v) {
+  void VariableAccessed(PyObject* v) {
+    if (watch_accessed_variables_) {
+      WatchVariable(v);
+    }
+  }
+
+  void WatchVariable(PyObject* v) {
     tensorflow::Safe_PyObjectPtr handle(PyObject_GetAttrString(v, "handle"));
     if (handle == nullptr) {
-      return -1;
+      return;
     }
-    int64_t id = FastTensorId(handle.get());
+    tensorflow::int64 id = FastTensorId(handle.get());
+
+    if (!PyErr_Occurred()) {
+      this->Watch(id);
+    }
 
     tensorflow::mutex_lock l(watched_variables_mu_);
     auto insert_result = watched_variables_.emplace(id, v);
@@ -1553,8 +1265,6 @@ class VariableWatcher {
       // variable.
       Py_INCREF(v);
     }
-
-    return id;
   }
 
   PyObject* GetVariablesAsPyTuple() {
@@ -1573,10 +1283,10 @@ class VariableWatcher {
   // during insert, but should not call back into python during insert to avoid
   // deadlocking with the GIL.
   struct IdAndVariable {
-    int64_t id;
+    tensorflow::int64 id;
     PyObject* variable;
 
-    IdAndVariable(int64_t id, PyObject* variable)
+    IdAndVariable(tensorflow::int64 id, PyObject* variable)
         : id(id), variable(variable) {}
   };
   struct CompareById {
@@ -1585,61 +1295,20 @@ class VariableWatcher {
     }
   };
 
+  bool watch_accessed_variables_;
   tensorflow::mutex watched_variables_mu_;
   std::set<IdAndVariable, CompareById> watched_variables_
-      TF_GUARDED_BY(watched_variables_mu_);
-};
-
-class GradientTape
-    : public tensorflow::eager::GradientTape<PyObject, PyBackwardFunction,
-                                             PyTapeTensor> {
- public:
-  explicit GradientTape(bool persistent, bool watch_accessed_variables)
-      : tensorflow::eager::GradientTape<PyObject, PyBackwardFunction,
-                                        PyTapeTensor>(persistent),
-        watch_accessed_variables_(watch_accessed_variables) {}
-
-  virtual ~GradientTape() {}
-
-  void VariableAccessed(PyObject* v) {
-    if (watch_accessed_variables_) {
-      WatchVariable(v);
-    }
-  }
-
-  void WatchVariable(PyObject* v) {
-    int64_t id = variable_watcher_.WatchVariable(v);
-
-    if (!PyErr_Occurred()) {
-      this->Watch(id);
-    }
-  }
-
-  PyObject* GetVariablesAsPyTuple() {
-    return variable_watcher_.GetVariablesAsPyTuple();
-  }
-
- private:
-  bool watch_accessed_variables_;
-  VariableWatcher variable_watcher_;
+      GUARDED_BY(watched_variables_mu_);
 };
 
 typedef tensorflow::eager::ForwardAccumulator<PyObject, PyBackwardFunction,
                                               PyTapeTensor>
     ForwardAccumulator;
 
-// Incremented when a GradientTape or accumulator is newly added to a set, and
-// used to enforce an ordering between them.
-std::atomic_uint_fast64_t tape_nesting_id_counter(0);
-
 typedef struct {
   PyObject_HEAD
       /* Type-specific fields go here. */
       GradientTape* tape;
-  // A nesting order between GradientTapes and ForwardAccumulators, used to
-  // ensure that GradientTapes do not watch the products of outer
-  // ForwardAccumulators.
-  int64_t nesting_id;
 } TFE_Py_Tape;
 
 static void TFE_Py_Tape_Delete(PyObject* tape) {
@@ -1652,36 +1321,28 @@ static PyTypeObject TFE_Py_Tape_Type = {
     sizeof(TFE_Py_Tape),                          /* tp_basicsize */
     0,                                            /* tp_itemsize */
     &TFE_Py_Tape_Delete,                          /* tp_dealloc */
-#if PY_VERSION_HEX < 0x03080000
-    nullptr, /* tp_print */
-#else
-    0, /* tp_vectorcall_offset */
-#endif
-    nullptr,               /* tp_getattr */
-    nullptr,               /* tp_setattr */
-    nullptr,               /* tp_reserved */
-    nullptr,               /* tp_repr */
-    nullptr,               /* tp_as_number */
-    nullptr,               /* tp_as_sequence */
-    nullptr,               /* tp_as_mapping */
-    nullptr,               /* tp_hash  */
-    nullptr,               /* tp_call */
-    nullptr,               /* tp_str */
-    nullptr,               /* tp_getattro */
-    nullptr,               /* tp_setattro */
-    nullptr,               /* tp_as_buffer */
-    Py_TPFLAGS_DEFAULT,    /* tp_flags */
-    "TFE_Py_Tape objects", /* tp_doc */
+    0, //nullptr,                                      /* tp_print */
+    nullptr,                                      /* tp_getattr */
+    nullptr,                                      /* tp_setattr */
+    nullptr,                                      /* tp_reserved */
+    nullptr,                                      /* tp_repr */
+    nullptr,                                      /* tp_as_number */
+    nullptr,                                      /* tp_as_sequence */
+    nullptr,                                      /* tp_as_mapping */
+    nullptr,                                      /* tp_hash  */
+    nullptr,                                      /* tp_call */
+    nullptr,                                      /* tp_str */
+    nullptr,                                      /* tp_getattro */
+    nullptr,                                      /* tp_setattro */
+    nullptr,                                      /* tp_as_buffer */
+    Py_TPFLAGS_DEFAULT,                           /* tp_flags */
+    "TFE_Py_Tape objects",                        /* tp_doc */
 };
 
 typedef struct {
   PyObject_HEAD
       /* Type-specific fields go here. */
       ForwardAccumulator* accumulator;
-  // A nesting order between GradientTapes and ForwardAccumulators, used to
-  // ensure that GradientTapes do not watch the products of outer
-  // ForwardAccumulators.
-  int64_t nesting_id;
 } TFE_Py_ForwardAccumulator;
 
 static void TFE_Py_ForwardAccumulatorDelete(PyObject* accumulator) {
@@ -1694,65 +1355,22 @@ static PyTypeObject TFE_Py_ForwardAccumulator_Type = {
     sizeof(TFE_Py_ForwardAccumulator),                      /* tp_basicsize */
     0,                                                      /* tp_itemsize */
     &TFE_Py_ForwardAccumulatorDelete,                       /* tp_dealloc */
-#if PY_VERSION_HEX < 0x03080000
-    nullptr, /* tp_print */
-#else
-    0, /* tp_vectorcall_offset */
-#endif
-    nullptr,                             /* tp_getattr */
-    nullptr,                             /* tp_setattr */
-    nullptr,                             /* tp_reserved */
-    nullptr,                             /* tp_repr */
-    nullptr,                             /* tp_as_number */
-    nullptr,                             /* tp_as_sequence */
-    nullptr,                             /* tp_as_mapping */
-    nullptr,                             /* tp_hash  */
-    nullptr,                             /* tp_call */
-    nullptr,                             /* tp_str */
-    nullptr,                             /* tp_getattro */
-    nullptr,                             /* tp_setattro */
-    nullptr,                             /* tp_as_buffer */
-    Py_TPFLAGS_DEFAULT,                  /* tp_flags */
-    "TFE_Py_ForwardAccumulator objects", /* tp_doc */
-};
-
-typedef struct {
-  PyObject_HEAD
-      /* Type-specific fields go here. */
-      VariableWatcher* variable_watcher;
-} TFE_Py_VariableWatcher;
-
-static void TFE_Py_VariableWatcher_Delete(PyObject* variable_watcher) {
-  delete reinterpret_cast<TFE_Py_VariableWatcher*>(variable_watcher)
-      ->variable_watcher;
-  Py_TYPE(variable_watcher)->tp_free(variable_watcher);
-}
-
-static PyTypeObject TFE_Py_VariableWatcher_Type = {
-    PyVarObject_HEAD_INIT(nullptr, 0) "tfe.VariableWatcher", /* tp_name */
-    sizeof(TFE_Py_VariableWatcher),                          /* tp_basicsize */
-    0,                                                       /* tp_itemsize */
-    &TFE_Py_VariableWatcher_Delete,                          /* tp_dealloc */
-#if PY_VERSION_HEX < 0x03080000
-    nullptr, /* tp_print */
-#else
-    0, /* tp_vectorcall_offset */
-#endif
-    nullptr,                          /* tp_getattr */
-    nullptr,                          /* tp_setattr */
-    nullptr,                          /* tp_reserved */
-    nullptr,                          /* tp_repr */
-    nullptr,                          /* tp_as_number */
-    nullptr,                          /* tp_as_sequence */
-    nullptr,                          /* tp_as_mapping */
-    nullptr,                          /* tp_hash  */
-    nullptr,                          /* tp_call */
-    nullptr,                          /* tp_str */
-    nullptr,                          /* tp_getattro */
-    nullptr,                          /* tp_setattro */
-    nullptr,                          /* tp_as_buffer */
-    Py_TPFLAGS_DEFAULT,               /* tp_flags */
-    "TFE_Py_VariableWatcher objects", /* tp_doc */
+    0, //nullptr,                                                /* tp_print */
+    nullptr,                                                /* tp_getattr */
+    nullptr,                                                /* tp_setattr */
+    nullptr,                                                /* tp_reserved */
+    nullptr,                                                /* tp_repr */
+    nullptr,                                                /* tp_as_number */
+    nullptr,                                                /* tp_as_sequence */
+    nullptr,                                                /* tp_as_mapping */
+    nullptr,                                                /* tp_hash  */
+    nullptr,                                                /* tp_call */
+    nullptr,                                                /* tp_str */
+    nullptr,                                                /* tp_getattro */
+    nullptr,                                                /* tp_setattro */
+    nullptr,                                                /* tp_as_buffer */
+    Py_TPFLAGS_DEFAULT,                                     /* tp_flags */
+    "TFE_Py_ForwardAccumulator objects",                    /* tp_doc */
 };
 
 // Note: in the current design no mutex is needed here because of the python
@@ -1761,34 +1379,11 @@ static PyTypeObject TFE_Py_VariableWatcher_Type = {
 // stack.
 tensorflow::gtl::CompactPointerSet<TFE_Py_Tape*>* GetTapeSet() {
   thread_local std::unique_ptr<tensorflow::gtl::CompactPointerSet<TFE_Py_Tape*>>
-      tape_set;
-  thread_local ThreadLocalDestructionMarker marker;
-  if (!marker.alive) {
-    // This thread is being destroyed. It is unsafe to access tape_set.
-    return nullptr;
-  }
+      tape_set = nullptr;
   if (tape_set == nullptr) {
     tape_set.reset(new tensorflow::gtl::CompactPointerSet<TFE_Py_Tape*>);
   }
   return tape_set.get();
-}
-
-tensorflow::gtl::CompactPointerSet<TFE_Py_VariableWatcher*>*
-GetVariableWatcherSet() {
-  thread_local std::unique_ptr<
-      tensorflow::gtl::CompactPointerSet<TFE_Py_VariableWatcher*>>
-      variable_watcher_set;
-  thread_local ThreadLocalDestructionMarker marker;
-  if (!marker.alive) {
-    // This thread is being destroyed. It is unsafe to access
-    // variable_watcher_set.
-    return nullptr;
-  }
-  if (variable_watcher_set == nullptr) {
-    variable_watcher_set.reset(
-        new tensorflow::gtl::CompactPointerSet<TFE_Py_VariableWatcher*>);
-  }
-  return variable_watcher_set.get();
 }
 
 // A linked hash set, where iteration is in insertion order.
@@ -1801,14 +1396,12 @@ GetVariableWatcherSet() {
 // Not thread safe.
 class AccumulatorSet {
  public:
-  // Returns true if `element` was newly inserted, false if it already exists.
-  bool insert(TFE_Py_ForwardAccumulator* element) {
+  void insert(TFE_Py_ForwardAccumulator* element) {
     if (map_.find(element) != map_.end()) {
-      return false;
+      return;
     }
     ListType::iterator it = ordered_.insert(ordered_.end(), element);
     map_.insert(std::make_pair(element, it));
-    return true;
   }
 
   void erase(TFE_Py_ForwardAccumulator* element) {
@@ -1823,8 +1416,6 @@ class AccumulatorSet {
 
   bool empty() const { return ordered_.empty(); }
 
-  size_t size() const { return ordered_.size(); }
-
  private:
   typedef std::list<TFE_Py_ForwardAccumulator*> ListType;
   typedef tensorflow::gtl::FlatMap<TFE_Py_ForwardAccumulator*,
@@ -1833,13 +1424,9 @@ class AccumulatorSet {
 
  public:
   typedef ListType::const_iterator const_iterator;
-  typedef ListType::const_reverse_iterator const_reverse_iterator;
-
   const_iterator begin() const { return ordered_.begin(); }
-  const_iterator end() const { return ordered_.end(); }
 
-  const_reverse_iterator rbegin() const { return ordered_.rbegin(); }
-  const_reverse_iterator rend() const { return ordered_.rend(); }
+  const_iterator end() const { return ordered_.end(); }
 
  private:
   MapType map_;
@@ -1847,12 +1434,7 @@ class AccumulatorSet {
 };
 
 AccumulatorSet* GetAccumulatorSet() {
-  thread_local std::unique_ptr<AccumulatorSet> accumulator_set;
-  thread_local ThreadLocalDestructionMarker marker;
-  if (!marker.alive) {
-    // This thread is being destroyed. It is unsafe to access accumulator_set.
-    return nullptr;
-  }
+  thread_local std::unique_ptr<AccumulatorSet> accumulator_set{nullptr};
   if (accumulator_set == nullptr) {
     accumulator_set.reset(new AccumulatorSet);
   }
@@ -1861,11 +1443,7 @@ AccumulatorSet* GetAccumulatorSet() {
 
 inline bool HasAccumulator() { return !GetAccumulatorSet()->empty(); }
 
-inline bool HasGradientTape() { return !GetTapeSet()->empty(); }
-
-inline bool HasAccumulatorOrTape() {
-  return HasGradientTape() || HasAccumulator();
-}
+inline bool HasTape() { return !GetTapeSet()->empty() || HasAccumulator(); }
 
 // A safe copy of a set, used for tapes and accumulators. The copy is not
 // affected by other python threads changing the set of active tapes.
@@ -1891,9 +1469,8 @@ class SafeSetCopy {
   typename ContainerType::const_iterator end() const { return set_copy_.end(); }
 
   bool empty() const { return set_copy_.empty(); }
-  size_t size() const { return set_copy_.size(); }
 
- protected:
+ private:
   ContainerType set_copy_;
 };
 
@@ -1908,24 +1485,6 @@ class SafeTapeSet
 class SafeAccumulatorSet : public SafeSetCopy<AccumulatorSet> {
  public:
   SafeAccumulatorSet() : SafeSetCopy<AccumulatorSet>(*GetAccumulatorSet()) {}
-
-  typename AccumulatorSet::const_reverse_iterator rbegin() const {
-    return set_copy_.rbegin();
-  }
-
-  typename AccumulatorSet::const_reverse_iterator rend() const {
-    return set_copy_.rend();
-  }
-};
-
-class SafeVariableWatcherSet
-    : public SafeSetCopy<
-          tensorflow::gtl::CompactPointerSet<TFE_Py_VariableWatcher*>> {
- public:
-  SafeVariableWatcherSet()
-      : SafeSetCopy<
-            tensorflow::gtl::CompactPointerSet<TFE_Py_VariableWatcher*>>(
-            *GetVariableWatcherSet()) {}
 };
 
 bool* ThreadTapeIsStopped() {
@@ -1952,24 +1511,20 @@ PyObject* TFE_Py_TapeSetNew(PyObject* persistent,
   tape->tape = new GradientTape(persistent == Py_True,
                                 watch_accessed_variables == Py_True);
   Py_INCREF(tape);
-  tape->nesting_id = tape_nesting_id_counter.fetch_add(1);
-  GetTapeSet()->insert(tape);
+  GetTapeSet()->insert(reinterpret_cast<TFE_Py_Tape*>(tape));
   return reinterpret_cast<PyObject*>(tape);
 }
 
 void TFE_Py_TapeSetAdd(PyObject* tape) {
   Py_INCREF(tape);
-  TFE_Py_Tape* tfe_tape = reinterpret_cast<TFE_Py_Tape*>(tape);
-  if (!GetTapeSet()->insert(tfe_tape).second) {
+  if (!GetTapeSet()->insert(reinterpret_cast<TFE_Py_Tape*>(tape)).second) {
     // Already exists in the tape set.
     Py_DECREF(tape);
-  } else {
-    tfe_tape->nesting_id = tape_nesting_id_counter.fetch_add(1);
   }
 }
 
 PyObject* TFE_Py_TapeSetIsEmpty() {
-  if (*ThreadTapeIsStopped() || !HasAccumulatorOrTape()) {
+  if (*ThreadTapeIsStopped() || !HasTape()) {
     Py_RETURN_TRUE;
   }
   Py_RETURN_FALSE;
@@ -1977,15 +1532,13 @@ PyObject* TFE_Py_TapeSetIsEmpty() {
 
 void TFE_Py_TapeSetRemove(PyObject* tape) {
   auto* stack = GetTapeSet();
-  if (stack != nullptr) {
-    stack->erase(reinterpret_cast<TFE_Py_Tape*>(tape));
-  }
+  stack->erase(reinterpret_cast<TFE_Py_Tape*>(tape));
   // We kept a reference to the tape in the set to ensure it wouldn't get
   // deleted under us; cleaning it up here.
   Py_DECREF(tape);
 }
 
-static std::vector<int64_t> MakeIntList(PyObject* list) {
+static std::vector<tensorflow::int64> MakeIntList(PyObject* list) {
   if (list == Py_None) {
     return {};
   }
@@ -1994,17 +1547,16 @@ static std::vector<int64_t> MakeIntList(PyObject* list) {
     return {};
   }
   int len = PySequence_Size(list);
-  PyObject** seq_array = PySequence_Fast_ITEMS(seq);
-  std::vector<int64_t> tensor_ids;
+  std::vector<tensorflow::int64> tensor_ids;
   tensor_ids.reserve(len);
   for (int i = 0; i < len; ++i) {
-    PyObject* item = seq_array[i];
+    PyObject* item = PySequence_Fast_GET_ITEM(seq, i);
 #if PY_MAJOR_VERSION >= 3
     if (PyLong_Check(item)) {
 #else
     if (PyLong_Check(item) || PyInt_Check(item)) {
 #endif
-      int64_t id = MakeInt(item);
+      tensorflow::int64 id = MakeInt(item);
       tensor_ids.push_back(id);
     } else {
       tensor_ids.push_back(-1);
@@ -2016,7 +1568,8 @@ static std::vector<int64_t> MakeIntList(PyObject* list) {
 
 // Fill `tensor_ids` and `dtypes` from `tensors`, none of which may be
 // null. Returns true on success and false on a Python exception.
-bool TensorShapesAndDtypes(PyObject* tensors, std::vector<int64_t>* tensor_ids,
+bool TensorShapesAndDtypes(PyObject* tensors,
+                           std::vector<tensorflow::int64>* tensor_ids,
                            std::vector<tensorflow::DataType>* dtypes) {
   tensorflow::Safe_PyObjectPtr seq(
       PySequence_Fast(tensors, "expected a sequence"));
@@ -2024,13 +1577,12 @@ bool TensorShapesAndDtypes(PyObject* tensors, std::vector<int64_t>* tensor_ids,
     return false;
   }
   int len = PySequence_Fast_GET_SIZE(seq.get());
-  PyObject** seq_array = PySequence_Fast_ITEMS(seq.get());
   tensor_ids->reserve(len);
   dtypes->reserve(len);
   for (int i = 0; i < len; ++i) {
-    PyObject* item = seq_array[i];
+    PyObject* item = PySequence_Fast_GET_ITEM(seq.get(), i);
     tensor_ids->push_back(FastTensorId(item));
-    dtypes->push_back(tensorflow::PyTensor_DataType(item));
+    dtypes->push_back(FastTensorDtype(item));
   }
   return true;
 }
@@ -2042,30 +1594,32 @@ bool TapeCouldPossiblyRecord(PyObject* tensors) {
   if (*ThreadTapeIsStopped()) {
     return false;
   }
-  if (!HasAccumulatorOrTape()) {
+  if (!HasTape()) {
     return false;
   }
   return true;
 }
 
-bool CouldBackprop() { return !*ThreadTapeIsStopped() && HasGradientTape(); }
-
-bool CouldForwardprop() { return !*ThreadTapeIsStopped() && HasAccumulator(); }
-
-PyObject* TFE_Py_TapeSetShouldRecordBackprop(PyObject* tensors) {
-  if (!TapeCouldPossiblyRecord(tensors) || !CouldBackprop()) {
+PyObject* TFE_Py_TapeSetShouldRecord(PyObject* tensors) {
+  if (!TapeCouldPossiblyRecord(tensors)) {
     Py_RETURN_FALSE;
   }
   // TODO(apassos) consider not building a list and changing the API to check
   // each tensor individually.
-  std::vector<int64_t> tensor_ids;
+  std::vector<tensorflow::int64> tensor_ids;
   std::vector<tensorflow::DataType> dtypes;
   if (!TensorShapesAndDtypes(tensors, &tensor_ids, &dtypes)) {
     return nullptr;
   }
-  auto& tape_set = *GetTapeSet();
+  auto tape_set = *GetTapeSet();
   for (TFE_Py_Tape* tape : tape_set) {
     if (tape->tape->ShouldRecord(tensor_ids, dtypes)) {
+      Py_RETURN_TRUE;
+    }
+  }
+  auto forward_accumulators = *GetAccumulatorSet();
+  for (TFE_Py_ForwardAccumulator* accumulator : forward_accumulators) {
+    if (accumulator->accumulator->ShouldRecord(tensor_ids, dtypes)) {
       Py_RETURN_TRUE;
     }
   }
@@ -2073,27 +1627,11 @@ PyObject* TFE_Py_TapeSetShouldRecordBackprop(PyObject* tensors) {
   Py_RETURN_FALSE;
 }
 
-PyObject* TFE_Py_ForwardAccumulatorPushState() {
-  auto& forward_accumulators = *GetAccumulatorSet();
-  for (TFE_Py_ForwardAccumulator* accumulator : forward_accumulators) {
-    accumulator->accumulator->PushState();
-  }
-  Py_RETURN_NONE;
-}
-
-PyObject* TFE_Py_ForwardAccumulatorPopState() {
-  auto& forward_accumulators = *GetAccumulatorSet();
-  for (TFE_Py_ForwardAccumulator* accumulator : forward_accumulators) {
-    accumulator->accumulator->PopState();
-  }
-  Py_RETURN_NONE;
-}
-
 PyObject* TFE_Py_TapeSetPossibleGradientTypes(PyObject* tensors) {
   if (!TapeCouldPossiblyRecord(tensors)) {
     return GetPythonObjectFromInt(0);
   }
-  std::vector<int64_t> tensor_ids;
+  std::vector<tensorflow::int64> tensor_ids;
   std::vector<tensorflow::DataType> dtypes;
   if (!TensorShapesAndDtypes(tensors, &tensor_ids, &dtypes)) {
     return nullptr;
@@ -2103,31 +1641,27 @@ PyObject* TFE_Py_TapeSetPossibleGradientTypes(PyObject* tensors) {
   // watching, we'll return immediately indicating that higher-order tape
   // gradients are possible.
   bool some_tape_watching = false;
-  if (CouldBackprop()) {
-    auto& tape_set = *GetTapeSet();
-    for (TFE_Py_Tape* tape : tape_set) {
-      if (tape->tape->ShouldRecord(tensor_ids, dtypes)) {
-        if (tape->tape->IsPersistent() || some_tape_watching) {
-          // Either this is the second tape watching, or this tape is
-          // persistent: higher-order gradients are possible.
-          return GetPythonObjectFromInt(2);
-        }
-        some_tape_watching = true;
+  auto tape_set = *GetTapeSet();
+  for (TFE_Py_Tape* tape : tape_set) {
+    if (tape->tape->ShouldRecord(tensor_ids, dtypes)) {
+      if (tape->tape->IsPersistent() || some_tape_watching) {
+        // Either this is the second tape watching, or this tape is persistent:
+        // higher-order gradients are possible.
+        return GetPythonObjectFromInt(2);
       }
+      some_tape_watching = true;
     }
   }
-  if (CouldForwardprop()) {
-    auto& forward_accumulators = *GetAccumulatorSet();
-    for (TFE_Py_ForwardAccumulator* accumulator : forward_accumulators) {
-      if (accumulator->accumulator->ShouldRecord(tensor_ids, dtypes)) {
-        if (some_tape_watching) {
-          // This is the second tape watching: higher-order gradients are
-          // possible. Note that there's no equivalent of persistence for
-          // forward-mode.
-          return GetPythonObjectFromInt(2);
-        }
-        some_tape_watching = true;
+  auto forward_accumulators = *GetAccumulatorSet();
+  for (TFE_Py_ForwardAccumulator* accumulator : forward_accumulators) {
+    if (accumulator->accumulator->ShouldRecord(tensor_ids, dtypes)) {
+      if (some_tape_watching) {
+        // This is the second tape watching: higher-order gradients are
+        // possible. Note that there's no equivalent of persistence for
+        // forward-mode.
+        return GetPythonObjectFromInt(2);
       }
+      some_tape_watching = true;
     }
   }
   if (some_tape_watching) {
@@ -2141,10 +1675,10 @@ PyObject* TFE_Py_TapeSetPossibleGradientTypes(PyObject* tensors) {
 }
 
 void TFE_Py_TapeWatch(PyObject* tape, PyObject* tensor) {
-  if (!CouldBackprop()) {
+  if (*ThreadTapeIsStopped()) {
     return;
   }
-  int64_t tensor_id = FastTensorId(tensor);
+  tensorflow::int64 tensor_id = FastTensorId(tensor);
   if (PyErr_Occurred()) {
     return;
   }
@@ -2160,54 +1694,29 @@ bool ListContainsNone(PyObject* list) {
   }
 
   int len = PySequence_Size(list);
-  PyObject** seq_array = PySequence_Fast_ITEMS(seq.get());
   for (int i = 0; i < len; ++i) {
-    PyObject* item = seq_array[i];
+    PyObject* item = PySequence_Fast_GET_ITEM(seq.get(), i);
     if (item == Py_None) return true;
   }
 
   return false;
 }
 
-// As an optimization, the tape generally keeps only the shape and dtype of
-// tensors, and uses this information to generate ones/zeros tensors. However,
-// some tensors require OnesLike/ZerosLike because their gradients do not match
-// their inference shape/dtype.
-bool DTypeNeedsHandleData(tensorflow::DataType dtype) {
-  return dtype == tensorflow::DT_VARIANT || dtype == tensorflow::DT_RESOURCE;
-}
-
 static PyTapeTensor TapeTensorFromTensor(PyObject* tensor) {
   if (EagerTensor_CheckExact(tensor)) {
-    tensorflow::ImmediateExecutionTensorHandle* handle =
-        tensorflow::unwrap(EagerTensor_Handle(tensor));
-    int64_t id = PyEagerTensor_ID(tensor);
-    tensorflow::DataType dtype =
-        static_cast<tensorflow::DataType>(handle->DataType());
-    if (DTypeNeedsHandleData(dtype)) {
-      return PyTapeTensor(id, dtype, tensor);
-    }
-
+    TFE_TensorHandle* t = EagerTensor_Handle(tensor);
+    tensorflow::int64 id = PyEagerTensor_ID(tensor);
     tensorflow::TensorShape tensor_shape;
-    int num_dims;
-    tensorflow::Status status = handle->NumDims(&num_dims);
-    if (status.ok()) {
-      for (int i = 0; i < num_dims; ++i) {
-        int64_t dim_size;
-        status = handle->Dim(i, &dim_size);
-        if (!status.ok()) break;
-        tensor_shape.AddDim(dim_size);
-      }
-    }
+    const tensorflow::Status status = t->handle->Shape(&tensor_shape);
 
     if (MaybeRaiseExceptionFromStatus(status, nullptr)) {
       return PyTapeTensor(id, static_cast<tensorflow::DataType>(0),
                           tensorflow::TensorShape({}));
     } else {
-      return PyTapeTensor(id, dtype, tensor_shape);
+      return PyTapeTensor(id, t->handle->dtype, tensor_shape);
     }
   }
-  int64_t id = FastTensorId(tensor);
+  tensorflow::int64 id = FastTensorId(tensor);
   if (PyErr_Occurred()) {
     return PyTapeTensor(id, static_cast<tensorflow::DataType>(0),
                         tensorflow::TensorShape({}));
@@ -2223,20 +1732,20 @@ static PyTapeTensor TapeTensorFromTensor(PyObject* tensor) {
                         tensorflow::TensorShape({}));
   }
   static char _shape_tuple[] = "_shape_tuple";
-  tensorflow::Safe_PyObjectPtr shape_tuple(
-      PyObject_CallMethod(tensor, _shape_tuple, nullptr));
+  PyObject* shape_tuple = PyObject_CallMethod(tensor, _shape_tuple, nullptr);
   if (PyErr_Occurred()) {
     return PyTapeTensor(id, static_cast<tensorflow::DataType>(0),
                         tensorflow::TensorShape({}));
   }
 
-  if (ListContainsNone(shape_tuple.get()) || DTypeNeedsHandleData(dtype)) {
+  if (ListContainsNone(shape_tuple)) {
     return PyTapeTensor(id, dtype, tensor);
   }
 
-  auto l = MakeIntList(shape_tuple.get());
+  auto l = MakeIntList(shape_tuple);
+  Py_DECREF(shape_tuple);
   // Replace -1, which represents accidental Nones which can occur in graph mode
-  // and can cause errors in shape construction with 0s.
+  // and can cause errors in shape cosntruction with 0s.
   for (auto& c : l) {
     if (c < 0) {
       c = 0;
@@ -2246,35 +1755,16 @@ static PyTapeTensor TapeTensorFromTensor(PyObject* tensor) {
   return PyTapeTensor(id, dtype, shape);
 }
 
-// Populates output_info from output_seq, which must come from PySequence_Fast.
-//
-// Does not take ownership of output_seq. Returns true on success and false if a
-// Python exception has been set.
-bool TapeTensorsFromTensorSequence(PyObject* output_seq,
-                                   std::vector<PyTapeTensor>* output_info) {
-  Py_ssize_t output_len = PySequence_Fast_GET_SIZE(output_seq);
-  PyObject** output_seq_array = PySequence_Fast_ITEMS(output_seq);
-  output_info->reserve(output_len);
-  for (Py_ssize_t i = 0; i < output_len; ++i) {
-    output_info->push_back(TapeTensorFromTensor(output_seq_array[i]));
-    if (PyErr_Occurred() != nullptr) {
-      return false;
-    }
-  }
-  return true;
-}
-
-std::vector<int64_t> MakeTensorIDList(PyObject* tensors) {
+std::vector<tensorflow::int64> MakeTensorIDList(PyObject* tensors) {
   PyObject* seq = PySequence_Fast(tensors, "expected a sequence");
   if (seq == nullptr) {
     return {};
   }
   int len = PySequence_Fast_GET_SIZE(seq);
-  PyObject** seq_array = PySequence_Fast_ITEMS(seq);
-  std::vector<int64_t> list;
+  std::vector<tensorflow::int64> list;
   list.reserve(len);
   for (int i = 0; i < len; ++i) {
-    PyObject* tensor = seq_array[i];
+    PyObject* tensor = PySequence_Fast_GET_ITEM(seq, i);
     list.push_back(FastTensorId(tensor));
     if (PyErr_Occurred()) {
       Py_DECREF(seq);
@@ -2286,7 +1776,7 @@ std::vector<int64_t> MakeTensorIDList(PyObject* tensors) {
 }
 
 void TFE_Py_TapeVariableAccessed(PyObject* variable) {
-  if (!CouldBackprop()) {
+  if (*ThreadTapeIsStopped()) {
     return;
   }
   for (TFE_Py_Tape* tape : SafeTapeSet()) {
@@ -2295,7 +1785,7 @@ void TFE_Py_TapeVariableAccessed(PyObject* variable) {
 }
 
 void TFE_Py_TapeWatchVariable(PyObject* tape, PyObject* variable) {
-  if (!CouldBackprop()) {
+  if (*ThreadTapeIsStopped()) {
     return;
   }
   reinterpret_cast<TFE_Py_Tape*>(tape)->tape->WatchVariable(variable);
@@ -2305,36 +1795,6 @@ PyObject* TFE_Py_TapeWatchedVariables(PyObject* tape) {
   return reinterpret_cast<TFE_Py_Tape*>(tape)->tape->GetVariablesAsPyTuple();
 }
 
-PyObject* TFE_Py_VariableWatcherNew() {
-  TFE_Py_VariableWatcher_Type.tp_new = PyType_GenericNew;
-  if (PyType_Ready(&TFE_Py_VariableWatcher_Type) < 0) return nullptr;
-  TFE_Py_VariableWatcher* variable_watcher =
-      PyObject_NEW(TFE_Py_VariableWatcher, &TFE_Py_VariableWatcher_Type);
-  variable_watcher->variable_watcher = new VariableWatcher();
-  Py_INCREF(variable_watcher);
-  GetVariableWatcherSet()->insert(variable_watcher);
-  return reinterpret_cast<PyObject*>(variable_watcher);
-}
-
-void TFE_Py_VariableWatcherRemove(PyObject* variable_watcher) {
-  auto* stack = GetVariableWatcherSet();
-  stack->erase(reinterpret_cast<TFE_Py_VariableWatcher*>(variable_watcher));
-  // We kept a reference to the variable watcher in the set to ensure it
-  // wouldn't get deleted under us; cleaning it up here.
-  Py_DECREF(variable_watcher);
-}
-
-void TFE_Py_VariableWatcherVariableAccessed(PyObject* variable) {
-  for (TFE_Py_VariableWatcher* variable_watcher : SafeVariableWatcherSet()) {
-    variable_watcher->variable_watcher->WatchVariable(variable);
-  }
-}
-
-PyObject* TFE_Py_VariableWatcherWatchedVariables(PyObject* variable_watcher) {
-  return reinterpret_cast<TFE_Py_VariableWatcher*>(variable_watcher)
-      ->variable_watcher->GetVariablesAsPyTuple();
-}
-
 namespace {
 std::vector<tensorflow::DataType> MakeTensorDtypeList(PyObject* tensors) {
   PyObject* seq = PySequence_Fast(tensors, "expected a sequence");
@@ -2342,12 +1802,11 @@ std::vector<tensorflow::DataType> MakeTensorDtypeList(PyObject* tensors) {
     return {};
   }
   int len = PySequence_Fast_GET_SIZE(seq);
-  PyObject** seq_array = PySequence_Fast_ITEMS(seq);
   std::vector<tensorflow::DataType> list;
   list.reserve(len);
   for (int i = 0; i < len; ++i) {
-    PyObject* tensor = seq_array[i];
-    list.push_back(tensorflow::PyTensor_DataType(tensor));
+    PyObject* tensor = PySequence_Fast_GET_ITEM(seq, i);
+    list.push_back(FastTensorDtype(tensor));
   }
   Py_DECREF(seq);
   return list;
@@ -2355,12 +1814,9 @@ std::vector<tensorflow::DataType> MakeTensorDtypeList(PyObject* tensors) {
 
 PyObject* ForwardAccumulatorDeleteGradient(PyObject* tensor_id,
                                            PyObject* weak_tensor_ref) {
-  auto* accumulator_set = GetAccumulatorSet();
-  if (accumulator_set != nullptr) {
-    int64_t parsed_tensor_id = MakeInt(tensor_id);
-    for (TFE_Py_ForwardAccumulator* accumulator : *accumulator_set) {
-      accumulator->accumulator->DeleteGradient(parsed_tensor_id);
-    }
+  tensorflow::int64 parsed_tensor_id = MakeInt(tensor_id);
+  for (TFE_Py_ForwardAccumulator* accumulator : *GetAccumulatorSet()) {
+    accumulator->accumulator->DeleteGradient(parsed_tensor_id);
   }
   Py_DECREF(weak_tensor_ref);
   Py_DECREF(tensor_id);
@@ -2372,7 +1828,8 @@ static PyMethodDef forward_accumulator_delete_gradient_method_def = {
     "ForwardAccumulatorDeleteGradient", ForwardAccumulatorDeleteGradient,
     METH_O, "ForwardAccumulatorDeleteGradient"};
 
-void RegisterForwardAccumulatorCleanup(PyObject* tensor, int64_t tensor_id) {
+void RegisterForwardAccumulatorCleanup(PyObject* tensor,
+                                       tensorflow::int64 tensor_id) {
   tensorflow::Safe_PyObjectPtr callback(
       PyCFunction_New(&forward_accumulator_delete_gradient_method_def,
                       PyLong_FromLong(tensor_id)));
@@ -2382,230 +1839,9 @@ void RegisterForwardAccumulatorCleanup(PyObject* tensor, int64_t tensor_id) {
   PyWeakref_NewRef(tensor, callback.get());
 }
 
-void TapeSetRecordBackprop(
-    const string& op_type, const std::vector<PyTapeTensor>& output_info,
-    const std::vector<int64_t>& input_ids,
-    const std::vector<tensorflow::DataType>& input_dtypes,
-    const std::function<PyBackwardFunction*()>& backward_function_getter,
-    const std::function<void(PyBackwardFunction*)>& backward_function_killer,
-    tensorflow::uint64 max_gradient_tape_id) {
-  if (!CouldBackprop()) {
-    return;
-  }
-  for (TFE_Py_Tape* tape : SafeTapeSet()) {
-    if (tape->nesting_id < max_gradient_tape_id) {
-      tape->tape->RecordOperation(op_type, output_info, input_ids, input_dtypes,
-                                  backward_function_getter,
-                                  backward_function_killer);
-    }
-  }
-}
-
-bool TapeSetRecordForwardprop(
-    const string& op_type, PyObject* output_seq,
-    const std::vector<PyTapeTensor>& output_info, PyObject* input_tensors,
-    const std::vector<int64_t>& input_ids,
-    const std::vector<tensorflow::DataType>& input_dtypes,
-    const std::function<PyBackwardFunction*()>& backward_function_getter,
-    const std::function<void(PyBackwardFunction*)>& backward_function_killer,
-    const tensorflow::eager::ForwardFunction<PyObject>* forward_function,
-    PyObject* forwardprop_output_indices,
-    tensorflow::uint64* max_gradient_tape_id) {
-  *max_gradient_tape_id = std::numeric_limits<tensorflow::uint64>::max();
-  if (!CouldForwardprop()) {
-    return true;
-  }
-  auto accumulator_set = SafeAccumulatorSet();
-  tensorflow::Safe_PyObjectPtr input_seq(
-      PySequence_Fast(input_tensors, "expected a sequence of tensors"));
-  if (input_seq == nullptr || PyErr_Occurred()) return false;
-  Py_ssize_t input_len = PySequence_Fast_GET_SIZE(input_seq.get());
-  PyObject** output_seq_array = PySequence_Fast_ITEMS(output_seq);
-  for (int i = 0; i < output_info.size(); ++i) {
-    RegisterForwardAccumulatorCleanup(output_seq_array[i],
-                                      output_info[i].GetID());
-  }
-  if (forwardprop_output_indices != nullptr &&
-      forwardprop_output_indices != Py_None) {
-    tensorflow::Safe_PyObjectPtr indices_fast(PySequence_Fast(
-        forwardprop_output_indices, "Expected a sequence of indices"));
-    if (indices_fast == nullptr || PyErr_Occurred()) {
-      return false;
-    }
-    if (PySequence_Fast_GET_SIZE(indices_fast.get()) !=
-        accumulator_set.size()) {
-      MaybeRaiseExceptionFromStatus(
-          tensorflow::errors::Internal(
-              "Accumulators were added or removed from the active set "
-              "between packing and unpacking."),
-          nullptr);
-    }
-    PyObject** indices_fast_array = PySequence_Fast_ITEMS(indices_fast.get());
-    Py_ssize_t accumulator_index = 0;
-    for (AccumulatorSet::const_reverse_iterator it = accumulator_set.rbegin();
-         it != accumulator_set.rend(); ++it, ++accumulator_index) {
-      tensorflow::Safe_PyObjectPtr jvp_index_seq(
-          PySequence_Fast(indices_fast_array[accumulator_index],
-                          "Expected a sequence of jvp indices."));
-      if (jvp_index_seq == nullptr || PyErr_Occurred()) {
-        return false;
-      }
-      Py_ssize_t num_jvps = PySequence_Fast_GET_SIZE(jvp_index_seq.get());
-      PyObject** jvp_index_seq_array =
-          PySequence_Fast_ITEMS(jvp_index_seq.get());
-      for (Py_ssize_t jvp_index = 0; jvp_index < num_jvps; ++jvp_index) {
-        PyObject* tuple = jvp_index_seq_array[jvp_index];
-        int64_t primal_tensor_id =
-            output_info[MakeInt(PyTuple_GetItem(tuple, 0))].GetID();
-        (*it)->accumulator->Watch(
-            primal_tensor_id,
-            output_seq_array[MakeInt(PyTuple_GetItem(tuple, 1))]);
-      }
-    }
-  } else {
-    std::vector<PyTapeTensor> input_info;
-    input_info.reserve(input_len);
-    PyObject** input_seq_array = PySequence_Fast_ITEMS(input_seq.get());
-    for (Py_ssize_t i = 0; i < input_len; ++i) {
-      input_info.push_back(TapeTensorFromTensor(input_seq_array[i]));
-    }
-    for (TFE_Py_ForwardAccumulator* accumulator : accumulator_set) {
-      tensorflow::Status status = accumulator->accumulator->Accumulate(
-          op_type, input_info, output_info, input_ids, input_dtypes,
-          forward_function, backward_function_getter, backward_function_killer);
-      if (PyErr_Occurred()) return false;  // Don't swallow Python exceptions.
-      if (MaybeRaiseExceptionFromStatus(status, nullptr)) {
-        return false;
-      }
-      if (accumulator->accumulator->BusyAccumulating()) {
-        // Ensure inner accumulators don't see outer accumulators' jvps. This
-        // mostly happens on its own, with some potentially surprising
-        // exceptions, so the blanket policy is for consistency.
-        *max_gradient_tape_id = accumulator->nesting_id;
-        break;
-      }
-    }
-  }
-  return true;
-}
-
-PyObject* TangentsAsPyTuple(const std::vector<PyObject*>& input_tangents) {
-  PyObject* py_input_tangents = PyTuple_New(input_tangents.size());
-  for (int i = 0; i < input_tangents.size(); ++i) {
-    PyObject* element;
-    if (input_tangents[i] == nullptr) {
-      element = Py_None;
-    } else {
-      element = input_tangents[i];
-    }
-    Py_INCREF(element);
-    PyTuple_SET_ITEM(py_input_tangents, i, element);
-  }
-  return py_input_tangents;
-}
-
-tensorflow::Status ParseTangentOutputs(
-    PyObject* user_output, std::vector<PyObject*>* output_tangents) {
-  if (user_output == Py_None) {
-    // No connected gradients.
-    return ::tensorflow::OkStatus();
-  }
-  tensorflow::Safe_PyObjectPtr fast_result(
-      PySequence_Fast(user_output, "expected a sequence of forward gradients"));
-  if (fast_result == nullptr) {
-    return tensorflow::errors::InvalidArgument(
-        "forward gradient function did not return a sequence.");
-  }
-  int len = PySequence_Fast_GET_SIZE(fast_result.get());
-  PyObject** fast_result_array = PySequence_Fast_ITEMS(fast_result.get());
-  output_tangents->reserve(len);
-  for (int i = 0; i < len; ++i) {
-    PyObject* item = fast_result_array[i];
-    if (item == Py_None) {
-      output_tangents->push_back(nullptr);
-    } else {
-      Py_INCREF(item);
-      output_tangents->push_back(item);
-    }
-  }
-  return ::tensorflow::OkStatus();
-}
-
-// Calls the registered forward_gradient_function, computing `output_tangents`
-// from `input_tangents`. `output_tangents` must not be null.
-//
-// `op_name`, `attrs`, `inputs`, and `results` describe the operation for which
-// the forward function is being called.
-tensorflow::Status CallJVPFunction(PyObject* op_name, PyObject* attrs,
-                                   PyObject* inputs, PyObject* results,
-                                   const std::vector<PyObject*>& input_tangents,
-                                   std::vector<PyObject*>* output_tangents,
-                                   bool use_batch) {
-  if (forward_gradient_function == nullptr) {
-    return tensorflow::errors::Internal(
-        "No forward gradient function registered.");
-  }
-  tensorflow::Safe_PyObjectPtr py_input_tangents(
-      TangentsAsPyTuple(input_tangents));
-
-  // Normalize the input sequence to a tuple so it works with function
-  // caching; otherwise it may be an opaque _InputList object.
-  tensorflow::Safe_PyObjectPtr input_tuple(PySequence_Tuple(inputs));
-  PyObject* to_batch = (use_batch) ? Py_True : Py_False;
-  tensorflow::Safe_PyObjectPtr callback_args(
-      Py_BuildValue("OOOOOO", op_name, attrs, input_tuple.get(), results,
-                    py_input_tangents.get(), to_batch));
-  tensorflow::Safe_PyObjectPtr py_result(
-      PyObject_CallObject(forward_gradient_function, callback_args.get()));
-  if (py_result == nullptr || PyErr_Occurred()) {
-    return tensorflow::errors::Internal(
-        "forward gradient function threw exceptions");
-  }
-  return ParseTangentOutputs(py_result.get(), output_tangents);
-}
-
-// Like CallJVPFunction, but calls a pre-bound forward function.
-// These are passed in from a record_gradient argument.
-tensorflow::Status CallOpSpecificJVPFunction(
-    PyObject* op_specific_forward_function,
-    const std::vector<PyObject*>& input_tangents,
-    std::vector<PyObject*>* output_tangents) {
-  tensorflow::Safe_PyObjectPtr py_input_tangents(
-      TangentsAsPyTuple(input_tangents));
-
-  tensorflow::Safe_PyObjectPtr py_result(PyObject_CallObject(
-      op_specific_forward_function, py_input_tangents.get()));
-  if (py_result == nullptr || PyErr_Occurred()) {
-    return tensorflow::errors::Internal(
-        "forward gradient function threw exceptions");
-  }
-  return ParseTangentOutputs(py_result.get(), output_tangents);
-}
-
-bool ParseOpTypeString(PyObject* op_type, string* op_type_string) {
-  if (PyBytes_Check(op_type)) {
-    *op_type_string = PyBytes_AsString(op_type);
-  } else if (PyUnicode_Check(op_type)) {
-#if PY_MAJOR_VERSION >= 3
-    *op_type_string = PyUnicode_AsUTF8(op_type);
-#else
-    PyObject* py_str = PyUnicode_AsUTF8String(op_type);
-    if (py_str == nullptr) {
-      return false;
-    }
-    *op_type_string = PyBytes_AS_STRING(py_str);
-    Py_DECREF(py_str);
-#endif
-  } else {
-    PyErr_SetString(PyExc_RuntimeError, "op_type should be a string.");
-    return false;
-  }
-  return true;
-}
-
-bool TapeSetRecordOperation(
+void TapeSetRecordOperation(
     PyObject* op_type, PyObject* input_tensors, PyObject* output_tensors,
-    const std::vector<int64_t>& input_ids,
+    const std::vector<tensorflow::int64>& input_ids,
     const std::vector<tensorflow::DataType>& input_dtypes,
     const std::function<PyBackwardFunction*()>& backward_function_getter,
     const std::function<void(PyBackwardFunction*)>& backward_function_killer,
@@ -2613,191 +1849,108 @@ bool TapeSetRecordOperation(
   std::vector<PyTapeTensor> output_info;
   tensorflow::Safe_PyObjectPtr output_seq(PySequence_Fast(
       output_tensors, "expected a sequence of integer tensor ids"));
-  if (PyErr_Occurred() ||
-      !TapeTensorsFromTensorSequence(output_seq.get(), &output_info)) {
-    return false;
+  int output_len = PySequence_Size(output_tensors);
+  if (PyErr_Occurred()) return;
+  output_info.reserve(output_len);
+  for (int i = 0; i < output_len; ++i) {
+    output_info.push_back(
+        TapeTensorFromTensor(PySequence_Fast_GET_ITEM(output_seq.get(), i)));
+    if (PyErr_Occurred() != nullptr) {
+      return;
+    }
   }
   string op_type_str;
-  if (!ParseOpTypeString(op_type, &op_type_str)) {
-    return false;
+  if (PyBytes_Check(op_type)) {
+    op_type_str = PyBytes_AsString(op_type);
+  } else if (PyUnicode_Check(op_type)) {
+#if PY_MAJOR_VERSION >= 3
+    op_type_str = PyUnicode_AsUTF8(op_type);
+#else
+    PyObject* py_str = PyUnicode_AsUTF8String(op_type);
+    if (py_str == nullptr) return;
+    op_type_str = PyBytes_AS_STRING(py_str);
+    Py_DECREF(py_str);
+#endif
+  } else {
+    PyErr_SetString(PyExc_RuntimeError, "op_type should be a string.");
+    return;
   }
-  tensorflow::uint64 max_gradient_tape_id;
-  if (!TapeSetRecordForwardprop(
-          op_type_str, output_seq.get(), output_info, input_tensors, input_ids,
-          input_dtypes, backward_function_getter, backward_function_killer,
-          forward_function, nullptr /* No special-cased jvps. */,
-          &max_gradient_tape_id)) {
-    return false;
+
+  for (TFE_Py_Tape* tape : SafeTapeSet()) {
+    tape->tape->RecordOperation(op_type_str, output_info, input_ids,
+                                input_dtypes, backward_function_getter,
+                                backward_function_killer);
   }
-  TapeSetRecordBackprop(op_type_str, output_info, input_ids, input_dtypes,
-                        backward_function_getter, backward_function_killer,
-                        max_gradient_tape_id);
-  return true;
+
+  auto accumulator_set = SafeAccumulatorSet();
+  if (!accumulator_set.empty()) {
+    std::vector<PyTapeTensor> input_info;
+    tensorflow::Safe_PyObjectPtr input_seq(
+        PySequence_Fast(input_tensors, "expected a sequence of tensors"));
+    if (input_seq == nullptr || PyErr_Occurred()) return;
+    int input_len = PySequence_Size(input_tensors);
+    input_info.reserve(input_len);
+    for (int i = 0; i < input_len; ++i) {
+      input_info.push_back(
+          TapeTensorFromTensor(PySequence_Fast_GET_ITEM(input_seq.get(), i)));
+    }
+    for (int i = 0; i < output_len; ++i) {
+      RegisterForwardAccumulatorCleanup(
+          PySequence_Fast_GET_ITEM(output_seq.get(), i),
+          output_info[i].GetID());
+    }
+    for (TFE_Py_ForwardAccumulator* accumulator : accumulator_set) {
+      tensorflow::Status status = accumulator->accumulator->Accumulate(
+          op_type_str, input_info, output_info, input_ids, input_dtypes,
+          forward_function, backward_function_getter, backward_function_killer);
+      if (PyErr_Occurred()) return;  // Don't swallow Python exceptions.
+      if (MaybeRaiseExceptionFromStatus(status, nullptr)) {
+        return;
+      }
+      if (accumulator->accumulator->BusyAccumulating()) {
+        // Ensure inner accumulators don't see outer accumulators' jvps. This
+        // mostly happens on its own, with some potentially surprising
+        // exceptions, so the blanket policy is for consistency.
+        break;
+      }
+    }
+  }
 }
 }  // namespace
 
-PyObject* TFE_Py_TapeSetRecordOperation(PyObject* op_type,
-                                        PyObject* output_tensors,
-                                        PyObject* input_tensors,
-                                        PyObject* backward_function,
-                                        PyObject* forward_function) {
-  if (!HasAccumulatorOrTape() || *ThreadTapeIsStopped()) {
-    Py_RETURN_NONE;
-  }
-  std::vector<int64_t> input_ids = MakeTensorIDList(input_tensors);
-  if (PyErr_Occurred()) return nullptr;
-
-  std::vector<tensorflow::DataType> input_dtypes =
-      MakeTensorDtypeList(input_tensors);
-  if (PyErr_Occurred()) return nullptr;
-
-  std::function<PyBackwardFunction*()> backward_function_getter(
-      [backward_function]() {
-        Py_INCREF(backward_function);
-        PyBackwardFunction* function = new PyBackwardFunction(
-            [backward_function](PyObject* out_grads,
-                                const std::vector<int64_t>& unused) {
-              return PyObject_CallObject(backward_function, out_grads);
-            });
-        return function;
-      });
-  std::function<void(PyBackwardFunction*)> backward_function_killer(
-      [backward_function](PyBackwardFunction* py_backward_function) {
-        Py_DECREF(backward_function);
-        delete py_backward_function;
-      });
-
-  if (forward_function == Py_None) {
-    if (!TapeSetRecordOperation(
-            op_type, input_tensors, output_tensors, input_ids, input_dtypes,
-            backward_function_getter, backward_function_killer,
-            nullptr /* No special-cased forward function */)) {
-      return nullptr;
-    }
-  } else {
-    tensorflow::eager::ForwardFunction<PyObject> wrapped_forward_function(
-        [forward_function](const std::vector<PyObject*>& input_tangents,
-                           std::vector<PyObject*>* output_tangents,
-                           bool use_batch = false) {
-          return CallOpSpecificJVPFunction(forward_function, input_tangents,
-                                           output_tangents);
-        });
-    if (!TapeSetRecordOperation(
-            op_type, input_tensors, output_tensors, input_ids, input_dtypes,
-            backward_function_getter, backward_function_killer,
-            &wrapped_forward_function)) {
-      return nullptr;
-    }
-  }
-  Py_RETURN_NONE;
-}
-
-PyObject* TFE_Py_TapeSetRecordOperationForwardprop(
-    PyObject* op_type, PyObject* output_tensors, PyObject* input_tensors,
-    PyObject* backward_function, PyObject* forwardprop_output_indices) {
-  if (!HasAccumulator() || *ThreadTapeIsStopped()) {
-    Py_RETURN_NONE;
-  }
-  std::vector<int64_t> input_ids = MakeTensorIDList(input_tensors);
-  if (PyErr_Occurred()) return nullptr;
-
-  std::vector<tensorflow::DataType> input_dtypes =
-      MakeTensorDtypeList(input_tensors);
-  if (PyErr_Occurred()) return nullptr;
-
-  std::function<PyBackwardFunction*()> backward_function_getter(
-      [backward_function]() {
-        Py_INCREF(backward_function);
-        PyBackwardFunction* function = new PyBackwardFunction(
-            [backward_function](PyObject* out_grads,
-                                const std::vector<int64_t>& unused) {
-              return PyObject_CallObject(backward_function, out_grads);
-            });
-        return function;
-      });
-  std::function<void(PyBackwardFunction*)> backward_function_killer(
-      [backward_function](PyBackwardFunction* py_backward_function) {
-        Py_DECREF(backward_function);
-        delete py_backward_function;
-      });
-  std::vector<PyTapeTensor> output_info;
-  tensorflow::Safe_PyObjectPtr output_seq(PySequence_Fast(
-      output_tensors, "expected a sequence of integer tensor ids"));
-  if (PyErr_Occurred() ||
-      !TapeTensorsFromTensorSequence(output_seq.get(), &output_info)) {
-    return nullptr;
-  }
-  string op_type_str;
-  if (!ParseOpTypeString(op_type, &op_type_str)) {
-    return nullptr;
-  }
-  tensorflow::uint64 max_gradient_tape_id;
-  if (!TapeSetRecordForwardprop(
-          op_type_str, output_seq.get(), output_info, input_tensors, input_ids,
-          input_dtypes, backward_function_getter, backward_function_killer,
-          nullptr /* no special-cased forward function */,
-          forwardprop_output_indices, &max_gradient_tape_id)) {
-    return nullptr;
-  }
-  Py_RETURN_NONE;
-}
-
-PyObject* TFE_Py_TapeSetRecordOperationBackprop(PyObject* op_type,
-                                                PyObject* output_tensors,
-                                                PyObject* input_tensors,
-                                                PyObject* backward_function) {
-  if (!CouldBackprop()) {
-    Py_RETURN_NONE;
-  }
-  std::vector<int64_t> input_ids = MakeTensorIDList(input_tensors);
-  if (PyErr_Occurred()) return nullptr;
-
-  std::vector<tensorflow::DataType> input_dtypes =
-      MakeTensorDtypeList(input_tensors);
-  if (PyErr_Occurred()) return nullptr;
-
-  std::function<PyBackwardFunction*()> backward_function_getter(
-      [backward_function]() {
-        Py_INCREF(backward_function);
-        PyBackwardFunction* function = new PyBackwardFunction(
-            [backward_function](PyObject* out_grads,
-                                const std::vector<int64_t>& unused) {
-              return PyObject_CallObject(backward_function, out_grads);
-            });
-        return function;
-      });
-  std::function<void(PyBackwardFunction*)> backward_function_killer(
-      [backward_function](PyBackwardFunction* py_backward_function) {
-        Py_DECREF(backward_function);
-        delete py_backward_function;
-      });
-  std::vector<PyTapeTensor> output_info;
-  tensorflow::Safe_PyObjectPtr output_seq(PySequence_Fast(
-      output_tensors, "expected a sequence of integer tensor ids"));
-  if (PyErr_Occurred() ||
-      !TapeTensorsFromTensorSequence(output_seq.get(), &output_info)) {
-    return nullptr;
-  }
-  string op_type_str;
-  if (!ParseOpTypeString(op_type, &op_type_str)) {
-    return nullptr;
-  }
-  TapeSetRecordBackprop(op_type_str, output_info, input_ids, input_dtypes,
-                        backward_function_getter, backward_function_killer,
-                        // No filtering based on relative ordering with forward
-                        // accumulators.
-                        std::numeric_limits<tensorflow::uint64>::max());
-  Py_RETURN_NONE;
-}
-
-void TFE_Py_TapeSetDeleteTrace(int64_t tensor_id) {
-  auto* tape_set = GetTapeSet();
-  if (tape_set == nullptr) {
-    // Current thread is being destructed, and the tape set has already
-    // been cleared.
+void TFE_Py_TapeSetRecordOperation(PyObject* op_type, PyObject* output_tensors,
+                                   PyObject* input_tensors,
+                                   PyObject* backward_function) {
+  if (!HasTape() || *ThreadTapeIsStopped()) {
     return;
   }
-  for (TFE_Py_Tape* tape : *tape_set) {
+  std::vector<tensorflow::int64> input_ids = MakeTensorIDList(input_tensors);
+  if (PyErr_Occurred()) return;
+
+  std::vector<tensorflow::DataType> input_dtypes =
+      MakeTensorDtypeList(input_tensors);
+  if (PyErr_Occurred()) return;
+
+  TapeSetRecordOperation(
+      op_type, input_tensors, output_tensors, input_ids, input_dtypes,
+      [backward_function]() {
+        Py_INCREF(backward_function);
+        PyBackwardFunction* function = new PyBackwardFunction(
+            [backward_function](PyObject* out_grads,
+                                const std::vector<tensorflow::int64>& unused) {
+              return PyObject_CallObject(backward_function, out_grads);
+            });
+        return function;
+      },
+      [backward_function](PyBackwardFunction* py_backward_function) {
+        Py_DECREF(backward_function);
+        delete py_backward_function;
+      },
+      nullptr /* No special-cased forward function */);
+}
+
+void TFE_Py_TapeSetDeleteTrace(tensorflow::int64 tensor_id) {
+  for (TFE_Py_Tape* tape : *GetTapeSet()) {
     tape->tape->DeleteTrace(tensor_id);
   }
 }
@@ -2808,8 +1961,11 @@ std::vector<PyObject*> MakeTensorList(PyObject* tensors) {
     return {};
   }
   int len = PySequence_Fast_GET_SIZE(seq);
-  PyObject** seq_array = PySequence_Fast_ITEMS(seq);
-  std::vector<PyObject*> list(seq_array, seq_array + len);
+  std::vector<PyObject*> list;
+  list.reserve(len);
+  for (int i = 0; i < len; ++i) {
+    list.push_back(PySequence_Fast_GET_ITEM(seq, i));
+  }
   Py_DECREF(seq);
   return list;
 }
@@ -2834,26 +1990,26 @@ PyObject* TFE_Py_TapeGradient(PyObject* tape, PyObject* target,
     }
   }
 
-  std::vector<int64_t> target_vec = MakeTensorIDList(target);
+  std::vector<tensorflow::int64> target_vec = MakeTensorIDList(target);
   if (PyErr_Occurred()) {
     return nullptr;
   }
-  std::vector<int64_t> sources_vec = MakeTensorIDList(sources);
+  std::vector<tensorflow::int64> sources_vec = MakeTensorIDList(sources);
   if (PyErr_Occurred()) {
     return nullptr;
   }
-  tensorflow::gtl::FlatSet<int64_t> sources_set(sources_vec.begin(),
-                                                sources_vec.end());
+  tensorflow::gtl::FlatSet<tensorflow::int64> sources_set(sources_vec.begin(),
+                                                          sources_vec.end());
 
   tensorflow::Safe_PyObjectPtr seq =
       tensorflow::make_safe(PySequence_Fast(target, "expected a sequence"));
   int len = PySequence_Fast_GET_SIZE(seq.get());
-  PyObject** seq_array = PySequence_Fast_ITEMS(seq.get());
-  std::unordered_map<int64_t, PyTapeTensor> source_tensors_that_are_targets;
+  std::unordered_map<tensorflow::int64, PyTapeTensor>
+      source_tensors_that_are_targets;
   for (int i = 0; i < len; ++i) {
-    int64_t target_id = target_vec[i];
+    tensorflow::int64 target_id = target_vec[i];
     if (sources_set.find(target_id) != sources_set.end()) {
-      auto tensor = seq_array[i];
+      auto tensor = PySequence_Fast_GET_ITEM(seq.get(), i);
       source_tensors_that_are_targets.insert(
           std::make_pair(target_id, TapeTensorFromTensor(tensor)));
     }
@@ -2877,15 +2033,15 @@ PyObject* TFE_Py_TapeGradient(PyObject* tape, PyObject* target,
       Py_INCREF(tensor);
     }
   }
-  std::vector<PyObject*> result(sources_vec.size());
+  std::vector<PyObject*> result;
   status->status = tape_obj->tape->ComputeGradient(
       *py_vspace, target_vec, sources_vec, source_tensors_that_are_targets,
-      outgrad_vec, absl::MakeSpan(result));
+      outgrad_vec, &result);
   if (!status->status.ok()) {
     if (PyErr_Occurred()) {
       // Do not propagate the erroneous status as that would swallow the
       // exception which caused the problem.
-      status->status = ::tensorflow::OkStatus();
+      status->status = tensorflow::Status::OK();
     }
     return nullptr;
   }
@@ -2906,11 +2062,10 @@ PyObject* TFE_Py_TapeGradient(PyObject* tape, PyObject* target,
       if (result[i] == nullptr) {
         if (unconnected_gradients_zero) {
           // generate a zeros tensor in the shape of sources[i]
-          tensorflow::DataType dtype =
-              tensorflow::PyTensor_DataType(sources_obj[i]);
+          tensorflow::DataType dtype = FastTensorDtype(sources_obj[i]);
           PyTapeTensor tensor =
               PyTapeTensor(sources_vec[i], dtype, sources_obj[i]);
-          result[i] = tensor.ZerosLike();
+          result[i] = py_vspace->Zeros(tensor);
         } else {
           Py_INCREF(Py_None);
           result[i] = Py_None;
@@ -2926,7 +2081,7 @@ PyObject* TFE_Py_TapeGradient(PyObject* tape, PyObject* target,
   return PyList_New(0);
 }
 
-PyObject* TFE_Py_ForwardAccumulatorNew(bool use_batch) {
+PyObject* TFE_Py_ForwardAccumulatorNew() {
   TFE_Py_ForwardAccumulator_Type.tp_new = PyType_GenericNew;
   if (PyType_Ready(&TFE_Py_ForwardAccumulator_Type) < 0) return nullptr;
   TFE_Py_ForwardAccumulator* accumulator =
@@ -2937,38 +2092,22 @@ PyObject* TFE_Py_ForwardAccumulatorNew(bool use_batch) {
             "ForwardAccumulator requires a PyVSpace to be registered."),
         nullptr);
   }
-  accumulator->accumulator = new ForwardAccumulator(*py_vspace, use_batch);
+  accumulator->accumulator = new ForwardAccumulator(*py_vspace);
+  Py_INCREF(accumulator);
+  GetAccumulatorSet()->insert(
+      reinterpret_cast<TFE_Py_ForwardAccumulator*>(accumulator));
   return reinterpret_cast<PyObject*>(accumulator);
 }
 
-PyObject* TFE_Py_ForwardAccumulatorSetAdd(PyObject* accumulator) {
-  TFE_Py_ForwardAccumulator* c_accumulator(
-      reinterpret_cast<TFE_Py_ForwardAccumulator*>(accumulator));
-  c_accumulator->nesting_id = tape_nesting_id_counter.fetch_add(1);
-  if (GetAccumulatorSet()->insert(c_accumulator)) {
-    Py_INCREF(accumulator);
-    Py_RETURN_NONE;
-  } else {
-    MaybeRaiseExceptionFromStatus(
-        tensorflow::errors::Internal(
-            "A ForwardAccumulator was added to the active set twice."),
-        nullptr);
-    return nullptr;
-  }
-}
-
 void TFE_Py_ForwardAccumulatorSetRemove(PyObject* accumulator) {
-  auto* accumulator_set = GetAccumulatorSet();
-  if (accumulator_set != nullptr) {
-    accumulator_set->erase(
-        reinterpret_cast<TFE_Py_ForwardAccumulator*>(accumulator));
-  }
+  GetAccumulatorSet()->erase(
+      reinterpret_cast<TFE_Py_ForwardAccumulator*>(accumulator));
   Py_DECREF(accumulator);
 }
 
 void TFE_Py_ForwardAccumulatorWatch(PyObject* accumulator, PyObject* tensor,
                                     PyObject* tangent) {
-  int64_t tensor_id = FastTensorId(tensor);
+  tensorflow::int64 tensor_id = FastTensorId(tensor);
   reinterpret_cast<TFE_Py_ForwardAccumulator*>(accumulator)
       ->accumulator->Watch(tensor_id, tangent);
   RegisterForwardAccumulatorCleanup(tensor, tensor_id);
@@ -2986,115 +2125,14 @@ PyObject* TFE_Py_ForwardAccumulatorJVP(PyObject* accumulator,
   return jvp;
 }
 
-PyObject* TFE_Py_PackJVPs(PyObject* tensors) {
-  if (!TapeCouldPossiblyRecord(tensors)) {
-    tensorflow::Safe_PyObjectPtr empty_tuple(PyTuple_New(0));
-    tensorflow::Safe_PyObjectPtr empty_list(PyList_New(0));
-    return PyTuple_Pack(2, empty_tuple.get(), empty_list.get());
-  }
-  auto& accumulators = *GetAccumulatorSet();
-  tensorflow::Safe_PyObjectPtr tensors_fast(
-      PySequence_Fast(tensors, "Expected a sequence of input Tensors."));
-  if (tensors_fast == nullptr || PyErr_Occurred()) {
-    return nullptr;
-  }
-  std::vector<int64_t> augmented_input_ids;
-  int len = PySequence_Fast_GET_SIZE(tensors_fast.get());
-  PyObject** tensors_fast_array = PySequence_Fast_ITEMS(tensors_fast.get());
-  for (Py_ssize_t position = 0; position < len; ++position) {
-    PyObject* input = tensors_fast_array[position];
-    if (input == Py_None) {
-      continue;
-    }
-    tensorflow::DataType input_dtype(tensorflow::PyTensor_DataType(input));
-    if (input_dtype == tensorflow::DT_INVALID) {
-      return nullptr;
-    }
-    augmented_input_ids.push_back(FastTensorId(input));
-  }
-  if (PyErr_Occurred()) {
-    return nullptr;
-  }
-  // Find the innermost accumulator such that all outer accumulators are
-  // recording. Any more deeply nested accumulators will not have their JVPs
-  // saved.
-  AccumulatorSet::const_iterator innermost_all_recording = accumulators.begin();
-  for (; innermost_all_recording != accumulators.end();
-       ++innermost_all_recording) {
-    if ((*innermost_all_recording)->accumulator->BusyAccumulating()) {
-      break;
-    }
-  }
-  AccumulatorSet::const_reverse_iterator reverse_innermost_all_recording(
-      innermost_all_recording);
-
-  bool saving_jvps = false;
-  tensorflow::Safe_PyObjectPtr all_indices(PyTuple_New(accumulators.size()));
-  std::vector<PyObject*> new_tensors;
-  Py_ssize_t accumulator_index = 0;
-  // Start with the innermost accumulators to give outer accumulators a chance
-  // to find their higher-order JVPs.
-  for (AccumulatorSet::const_reverse_iterator it = accumulators.rbegin();
-       it != accumulators.rend(); ++it, ++accumulator_index) {
-    std::vector<int64_t> new_input_ids;
-    std::vector<std::pair<int64_t, int64_t>> accumulator_indices;
-    if (it == reverse_innermost_all_recording) {
-      saving_jvps = true;
-    }
-    if (saving_jvps) {
-      for (int input_index = 0; input_index < augmented_input_ids.size();
-           ++input_index) {
-        int64_t existing_input = augmented_input_ids[input_index];
-        PyObject* jvp = (*it)->accumulator->FetchJVP(existing_input);
-        if (jvp != nullptr) {
-          new_tensors.push_back(jvp);
-          new_input_ids.push_back(FastTensorId(jvp));
-          accumulator_indices.emplace_back(
-              input_index,
-              augmented_input_ids.size() + new_input_ids.size() - 1);
-        }
-      }
-    }
-    tensorflow::Safe_PyObjectPtr accumulator_indices_py(
-        PyTuple_New(accumulator_indices.size()));
-    for (int i = 0; i < accumulator_indices.size(); ++i) {
-      tensorflow::Safe_PyObjectPtr from_index(
-          GetPythonObjectFromInt(accumulator_indices[i].first));
-      tensorflow::Safe_PyObjectPtr to_index(
-          GetPythonObjectFromInt(accumulator_indices[i].second));
-      PyTuple_SetItem(accumulator_indices_py.get(), i,
-                      PyTuple_Pack(2, from_index.get(), to_index.get()));
-    }
-    PyTuple_SetItem(all_indices.get(), accumulator_index,
-                    accumulator_indices_py.release());
-    augmented_input_ids.insert(augmented_input_ids.end(), new_input_ids.begin(),
-                               new_input_ids.end());
-  }
-
-  tensorflow::Safe_PyObjectPtr new_tensors_py(PyList_New(new_tensors.size()));
-  for (int i = 0; i < new_tensors.size(); ++i) {
-    PyObject* jvp = new_tensors[i];
-    Py_INCREF(jvp);
-    PyList_SET_ITEM(new_tensors_py.get(), i, jvp);
-  }
-  return PyTuple_Pack(2, all_indices.get(), new_tensors_py.get());
-}
-
 namespace {
+static const int kFastPathExecuteInputStartIndex = 5;
 
-// Indices for the "args" tuple that's passed to TFE_Py_FastPathExecute_C.
-enum FastPathExecuteArgIndex {
-  FAST_PATH_EXECUTE_ARG_CONTEXT = 0,
-  FAST_PATH_EXECUTE_ARG_OP_NAME = 1,
-  FAST_PATH_EXECUTE_ARG_NAME = 2,
-  FAST_PATH_EXECUTE_ARG_INPUT_START = 3
-};
-
-PyObject* GetPythonObjectFromString(tensorflow::StringPiece s) {
+PyObject* GetPythonObjectFromString(const char* s) {
 #if PY_MAJOR_VERSION >= 3
-  return PyUnicode_FromStringAndSize(s.data(), s.size());
+  return PyUnicode_FromString(s);
 #else
-  return PyBytes_FromStringAndSize(s.data(), s.size());
+  return PyBytes_FromString(s);
 #endif
 }
 
@@ -3148,10 +2186,9 @@ bool CheckInputsOk(PyObject* seq, int start_index,
       if (fast_item.get() == nullptr) {
         return false;
       }
-      int len = PySequence_Fast_GET_SIZE(fast_item.get());
-      PyObject** fast_item_array = PySequence_Fast_ITEMS(fast_item.get());
-      for (Py_ssize_t j = 0; j < len; j++) {
-        PyObject* inner_item = fast_item_array[j];
+      for (Py_ssize_t j = 0; j < PySequence_Fast_GET_SIZE(fast_item.get());
+           j++) {
+        PyObject* inner_item = PySequence_Fast_GET_ITEM(fast_item.get(), j);
         if (!CheckOneInput(inner_item)) {
           VLOG(1) << "Falling back to slow path for Op \"" << op_def.name()
                   << "\", Input \"" << op_def.input_arg(i).name()
@@ -3177,7 +2214,7 @@ bool CheckInputsOk(PyObject* seq, int start_index,
 
 tensorflow::DataType MaybeGetDType(PyObject* item) {
   if (EagerTensor_CheckExact(item) || CheckResourceVariable(item)) {
-    return tensorflow::PyTensor_DataType(item);
+    return FastTensorDtype(item);
   }
 
   return tensorflow::DT_INVALID;
@@ -3198,14 +2235,13 @@ tensorflow::DataType MaybeGetDTypeForAttr(const string& attr,
 
   for (const auto& input_info : it->second) {
     PyObject* item = PyTuple_GET_ITEM(
-        op_exec_info->args, FAST_PATH_EXECUTE_ARG_INPUT_START + input_info.i);
+        op_exec_info->args, kFastPathExecuteInputStartIndex + input_info.i);
     if (input_info.is_list) {
       tensorflow::Safe_PyObjectPtr fast_item(
           PySequence_Fast(item, "Unable to allocate"));
-      int len = PySequence_Fast_GET_SIZE(fast_item.get());
-      PyObject** fast_item_array = PySequence_Fast_ITEMS(fast_item.get());
-      for (int i = 0; i < len; i++) {
-        auto dtype = MaybeGetDType(fast_item_array[i]);
+      for (int i = 0; i < PySequence_Fast_GET_SIZE(fast_item.get()); i++) {
+        auto dtype =
+            MaybeGetDType(PySequence_Fast_GET_ITEM(fast_item.get(), i));
         if (dtype != tensorflow::DT_INVALID) return dtype;
       }
     } else {
@@ -3214,27 +2250,168 @@ tensorflow::DataType MaybeGetDTypeForAttr(const string& attr,
     }
   }
 
-  auto default_it = op_exec_info->default_dtypes->find(attr);
-  if (default_it != op_exec_info->default_dtypes->end()) {
-    return default_it->second;
-  }
-
   return tensorflow::DT_INVALID;
+}
+
+// TODO(agarwal): use an automatic mechanism for handling None arguments to
+// gradient functions.
+
+// Returns a pair where the first value of the pair indicates whether or not all
+// outputs are unused. If the first value is false, the second value is a
+// set that identifies which of the output indices are unused.
+bool OpGradientDoesntRequireOutputIndices(
+    const string& op_name,
+    std::pair<bool, tensorflow::gtl::FlatSet<int>>** output) {
+  static tensorflow::gtl::FlatMap<
+      string, std::pair<bool, tensorflow::gtl::FlatSet<int>>>* m =
+      new tensorflow::gtl::FlatMap<
+          string, std::pair<bool, tensorflow::gtl::FlatSet<int>>>({
+          // Ops that don't require any outputs.
+          {"Identity", {true, {}}},
+          {"MatMul", {true, {}}},
+          {"Conv2DBackpropInput", {true, {}}},
+          {"Conv2DBackpropFilter", {true, {}}},
+          {"Conv3D", {true, {}}},
+          {"Conv3DBackpropInputV2", {true, {}}},
+          {"AvgPool3D", {true, {}}},
+          {"AvgPool3DGrad", {true, {}}},
+          {"MaxPool3D", {false, {}}},
+          {"MaxPool3DGrad", {true, {}}},
+          {"MaxPool3DGradGrad", {true, {}}},
+          {"BiasAdd", {true, {}}},
+          {"BiasAddV1", {true, {}}},
+          {"BiasAddGrad", {true, {}}},
+          {"Softplus", {true, {}}},
+          {"SoftplusGrad", {true, {}}},
+          {"Softsign", {true, {}}},
+          {"ReluGrad", {true, {}}},
+          {"LeakyRelu", {true, {}}},
+          {"LeakyReluGrad", {true, {}}},
+          {"Conv2D", {true, {}}},
+          {"DepthwiseConv2dNative", {true, {}}},
+          {"Dilation2D", {true, {}}},
+          {"AvgPool", {true, {}}},
+          {"AvgPoolGrad", {true, {}}},
+          {"BatchNormWithGlobalNormalization", {true, {}}},
+          {"L2Loss", {true, {}}},
+          {"Sum", {true, {}}},
+          {"Prod", {true, {}}},
+          {"SegmentSum", {true, {}}},
+          {"SegmentMean", {true, {}}},
+          {"SparseSegmentSum", {true, {}}},
+          {"SparseSegmentMean", {true, {}}},
+          {"SparseSegmentSqrtN", {true, {}}},
+          {"UnsortedSegmentSum", {true, {}}},
+          {"UnsortedSegmentMax", {true, {}}},
+          {"Abs", {true, {}}},
+          {"Neg", {true, {}}},
+          {"ReciprocalGrad", {true, {}}},
+          {"Square", {true, {}}},
+          {"Expm1", {true, {}}},
+          {"Log", {true, {}}},
+          {"Log1p", {true, {}}},
+          {"TanhGrad", {true, {}}},
+          {"SigmoidGrad", {true, {}}},
+          {"Sign", {true, {}}},
+          {"Sin", {true, {}}},
+          {"Cos", {true, {}}},
+          {"Tan", {true, {}}},
+          {"Add", {true, {}}},
+          {"Sub", {true, {}}},
+          {"Mul", {true, {}}},
+          {"Div", {true, {}}},
+          {"RealDiv", {true, {}}},
+          {"Maximum", {true, {}}},
+          {"Minimum", {true, {}}},
+          {"SquaredDifference", {true, {}}},
+          {"Select", {true, {}}},
+          {"SparseMatMul", {true, {}}},
+          {"BatchMatMul", {true, {}}},
+          {"Complex", {true, {}}},
+          {"Real", {true, {}}},
+          {"Imag", {true, {}}},
+          {"Angle", {true, {}}},
+          {"Conj", {true, {}}},
+          {"Cast", {true, {}}},
+          {"Cross", {true, {}}},
+          {"Cumsum", {true, {}}},
+          {"Cumprod", {true, {}}},
+          {"ReadVariableOp", {true, {}}},
+          {"VarHandleOp", {true, {}}},
+          {"Shape", {true, {}}},
+          {"StridedSlice", {true, {}}},
+          {"Fill", {true, {}}},
+
+          // Ops that don't require a subset of outputs.
+          {"FusedBatchNorm", {false, {0, 1, 2}}},
+      });
+
+  auto it = m->find(op_name);
+
+  if (it == m->end()) return false;
+
+  *output = &it->second;
+  return true;
+}
+
+// Returns a pair where the first value of the pair indicates whether or not all
+// inputs are unused. If the first value is false, the second value is a
+// set that identifies which of the input indices are unused.
+bool OpGradientDoesntRequireInputIndices(
+    const string& op_name,
+    std::pair<bool, tensorflow::gtl::FlatSet<int>>** output) {
+  static tensorflow::gtl::FlatMap<
+      string, std::pair<bool, tensorflow::gtl::FlatSet<int>>>* m =
+      new tensorflow::gtl::FlatMap<
+          string, std::pair<bool, tensorflow::gtl::FlatSet<int>>>({
+          // Ops that don't require any inputs.
+          {"Identity", {true, {}}},
+          {"Softmax", {true, {}}},
+          {"LogSoftmax", {true, {}}},
+          {"BiasAdd", {true, {}}},
+          {"Relu", {true, {}}},
+          {"Relu6", {true, {}}},
+          {"Elu", {true, {}}},
+          {"Selu", {true, {}}},
+          {"SparseSoftmaxCrossEntropyWithLogits", {true, {}}},
+          {"Neg", {true, {}}},
+          {"Inv", {true, {}}},
+          {"Reciprocal", {true, {}}},
+          {"Sqrt", {true, {}}},
+          {"Exp", {true, {}}},
+          {"Tanh", {true, {}}},
+          {"Sigmoid", {true, {}}},
+          {"Real", {true, {}}},
+          {"Imag", {true, {}}},
+          {"Conj", {true, {}}},
+          {"ReadVariableOp", {true, {}}},
+          {"VarHandleOp", {true, {}}},
+          {"Shape", {true, {}}},
+          {"Fill", {true, {}}},
+
+          // Ops that don't require a subset of inputs.
+          {"FusedBatchNorm", {false, {2}}},
+      });
+
+  auto it = m->find(op_name);
+
+  if (it == m->end()) return false;
+
+  *output = &it->second;
+  return true;
 }
 
 PyObject* CopySequenceSettingIndicesToNull(
     PyObject* seq, const tensorflow::gtl::FlatSet<int>& indices) {
   tensorflow::Safe_PyObjectPtr fast_seq(
       PySequence_Fast(seq, "unable to allocate"));
-  int len = PySequence_Fast_GET_SIZE(fast_seq.get());
-  PyObject** fast_seq_array = PySequence_Fast_ITEMS(fast_seq.get());
-  PyObject* result = PyTuple_New(len);
-  for (int i = 0; i < len; i++) {
+  PyObject* result = PyTuple_New(PySequence_Fast_GET_SIZE(fast_seq.get()));
+  for (int i = 0; i < PySequence_Fast_GET_SIZE(fast_seq.get()); i++) {
     PyObject* item;
     if (indices.find(i) != indices.end()) {
       item = Py_None;
     } else {
-      item = fast_seq_array[i];
+      item = PySequence_Fast_GET_ITEM(fast_seq.get(), i);
     }
     Py_INCREF(item);
     PyTuple_SET_ITEM(result, i, item);
@@ -3242,10 +2419,70 @@ PyObject* CopySequenceSettingIndicesToNull(
   return result;
 }
 
+// Calls the registered forward_gradient_function, computing `output_tangents`
+// from `input_tangents`. `output_tangents` must not be null.
+//
+// `op_name`, `attrs`, `inputs`, and `results` describe the operation for which
+// the forward function is being called.
+tensorflow::Status CallForwardGradientFunction(
+    PyObject* op_name, PyObject* attrs, PyObject* inputs, PyObject* results,
+    const std::vector<PyObject*>& input_tangents,
+    std::vector<PyObject*>* output_tangents) {
+  if (forward_gradient_function == nullptr) {
+    return tensorflow::errors::Internal(
+        "No forward gradient function registered.");
+  }
+  tensorflow::Safe_PyObjectPtr py_input_tangents(
+      PyTuple_New(input_tangents.size()));
+  for (int i = 0; i < input_tangents.size(); ++i) {
+    PyObject* element;
+    if (input_tangents[i] == nullptr) {
+      element = Py_None;
+    } else {
+      element = input_tangents[i];
+    }
+    Py_INCREF(element);
+    PyTuple_SET_ITEM(py_input_tangents.get(), i, element);
+  }
+  // Normalize the input sequence to a tuple so it works with function
+  // caching; otherwise it may be an opaque _InputList object.
+  tensorflow::Safe_PyObjectPtr input_tuple(PySequence_Tuple(inputs));
+  tensorflow::Safe_PyObjectPtr callback_args(
+      Py_BuildValue("OOOOO", op_name, attrs, input_tuple.get(), results,
+                    py_input_tangents.get()));
+  tensorflow::Safe_PyObjectPtr py_result(
+      PyObject_CallObject(forward_gradient_function, callback_args.get()));
+  if (py_result == nullptr || PyErr_Occurred()) {
+    return tensorflow::errors::Internal(
+        "forward gradient function threw exceptions");
+  }
+  if (py_result.get() == Py_None) {
+    // No connected gradients.
+    return tensorflow::Status::OK();
+  }
+  tensorflow::Safe_PyObjectPtr fast_result(PySequence_Fast(
+      py_result.get(), "expected a sequence of forward gradients"));
+  if (fast_result == nullptr) {
+    return tensorflow::errors::InvalidArgument(
+        "forward gradient function did not return a sequence.");
+  }
+  int len = PySequence_Fast_GET_SIZE(fast_result.get());
+  output_tangents->reserve(len);
+  for (int i = 0; i < len; ++i) {
+    PyObject* item = PySequence_Fast_GET_ITEM(fast_result.get(), i);
+    if (item == Py_None) {
+      output_tangents->push_back(nullptr);
+    } else {
+      Py_INCREF(item);
+      output_tangents->push_back(item);
+    }
+  }
+  return tensorflow::Status::OK();
+}
+
 PyObject* RecordGradient(PyObject* op_name, PyObject* inputs, PyObject* attrs,
-                         PyObject* results,
-                         PyObject* forward_pass_name_scope = nullptr) {
-  std::vector<int64_t> input_ids = MakeTensorIDList(inputs);
+                         PyObject* results, PyObject* name) {
+  std::vector<tensorflow::int64> input_ids = MakeTensorIDList(inputs);
   if (PyErr_Occurred()) return nullptr;
   std::vector<tensorflow::DataType> input_dtypes = MakeTensorDtypeList(inputs);
   if (PyErr_Occurred()) return nullptr;
@@ -3271,15 +2508,15 @@ PyObject* RecordGradient(PyObject* op_name, PyObject* inputs, PyObject* attrs,
 
   PyObject* op_outputs;
   bool op_outputs_tuple_created = false;
+  std::pair<bool, tensorflow::gtl::FlatSet<int>>* outputs_not_required;
 
-  if (const auto unused_output_indices =
-          OpGradientUnusedOutputIndices(c_op_name)) {
-    if (unused_output_indices->empty()) {
+  if (OpGradientDoesntRequireOutputIndices(c_op_name, &outputs_not_required)) {
+    if (outputs_not_required->first) {
       op_outputs = Py_None;
     } else {
       op_outputs_tuple_created = true;
-      op_outputs =
-          CopySequenceSettingIndicesToNull(results, *unused_output_indices);
+      op_outputs = CopySequenceSettingIndicesToNull(
+          results, outputs_not_required->second);
     }
   } else {
     op_outputs = results;
@@ -3287,61 +2524,42 @@ PyObject* RecordGradient(PyObject* op_name, PyObject* inputs, PyObject* attrs,
 
   PyObject* op_inputs;
   bool op_inputs_tuple_created = false;
+  std::pair<bool, tensorflow::gtl::FlatSet<int>>* inputs_not_required;
 
-  if (const auto unused_input_indices =
-          OpGradientUnusedInputIndices(c_op_name)) {
-    if (unused_input_indices->empty()) {
+  if (OpGradientDoesntRequireInputIndices(c_op_name, &inputs_not_required)) {
+    if (inputs_not_required->first) {
       op_inputs = Py_None;
     } else {
       op_inputs_tuple_created = true;
       op_inputs =
-          CopySequenceSettingIndicesToNull(inputs, *unused_input_indices);
+          CopySequenceSettingIndicesToNull(inputs, inputs_not_required->second);
     }
   } else {
     op_inputs = inputs;
   }
 
-  tensorflow::eager::ForwardFunction<PyObject> py_forward_function(
+  tensorflow::eager::ForwardFunction<PyObject> forward_function(
       [op_name, attrs, inputs, results](
           const std::vector<PyObject*>& input_tangents,
-          std::vector<PyObject*>* output_tangents, bool use_batch) {
-        return CallJVPFunction(op_name, attrs, inputs, results, input_tangents,
-                               output_tangents, use_batch);
+          std::vector<PyObject*>* output_tangents) {
+        return CallForwardGradientFunction(op_name, attrs, inputs, results,
+                                           input_tangents, output_tangents);
       });
-  tensorflow::eager::ForwardFunction<PyObject>* forward_function;
-  if (c_op_name == "While" || c_op_name == "StatelessWhile" ||
-      c_op_name == "If" || c_op_name == "StatelessIf") {
-    // Control flow contains non-hashable attributes. Handling them in Python is
-    // a headache, so instead we'll stay as close to GradientTape's handling as
-    // possible (a null forward function means the accumulator forwards to a
-    // tape).
-    //
-    // This is safe to do since we'll only see control flow when graph building,
-    // in which case we can rely on pruning.
-    forward_function = nullptr;
-  } else {
-    forward_function = &py_forward_function;
-  }
 
   PyObject* num_inputs = PyLong_FromLong(PySequence_Size(inputs));
 
-  if (!forward_pass_name_scope) forward_pass_name_scope = Py_None;
-
   TapeSetRecordOperation(
       op_name, inputs, results, input_ids, input_dtypes,
-      [op_name, attrs, num_inputs, op_inputs, op_outputs,
-       forward_pass_name_scope]() {
+      [op_name, attrs, num_inputs, op_inputs, op_outputs]() {
         Py_INCREF(op_name);
         Py_INCREF(attrs);
         Py_INCREF(num_inputs);
         Py_INCREF(op_inputs);
         Py_INCREF(op_outputs);
-        Py_INCREF(forward_pass_name_scope);
         PyBackwardFunction* function = new PyBackwardFunction(
-            [op_name, attrs, num_inputs, op_inputs, op_outputs,
-             forward_pass_name_scope](
+            [op_name, attrs, num_inputs, op_inputs, op_outputs](
                 PyObject* output_grads,
-                const std::vector<int64_t>& unneeded_gradients) {
+                const std::vector<tensorflow::int64>& unneeded_gradients) {
               if (PyErr_Occurred()) {
                 return static_cast<PyObject*>(nullptr);
               }
@@ -3359,9 +2577,8 @@ PyObject* RecordGradient(PyObject* op_name, PyObject* inputs, PyObject* attrs,
                 skip_input_indices.reset(Py_None);
               }
               tensorflow::Safe_PyObjectPtr callback_args(Py_BuildValue(
-                  "OOOOOOOO", op_name, attrs, num_inputs, op_inputs, op_outputs,
-                  output_grads, skip_input_indices.get(),
-                  forward_pass_name_scope));
+                  "OOOOOOO", op_name, attrs, num_inputs, op_inputs, op_outputs,
+                  output_grads, skip_input_indices.get()));
 
               tensorflow::Safe_PyObjectPtr result(
                   PyObject_CallObject(gradient_function, callback_args.get()));
@@ -3372,26 +2589,21 @@ PyObject* RecordGradient(PyObject* op_name, PyObject* inputs, PyObject* attrs,
             });
         return function;
       },
-      [op_name, attrs, num_inputs, op_inputs, op_outputs,
-       forward_pass_name_scope](PyBackwardFunction* backward_function) {
+      [op_name, attrs, num_inputs, op_inputs,
+       op_outputs](PyBackwardFunction* backward_function) {
         Py_DECREF(op_name);
         Py_DECREF(attrs);
         Py_DECREF(num_inputs);
         Py_DECREF(op_inputs);
         Py_DECREF(op_outputs);
-        Py_DECREF(forward_pass_name_scope);
 
         delete backward_function;
       },
-      forward_function);
+      &forward_function);
 
   Py_DECREF(num_inputs);
   if (op_outputs_tuple_created) Py_DECREF(op_outputs);
   if (op_inputs_tuple_created) Py_DECREF(op_inputs);
-
-  if (PyErr_Occurred()) {
-    return nullptr;
-  }
 
   Py_RETURN_NONE;
 }
@@ -3404,7 +2616,6 @@ void MaybeNotifyVariableAccessed(PyObject* input) {
       PyObject_GetAttrString(input, "_trainable"));
   if (trainable.get() == Py_False) return;
   TFE_Py_TapeVariableAccessed(input);
-  TFE_Py_VariableWatcherVariableAccessed(input);
 }
 
 bool ReadVariableOp(const FastPathOpExecInfo& parent_op_exec_info,
@@ -3414,12 +2625,7 @@ bool ReadVariableOp(const FastPathOpExecInfo& parent_op_exec_info,
 
   TFE_Op* op = TFE_NewOp(parent_op_exec_info.ctx, "ReadVariableOp", status);
   auto cleaner = tensorflow::gtl::MakeCleanup([op] { TFE_DeleteOp(op); });
-  if (tensorflow::MaybeRaiseExceptionFromTFStatus(status, nullptr))
-    return false;
-
-  TFE_OpSetDevice(op, parent_op_exec_info.device_name, status);
-  if (tensorflow::MaybeRaiseExceptionFromTFStatus(status, nullptr))
-    return false;
+  if (MaybeRaiseExceptionFromTFStatus(status, nullptr)) return false;
 
   // Set dtype
   DCHECK(PyObject_HasAttrString(input, "_dtype"));
@@ -3430,18 +2636,19 @@ bool ReadVariableOp(const FastPathOpExecInfo& parent_op_exec_info,
   }
   TFE_OpSetAttrType(op, "dtype", static_cast<TF_DataType>(value));
 
+  TFE_OpSetDevice(op, parent_op_exec_info.device_name, status);
+  if (MaybeRaiseExceptionFromTFStatus(status, nullptr)) return false;
+
   // Get handle
   tensorflow::Safe_PyObjectPtr handle(PyObject_GetAttrString(input, "_handle"));
   if (!EagerTensor_CheckExact(handle.get())) return false;
   TFE_OpAddInput(op, EagerTensor_Handle(handle.get()), status);
-  if (tensorflow::MaybeRaiseExceptionFromTFStatus(status, nullptr))
-    return false;
+  if (MaybeRaiseExceptionFromTFStatus(status, nullptr)) return false;
 
   int num_retvals = 1;
   TFE_TensorHandle* output_handle;
   TFE_Execute(op, &output_handle, &num_retvals, status);
-  if (tensorflow::MaybeRaiseExceptionFromTFStatus(status, nullptr))
-    return false;
+  if (MaybeRaiseExceptionFromTFStatus(status, nullptr)) return false;
 
   // Always create the py object (and correctly DECREF it) from the returned
   // value, else the data will leak.
@@ -3458,8 +2665,8 @@ bool ReadVariableOp(const FastPathOpExecInfo& parent_op_exec_info,
 
     tensorflow::Safe_PyObjectPtr op_string(
         GetPythonObjectFromString("ReadVariableOp"));
-    if (!RecordGradient(op_string.get(), inputs.get(), Py_None,
-                        outputs.get())) {
+    if (!RecordGradient(op_string.get(), inputs.get(), Py_None, outputs.get(),
+                        Py_None)) {
       return false;
     }
   }
@@ -3502,7 +2709,7 @@ bool ConvertToTensor(
   TFE_TensorHandle* handle = tensorflow::ConvertToEagerTensor(
       op_exec_info.ctx, input, dtype_hint, op_exec_info.device_name);
   if (handle == nullptr) {
-    return tensorflow::MaybeRaiseExceptionFromTFStatus(status, nullptr);
+    return MaybeRaiseExceptionFromTFStatus(status, nullptr);
   }
 
   output_handle->reset(EagerTensorFromHandle(handle));
@@ -3547,7 +2754,7 @@ bool AddInputToOp(FastPathOpExecInfo* op_exec_info, PyObject* input,
     TFE_OpSetAttrType(op, input_arg.type_attr().data(), dtype);
     if (flattened_attrs != nullptr) {
       flattened_attrs->emplace_back(
-          GetPythonObjectFromString(input_arg.type_attr()));
+          GetPythonObjectFromString(input_arg.type_attr().data()));
       flattened_attrs->emplace_back(PyLong_FromLong(dtype));
     }
   }
@@ -3557,11 +2764,30 @@ bool AddInputToOp(FastPathOpExecInfo* op_exec_info, PyObject* input,
   }
 
   TFE_OpAddInput(op, input_handle, status);
-  if (tensorflow::MaybeRaiseExceptionFromTFStatus(status, nullptr)) {
+  if (MaybeRaiseExceptionFromTFStatus(status, nullptr)) {
     return false;
   }
 
   return true;
+}
+
+const tensorflow::OpDef* GetOpDef(PyObject* py_op_name) {
+  const char* op_name = TFE_GetPythonString(py_op_name);
+  if (op_name == nullptr) {
+    PyErr_SetString(PyExc_TypeError,
+                    Printf("expected a string for op_name, got %s instead",
+                           py_op_name->ob_type->tp_name)
+                        .c_str());
+    return nullptr;
+  }
+
+  const tensorflow::OpRegistrationData* op_reg_data = nullptr;
+  const tensorflow::Status lookup_status =
+      tensorflow::OpRegistry::Global()->LookUp(op_name, &op_reg_data);
+  if (MaybeRaiseExceptionFromStatus(lookup_status, nullptr)) {
+    return nullptr;
+  }
+  return &op_reg_data->op_def;
 }
 
 const char* GetDeviceName(PyObject* py_device_name) {
@@ -3595,39 +2821,41 @@ bool RaiseIfNotPySequence(PyObject* seq, const string& attr_name) {
 
 bool RunCallbacks(
     const FastPathOpExecInfo& op_exec_info, PyObject* args,
-    int num_inferred_attrs,
-    const std::vector<tensorflow::Safe_PyObjectPtr>& flattened_inputs,
-    const std::vector<tensorflow::Safe_PyObjectPtr>& flattened_attrs,
+    const std::vector<tensorflow::Safe_PyObjectPtr>* const flattened_inputs,
+    const std::vector<tensorflow::Safe_PyObjectPtr>* const flattened_attrs,
     PyObject* flattened_result) {
-  DCHECK(op_exec_info.run_callbacks);
+  if (!op_exec_info.run_callbacks) return true;
 
-  tensorflow::Safe_PyObjectPtr inputs(PyTuple_New(flattened_inputs.size()));
-  for (int i = 0; i < flattened_inputs.size(); i++) {
-    PyObject* input = flattened_inputs[i].get();
+  tensorflow::Safe_PyObjectPtr inputs(PyTuple_New(flattened_inputs->size()));
+  for (int i = 0; i < flattened_inputs->size(); i++) {
+    PyObject* input = (*flattened_inputs)[i].get();
     Py_INCREF(input);
     PyTuple_SET_ITEM(inputs.get(), i, input);
   }
 
-  int num_non_inferred_attrs = PyTuple_GET_SIZE(args) - num_inferred_attrs;
-  int num_attrs = flattened_attrs.size() + num_non_inferred_attrs;
+  int num_non_inferred_attrs = PyTuple_GET_SIZE(args) -
+                               op_exec_info.op_def->input_arg_size() -
+                               kFastPathExecuteInputStartIndex;
+  int num_attrs = flattened_attrs->size() + num_non_inferred_attrs;
   tensorflow::Safe_PyObjectPtr attrs(PyTuple_New(num_attrs));
 
   for (int i = 0; i < num_non_inferred_attrs; i++) {
-    auto* attr = PyTuple_GET_ITEM(args, num_inferred_attrs + i);
+    auto* attr =
+        PyTuple_GET_ITEM(args, kFastPathExecuteInputStartIndex +
+                                   op_exec_info.op_def->input_arg_size() + i);
     Py_INCREF(attr);
     PyTuple_SET_ITEM(attrs.get(), i, attr);
   }
-
   for (int i = num_non_inferred_attrs; i < num_attrs; i++) {
     PyObject* attr_or_name =
-        flattened_attrs.at(i - num_non_inferred_attrs).get();
+        flattened_attrs->at(i - num_non_inferred_attrs).get();
     Py_INCREF(attr_or_name);
     PyTuple_SET_ITEM(attrs.get(), i, attr_or_name);
   }
 
   if (op_exec_info.run_gradient_callback) {
     if (!RecordGradient(op_exec_info.op_name, inputs.get(), attrs.get(),
-                        flattened_result)) {
+                        flattened_result, op_exec_info.name)) {
       return false;
     }
   }
@@ -3661,34 +2889,24 @@ bool RunCallbacks(
 
 }  // namespace
 
-PyObject* TFE_Py_FastPathExecute_C(PyObject* args) {
-  tensorflow::profiler::TraceMe activity(
-      "TFE_Py_FastPathExecute_C", tensorflow::profiler::TraceMeLevel::kInfo);
+PyObject* TFE_Py_FastPathExecute_C(PyObject*, PyObject* args) {
   Py_ssize_t args_size = PyTuple_GET_SIZE(args);
-  if (args_size < FAST_PATH_EXECUTE_ARG_INPUT_START) {
+  if (args_size < kFastPathExecuteInputStartIndex) {
     PyErr_SetString(
         PyExc_ValueError,
         Printf("There must be at least %d items in the input tuple.",
-               FAST_PATH_EXECUTE_ARG_INPUT_START)
+               kFastPathExecuteInputStartIndex)
             .c_str());
     return nullptr;
   }
 
   FastPathOpExecInfo op_exec_info;
 
-  PyObject* py_eager_context =
-      PyTuple_GET_ITEM(args, FAST_PATH_EXECUTE_ARG_CONTEXT);
-
-  // TODO(edoper): Use interned string here
-  PyObject* eager_context_handle =
-      PyObject_GetAttrString(py_eager_context, "_context_handle");
-
-  TFE_Context* ctx = reinterpret_cast<TFE_Context*>(
-      PyCapsule_GetPointer(eager_context_handle, nullptr));
-  op_exec_info.ctx = ctx;
+  op_exec_info.ctx = reinterpret_cast<TFE_Context*>(
+      PyCapsule_GetPointer(PyTuple_GET_ITEM(args, 0), nullptr));
   op_exec_info.args = args;
 
-  if (ctx == nullptr) {
+  if (op_exec_info.ctx == nullptr) {
     // The context hasn't been initialized. It will be in the slow path.
     RaiseFallbackException(
         "This function does not handle the case of the path where "
@@ -3696,87 +2914,66 @@ PyObject* TFE_Py_FastPathExecute_C(PyObject* args) {
     return nullptr;
   }
 
-  auto* tld = tensorflow::GetEagerContextThreadLocalData(py_eager_context);
-  if (tld == nullptr) {
-    return nullptr;
-  }
-  op_exec_info.device_name = GetDeviceName(tld->device_name.get());
-  op_exec_info.callbacks = tld->op_callbacks.get();
+  op_exec_info.device_name = GetDeviceName(PyTuple_GET_ITEM(args, 1));
+  op_exec_info.op_name = PyTuple_GET_ITEM(args, 2);
+  op_exec_info.op_def = GetOpDef(op_exec_info.op_name);
+  if (op_exec_info.op_def == nullptr) return nullptr;
+  op_exec_info.name = PyTuple_GET_ITEM(args, 3);
+  op_exec_info.callbacks = PyTuple_GET_ITEM(args, 4);
 
-  op_exec_info.op_name = PyTuple_GET_ITEM(args, FAST_PATH_EXECUTE_ARG_OP_NAME);
-  op_exec_info.name = PyTuple_GET_ITEM(args, FAST_PATH_EXECUTE_ARG_NAME);
+  const tensorflow::OpDef* op_def = op_exec_info.op_def;
 
   // TODO(nareshmodi): Add a benchmark for the fast-path with gradient callbacks
   // (similar to benchmark_tf_gradient_function_*). Also consider using an
   // InlinedVector for flattened_attrs and flattened_inputs if the benchmarks
   // point out problems with heap allocs.
-  op_exec_info.run_gradient_callback =
-      !*ThreadTapeIsStopped() && HasAccumulatorOrTape();
+  op_exec_info.run_gradient_callback = !*ThreadTapeIsStopped() && HasTape();
   op_exec_info.run_post_exec_callbacks =
       op_exec_info.callbacks != Py_None &&
       PyList_Size(op_exec_info.callbacks) > 0;
   op_exec_info.run_callbacks = op_exec_info.run_gradient_callback ||
                                op_exec_info.run_post_exec_callbacks;
 
-  TF_Status* status = GetStatus();
-  const char* op_name = TFE_GetPythonString(op_exec_info.op_name);
-  if (op_name == nullptr) {
-    PyErr_SetString(PyExc_TypeError,
-                    Printf("expected a string for op_name, got %s instead",
-                           op_exec_info.op_name->ob_type->tp_name)
-                        .c_str());
-    return nullptr;
-  }
-
-  TFE_Op* op = GetOp(ctx, op_name, op_exec_info.device_name, status);
-
-  auto cleaner = tensorflow::gtl::MakeCleanup([status, ctx, op] {
-    ReturnStatus(status);
-    ReturnOp(ctx, op);
-  });
-
-  if (tensorflow::MaybeRaiseExceptionFromTFStatus(status, nullptr)) {
-    return nullptr;
-  }
-
-  tensorflow::unwrap(op)->SetStackTrace(tensorflow::GetStackTrace(
-      tensorflow::StackTrace::kStackTraceInitialSize));
-
-  const tensorflow::OpDef* op_def = tensorflow::unwrap(op)->OpDef();
-  if (op_def == nullptr) return nullptr;
-
-  if (args_size <
-      FAST_PATH_EXECUTE_ARG_INPUT_START + op_def->input_arg_size()) {
+  if (args_size < kFastPathExecuteInputStartIndex + op_def->input_arg_size()) {
     PyErr_SetString(
         PyExc_ValueError,
         Printf("Tuple size smaller than intended. Expected to be at least %d, "
                "was %ld",
-               FAST_PATH_EXECUTE_ARG_INPUT_START + op_def->input_arg_size(),
+               kFastPathExecuteInputStartIndex + op_def->input_arg_size(),
                args_size)
             .c_str());
     return nullptr;
   }
 
-  if (!CheckInputsOk(args, FAST_PATH_EXECUTE_ARG_INPUT_START, *op_def)) {
+  if (!CheckInputsOk(args, kFastPathExecuteInputStartIndex, *op_def)) {
     RaiseFallbackException(
         "This function does not handle the case of the path where "
         "all inputs are not already EagerTensors.");
     return nullptr;
   }
 
-  op_exec_info.attr_to_inputs_map = GetAttrToInputsMapHoldingGIL(*op_def);
-  op_exec_info.default_dtypes = GetAttrToDefaultsMapHoldingGIL(*op_def);
+  op_exec_info.attr_to_inputs_map = GetAttrToInputsMap(*op_def);
+
+  TF_Status* status = TF_NewStatus();
+  TFE_Op* op = TFE_NewOp(op_exec_info.ctx, op_def->name().c_str(), status);
+  auto cleaner = tensorflow::gtl::MakeCleanup([status, op] {
+    TF_DeleteStatus(status);
+    TFE_DeleteOp(op);
+  });
+  if (MaybeRaiseExceptionFromTFStatus(status, nullptr)) {
+    return nullptr;
+  }
 
   // Mapping of attr name to size - used to calculate the number of values
   // to be expected by the TFE_Execute run.
-  tensorflow::gtl::FlatMap<string, int64_t> attr_list_sizes;
+  tensorflow::gtl::FlatMap<string, tensorflow::int64> attr_list_sizes;
 
   // Set non-inferred attrs, including setting defaults if the attr is passed in
   // as None.
-  for (int i = FAST_PATH_EXECUTE_ARG_INPUT_START + op_def->input_arg_size();
+  for (int i = kFastPathExecuteInputStartIndex + op_def->input_arg_size();
        i < args_size; i += 2) {
     PyObject* py_attr_name = PyTuple_GET_ITEM(args, i);
-    const char* attr_name = TFE_GetPythonString(py_attr_name);
+    const tensorflow::StringPiece attr_name(TFE_GetPythonString(py_attr_name));
     PyObject* py_attr_value = PyTuple_GET_ITEM(args, i + 1);
 
     // Not creating an index since most of the time there are not more than a
@@ -3784,11 +2981,11 @@ PyObject* TFE_Py_FastPathExecute_C(PyObject* args) {
     // TODO(nareshmodi): Maybe include the index as part of the
     // OpRegistrationData.
     for (const auto& attr : op_def->attr()) {
-      if (tensorflow::StringPiece(attr_name) == attr.name()) {
-        SetOpAttrWithDefaults(ctx, op, attr, attr_name, py_attr_value,
-                              &attr_list_sizes, status);
+      if (attr_name == attr.name()) {
+        SetOpAttrWithDefaults(op_exec_info.ctx, op, attr, attr_name.data(),
+                              py_attr_value, &attr_list_sizes, status);
 
-        if (!status->status.ok()) {
+        if (TF_GetCode(status) != TF_OK) {
           VLOG(1) << "Falling back to slow path for Op \"" << op_def->name()
                   << "\" since we are unable to set the value for attr \""
                   << attr.name() << "\" due to: " << TF_Message(status);
@@ -3799,6 +2996,11 @@ PyObject* TFE_Py_FastPathExecute_C(PyObject* args) {
         break;
       }
     }
+  }
+
+  TFE_OpSetDevice(op, op_exec_info.device_name, status);
+  if (MaybeRaiseExceptionFromTFStatus(status, nullptr)) {
+    return nullptr;
   }
 
   // Flat attrs and inputs as required by the record_gradient call. The attrs
@@ -3830,7 +3032,7 @@ PyObject* TFE_Py_FastPathExecute_C(PyObject* args) {
     const auto& input_arg = op_def->input_arg(i);
 
     PyObject* input =
-        PyTuple_GET_ITEM(args, FAST_PATH_EXECUTE_ARG_INPUT_START + i);
+        PyTuple_GET_ITEM(args, kFastPathExecuteInputStartIndex + i);
     if (!input_arg.number_attr().empty()) {
       // The item is a homogeneous list.
       if (!RaiseIfNotPySequence(input, input_arg.number_attr())) return nullptr;
@@ -3840,28 +3042,29 @@ PyObject* TFE_Py_FastPathExecute_C(PyObject* args) {
         return nullptr;
       }
       Py_ssize_t len = PySequence_Fast_GET_SIZE(fast_input.get());
-      PyObject** fast_input_array = PySequence_Fast_ITEMS(fast_input.get());
 
       TFE_OpSetAttrInt(op, input_arg.number_attr().data(), len);
       if (op_exec_info.run_callbacks) {
         flattened_attrs->emplace_back(
-            GetPythonObjectFromString(input_arg.number_attr()));
+            GetPythonObjectFromString(input_arg.number_attr().data()));
         flattened_attrs->emplace_back(PyLong_FromLong(len));
       }
       attr_list_sizes[input_arg.number_attr()] = len;
 
       if (len > 0) {
         // First item adds the type attr.
-        if (!AddInputToOp(&op_exec_info, fast_input_array[0], true, input_arg,
-                          flattened_attrs.get(), flattened_inputs.get(), op,
-                          status)) {
+        if (!AddInputToOp(&op_exec_info,
+                          PySequence_Fast_GET_ITEM(fast_input.get(), 0), true,
+                          input_arg, flattened_attrs.get(),
+                          flattened_inputs.get(), op, status)) {
           return nullptr;
         }
 
         for (Py_ssize_t j = 1; j < len; j++) {
           // Since the list is homogeneous, we don't need to re-add the attr.
-          if (!AddInputToOp(&op_exec_info, fast_input_array[j], false,
-                            input_arg, nullptr /* flattened_attrs */,
+          if (!AddInputToOp(&op_exec_info,
+                            PySequence_Fast_GET_ITEM(fast_input.get(), j),
+                            false, input_arg, nullptr /* flattened_attrs */,
                             flattened_inputs.get(), op, status)) {
             return nullptr;
           }
@@ -3879,14 +3082,13 @@ PyObject* TFE_Py_FastPathExecute_C(PyObject* args) {
       }
       const string& attr_name = input_arg.type_list_attr();
       Py_ssize_t len = PySequence_Fast_GET_SIZE(fast_input.get());
-      PyObject** fast_input_array = PySequence_Fast_ITEMS(fast_input.get());
       tensorflow::gtl::InlinedVector<TF_DataType, 4> attr_value(len);
       PyObject* py_attr_value = nullptr;
       if (op_exec_info.run_callbacks) {
         py_attr_value = PyTuple_New(len);
       }
       for (Py_ssize_t j = 0; j < len; j++) {
-        PyObject* py_input = fast_input_array[j];
+        PyObject* py_input = PySequence_Fast_GET_ITEM(fast_input.get(), j);
         tensorflow::Safe_PyObjectPtr py_eager_tensor;
         if (!ConvertToTensor(
                 op_exec_info, py_input, &py_eager_tensor,
@@ -3901,7 +3103,7 @@ PyObject* TFE_Py_FastPathExecute_C(PyObject* args) {
         attr_value[j] = TFE_TensorHandleDataType(input_handle);
 
         TFE_OpAddInput(op, input_handle, status);
-        if (tensorflow::MaybeRaiseExceptionFromTFStatus(status, nullptr)) {
+        if (MaybeRaiseExceptionFromTFStatus(status, nullptr)) {
           return nullptr;
         }
 
@@ -3912,7 +3114,8 @@ PyObject* TFE_Py_FastPathExecute_C(PyObject* args) {
         }
       }
       if (op_exec_info.run_callbacks) {
-        flattened_attrs->emplace_back(GetPythonObjectFromString(attr_name));
+        flattened_attrs->emplace_back(
+            GetPythonObjectFromString(attr_name.data()));
         flattened_attrs->emplace_back(py_attr_value);
       }
       TFE_OpSetAttrTypeList(op, attr_name.data(), attr_value.data(),
@@ -3928,10 +3131,10 @@ PyObject* TFE_Py_FastPathExecute_C(PyObject* args) {
     }
   }
 
-  int64_t num_outputs = 0;
+  int num_retvals = 0;
   for (int i = 0; i < op_def->output_arg_size(); i++) {
     const auto& output_arg = op_def->output_arg(i);
-    int64_t delta = 1;
+    int delta = 1;
     if (!output_arg.number_attr().empty()) {
       delta = attr_list_sizes[output_arg.number_attr()];
     } else if (!output_arg.type_list_attr().empty()) {
@@ -3942,17 +3145,8 @@ PyObject* TFE_Py_FastPathExecute_C(PyObject* args) {
           "Attributes suggest that the size of an output list is less than 0");
       return nullptr;
     }
-    num_outputs += delta;
+    num_retvals += delta;
   }
-
-  // If number of retvals is larger than int32, we error out.
-  if (static_cast<int64_t>(static_cast<int32_t>(num_outputs)) != num_outputs) {
-    PyErr_SetString(
-        PyExc_ValueError,
-        Printf("Number of outputs is too big: %ld", num_outputs).c_str());
-    return nullptr;
-  }
-  int num_retvals = num_outputs;
 
   tensorflow::gtl::InlinedVector<TFE_TensorHandle*, 2> retvals(num_retvals);
 
@@ -3960,14 +3154,16 @@ PyObject* TFE_Py_FastPathExecute_C(PyObject* args) {
   TFE_Execute(op, retvals.data(), &num_retvals, status);
   Py_END_ALLOW_THREADS;
 
-  if (!status->status.ok()) {
+  if (TF_GetCode(status) != TF_OK) {
     // Augment the status with the op_name for easier debugging similar to
     // TFE_Py_Execute.
-    status->status = tensorflow::errors::CreateWithUpdatedMessage(
-        status->status, tensorflow::strings::StrCat(
-                            TF_Message(status), " [Op:",
-                            TFE_GetPythonString(op_exec_info.op_name), "]"));
-    tensorflow::MaybeRaiseExceptionFromTFStatus(status, nullptr);
+    TF_SetStatus(status, TF_GetCode(status),
+                 tensorflow::strings::StrCat(
+                     TF_Message(status),
+                     " [Op:", TFE_GetPythonString(op_exec_info.op_name), "]")
+                     .c_str());
+
+    MaybeRaiseExceptionFromTFStatus(status, nullptr);
     return nullptr;
   }
 
@@ -3976,13 +3172,9 @@ PyObject* TFE_Py_FastPathExecute_C(PyObject* args) {
     PyList_SET_ITEM(flat_result.get(), i, EagerTensorFromHandle(retvals[i]));
   }
 
-  if (op_exec_info.run_callbacks) {
-    if (!RunCallbacks(
-            op_exec_info, args,
-            FAST_PATH_EXECUTE_ARG_INPUT_START + op_def->input_arg_size(),
-            *flattened_inputs, *flattened_attrs, flat_result.get())) {
-      return nullptr;
-    }
+  if (!RunCallbacks(op_exec_info, args, flattened_inputs.get(),
+                    flattened_attrs.get(), flat_result.get())) {
+    return nullptr;
   }
 
   // Unflatten results.
@@ -4034,13 +3226,240 @@ PyObject* TFE_Py_FastPathExecute_C(PyObject* args) {
 
 PyObject* TFE_Py_RecordGradient(PyObject* op_name, PyObject* inputs,
                                 PyObject* attrs, PyObject* results,
-                                PyObject* forward_pass_name_scope) {
-  if (*ThreadTapeIsStopped() || !HasAccumulatorOrTape()) {
+                                PyObject* name) {
+  if (*ThreadTapeIsStopped() || !HasTape()) {
     Py_RETURN_NONE;
   }
 
-  return RecordGradient(op_name, inputs, attrs, results,
-                        forward_pass_name_scope);
+  return RecordGradient(op_name, inputs, attrs, results, name);
+}
+
+namespace {
+const char kTensor[] = "T";
+const char kList[] = "L";
+const char kListEnd[] = "l";
+const char kTuple[] = "U";
+const char kTupleEnd[] = "u";
+const char kDict[] = "D";
+const char kRaw[] = "R";
+const char kShape[] = "s";
+const char kShapeDelim[] = "-";
+const char kDType[] = "d";
+const char kNone[] = "n";
+const char kCompositeTensor[] = "C";
+
+struct EncodeResult {
+  string str;
+  std::vector<PyObject*> objects;
+
+  PyObject* ToPyTuple() {
+    PyObject* result = PyTuple_New(2);
+
+    PyTuple_SET_ITEM(result, 0, GetPythonObjectFromString(str.c_str()));
+
+    if (objects.empty()) {
+      Py_INCREF(Py_None);
+      PyTuple_SET_ITEM(result, 1, Py_None);
+    } else {
+      PyObject* objects_tuple = PyTuple_New(objects.size());
+
+      for (int i = 0; i < objects.size(); i++) {
+        PyTuple_SET_ITEM(objects_tuple, i, objects[i]);
+      }
+
+      PyTuple_SET_ITEM(result, 1, objects_tuple);
+    }
+
+    return result;
+  }
+};
+
+tensorflow::Status TFE_Py_EncodeTensor(PyObject* arg,
+                                       bool include_tensor_ranks_only,
+                                       EncodeResult* result) {
+  if (EagerTensor_CheckExact(arg)) {
+    TFE_TensorHandle* t = EagerTensor_Handle(arg);
+    tensorflow::TensorShape tensor_shape;
+    TF_RETURN_IF_ERROR(t->handle->Shape(&tensor_shape));
+
+    absl::StrAppend(&result->str, kDType, t->handle->dtype);
+
+    absl::StrAppend(&result->str, kShape);
+    if (include_tensor_ranks_only) {
+      absl::StrAppend(&result->str, tensor_shape.dim_sizes().size());
+    } else {
+      for (tensorflow::int64 dim_size : tensor_shape.dim_sizes()) {
+        absl::StrAppend(&result->str, dim_size, kShapeDelim);
+      }
+    }
+    return tensorflow::Status::OK();
+  }
+
+  tensorflow::Safe_PyObjectPtr dtype_object(
+      PyObject_GetAttrString(arg, "dtype"));
+
+  if (dtype_object == nullptr) {
+    return tensorflow::errors::InvalidArgument(
+        "ops.Tensor object doesn't have dtype() attr.");
+  }
+
+  tensorflow::Safe_PyObjectPtr dtype_enum(
+      PyObject_GetAttrString(dtype_object.get(), "_type_enum"));
+
+  if (dtype_enum == nullptr) {
+    return tensorflow::errors::InvalidArgument(
+        "ops.Tensor's dtype object doesn't have _type_enum() attr.");
+  }
+
+  tensorflow::DataType dtype =
+      static_cast<tensorflow::DataType>(MakeInt(dtype_enum.get()));
+
+  absl::StrAppend(&result->str, kDType, dtype);
+
+  static char _shape_tuple[] = "_shape_tuple";
+  tensorflow::Safe_PyObjectPtr shape_tuple(
+      PyObject_CallMethod(arg, _shape_tuple, nullptr));
+
+  if (shape_tuple == nullptr) {
+    return tensorflow::errors::InvalidArgument(
+        "ops.Tensor object doesn't have _shape_tuple() method.");
+  }
+
+  if (shape_tuple.get() == Py_None) {
+    // Unknown shape, encode that directly.
+    absl::StrAppend(&result->str, kNone);
+    return tensorflow::Status::OK();
+  }
+
+  absl::StrAppend(&result->str, kShape);
+  tensorflow::Safe_PyObjectPtr shape_seq(PySequence_Fast(
+      shape_tuple.get(), "shape_tuple didn't return a sequence"));
+
+  int len = PySequence_Fast_GET_SIZE(shape_seq.get());
+
+  if (include_tensor_ranks_only) {
+    absl::StrAppend(&result->str, len);
+  } else {
+    for (int i = 0; i < len; ++i) {
+      PyObject* item = PySequence_Fast_GET_ITEM(shape_seq.get(), i);
+      if (item == Py_None) {
+        absl::StrAppend(&result->str, kNone);
+      } else {
+        absl::StrAppend(&result->str, MakeInt(item));
+      }
+    }
+  }
+  return tensorflow::Status::OK();
+}
+
+tensorflow::Status TFE_Py_EncodeArgHelper(PyObject* arg,
+                                          bool include_tensor_ranks_only,
+                                          EncodeResult* result);
+
+// This function doesn't set the type of sequence before
+tensorflow::Status TFE_Py_EncodeSequence(PyObject* arg, const char* type,
+                                         const char* end_type,
+                                         bool include_tensor_ranks_only,
+                                         EncodeResult* result) {
+  tensorflow::Safe_PyObjectPtr arg_seq(
+      PySequence_Fast(arg, "unable to create seq from list/tuple"));
+
+  absl::StrAppend(&result->str, type);
+  int len = PySequence_Fast_GET_SIZE(arg_seq.get());
+  for (int i = 0; i < len; ++i) {
+    PyObject* item = PySequence_Fast_GET_ITEM(arg_seq.get(), i);
+    if (item == Py_None) {
+      absl::StrAppend(&result->str, kNone);
+    } else {
+      TF_RETURN_IF_ERROR(
+          TFE_Py_EncodeArgHelper(item, include_tensor_ranks_only, result));
+    }
+  }
+  absl::StrAppend(&result->str, end_type);
+
+  return tensorflow::Status::OK();
+}
+
+tensorflow::Status TFE_Py_EncodeArgHelper(PyObject* arg,
+                                          bool include_tensor_ranks_only,
+                                          EncodeResult* result) {
+  if (tensorflow::swig::IsTensor(arg)) {
+    absl::StrAppend(&result->str, kTensor);
+    TF_RETURN_IF_ERROR(
+        TFE_Py_EncodeTensor(arg, include_tensor_ranks_only, result));
+  } else if (PyList_Check(arg)) {
+    TF_RETURN_IF_ERROR(TFE_Py_EncodeSequence(
+        arg, kList, kListEnd, include_tensor_ranks_only, result));
+  } else if (PyTuple_Check(arg)) {
+    TF_RETURN_IF_ERROR(TFE_Py_EncodeSequence(
+        arg, kTuple, kTupleEnd, include_tensor_ranks_only, result));
+  } else if (tensorflow::swig::IsMapping(arg)) {
+    tensorflow::Safe_PyObjectPtr keys(tensorflow::swig::MappingKeys(arg));
+    if (PyList_Sort(keys.get()) == -1) {
+      return tensorflow::errors::Internal("Unable to sort keys");
+    }
+
+    absl::StrAppend(&result->str, kDict);
+    int len = PyList_Size(keys.get());
+
+    for (int i = 0; i < len; i++) {
+      PyObject* key = PyList_GetItem(keys.get(), i);
+      TF_RETURN_IF_ERROR(
+          TFE_Py_EncodeArgHelper(key, include_tensor_ranks_only, result));
+      tensorflow::Safe_PyObjectPtr value(PyObject_GetItem(arg, key));
+      TF_RETURN_IF_ERROR(TFE_Py_EncodeArgHelper(
+          value.get(), include_tensor_ranks_only, result));
+    }
+  } else if (tensorflow::swig::IsCompositeTensor(arg)) {
+    absl::StrAppend(&result->str, kCompositeTensor);
+
+    // Add the typespec to the list of objects.  (Do *not* use a weakref,
+    // since the type spec is often a temporary object.)
+    PyObject* type_spec(PyObject_GetAttrString(arg, "_type_spec"));
+    if (type_spec == nullptr) {
+      return tensorflow::errors::InvalidArgument(
+          "Error while reading CompositeTensor._type_spec.");
+    }
+    result->objects.push_back(type_spec);
+  } else {
+    PyObject* object = PyWeakref_NewRef(arg, nullptr);
+
+    if (object == nullptr) {
+      PyErr_Clear();
+
+      object = arg;
+      Py_INCREF(object);
+    }
+
+    absl::StrAppend(&result->str, kRaw);
+    result->objects.push_back(object);
+  }
+
+  return tensorflow::Status::OK();
+}
+
+}  // namespace
+
+// `defun` uses dtypes and shapes instead of `Tensors` as cache keys. Dtypes
+// are used because TensorFlow graphs are not parametric w.r.t. dtypes. Shapes
+// are used for both performance reasons, as much TensorFlow code specializes
+// on known shapes to produce slimmer graphs, and correctness, as some
+// high-level APIs require shapes to be fully-known.
+//
+// `include_tensor_ranks_only` allows caching on arguments excluding shape info,
+// so that a slow path using relaxed shape can rely on a cache key that excludes
+// shapes.
+//
+// TODO(nareshmodi): Add support for sparse tensors.
+PyObject* TFE_Py_EncodeArg(PyObject* arg, bool include_tensor_ranks_only) {
+  EncodeResult result;
+  const auto status =
+      TFE_Py_EncodeArgHelper(arg, include_tensor_ranks_only, &result);
+  if (MaybeRaiseExceptionFromStatus(status, nullptr)) {
+    return nullptr;
+  }
+
+  return result.ToPyTuple();
 }
 
 // A method prints incoming messages directly to Python's
@@ -4080,159 +3499,29 @@ void TFE_Py_EnableInteractivePythonLogging() {
 }
 
 namespace {
-// TODO(mdan): Clean this. Maybe by decoupling context lifetime from Python GC?
-// Weak reference to the Python Context (see tensorflow/python/eager/context.py)
-// object currently active. This object is opaque and wrapped inside a Python
-// Capsule. However, the EagerContext object it holds is tracked by the
-// global_c_eager_context object.
-// Also see common_runtime/eager/context.cc.
-PyObject* global_py_eager_context = nullptr;
+// weak reference to Python Context object currently active
+PyObject* weak_eager_context = nullptr;
 }  // namespace
 
 PyObject* TFE_Py_SetEagerContext(PyObject* py_context) {
-  Py_XDECREF(global_py_eager_context);
-  global_py_eager_context = PyWeakref_NewRef(py_context, nullptr);
-  if (global_py_eager_context == nullptr) {
+  Py_XDECREF(weak_eager_context);
+  weak_eager_context = PyWeakref_NewRef(py_context, nullptr);
+  if (weak_eager_context == nullptr) {
     return nullptr;
   }
   Py_RETURN_NONE;
 }
 
 PyObject* GetPyEagerContext() {
-  if (global_py_eager_context == nullptr) {
+  if (weak_eager_context == nullptr) {
     PyErr_SetString(PyExc_RuntimeError, "Python eager context is not set");
     return nullptr;
   }
-  PyObject* py_context = PyWeakref_GET_OBJECT(global_py_eager_context);
+  PyObject* py_context = PyWeakref_GET_OBJECT(weak_eager_context);
   if (py_context == Py_None) {
-    PyErr_SetString(PyExc_RuntimeError,
-                    "Python eager context has been destroyed");
+    PyErr_SetString(PyExc_RuntimeError, "Eager context has been destroyed");
     return nullptr;
   }
   Py_INCREF(py_context);
   return py_context;
 }
-
-namespace {
-
-// Default values for thread_local_data fields.
-struct EagerContextThreadLocalDataDefaults {
-  tensorflow::Safe_PyObjectPtr is_eager;
-  tensorflow::Safe_PyObjectPtr device_spec;
-};
-
-// Maps each py_eager_context object to its thread_local_data.
-//
-// Note: we need to use the python Context object as the key here (and not
-// its handle object), because the handle object isn't created until the
-// context is initialized; but thread_local_data is potentially accessed
-// before then.
-using EagerContextThreadLocalDataMap = absl::flat_hash_map<
-    PyObject*, std::unique_ptr<tensorflow::EagerContextThreadLocalData>>;
-thread_local EagerContextThreadLocalDataMap*
-    eager_context_thread_local_data_map = nullptr;
-
-// Maps each py_eager_context object to default values.
-using EagerContextThreadLocalDataDefaultsMap =
-    absl::flat_hash_map<PyObject*, EagerContextThreadLocalDataDefaults>;
-EagerContextThreadLocalDataDefaultsMap*
-    eager_context_thread_local_data_defaults = nullptr;
-
-}  // namespace
-
-namespace tensorflow {
-
-void MakeEagerContextThreadLocalData(PyObject* py_eager_context,
-                                     PyObject* is_eager,
-                                     PyObject* device_spec) {
-  DCheckPyGilState();
-  if (eager_context_thread_local_data_defaults == nullptr) {
-    absl::LeakCheckDisabler disabler;
-    eager_context_thread_local_data_defaults =
-        new EagerContextThreadLocalDataDefaultsMap();
-  }
-  if (eager_context_thread_local_data_defaults->count(py_eager_context) > 0) {
-    PyErr_SetString(PyExc_AssertionError,
-                    "MakeEagerContextThreadLocalData may not be called "
-                    "twice on the same eager Context object.");
-  }
-
-  auto& defaults =
-      (*eager_context_thread_local_data_defaults)[py_eager_context];
-  Py_INCREF(is_eager);
-  defaults.is_eager.reset(is_eager);
-  Py_INCREF(device_spec);
-  defaults.device_spec.reset(device_spec);
-}
-
-EagerContextThreadLocalData* GetEagerContextThreadLocalData(
-    PyObject* py_eager_context) {
-  if (eager_context_thread_local_data_defaults == nullptr) {
-    PyErr_SetString(PyExc_AssertionError,
-                    "MakeEagerContextThreadLocalData must be called "
-                    "before GetEagerContextThreadLocalData.");
-    return nullptr;
-  }
-  auto defaults =
-      eager_context_thread_local_data_defaults->find(py_eager_context);
-  if (defaults == eager_context_thread_local_data_defaults->end()) {
-    PyErr_SetString(PyExc_AssertionError,
-                    "MakeEagerContextThreadLocalData must be called "
-                    "before GetEagerContextThreadLocalData.");
-    return nullptr;
-  }
-
-  if (eager_context_thread_local_data_map == nullptr) {
-    absl::LeakCheckDisabler disabler;
-    eager_context_thread_local_data_map = new EagerContextThreadLocalDataMap();
-  }
-  auto& thread_local_data =
-      (*eager_context_thread_local_data_map)[py_eager_context];
-
-  if (!thread_local_data) {
-    thread_local_data.reset(new EagerContextThreadLocalData());
-
-    Safe_PyObjectPtr is_eager(
-        PyObject_CallFunctionObjArgs(defaults->second.is_eager.get(), nullptr));
-    if (!is_eager) return nullptr;
-    thread_local_data->is_eager = PyObject_IsTrue(is_eager.get());
-
-#if PY_MAJOR_VERSION >= 3
-    PyObject* scope_name = PyUnicode_FromString("");
-#else
-    PyObject* scope_name = PyString_FromString("");
-#endif
-    thread_local_data->scope_name.reset(scope_name);
-
-#if PY_MAJOR_VERSION >= 3
-    PyObject* device_name = PyUnicode_FromString("");
-#else
-    PyObject* device_name = PyString_FromString("");
-#endif
-    thread_local_data->device_name.reset(device_name);
-
-    Py_INCREF(defaults->second.device_spec.get());
-    thread_local_data->device_spec.reset(defaults->second.device_spec.get());
-
-    Py_INCREF(Py_None);
-    thread_local_data->function_call_options.reset(Py_None);
-
-    Py_INCREF(Py_None);
-    thread_local_data->executor.reset(Py_None);
-
-    thread_local_data->op_callbacks.reset(PyList_New(0));
-  }
-  return thread_local_data.get();
-}
-
-void DestroyEagerContextThreadLocalData(PyObject* py_eager_context) {
-  DCheckPyGilState();
-  if (eager_context_thread_local_data_defaults) {
-    eager_context_thread_local_data_defaults->erase(py_eager_context);
-  }
-  if (eager_context_thread_local_data_map) {
-    eager_context_thread_local_data_map->erase(py_eager_context);
-  }
-}
-
-}  // namespace tensorflow

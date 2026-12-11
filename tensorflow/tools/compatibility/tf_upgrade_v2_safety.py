@@ -14,6 +14,10 @@
 # ==============================================================================
 """Upgrader for Python scripts from 1.* to 2.0 TensorFlow using SAFETY mode."""
 
+from __future__ import absolute_import
+from __future__ import division
+from __future__ import print_function
+
 from tensorflow.tools.compatibility import all_renames_v2
 from tensorflow.tools.compatibility import ast_edits
 from tensorflow.tools.compatibility import module_deprecations_v2
@@ -41,18 +45,21 @@ class TFAPIChangeSpec(ast_edits.APIChangeSpec):
               "for more info.").format(symbol, replacement))
       self.function_warnings[symbol] = warning
 
-    # List module renames. If changed, please update max_submodule_depth.
+    # List module renames. Right now, we just support renames from a module
+    # names that don't contain '.'.
     self.import_renames = {
-        "tensorflow":
-            ast_edits.ImportRename(
-                "tensorflow.compat.v1",
-                excluded_prefixes=[
-                    "tensorflow.contrib", "tensorflow.flags",
-                    "tensorflow.compat",
-                    "tensorflow.compat.v1", "tensorflow.compat.v2",
-                    "tensorflow.google"
-                ],
-            )
+        "tensorflow": ast_edits.ImportRename(
+            "tensorflow.compat.v1",
+            excluded_prefixes=["tensorflow.contrib",
+                               "tensorflow.flags",
+                               "tensorflow.compat.v1",
+                               "tensorflow.compat.v2"])
     }
-    # Needs to be updated if self.import_renames is changed.
-    self.max_submodule_depth = 2
+
+    self.inserts_after_imports = {
+        ("tensorflow", None): ["tensorflow.disable_v2_behavior()"],
+        ("tensorflow", "tf"): ["tf.disable_v2_behavior()"],
+    }
+
+    # TODO(kaftan,annarev): specify replacement from TensorFlow import to
+    # compat.v1 import.

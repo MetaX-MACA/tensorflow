@@ -15,55 +15,41 @@ limitations under the License.
 
 #include "tensorflow/compiler/xla/service/hlo_verifier.h"
 
-#include <algorithm>
-#include <iterator>
-#include <map>
-#include <memory>
-#include <numeric>
-#include <optional>
-#include <string>
-#include <vector>
+#include <set>
 
-#include "absl/algorithm/container.h"
 #include "absl/container/flat_hash_map.h"
-#include "absl/container/flat_hash_set.h"
-#include "absl/strings/match.h"
-#include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
-#include "absl/strings/string_view.h"
-#include "tensorflow/compiler/xla/comparison_util.h"
-#include "tensorflow/compiler/xla/hlo/ir/dfs_hlo_visitor_with_default.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_casting_utils.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_computation.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_instruction.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_instructions.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_opcode.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_schedule.h"
-#include "tensorflow/compiler/xla/permutation_util.h"
 #include "tensorflow/compiler/xla/primitive_util.h"
-#include "tensorflow/compiler/xla/service/collective_ops_utils.h"
-#include "tensorflow/compiler/xla/service/shape_inference.h"
-#include "tensorflow/compiler/xla/shape_util.h"
+#include "tensorflow/compiler/xla/service/dfs_hlo_visitor_with_default.h"
+#include "tensorflow/compiler/xla/service/hlo_casting_utils.h"
+#include "tensorflow/compiler/xla/service/hlo_computation.h"
+#include "tensorflow/compiler/xla/service/hlo_instruction.h"
+#include "tensorflow/compiler/xla/service/hlo_instructions.h"
+#include "tensorflow/compiler/xla/service/hlo_opcode.h"
 #include "tensorflow/compiler/xla/status_macros.h"
 #include "tensorflow/compiler/xla/util.h"
 #include "tensorflow/compiler/xla/xla_data.pb.h"
-#include "tensorflow/tsl/platform/errors.h"
+#include "tensorflow/core/lib/core/errors.h"
 
 namespace xla {
 
-namespace {
+Status VerifyNotSparse(const Shape& shape) {
+  return ShapeUtil::ForEachSubshapeWithStatus(
+      shape, [](const Shape& subshape, const ShapeIndex&) -> Status {
+        if (LayoutUtil::IsSparseArray(subshape)) {
+          return InternalError("Sparse arrays are not yet fully supported: %s",
+                               ShapeUtil::HumanStringWithLayout(subshape));
+        }
+        return Status::OK();
+      });
+}
 
 bool IsCallerInstruction(HloInstruction* hlo) {
   switch (hlo->opcode()) {
-    case HloOpcode::kAsyncStart:
-    case HloOpcode::kAsyncUpdate:
-    case HloOpcode::kAsyncDone:
     case HloOpcode::kCall:
     case HloOpcode::kConditional:
     case HloOpcode::kWhile:
     case HloOpcode::kAllReduce:
-    case HloOpcode::kReduceScatter:
-    case HloOpcode::kAllReduceStart:
     case HloOpcode::kMap:
     case HloOpcode::kReduce:
     case HloOpcode::kReduceWindow:
@@ -71,12 +57,13 @@ bool IsCallerInstruction(HloInstruction* hlo) {
     case HloOpcode::kSelectAndScatter:
     case HloOpcode::kSort:
     case HloOpcode::kFusion:
-    case HloOpcode::kCustomCall:
       return true;
     default:
       return false;
   }
 }
+
+namespace {
 
 Status CheckOperandCount(const HloInstruction* hlo, int expected) {
   if (hlo->operand_count() != expected) {
@@ -84,7 +71,7 @@ Status CheckOperandCount(const HloInstruction* hlo, int expected) {
                          expected, HloOpcodeString(hlo->opcode()),
                          hlo->ToString());
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 Status CheckParameterCount(const HloInstruction* calling_instruction,
@@ -95,67 +82,24 @@ Status CheckParameterCount(const HloInstruction* calling_instruction,
         computation->name(), calling_instruction->name(), expected,
         computation->num_parameters());
   }
-  return OkStatus();
+  return Status::OK();
 }
 
-int64_t GetSubgroupSize(HloCollectiveInstruction* hlo,
-                        CollectiveOpGroupMode group_mode) {
-  const HloModuleConfig& config = hlo->GetModule()->config();
-  switch (group_mode) {
-    case CollectiveOpGroupMode::kCrossReplica:
-    case CollectiveOpGroupMode::kCrossReplicaAndPartition: {
-      int64_t replica_subgroup_size =
-          hlo->replica_groups().empty()
-              ? config.replica_count()
-              : hlo->replica_groups()[0].replica_ids_size();
-      if (group_mode == CollectiveOpGroupMode::kCrossReplicaAndPartition) {
-        // Replicas from all partitions participate.
-        replica_subgroup_size *= config.num_partitions();
-      }
-      return replica_subgroup_size;
-    }
-    case CollectiveOpGroupMode::kFlattenedID:
-      // Empty replica groups not allowed in this mode.
-      return hlo->replica_groups()[0].replica_ids_size();
-    case CollectiveOpGroupMode::kCrossPartition:
-      return hlo->replica_groups().empty()
-                 ? config.num_partitions()
-                 : hlo->replica_groups()[0].replica_ids_size();
-  }
-}
-
-Status CheckNestedComputationThreadNameEqual(const HloComputation* comp,
-                                             bool skip_nested_async_op_check) {
-  for (const HloInstruction* instr : comp->instructions()) {
-    if (skip_nested_async_op_check && instr->IsAsynchronous()) {
-      continue;
-    }
-    for (const HloComputation* called_cmp : instr->called_computations()) {
-      if (called_cmp->execution_thread() != comp->execution_thread()) {
-        return InternalError(
-            "Nested computations expects same computation's thread name (%s vs "
-            "%s).",
-            called_cmp->execution_thread(), comp->execution_thread());
-      }
-      TF_RETURN_IF_ERROR(CheckNestedComputationThreadNameEqual(
-          called_cmp, skip_nested_async_op_check));
-    }
-  }
-  return OkStatus();
-}
 }  // namespace
 
 Status ShapeVerifier::Preprocess(HloInstruction* hlo) {
   if (!hlo->called_computations().empty() && !IsCallerInstruction(hlo)) {
     return InternalError(
-        "Called computations specified for non-caller instruction %s",
+        "Called computations specified for non-caller instruction  %s",
         hlo->ToString());
   }
-  std::optional<int> arity = HloOpcodeArity(hlo->opcode());
+  TF_RETURN_IF_ERROR(VerifyNotSparse(hlo->shape()));
+
+  absl::optional<int> arity = HloOpcodeArity(hlo->opcode());
   if (arity) {
     TF_RETURN_IF_ERROR(CheckOperandCount(hlo, *arity));
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 Status ShapeVerifier::HandleElementwiseUnary(HloInstruction* hlo) {
@@ -172,6 +116,10 @@ Status ShapeVerifier::HandleClamp(HloInstruction* clamp) {
 
 Status ShapeVerifier::HandleSelect(HloInstruction* select) {
   return CheckTernaryShape(select);
+}
+
+Status ShapeVerifier::HandleTupleSelect(HloInstruction* tuple_select) {
+  return CheckTernaryShape(tuple_select);
 }
 
 Status ShapeVerifier::HandleConcatenate(HloInstruction* concatenate) {
@@ -196,92 +144,25 @@ Status ShapeVerifier::HandleBitcastConvert(HloInstruction* convert) {
                                  convert->shape().element_type()));
 }
 
-Status ShapeVerifier::HandleStochasticConvert(HloInstruction* convert) {
-  return CheckShape(
-      convert, ShapeInference::InferStochasticConvertShape(
-                   convert->operand(0)->shape(), convert->operand(1)->shape(),
-                   convert->shape().element_type()));
-}
-
 Status ShapeVerifier::HandleCopy(HloInstruction* copy) {
   return CheckUnaryShape(copy);
 }
 
 Status ShapeVerifier::HandleDot(HloInstruction* dot) {
-  TF_ASSIGN_OR_RETURN(
-      const Shape expected,
-      ShapeInference::InferDotOpShape(
-          dot->operand(0)->shape(), dot->operand(1)->shape(),
-          dot->dot_dimension_numbers(),
-          /*preferred_element_type=*/dot->shape().element_type()));
-  if (auto nibble_count =
-          absl::c_count(dot->precision_config().operand_precision(),
-                        PrecisionConfig::PACKED_NIBBLE)) {
-    if (nibble_count == 1) {
-      return InvalidArgument("Dot cannot have a single packed nibble argument");
-    }
-    if (nibble_count == 2) {
-      if (!ShapeUtil::ElementIsIntegralWithBits(dot->operand(0)->shape(), 8)) {
-        return InvalidArgument(
-            "Packed nibble precision can only apply to 8 bit integers. LHS is "
-            "%s.",
-            dot->operand(0)->ToString());
-      }
-      if (!ShapeUtil::ElementIsIntegralWithBits(dot->operand(1)->shape(), 8)) {
-        return InvalidArgument(
-            "Packed nibble precision can only apply to 8 bit integers. RHS is "
-            "%s.",
-            dot->operand(1)->ToString());
-      }
-    }
-  }
+  TF_ASSIGN_OR_RETURN(const Shape expected,
+                      ShapeInference::InferDotOpShape(
+                          dot->operand(0)->shape(), dot->operand(1)->shape(),
+                          dot->dot_dimension_numbers()));
   return CheckShape(dot, expected);
 }
 
 Status ShapeVerifier::HandleConvolution(HloInstruction* convolution) {
   TF_ASSIGN_OR_RETURN(
-      Shape expected,
+      const Shape expected,
       ShapeInference::InferConvolveShape(
           convolution->operand(0)->shape(), convolution->operand(1)->shape(),
           convolution->feature_group_count(), convolution->batch_group_count(),
-          convolution->window(), convolution->convolution_dimension_numbers(),
-          /*preferred_element_type=*/convolution->shape().element_type()));
-  if (auto nibble_count =
-          absl::c_count(convolution->precision_config().operand_precision(),
-                        PrecisionConfig::PACKED_NIBBLE)) {
-    if (nibble_count == 1) {
-      return InvalidArgument(
-          "Convolution cannot have a single packed nibble argument");
-    }
-    if (nibble_count == 2) {
-      if (convolution->feature_group_count() != 1) {
-        return InvalidArgument(
-            "Packed nibble precision does not support feature group count "
-            "%s.",
-            convolution->ToString());
-      }
-      if (convolution->batch_group_count() != 1) {
-        return InvalidArgument(
-            "Packed nibble precision does not support batch group count "
-            "%s.",
-            convolution->ToString());
-      }
-      if (!ShapeUtil::ElementIsIntegralWithBits(
-              convolution->operand(0)->shape(), 8)) {
-        return InvalidArgument(
-            "Packed nibble precision can only apply to 8 bit integers. LHS is "
-            "%s.",
-            convolution->operand(0)->ToString());
-      }
-      if (!ShapeUtil::ElementIsIntegralWithBits(
-              convolution->operand(1)->shape(), 8)) {
-        return InvalidArgument(
-            "Packed nibble precision can only apply to 8 bit integers. RHS is "
-            "%s.",
-            convolution->operand(1)->ToString());
-      }
-    }
-  }
+          convolution->window(), convolution->convolution_dimension_numbers()));
   return CheckShape(convolution, expected);
 }
 
@@ -308,273 +189,72 @@ Status ShapeVerifier::HandleCholesky(HloInstruction* hlo) {
   return CheckShape(hlo, expected);
 }
 
-Status ShapeVerifier::HandleOptimizationBarrier(HloInstruction* hlo) {
-  TF_RETURN_IF_ERROR(CheckOperandCount(hlo, 1));
-  return CheckShape(hlo, hlo->operand(0)->shape());
-}
-
 // Checks that `hlo`'s set of ReplicaGroups:
 //
-//  - names each replica 0 through n-1 exactly once (where n is either number of
-//    replicas, or number of partitions, or their product)
+//  - names each replica 0 through n-1 exactly once, and
 //  - does not contain any empty ReplicaGroups.
 //
 // Note that although none of the groups may be empty, `hlo` is allowed to have
-// empty groups when group mode is not kFlattenedID. That just means it has one
-// big group.
+// 0 groups.  That just means it has one big group.
 //
-// In general, if replica groups is not empty, all replica groups should be of
-// the same size. The exception is all-reduce, where non-uniform replica groups
-// are allowed. This is controlled by `uniform_replica_group_size`.
-static Status CheckReplicaGroups(HloInstruction* hlo,
-                                 CollectiveOpGroupMode group_mode,
-                                 bool uniform_replica_group_size = true) {
-  if (!hlo->replica_groups().empty()) {
-    absl::flat_hash_set<int64_t> replicas_seen;
-    for (const ReplicaGroup& g : hlo->replica_groups()) {
-      if (g.replica_ids().empty()) {
-        return InternalError(
-            "Instruction cannot have an empty replica group: %s",
-            hlo->ToString());
-      }
-      for (int64_t i : g.replica_ids()) {
-        if (!replicas_seen.insert(i).second) {
-          return InternalError(
-              "Replica %d is repeated in instruction's replica-groups: %s", i,
-              hlo->ToString());
-        }
-      }
+// This is just a minimal set of checks; some instructions may have additional
+// requirements.  For example, all-to-all requires that all ReplicaGroups have
+// the same number of replicas, but that isn't checked here.
+static Status CheckReplicaGroups(HloInstruction* hlo) {
+  std::set<int64> replicas_seen;
+  for (const ReplicaGroup& g : hlo->replica_groups()) {
+    if (g.replica_ids().empty()) {
+      return InternalError("Instruction cannot have an empty replica group: %s",
+                           hlo->ToString());
     }
-    size_t n = replicas_seen.size();
-    for (int64_t i = 0; i < n; ++i) {
-      if (!replicas_seen.count(i)) {
+    for (int64 i : g.replica_ids()) {
+      if (!replicas_seen.insert(i).second) {
         return InternalError(
-            "Replica %d is not named in instruction's replica-groups: %s", i,
+            "Replica %d is repeated in instruction's replica-groups: %s", i,
             hlo->ToString());
       }
     }
-
-    // replica-groups have numbers [0, n). This n should be either replica or
-    // partition count, or their product. In some cases, replica and/or
-    // partition count is not set in the HloModule config and has a default
-    // value of 1. For those cases, skip this part of the verification.
-    int64_t replica_count = hlo->GetModule()->config().replica_count();
-    int64_t num_partitions = hlo->GetModule()->config().num_partitions();
-    switch (group_mode) {
-      case CollectiveOpGroupMode::kCrossReplica:
-      case CollectiveOpGroupMode::kCrossReplicaAndPartition: {
-        TF_RET_CHECK(replica_count == 1 || n == replica_count)
-            << "In " << CollectiveOpGroupModeToString(group_mode)
-            << " mode, replica groups should contain " << replica_count
-            << " replicas, but found " << n << ": " << hlo->ToString();
-        break;
-      }
-      case CollectiveOpGroupMode::kCrossPartition: {
-        TF_RET_CHECK(num_partitions == 1 || n == num_partitions)
-            << "In " << CollectiveOpGroupModeToString(group_mode)
-            << " mode, replica groups should contain " << num_partitions
-            << " partitions, but found " << n << ": " << hlo->ToString();
-        break;
-      }
-      case CollectiveOpGroupMode::kFlattenedID: {
-        const int64_t num_flattened_ids = replica_count * num_partitions;
-        TF_RET_CHECK(num_flattened_ids == 1 || n == num_flattened_ids)
-            << "In " << CollectiveOpGroupModeToString(group_mode)
-            << " mode, replica groups should contain " << num_flattened_ids
-            << " flattened IDs, but found " << n << ": " << hlo->ToString();
-        break;
-      }
-    }
-
-    if (uniform_replica_group_size) {
-      int64_t size = hlo->replica_groups()[0].replica_ids_size();
-      for (const ReplicaGroup& g : hlo->replica_groups()) {
-        TF_RET_CHECK(size == g.replica_ids_size())
-            << "Replica groups expected to be of uniform size";
-      }
-    }
-  } else {
-    TF_RET_CHECK(group_mode != CollectiveOpGroupMode::kFlattenedID)
-        << "Replica groups must be specified in flattened-id mode";
   }
-
-  return OkStatus();
-}
-
-static Status CheckCommonAllGatherInvariants(HloInstruction* hlo,
-                                             int64_t* computed_shard_count) {
-  auto ag = Cast<HloAllGatherInstruction>(hlo);
-  CHECK_NE(computed_shard_count, nullptr) << "Expected a shard count as input";
-  TF_ASSIGN_OR_RETURN(CollectiveOpGroupMode group_mode,
-                      GetCollectiveOpGroupMode(ag->channel_id().has_value(),
-                                               ag->use_global_device_ids()));
-  TF_RETURN_IF_ERROR(CheckReplicaGroups(ag, group_mode));
-  TF_RET_CHECK(ag->all_gather_dimension() >= 0);
-
-  int64_t shard_count;
-  for (int64_t i = 0; i < ag->operand_count(); ++i) {
-    TF_RET_CHECK(ag->all_gather_dimension() < ag->operand(i)->shape().rank());
-
-    Shape output_shape;
-    if (hlo->opcode() == HloOpcode::kAllGather) {
-      output_shape = (ag->operand_count() == 1) ? ag->shape()
-                                                : ag->shape().tuple_shapes(i);
-    } else {
-      TF_RET_CHECK(hlo->opcode() == HloOpcode::kAllGatherStart);
-      output_shape = (ag->operand_count() == 1)
-                         ? ag->shape().tuple_shapes(1)
-                         : ag->shape().tuple_shapes(1).tuple_shapes(i);
-    }
-    TF_RET_CHECK(ag->all_gather_dimension() < output_shape.rank());
-    if (i == 0) {
-      shard_count = CeilOfRatio(
-          output_shape.dimensions(ag->all_gather_dimension()),
-          ag->operand(i)->shape().dimensions(ag->all_gather_dimension()));
+  for (int64 i = 0; i < replicas_seen.size(); ++i) {
+    if (!replicas_seen.count(i)) {
+      return InternalError(
+          "Replica %d is not named in instruction's replica-groups: %s", i,
+          hlo->ToString());
     }
   }
-
-  int64_t subgroup_size = GetSubgroupSize(ag, group_mode);
-  // If replica and partition count is not explicitly set, it will have a
-  // default value of 1, in which case the subgroup_size will be 1 as well. Skip
-  // these verification checks in that case.
-  TF_RET_CHECK(subgroup_size == 1 || shard_count == subgroup_size)
-      << "shard_count = " << shard_count
-      << ", subgroup_size = " << subgroup_size << ", " << hlo->ToString();
-  *computed_shard_count = shard_count;
-  return OkStatus();
+  return Status::OK();
 }
 
-Status ShapeVerifier::HandleAllGather(HloInstruction* hlo) {
-  auto ag = Cast<HloAllGatherInstruction>(hlo);
-  int64_t shard_count;
-  TF_RETURN_IF_ERROR(CheckCommonAllGatherInvariants(hlo, &shard_count));
-  std::vector<const Shape*> operand_shapes;
-  for (const HloInstruction* operand : hlo->operands()) {
-    operand_shapes.push_back(&operand->shape());
-  }
-  return CheckShape(
-      ag, ShapeInference::InferAllGatherShape(
-              operand_shapes, ag->all_gather_dimension(), shard_count));
-}
-
-Status ShapeVerifier::HandleAllGatherStart(HloInstruction* hlo) {
-  auto ag = Cast<HloAllGatherInstruction>(hlo);
-  int64_t shard_count;
-  TF_RETURN_IF_ERROR(CheckCommonAllGatherInvariants(hlo, &shard_count));
-  std::vector<const Shape*> operand_shapes;
-  for (const HloInstruction* operand : hlo->operands()) {
-    operand_shapes.push_back(&operand->shape());
-  }
-  return CheckShape(
-      ag, ShapeInference::InferAllGatherStartShape(
-              operand_shapes, ag->all_gather_dimension(), shard_count));
-}
-
-Status ShapeVerifier::HandleAllGatherDone(HloInstruction* hlo) {
-  return CheckShape(
-      hlo, ShapeInference::InferAllGatherDoneShape(hlo->operand(0)->shape()));
-}
-
-Status ShapeVerifier::HandleAllReduce(HloInstruction* hlo) {
-  auto ar = Cast<HloAllReduceInstruction>(hlo);
-  TF_ASSIGN_OR_RETURN(CollectiveOpGroupMode group_mode,
-                      GetCollectiveOpGroupMode(ar->channel_id().has_value(),
-                                               ar->use_global_device_ids()));
-  TF_RETURN_IF_ERROR(
-      CheckReplicaGroups(ar, group_mode, /*uniform_replica_group_size=*/false));
+Status ShapeVerifier::HandleAllReduce(HloInstruction* crs) {
+  TF_RETURN_IF_ERROR(CheckReplicaGroups(crs));
 
   std::vector<const Shape*> operand_shapes;
-  for (const HloInstruction* operand : hlo->operands()) {
+  for (const HloInstruction* operand : crs->operands()) {
     operand_shapes.push_back(&operand->shape());
   }
-  return CheckShape(hlo, ShapeInference::InferAllReduceShape(operand_shapes));
+  return CheckShape(crs, ShapeInference::InferAllReduceShape(operand_shapes));
 }
 
-Status ShapeVerifier::HandleReduceScatter(HloInstruction* hlo) {
-  auto ars = Cast<HloReduceScatterInstruction>(hlo);
-  TF_ASSIGN_OR_RETURN(CollectiveOpGroupMode group_mode,
-                      GetCollectiveOpGroupMode(ars->channel_id().has_value(),
-                                               ars->use_global_device_ids()));
-  TF_RETURN_IF_ERROR(CheckReplicaGroups(ars, group_mode));
-  TF_RET_CHECK(ars->scatter_dimension() >= 0);
+Status ShapeVerifier::HandleAllToAll(HloInstruction* hlo) {
+  TF_RETURN_IF_ERROR(CheckReplicaGroups(hlo));
 
-  for (int64_t i = 0; i < ars->operand_count(); ++i) {
-    TF_RET_CHECK(ars->scatter_dimension() < ars->operand(i)->shape().rank());
-
-    const Shape& output_shape = (ars->operand_count() == 1)
-                                    ? ars->shape()
-                                    : ars->shape().tuple_shapes(i);
-    TF_RET_CHECK(ars->scatter_dimension() < output_shape.rank());
+  // The size of each replica group must match the number of operands to the
+  // all-to-all.
+  for (const ReplicaGroup& g : hlo->replica_groups()) {
+    if (g.replica_ids_size() != hlo->operand_count()) {
+      return InternalError(
+          "Replica group has size %d, but all replica groups in an all-to-all "
+          "with N operands must have size N: %s",
+          g.replica_ids_size(), hlo->ToString());
+    }
   }
-
-  const Shape& output0_shape =
-      (ars->operand_count() == 1) ? ars->shape() : ars->shape().tuple_shapes(0);
-  int64_t shard_count =
-      CeilOfRatio(ars->operand(0)->shape().dimensions(ars->scatter_dimension()),
-                  output0_shape.dimensions(ars->scatter_dimension()));
-  int64_t subgroup_size = GetSubgroupSize(ars, group_mode);
-  // If replica and partition count is not explicitly set, it will have a
-  // default value of 1, in which case the subgroup_size will be 1 as well. Skip
-  // these verification checks in that case.
-  TF_RET_CHECK(subgroup_size == 1 || shard_count == subgroup_size)
-      << "shard_count = " << shard_count
-      << ", subgroup_size = " << subgroup_size << ", " << hlo->ToString();
-
-  std::vector<const Shape*> operand_shapes;
-  for (const HloInstruction* operand : hlo->operands()) {
-    operand_shapes.push_back(&operand->shape());
-  }
-  return CheckShape(ars,
-                    ShapeInference::InferReduceScatterShape(
-                        operand_shapes, ars->scatter_dimension(), shard_count));
-}
-
-Status ShapeVerifier::HandleAllReduceStart(HloInstruction* hlo) {
-  auto ar = Cast<HloAllReduceInstruction>(hlo);
-  TF_ASSIGN_OR_RETURN(CollectiveOpGroupMode group_mode,
-                      GetCollectiveOpGroupMode(ar->channel_id().has_value(),
-                                               ar->use_global_device_ids()));
-  TF_RETURN_IF_ERROR(
-      CheckReplicaGroups(ar, group_mode, /*uniform_replica_group_size=*/false));
 
   std::vector<const Shape*> operand_shapes;
   for (const HloInstruction* operand : hlo->operands()) {
     operand_shapes.push_back(&operand->shape());
   }
   return CheckShape(hlo,
-                    ShapeInference::InferAllReduceStartShape(operand_shapes));
-}
-
-Status ShapeVerifier::HandleAllReduceDone(HloInstruction* hlo) {
-  return CheckShape(
-      hlo, ShapeInference::InferAllReduceDoneShape(hlo->operand(0)->shape()));
-}
-
-Status ShapeVerifier::HandleAllToAll(HloInstruction* hlo) {
-  auto* all_to_all = Cast<HloAllToAllInstruction>(hlo);
-  TF_ASSIGN_OR_RETURN(CollectiveOpGroupMode group_mode,
-                      GetCollectiveOpGroupMode(
-                          all_to_all->channel_id().has_value(), std::nullopt));
-
-  TF_RETURN_IF_ERROR(CheckReplicaGroups(hlo, group_mode));
-
-  TF_RET_CHECK(all_to_all != nullptr);
-  const int64_t split_count = GetSubgroupSize(all_to_all, group_mode);
-  if (all_to_all->split_dimension()) {
-    TF_RET_CHECK(hlo->operand_count() == 1);
-    return CheckShape(
-        hlo, ShapeInference::InferAllToAllShape(
-                 hlo->operand(0)->shape(), *all_to_all->split_dimension(),
-                 *all_to_all->split_dimension(), split_count));
-  } else {
-    TF_RET_CHECK(hlo->operand_count() == split_count);
-    std::vector<const Shape*> operand_shapes;
-    for (const HloInstruction* operand : hlo->operands()) {
-      operand_shapes.push_back(&operand->shape());
-    }
-    return CheckShape(hlo,
-                      ShapeInference::InferAllToAllTupleShape(operand_shapes));
-  }
+                    ShapeInference::InferAllToAllTupleShape(operand_shapes));
 }
 
 Status ShapeVerifier::HandlePartitionId(HloInstruction* hlo) {
@@ -585,220 +265,26 @@ Status ShapeVerifier::HandleReplicaId(HloInstruction* hlo) {
   return CheckShape(hlo, ShapeUtil::MakeShape(U32, {}));
 }
 
-namespace {
-
-Status CheckBufferOffset(const Shape& buffer_shape,
-                         const Shape& buffer_offset_shape) {
-  if (!buffer_offset_shape.IsTuple()) {
-    return InternalError("Buffer offset is not tuple.");
-  }
-  bool all_is_array =
-      absl::c_all_of(buffer_offset_shape.tuple_shapes(),
-                     [](const Shape& shape) { return shape.IsArray(); });
-  bool all_is_tuple =
-      absl::c_all_of(buffer_offset_shape.tuple_shapes(),
-                     [](const Shape& shape) { return shape.IsTuple(); });
-  if (!all_is_array && !all_is_tuple) {
-    return InternalError(
-        "Buffer offset should either be a tuple of arrays or "
-        " a tuple of tuples.");
-  }
-
-  if (all_is_tuple) {
-    if (absl::c_any_of(buffer_offset_shape.tuple_shapes(),
-                       [&buffer_shape](const Shape& shape) {
-                         return ShapeUtil::TupleElementCount(shape) !=
-                                buffer_shape.rank();
-                       })) {
-      return InternalError(
-          "Buffer offset index should have the same number of "
-          "elements as the buffer's rank.");
-    }
-  } else {
-    if (buffer_offset_shape.tuple_shapes_size() != buffer_shape.rank()) {
-      return InternalError(
-          "Buffer offset index should have the same number of "
-          "elements as the buffer's rank.");
-    }
-  }
-  return OkStatus();
-}
-
-Status CheckInplaceCollectivePermute(HloInstruction* collective_permute) {
-  if (collective_permute->operand_count() == 1) {
-    return OkStatus();
-  }
-  if (collective_permute->operand_count() != 4) {
-    return InternalError("Unexpected number of operands: %d.",
-                         collective_permute->operand_count());
-  }
-
-  const Shape& input_buffer_shape = collective_permute->operand(0)->shape();
-  const Shape& output_buffer_shape = collective_permute->operand(1)->shape();
-  const Shape& input_offset_shape = collective_permute->operand(2)->shape();
-  const Shape& output_offset_shape = collective_permute->operand(3)->shape();
-
-  if (input_buffer_shape.IsArray() && output_buffer_shape.IsArray()) {
-    Status check_input_buffer_offset =
-        CheckBufferOffset(input_buffer_shape, input_offset_shape);
-    if (!check_input_buffer_offset.ok()) {
-      return check_input_buffer_offset;
-    }
-    Status check_output_buffer_offset =
-        CheckBufferOffset(output_buffer_shape, output_offset_shape);
-    if (!check_output_buffer_offset.ok()) {
-      return check_output_buffer_offset;
-    }
-  } else if (input_buffer_shape.IsTuple() && output_buffer_shape.IsTuple()) {
-    if (ShapeUtil::TupleElementCount(input_buffer_shape) !=
-        ShapeUtil::TupleElementCount(output_buffer_shape)) {
-      return InternalError("Unmatching input buffers and output buffers.");
-    }
-    if (!input_offset_shape.IsTuple() ||
-        ShapeUtil::TupleElementCount(input_offset_shape) !=
-            ShapeUtil::TupleElementCount(input_buffer_shape)) {
-      return InternalError("Unmatching input buffers and input offset.");
-    }
-    for (int i = 0; i < input_buffer_shape.tuple_shapes_size(); ++i) {
-      Status check_input_buffer_offset =
-          CheckBufferOffset(input_buffer_shape.tuple_shapes(i),
-                            input_offset_shape.tuple_shapes(i));
-      if (!check_input_buffer_offset.ok()) {
-        return check_input_buffer_offset;
-      }
-    }
-    if (!output_offset_shape.IsTuple() ||
-        ShapeUtil::TupleElementCount(output_offset_shape) !=
-            ShapeUtil::TupleElementCount(output_buffer_shape)) {
-      return InternalError("Unmatching output buffers and output offset.");
-    }
-    for (int i = 0; i < output_buffer_shape.tuple_shapes_size(); ++i) {
-      Status check_output_buffer_offset =
-          CheckBufferOffset(output_buffer_shape.tuple_shapes(i),
-                            output_offset_shape.tuple_shapes(i));
-      if (!check_output_buffer_offset.ok()) {
-        return check_output_buffer_offset;
-      }
-    }
-  } else {
-    return InternalError("Unmatching input buffers and output buffers.");
-  }
-  return OkStatus();
-}
-
-Status CheckDuplicatedSourceOrTarget(HloInstruction* hlo,
-                                     CollectiveOpGroupMode group_mode) {
-  // A source or target cannot appear twice in the collective-permute's
-  // source-target pairs. Also, based on the group formation mode, check if the
-  // source and target IDs are within expected range.
-
-  // Note: for collective-permute, only kCrossReplica and kCrossPartition modes
-  // are valid.
-  const HloModuleConfig& config = hlo->GetModule()->config();
-  const int64_t limit = group_mode == CollectiveOpGroupMode::kCrossReplica
-                            ? config.replica_count()
-                            : config.num_partitions();
-  absl::flat_hash_map<int64_t, std::vector<int64_t>> seen_source_to_targets;
-  absl::flat_hash_map<int64_t, std::vector<int64_t>> seen_target_to_sources;
-  int allowed_seen_count = 1;
-  if (hlo->operand_count() == 4) {
-    if (hlo->operand(0)->shape().IsArray()) {
-      allowed_seen_count = hlo->operand(2)->shape().tuple_shapes_size();
-    } else {
-      allowed_seen_count =
-          hlo->operand(2)->shape().tuple_shapes(0).tuple_shapes_size();
-    }
-  }
-
-  for (const auto& p : hlo->source_target_pairs()) {
-    TF_RET_CHECK(p.first >= 0)
-        << "Source " << p.first
-        << " in the instruction's source-target pair must be >= 0 : "
-        << hlo->ToString();
-    TF_RET_CHECK(limit == 1 || p.first < limit)
-        << "Source " << p.first
-        << " in the instruction's source-target pair must be < " << limit
-        << " : " << hlo->ToString();
-    if (seen_source_to_targets.contains(p.first) &&
-        seen_source_to_targets[p.first].size() == allowed_seen_count) {
-      if (allowed_seen_count == 1) {
-        return InternalError(
-            "Source %d appears more than once in instruction's source-target "
-            "pairs: %s",
-            p.first, hlo->ToString());
-      } else {
-        return InternalError(
-            "Source %d appears more than %d times in instruction's "
-            "source-target "
-            "pairs: %s",
-            p.first, allowed_seen_count, hlo->ToString());
-      }
-    } else {
-      seen_source_to_targets[p.first].push_back(p.second);
-    }
-    TF_RET_CHECK(p.second >= 0)
-        << "Target " << p.second
-        << " in the instruction's source-target pair must be >= 0 : "
-        << hlo->ToString();
-    TF_RET_CHECK(limit == 1 || p.second < limit)
-        << "Target " << p.second
-        << " in the instruction's source-target pair must be < " << limit
-        << " : " << hlo->ToString();
-    if (seen_target_to_sources.contains(p.second) &&
-        seen_target_to_sources[p.second].size() == allowed_seen_count) {
-      if (allowed_seen_count == 1) {
-        return InternalError(
-            "Target %d appears more than once in instruction's source-target "
-            "pairs: %s",
-            p.second, hlo->ToString());
-      } else {
-        return InternalError(
-            "Target %d appears more than %d times in instruction's "
-            "source-target "
-            "pairs: %s",
-            p.second, allowed_seen_count, hlo->ToString());
-      }
-    } else {
-      seen_target_to_sources[p.second].push_back(p.first);
-    }
-  }
-  return OkStatus();
-}
-
-}  // namespace
-
 Status ShapeVerifier::HandleCollectivePermute(HloInstruction* hlo) {
-  TF_ASSIGN_OR_RETURN(
-      CollectiveOpGroupMode group_mode,
-      GetCollectiveOpGroupMode(hlo->channel_id().has_value(),
-                               /*use_global_device_ids=*/std::nullopt));
-  TF_RETURN_IF_ERROR(CheckInplaceCollectivePermute(hlo));
-  TF_RETURN_IF_ERROR(CheckDuplicatedSourceOrTarget(hlo, group_mode));
-  std::vector<const Shape*> operand_shapes;
-  absl::c_transform(
-      hlo->operands(), std::back_inserter(operand_shapes),
-      [](const HloInstruction* operand) { return &(operand->shape()); });
-  return CheckShape(
-      hlo, ShapeInference::InferCollectivePermuteShape(operand_shapes));
-}
-
-Status ShapeVerifier::HandleCollectivePermuteStart(HloInstruction* hlo) {
-  TF_ASSIGN_OR_RETURN(
-      CollectiveOpGroupMode group_mode,
-      GetCollectiveOpGroupMode(hlo->channel_id().has_value(),
-                               /*use_global_device_ids=*/std::nullopt));
-  TF_RETURN_IF_ERROR(CheckInplaceCollectivePermute(hlo));
-  TF_RETURN_IF_ERROR(CheckDuplicatedSourceOrTarget(hlo, group_mode));
-  std::vector<const Shape*> operand_shapes;
-  absl::c_transform(
-      hlo->operands(), std::back_inserter(operand_shapes),
-      [](const HloInstruction* operand) { return &(operand->shape()); });
-  return CheckShape(
-      hlo, ShapeInference::InferCollectivePermuteStartShape(operand_shapes));
-}
-
-Status ShapeVerifier::HandleCollectivePermuteDone(HloInstruction* hlo) {
-  return CheckShape(hlo, ShapeInference::InferCollectivePermuteDoneShape(
+  // A source or target cannot appear twice in the collective-permute's
+  // source-target pairs.
+  absl::flat_hash_set<int64> seen_sources;
+  absl::flat_hash_set<int64> seen_targets;
+  for (const auto& p : hlo->source_target_pairs()) {
+    if (!seen_sources.insert(p.first).second) {
+      return InternalError(
+          "Source %d appears more than once in instruction's source-target "
+          "pairs: %s",
+          p.first, hlo->ToString());
+    }
+    if (!seen_targets.insert(p.second).second) {
+      return InternalError(
+          "Target %d appears more than once in instruction's source-target "
+          "pairs: %s",
+          p.second, hlo->ToString());
+    }
+  }
+  return CheckShape(hlo, ShapeInference::InferCollectivePermuteShape(
                              hlo->operand(0)->shape()));
 }
 
@@ -810,7 +296,7 @@ Status ShapeVerifier::HandleReducePrecision(HloInstruction* reduce_precision) {
 }
 
 Status ShapeVerifier::CheckIsTokenOperand(const HloInstruction* instruction,
-                                          int64_t operand_no) {
+                                          int64 operand_no) {
   const HloInstruction* token = instruction->operand(operand_no);
   if (!ShapeUtil::Equal(token->shape(), ShapeUtil::MakeTokenShape())) {
     return InternalError(
@@ -818,12 +304,12 @@ Status ShapeVerifier::CheckIsTokenOperand(const HloInstruction* instruction,
         "%s:\n%s",
         operand_no, StringifyShape(token->shape()), instruction->ToString());
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 Status ShapeVerifier::CheckOperandAndParameter(
-    const HloInstruction* instruction, int64_t operand_number,
-    const HloComputation* computation, int64_t parameter_number) {
+    const HloInstruction* instruction, int64 operand_number,
+    const HloComputation* computation, int64 parameter_number) {
   const HloInstruction* operand = instruction->operand(operand_number);
   const HloInstruction* parameter =
       computation->parameter_instruction(parameter_number);
@@ -832,7 +318,7 @@ Status ShapeVerifier::CheckOperandAndParameter(
                          operand->ToString(), parameter->ToString(),
                          instruction->ToString());
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 Status ShapeVerifier::HandleInfeed(HloInstruction* instruction) {
@@ -866,7 +352,7 @@ bool ShapeVerifier::HasCompatibleElementTypes(const Shape& shape_0,
                                               const Shape& result_shape) {
   return ShapeUtil::SameElementType(shape_0, shape_1) &&
          (ShapeUtil::SameElementType(shape_0, result_shape) ||
-          (opts_.allow_mixed_precision &&
+          (allow_mixed_precision_ &&
            ShapeUtil::SameElementTypeIgnoringFpPrecision(shape_0,
                                                          result_shape)));
 }
@@ -917,27 +403,7 @@ Status ShapeVerifier::HandleRng(HloInstruction* instruction) {
           RandomDistribution_Name(instruction->random_distribution()));
   }
 
-  return OkStatus();
-}
-
-Status ShapeVerifier::HandleRngBitGenerator(HloInstruction* hlo) {
-  if (!hlo->shape().IsTuple()) {
-    return OkStatus();
-  }
-  if (hlo->shape().IsTuple() && hlo->shape().tuple_shapes_size() != 2) {
-    return InternalError(
-        "Expected tuple shape with 2 elements for RngBitGenerator. Got: %s",
-        hlo->shape().ToString());
-  }
-  if (!ShapeUtil::Compatible(hlo->operand(0)->shape(),
-                             hlo->shape().tuple_shapes(0))) {
-    return InternalError(
-        "Expected state shape to match between input and output for "
-        "RngBitGenerator. Got %s vs. %s",
-        hlo->operand(0)->shape().ToString(),
-        hlo->shape().tuple_shapes(0).ToString());
-  }
-  return OkStatus();
+  return Status::OK();
 }
 
 Status ShapeVerifier::HandleRngGetAndUpdateState(HloInstruction* instruction) {
@@ -950,7 +416,7 @@ Status ShapeVerifier::HandleRngGetAndUpdateState(HloInstruction* instruction) {
         StringifyShape(expected_shape), StringifyShape(result_shape));
   }
 
-  return OkStatus();
+  return Status::OK();
 }
 
 Status ShapeVerifier::HandleReverse(HloInstruction* reverse) {
@@ -959,8 +425,7 @@ Status ShapeVerifier::HandleReverse(HloInstruction* reverse) {
                                                  reverse->dimensions()));
 }
 
-Status ShapeVerifier::HandleSort(HloInstruction* hlo) {
-  HloSortInstruction* sort = Cast<HloSortInstruction>(hlo);
+Status ShapeVerifier::HandleSort(HloInstruction* sort) {
   if (sort->operand_count() < 1) {
     return InternalError("Expected at least 1 operand for %s instruction: %s",
                          HloOpcodeString(sort->opcode()), sort->ToString());
@@ -983,9 +448,9 @@ Status ShapeVerifier::HandleSort(HloInstruction* hlo) {
 
   // Verify that the operands of the compare computation have the correct scalar
   // shapes.
-  for (int64_t parameter_idx = 0; parameter_idx < compare->num_parameters();
+  for (int64 parameter_idx = 0; parameter_idx < compare->num_parameters();
        ++parameter_idx) {
-    int64_t operand_idx = parameter_idx / 2;
+    int64 operand_idx = parameter_idx / 2;
     Shape expected_scalar_shape = ShapeUtil::MakeShape(
         sort->operand(operand_idx)->shape().element_type(), {});
     Shape actual_parameter_shape =
@@ -1001,7 +466,7 @@ Status ShapeVerifier::HandleSort(HloInstruction* hlo) {
   }
 
   // Verify that all operand shapes have the same dimensions.
-  for (int64_t operand = 1; operand < sort->operand_count(); ++operand) {
+  for (int64 operand = 1; operand < sort->operand_count(); ++operand) {
     if (!ShapeUtil::SameDimensions(sort->operand(0)->shape(),
                                    sort->operand(operand)->shape())) {
       return InternalError(
@@ -1011,15 +476,6 @@ Status ShapeVerifier::HandleSort(HloInstruction* hlo) {
           StringifyShape(sort->operand(operand)->shape()));
     }
   }
-
-  // Verify the sort_dimension.
-  if (sort->sort_dimension() >= sort->operand(0)->shape().rank()) {
-    return InternalError(
-        "Expected the sort_dimension %d of sort to be smaller than the rank %d "
-        "of the operand(s).",
-        sort->sort_dimension(), sort->shape().rank());
-  }
-
   return CheckVariadicShape(sort);
 }
 
@@ -1032,16 +488,16 @@ Status ShapeVerifier::HandleConstant(HloInstruction* constant) {
                     /*only_compare_minor_to_major_in_layout=*/true);
 }
 
-Status ShapeVerifier::HandleIota(HloInstruction* hlo) {
-  auto* iota = Cast<HloIotaInstruction>(hlo);
+Status ShapeVerifier::HandleIota(HloInstruction* instruction) {
+  auto* iota = Cast<HloIotaInstruction>(instruction);
   if (!iota->shape().IsArray()) {
     return InternalError("Iota does not support non-array result.");
   }
-  const int64_t rank = iota->shape().rank();
+  const int64 rank = iota->shape().rank();
   if (rank == 0) {
     return InternalError("Iota does not support scalars.");
   }
-  int64_t iota_dimension = iota->iota_dimension();
+  int64 iota_dimension = iota->iota_dimension();
   if (iota_dimension >= rank || iota_dimension < 0) {
     return InternalError(
         "The iota dimension cannot go beyond the operation rank or be "
@@ -1058,7 +514,7 @@ Status ShapeVerifier::HandleIota(HloInstruction* hlo) {
         PrimitiveType_Name(primitive_type));
   }
 
-  return OkStatus();
+  return Status::OK();
 }
 
 Status ShapeVerifier::HandleGetTupleElement(HloInstruction* get_tuple_element) {
@@ -1070,7 +526,7 @@ Status ShapeVerifier::HandleGetTupleElement(HloInstruction* get_tuple_element) {
 
 namespace {
 Status SameElementTypesForOperandsAndToApplyParameters(
-    const HloInstruction& instruction, int64_t num_operands_to_check) {
+    const HloInstruction& instruction, int64 num_operands_to_check) {
   const ProgramShape& to_apply = instruction.to_apply()->ComputeProgramShape();
   for (int i = 0; i < num_operands_to_check; ++i) {
     const Shape& parameter_shape = to_apply.parameters(i);
@@ -1082,7 +538,7 @@ Status SameElementTypesForOperandsAndToApplyParameters(
           i, instruction.ToString().c_str());
     }
   }
-  return OkStatus();
+  return Status::OK();
 }
 }  // namespace
 
@@ -1102,65 +558,41 @@ Status ShapeVerifier::HandleReduce(HloInstruction* reduce) {
                              operand_shapes, reduce->dimensions(),
                              reduce->to_apply()->ComputeProgramShape())));
 
-  return opts_.allow_mixed_precision
-             ? OkStatus()
+  return allow_mixed_precision_
+             ? Status::OK()
              : SameElementTypesForOperandsAndToApplyParameters(
-                   *reduce, reduce->operand_count());
+                   *reduce, reduce->operands().size() - 1);
 }
 
 Status ShapeVerifier::HandleBitcast(HloInstruction* bitcast) {
-  const Shape& output_shape = bitcast->shape();
-  const Shape& operand_shape = bitcast->operand(0)->shape();
-  if (opts_.layout_sensitive &&
-      opts_.shape_size(output_shape) != opts_.shape_size(operand_shape)) {
-    // Allow bitcast that has the same data size but different trailing
-    // paddings.
-    if (!opts_.allow_bitcast_to_have_different_size ||
-        !(output_shape.is_static() && operand_shape.is_static() &&
-          (ShapeUtil::ArrayDataSize(output_shape) ==
-           ShapeUtil::ArrayDataSize(operand_shape)))) {
-      return InternalError(
-          "Bitcast cannot have different shape sizes of output (%d) and "
-          "operand "
-          "(%d) (%s) (%s)",
-          opts_.shape_size(output_shape), opts_.shape_size(operand_shape),
-          output_shape.ToString(true), operand_shape.ToString(true));
-    }
+  // Bitcasts are not allowed to change the element type.
+  if (bitcast->operand(0)->shape().element_type() !=
+      bitcast->shape().element_type()) {
+    return InternalError(
+        "Bitcast can not change the element type from %s to %s",
+        PrimitiveType_Name(bitcast->operand(0)->shape().element_type()),
+        PrimitiveType_Name(bitcast->shape().element_type()));
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 Status ShapeVerifier::HandleBroadcast(HloInstruction* broadcast) {
-  // HLO broadcast has no exact analog at the client level so there is no
+  // HLO broadcast has no exact analog at the proto level so there is no
   // ShapeInference method. Check the output shape explicitly.
   const Shape& operand_shape = broadcast->operand(0)->shape();
   // Check for mixed precision.
   TF_RET_CHECK(SameElementType(broadcast->shape(), operand_shape));
   TF_RET_CHECK(operand_shape.rank() == broadcast->dimensions().size());
-  for (int64_t operand_dimension = 0; operand_dimension < operand_shape.rank();
+  for (int64 operand_dimension = 0; operand_dimension < operand_shape.rank();
        ++operand_dimension) {
-    int64_t output_dimension = broadcast->dimensions()[operand_dimension];
+    int64 output_dimension = broadcast->dimensions()[operand_dimension];
     TF_RET_CHECK((output_dimension < broadcast->shape().rank()) &&
                  output_dimension >= 0 &&
                  (broadcast->shape().dimensions(output_dimension) ==
                   operand_shape.dimensions(operand_dimension)))
         << broadcast->ToString() << " operand shape " << operand_shape;
   }
-  return OkStatus();
-}
-
-Status ShapeVerifier::HandleDynamicReshape(HloInstruction* dynamic_reshape) {
-  // Check for mixed precision.
-  const Shape& operand_shape = dynamic_reshape->operand(0)->shape();
-  TF_RET_CHECK(SameElementType(dynamic_reshape->shape(), operand_shape));
-  TF_RET_CHECK(ShapeUtil::ElementsIn(dynamic_reshape->shape()) ==
-               ShapeUtil::ElementsIn(operand_shape));
-  TF_RET_CHECK(dynamic_reshape->shape().rank() + 1 ==
-               dynamic_reshape->operand_count());
-  for (int64_t i = 1; i < dynamic_reshape->operand_count(); ++i) {
-    TF_RET_CHECK(dynamic_reshape->operand(i)->shape().element_type() == S32);
-  }
-  return OkStatus();
+  return Status::OK();
 }
 
 Status ShapeVerifier::HandleReshape(HloInstruction* reshape) {
@@ -1169,7 +601,7 @@ Status ShapeVerifier::HandleReshape(HloInstruction* reshape) {
   TF_RET_CHECK(SameElementType(reshape->shape(), operand_shape));
   TF_RET_CHECK(ShapeUtil::ElementsIn(reshape->shape()) ==
                ShapeUtil::ElementsIn(operand_shape));
-  return OkStatus();
+  return Status::OK();
 }
 
 Status ShapeVerifier::HandleTranspose(HloInstruction* transpose) {
@@ -1179,7 +611,7 @@ Status ShapeVerifier::HandleTranspose(HloInstruction* transpose) {
 }
 
 Status ShapeVerifier::HandleParameter(HloInstruction* hlo) {
-  return OkStatus();
+  return Status::OK();
 }
 
 Status ShapeVerifier::HandleFusion(HloInstruction* fusion) {
@@ -1205,7 +637,7 @@ Status ShapeVerifier::HandleFusion(HloInstruction* fusion) {
         fusion->ToString().c_str());
   }
   for (HloInstruction* fused_param : fused_parameters) {
-    int64_t param_no = fused_param->parameter_number();
+    int64 param_no = fused_param->parameter_number();
     if (!ShapesSame(fused_param->shape(), fusion->operand(param_no)->shape())) {
       return InternalError(
           "Shape mismatch between parameter number %d and its operand in "
@@ -1213,37 +645,13 @@ Status ShapeVerifier::HandleFusion(HloInstruction* fusion) {
           param_no, fusion->ToString().c_str());
     }
   }
-  const HloFusionInstruction* casted_fusion =
-      DynCast<const HloFusionInstruction>(fusion);
-  for (const auto& pair : casted_fusion->output_to_operand_aliasing()) {
-    TF_RET_CHECK(pair.second.first < casted_fusion->operand_count())
-        << "Invalid aliasing operand index.";
-    TF_RET_CHECK(ShapeUtil::IndexIsValid(
-        casted_fusion->operand(pair.second.first)->shape(), pair.second.second))
-        << "Invalid aliasing operand shape index.";
-    TF_RET_CHECK(ShapeUtil::IndexIsValid(casted_fusion->shape(), pair.first))
-        << "Invalid aliasing output shape index.";
-    const Shape& output_subshape =
-        ShapeUtil::GetSubshape(casted_fusion->shape(), pair.first);
-    const Shape& operand_subshape = ShapeUtil::GetSubshape(
-        casted_fusion->operand(pair.second.first)->shape(), pair.second.second);
-    if (opts_.layout_sensitive) {
-      TF_RET_CHECK(operand_subshape == output_subshape)
-          << "Different aliasing shapes: " << operand_subshape.ToString()
-          << " vs " << output_subshape.ToString();
-    } else {
-      TF_RET_CHECK(ShapeUtil::Compatible(output_subshape, operand_subshape))
-          << "Different aliasing shapes: " << operand_subshape.ToString()
-          << " vs " << output_subshape.ToString();
-    }
-  }
-  return OkStatus();
+  return Status::OK();
 }
 
 Status ShapeVerifier::HandleCall(HloInstruction* call) {
   TF_RETURN_IF_ERROR(
       CheckParameterCount(call, call->to_apply(), call->operand_count()));
-  for (int64_t i = 0; i < call->to_apply()->num_parameters(); ++i) {
+  for (int64 i = 0; i < call->to_apply()->num_parameters(); ++i) {
     TF_RETURN_IF_ERROR(CheckOperandAndParameter(call, i, call->to_apply(), i));
   }
   // The shape of kCall should match the shape of the computation it calls.
@@ -1261,7 +669,7 @@ Status ShapeVerifier::HandleCustomCall(HloInstruction* instruction) {
     TF_RET_CHECK(LayoutUtil::HasLayout(custom_call->shape()));
     TF_RET_CHECK(custom_call->operand_count() ==
                  custom_call->operand_shapes_with_layout().size());
-    for (int64_t i = 0; i < custom_call->operand_count(); ++i) {
+    for (int64 i = 0; i < custom_call->operand_count(); ++i) {
       const Shape& operand_shape_with_layout =
           custom_call->operand_shapes_with_layout()[i];
       TF_RET_CHECK(ShapeUtil::Compatible(custom_call->operand(i)->shape(),
@@ -1271,29 +679,7 @@ Status ShapeVerifier::HandleCustomCall(HloInstruction* instruction) {
       TF_RET_CHECK(LayoutUtil::HasLayout(operand_shape_with_layout));
     }
   }
-  for (const auto& pair : custom_call->output_to_operand_aliasing()) {
-    TF_RET_CHECK(pair.second.first < custom_call->operand_count())
-        << "Invalid aliasing operand index.";
-    TF_RET_CHECK(ShapeUtil::IndexIsValid(
-        custom_call->operand(pair.second.first)->shape(), pair.second.second))
-        << "Invalid aliasing operand shape index.";
-    TF_RET_CHECK(ShapeUtil::IndexIsValid(custom_call->shape(), pair.first))
-        << "Invalid aliasing output shape index.";
-    const Shape& output_subshape =
-        ShapeUtil::GetSubshape(custom_call->shape(), pair.first);
-    const Shape& operand_subshape = ShapeUtil::GetSubshape(
-        custom_call->operand(pair.second.first)->shape(), pair.second.second);
-    if (opts_.layout_sensitive) {
-      TF_RET_CHECK(operand_subshape == output_subshape)
-          << "Different aliasing shapes: " << operand_subshape.ToString()
-          << " vs " << output_subshape.ToString();
-    } else {
-      TF_RET_CHECK(ShapeUtil::Compatible(output_subshape, operand_subshape))
-          << "Different aliasing shapes: " << operand_subshape.ToString()
-          << " vs " << output_subshape.ToString();
-    }
-  }
-  return OkStatus();
+  return Status::OK();
 }
 
 Status ShapeVerifier::HandleSlice(HloInstruction* slice) {
@@ -1329,14 +715,14 @@ Status ShapeVerifier::HandleTuple(HloInstruction* tuple) {
 
 Status ShapeVerifier::HandleMap(HloInstruction* map) {
   std::vector<const Shape*> operand_shapes;
-  int64_t max_operand_rank = 0;
+  int64 max_operand_rank = 0;
   for (const HloInstruction* operand : map->operands()) {
     operand_shapes.push_back(&operand->shape());
     max_operand_rank = std::max(max_operand_rank, operand->shape().rank());
   }
   // TODO(b/65689298) Remove code below once Map is generalized to accept
   // arbitrary map dimensions.
-  std::vector<int64_t> map_dims(max_operand_rank);
+  std::vector<int64> map_dims(max_operand_rank);
   std::iota(map_dims.begin(), map_dims.end(), 0);
 
   TF_RETURN_IF_ERROR(CheckShape(
@@ -1344,25 +730,24 @@ Status ShapeVerifier::HandleMap(HloInstruction* map) {
       ShapeInference::InferMapShape(
           operand_shapes, map->to_apply()->ComputeProgramShape(), map_dims)));
 
-  return opts_.allow_mixed_precision
-             ? OkStatus()
+  return allow_mixed_precision_
+             ? Status::OK()
              : SameElementTypesForOperandsAndToApplyParameters(
-                   *map, map->operand_count());
+                   *map, map->operands().size());
 }
 
 Status ShapeVerifier::HandleReduceWindow(HloInstruction* reduce_window) {
-  auto reduce_window_instr = Cast<HloReduceWindowInstruction>(reduce_window);
-  auto input_shapes = reduce_window_instr->input_shapes();
-  auto init_shapes = reduce_window_instr->init_value_shapes();
   TF_RETURN_IF_ERROR(CheckShape(
-      reduce_window, ShapeInference::InferReduceWindowShape(
-                         input_shapes, init_shapes, reduce_window->window(),
-                         reduce_window->to_apply()->ComputeProgramShape())));
+      reduce_window,
+      ShapeInference::InferReduceWindowShape(
+          reduce_window->operand(0)->shape(),
+          reduce_window->operand(1)->shape(), reduce_window->window(),
+          reduce_window->to_apply()->ComputeProgramShape())));
 
-  return opts_.allow_mixed_precision
-             ? OkStatus()
-             : SameElementTypesForOperandsAndToApplyParameters(
-                   *reduce_window, reduce_window->operand_count());
+  return allow_mixed_precision_
+             ? Status::OK()
+             : SameElementTypesForOperandsAndToApplyParameters(*reduce_window,
+                                                               1);
 }
 
 Status ShapeVerifier::HandleSelectAndScatter(HloInstruction* instruction) {
@@ -1413,7 +798,8 @@ Status ShapeVerifier::HandleConditional(HloInstruction* conditional) {
     if (operand0_type != S32) {
       return InvalidArgument(
           "The first operand of indexed conditional must be a scalar of S32. "
-          "Got type %s.",
+          "Got"
+          " type %s.",
           PrimitiveType_Name(operand0_type));
     }
     TF_RET_CHECK(num_branches >= 1);
@@ -1428,7 +814,7 @@ Status ShapeVerifier::HandleConditional(HloInstruction* conditional) {
         conditional,
         conditional->branch_computation(j)->root_instruction()->shape()));
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 Status ShapeVerifier::HandlePad(HloInstruction* pad) {
@@ -1437,175 +823,14 @@ Status ShapeVerifier::HandlePad(HloInstruction* pad) {
                                                        pad->padding_config()));
 }
 
-namespace {
-Status CheckAsyncOpOperand(const HloInstruction* async_op) {
-  const HloInstruction* operand = async_op->operand(0);
-  if (operand->opcode() != HloOpcode::kAsyncStart &&
-      operand->opcode() != HloOpcode::kAsyncUpdate) {
-    return InternalError(
-        "%s expects operand to be async-update or async-done, found "
-        "%s.",
-        HloOpcodeString(async_op->opcode()),
-        HloOpcodeString(operand->opcode()));
-  }
-  if (*async_op->async_wrapped_computation() !=
-      *operand->async_wrapped_computation()) {
-    return InternalError(
-        "The %s expects its wrapped async computation to be identical to its "
-        "operand's wrapped async computation (%s vs %s), thread name (%s vs "
-        "%s).",
-        HloOpcodeString(async_op->opcode()),
-        async_op->async_wrapped_instruction()->ToString(),
-        operand->async_wrapped_instruction()->ToString(),
-        async_op->async_wrapped_computation()->execution_thread(),
-        operand->async_wrapped_computation()->execution_thread());
-  }
-  if (async_op->async_group_id() != operand->async_group_id()) {
-    return InternalError(
-        "%s expects its operand to have the same group id (%s vs %s).",
-        HloOpcodeString(async_op->opcode()),
-        async_op->async_group_id() ? absl::StrCat(*async_op->async_group_id())
-                                   : "none",
-        operand->async_group_id() ? absl::StrCat(*operand->async_group_id())
-                                  : "none");
-  }
-  return OkStatus();
-}
-
-Status CheckAsyncOpComputationShapes(const HloInstruction* async_op,
-                                     const Shape& async_shape) {
-  if (!async_shape.IsTuple() || async_shape.tuple_shapes_size() < 2) {
-    return InternalError(
-        "The %s expects the async shape to be a tuple of at least two "
-        "elements, found %s.",
-        HloOpcodeString(async_op->opcode()), async_shape.ToString());
-  }
-  ProgramShape computation_shape =
-      async_op->async_wrapped_computation()->ComputeProgramShape();
-  Shape param_shape = ShapeUtil::MakeTupleShape(computation_shape.parameters());
-  if (async_shape.tuple_shapes(0) != param_shape) {
-    return InternalError(
-        "The %s expects the async shape at index {0} to match async "
-        "computation parameter shape (%s vs %s).",
-        HloOpcodeString(async_op->opcode()),
-        async_shape.tuple_shapes(0).ToString(/*print_layout=*/true),
-        param_shape.ToString(/*print_layout=*/true));
-  }
-  if (async_shape.tuple_shapes(1) != computation_shape.result()) {
-    return InternalError(
-        "The %s expects the async shape at index {1} to match the async "
-        "computation root shape (%s vs %s).",
-        HloOpcodeString(async_op->opcode()),
-        async_shape.tuple_shapes(1).ToString(/*print_layout=*/true),
-        computation_shape.result().ToString(/*print_layout=*/true));
-  }
-  return OkStatus();
-}
-
-Status CheckAsyncOpComputationThreadName(const HloInstruction* async_op) {
-  absl::string_view async_execution_thread = async_op->async_execution_thread();
-  if (async_execution_thread !=
-      async_op->async_wrapped_computation()->execution_thread()) {
-    return InternalError(
-        "%s expects same async thread name as wrapped computation's "
-        "thread name (%s vs %s).",
-        HloOpcodeString(async_op->opcode()), async_execution_thread,
-        async_op->async_wrapped_computation()->execution_thread());
-  }
-  return CheckNestedComputationThreadNameEqual(
-      async_op->async_wrapped_computation(),
-      /*skip_nested_async_op_check=*/false);
-}
-
-Status CheckCallableInstructionThreadName(const HloInstruction* instruction,
-                                          bool skip_nested_async_op_check) {
-  for (const HloComputation* computation : instruction->called_computations()) {
-    if (instruction->parent() != nullptr) {
-      if (instruction->parent()->execution_thread() !=
-          computation->execution_thread()) {
-        return InternalError(
-            "callable instruction %s expects parent computation thread name "
-            "same as called computation's thread name (%s vs %s).",
-            instruction->ToString(), instruction->parent()->execution_thread(),
-            computation->execution_thread());
-      }
-    }
-    TF_RETURN_IF_ERROR(CheckNestedComputationThreadNameEqual(
-        computation, skip_nested_async_op_check));
-  }
-  return OkStatus();
-}
-}  // namespace
-
-Status ShapeVerifier::HandleAsyncStart(HloInstruction* async_start) {
-  TF_RETURN_IF_ERROR(
-      CheckAsyncOpComputationShapes(async_start, async_start->shape()));
-  TF_RETURN_IF_ERROR(CheckAsyncOpComputationThreadName(async_start));
-  const Shape& param_shape = async_start->shape().tuple_shapes(0);
-  for (int i = 0; i < async_start->operand_count(); ++i) {
-    if (!ShapesSame(param_shape.tuple_shapes(i),
-                    async_start->operand(i)->shape())) {
-      return InternalError(
-          "The %s expects the shape of operand %d to match the async shape at "
-          "index {0} (%s vs %s).",
-          HloOpcodeString(async_start->opcode()), i,
-          async_start->operand(i)->shape().ToString(/*print_layout=*/true),
-          param_shape.tuple_shapes(i).ToString(/*print_layout=*/true));
-    }
-  }
-  return OkStatus();
-}
-
-Status ShapeVerifier::HandleAsyncUpdate(HloInstruction* async_update) {
-  TF_RETURN_IF_ERROR(CheckAsyncOpComputationThreadName(async_update));
-  if (!ShapesSame(async_update->operand(0)->shape(), async_update->shape())) {
-    return InternalError(
-        "The %s expects the shape of operand and output to match (%s vs %s).",
-        HloOpcodeString(async_update->opcode()),
-        async_update->operand(0)->shape().ToString(),
-        async_update->shape().ToString());
-  }
-  TF_RETURN_IF_ERROR(
-      CheckAsyncOpComputationShapes(async_update, async_update->shape()));
-  return CheckAsyncOpOperand(async_update);
-}
-
-Status ShapeVerifier::HandleAsyncDone(HloInstruction* async_done) {
-  TF_RETURN_IF_ERROR(CheckAsyncOpComputationThreadName(async_done));
-  TF_RETURN_IF_ERROR(CheckAsyncOpComputationShapes(
-      async_done, async_done->operand(0)->shape()));
-  const Shape& root_shape = async_done->operand(0)->shape().tuple_shapes(1);
-  if (!ShapesSame(root_shape, async_done->shape())) {
-    return InternalError(
-        "The %s expects the shape of output to match the async shape at index "
-        "{1} (%s vs %s).",
-        HloOpcodeString(async_done->opcode()), async_done->shape().ToString(),
-        root_shape.ToString());
-  }
-  return CheckAsyncOpOperand(async_done);
-}
-
 Status ShapeVerifier::HandleCopyStart(HloInstruction* copy_start) {
   return CheckShape(copy_start,
                     ShapeUtil::MakeTupleShape({copy_start->operand(0)->shape(),
-                                               copy_start->operand(0)->shape(),
                                                ShapeUtil::MakeShape(U32, {})}),
                     /*only_compare_minor_to_major_in_layout=*/true);
 }
 
 Status ShapeVerifier::HandleCopyDone(HloInstruction* copy_done) {
-  const Shape& operand_shape = copy_done->operand(0)->shape();
-  const Shape& dest_shape = ShapeUtil::GetTupleElementShape(operand_shape, 0);
-  const Shape& src_shape = ShapeUtil::GetTupleElementShape(operand_shape, 1);
-  if (!ShapesSame(dest_shape, src_shape,
-                  /*minor_to_major_only=*/false,
-                  /*ignore_memory_space=*/true)) {
-    return InternalError(
-        "Source and destination buffers in CopyDone arguments need to be the "
-        "same shape found %s and %s\n%s",
-        StringifyShape(dest_shape), StringifyShape(src_shape),
-        copy_done->ToString());
-  }
   return CheckShape(copy_done, ShapeUtil::GetTupleElementShape(
                                    copy_done->operand(0)->shape(), 0));
 }
@@ -1677,34 +902,26 @@ namespace {
 // inputs.
 Status CheckMixedPrecisionOperands(const HloInstruction* instruction) {
   switch (instruction->opcode()) {
-    // Allow-list the following opcodes for mixed-precision check, because
+    // White list the following opcodes for mixed-precision check, because
     // they involve data pass through or grouping via tuples, where the
     // precisions of buffers can be different.
     case HloOpcode::kCall:
     case HloOpcode::kConditional:
     case HloOpcode::kConstant:
-    case HloOpcode::kConvolution:
-    case HloOpcode::kDot:
     case HloOpcode::kAllReduce:
-    case HloOpcode::kAllReduceStart:
-    case HloOpcode::kAllReduceDone:
-    case HloOpcode::kAsyncDone:
-    case HloOpcode::kAsyncUpdate:
-    case HloOpcode::kAsyncStart:
     case HloOpcode::kCopyDone:
     case HloOpcode::kCopyStart:
     case HloOpcode::kCustomCall:
     case HloOpcode::kDomain:
     case HloOpcode::kFusion:
     case HloOpcode::kGetTupleElement:
-    case HloOpcode::kOptimizationBarrier:
     case HloOpcode::kInfeed:
     case HloOpcode::kOutfeed:
     case HloOpcode::kParameter:
     case HloOpcode::kRecv:
     case HloOpcode::kRecvDone:
     case HloOpcode::kReducePrecision:
-    case HloOpcode::kReduceWindow:
+    case HloOpcode::kTupleSelect:
     case HloOpcode::kSend:
     case HloOpcode::kSendDone:
     case HloOpcode::kSort:
@@ -1718,7 +935,7 @@ Status CheckMixedPrecisionOperands(const HloInstruction* instruction) {
             operand->shape(),
             [&](const Shape& subshape, const ShapeIndex& index) {
               if (!ShapeUtil::ElementIsFloating(subshape)) {
-                return OkStatus();
+                return Status::OK();
               }
               if (fp_type == PRIMITIVE_TYPE_INVALID) {
                 fp_type = subshape.element_type();
@@ -1728,12 +945,12 @@ Status CheckMixedPrecisionOperands(const HloInstruction* instruction) {
                     "%s, but mixed precision is disallowed.",
                     instruction->ToString());
               }
-              return OkStatus();
+              return Status::OK();
             }));
       }
     }
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 }  // namespace
@@ -1747,15 +964,12 @@ Status ShapeVerifier::HandleGather(HloInstruction* gather) {
 }
 
 Status ShapeVerifier::HandleScatter(HloInstruction* scatter) {
-  absl::InlinedVector<const Shape*, 3> arg_shapes;
-  arg_shapes.reserve(scatter->operand_count());
-  for (const HloInstruction* operand : scatter->operands()) {
-    arg_shapes.push_back(&operand->shape());
-  }
-  return CheckShape(scatter,
-                    ShapeInference::InferScatterShape(
-                        arg_shapes, scatter->to_apply()->ComputeProgramShape(),
-                        scatter->scatter_dimension_numbers()));
+  return CheckShape(
+      scatter, ShapeInference::InferScatterShape(
+                   scatter->operand(0)->shape(), scatter->operand(1)->shape(),
+                   scatter->operand(2)->shape(),
+                   scatter->to_apply()->ComputeProgramShape(),
+                   scatter->scatter_dimension_numbers()));
 }
 
 Status ShapeVerifier::HandleAfterAll(HloInstruction* token) {
@@ -1777,20 +991,13 @@ Status ShapeVerifier::HandleGetDimensionSize(HloInstruction* get_size) {
                         get_size->operand(0)->shape(), get_size->dimension()));
 }
 
-Status ShapeVerifier::HandleSetDimensionSize(HloInstruction* set_size) {
-  return CheckShape(set_size,
-                    ShapeInference::InferSetDimensionSizeShape(
-                        set_size->operand(0)->shape(),
-                        set_size->operand(1)->shape(), set_size->dimension()));
-}
-
 Status ShapeVerifier::CheckShape(const HloInstruction* instruction,
                                  const Shape& inferred_shape,
                                  bool only_compare_minor_to_major_in_layout) {
   // If allow_mixed_precision_ is false, check if there are operands with
   // different precisions. We need this check because ShapeInference allows
   // mixed precision inputs.
-  if (!opts_.allow_mixed_precision) {
+  if (!allow_mixed_precision_) {
     TF_RETURN_IF_ERROR(CheckMixedPrecisionOperands(instruction));
   }
 
@@ -1803,7 +1010,7 @@ Status ShapeVerifier::CheckShape(const HloInstruction* instruction,
       // The opcodes below can't have implicit layout conversions, nor can they
       // implicitly transform f32 -> bf16.  Fundamentally these are either
       // reinterpreting existing data (e.g. kBitcast) or shuffling data around
-      // without modifying it (e.g. kGetTupleElement).
+      // without modifying it (e.g. kGetTupleElement, kTupleSelect).
       case HloOpcode::kBitcast:
       case HloOpcode::kCall:
       case HloOpcode::kConditional:
@@ -1814,31 +1021,22 @@ Status ShapeVerifier::CheckShape(const HloInstruction* instruction,
       case HloOpcode::kGetTupleElement:
       case HloOpcode::kInfeed:
       case HloOpcode::kOutfeed:
-      case HloOpcode::kOptimizationBarrier:
       case HloOpcode::kParameter:
       case HloOpcode::kRecv:
       case HloOpcode::kRecvDone:
       case HloOpcode::kSend:
       case HloOpcode::kSendDone:
       case HloOpcode::kTuple:
+      case HloOpcode::kTupleSelect:
       case HloOpcode::kWhile:
         return ShapesSame(instruction->shape(), inferred_shape,
                           only_compare_minor_to_major_in_layout);
-      case HloOpcode::kDynamicUpdateSlice:
-        // For DynamicUpdateSlice it has an "in-place" update semantics, but
-        // inside of fusions memory space propagation doesn't propagate the
-        // memory spaces all the way, causing possible mismatches. Relax the
-        // constraint in that condition.
-        return ShapesSame(instruction->shape(), inferred_shape,
-                          only_compare_minor_to_major_in_layout,
-                          /*ignore_memory_space=*/
-                          instruction->parent()->IsFusionComputation());
 
       // We allow arbitrary layout and f32->bf16 transformations on all other
       // instructions, although this may be made more strict pending discussion
       // in b/112709536.
       default:
-        if (opts_.allow_mixed_precision) {
+        if (allow_mixed_precision_) {
           return ShapeUtil::CompatibleIgnoringFpPrecision(instruction->shape(),
                                                           inferred_shape);
         } else {
@@ -1853,18 +1051,18 @@ Status ShapeVerifier::CheckShape(const HloInstruction* instruction,
         StringifyShape(inferred_shape), StringifyShape(instruction->shape()),
         instruction->ToString());
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 Status ShapeVerifier::CheckShape(const HloInstruction* instruction,
                                  const StatusOr<Shape>& inferred_shape_status) {
   if (!inferred_shape_status.ok()) {
     Status s = inferred_shape_status.status();
-    tsl::errors::AppendToMessage(&s, ", for instruction ",
-                                 instruction->ToString());
+    tensorflow::errors::AppendToMessage(&s, ", for instruction ",
+                                        instruction->ToString());
     return s;
   }
-  return CheckShape(instruction, inferred_shape_status.value());
+  return CheckShape(instruction, inferred_shape_status.ValueOrDie());
 }
 
 Status ShapeVerifier::CheckUnaryShape(const HloInstruction* instruction) {
@@ -1901,6 +1099,8 @@ Status ShapeVerifier::VerifyEntryComputationLayout(const HloModule& module) {
   TF_RETURN_IF_ERROR(
       ShapeUtil::ValidateShapeWithOptionalLayout(result_layout.shape()));
 
+  TF_RETURN_IF_ERROR(VerifyNotSparse(result_layout.shape()));
+
   if (!ShapeUtil::Compatible(computation->root_instruction()->shape(),
                              result_layout.shape())) {
     return InternalError(
@@ -1921,6 +1121,7 @@ Status ShapeVerifier::VerifyEntryComputationLayout(const HloModule& module) {
     const HloInstruction* parameter = computation->parameter_instruction(i);
     TF_RETURN_IF_ERROR(
         ShapeUtil::ValidateShapeWithOptionalLayout(layout.parameter_shape(i)));
+    TF_RETURN_IF_ERROR(VerifyNotSparse(layout.parameter_shape(i)));
     if (!ShapeUtil::Compatible(parameter->shape(), layout.parameter_shape(i))) {
       return InternalError(
           "Shape of the entry computation parameter %d is %s should be "
@@ -1931,14 +1132,13 @@ Status ShapeVerifier::VerifyEntryComputationLayout(const HloModule& module) {
     }
   }
 
-  return OkStatus();
+  return Status::OK();
 }
 
-std::string ComputationsToString(
-    absl::Span<HloComputation* const> computations) {
+string ComputationsToString(absl::Span<HloComputation* const> computations) {
   return absl::StrJoin(computations, ",",
-                       [](std::string* s, const HloComputation* computation) {
-                         absl::StrAppend(s, computation->name());
+                       [](string* s, const HloComputation* computation) {
+                         s->append(computation->name());
                        });
 }
 
@@ -1991,13 +1191,12 @@ Status VerifyHloStructure(HloModule* module) {
               "Operand %d (%s) of instruction %s is in a different "
               "computation: %s vs %s",
               i, operand->name(), instruction->name(),
-              operand->parent() ? operand->parent()->name() : "(null)",
-              instruction->parent()->name());
+              operand->parent()->name(), instruction->parent()->name());
         }
       }
     }
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 namespace {
@@ -2028,7 +1227,7 @@ Status VerifyEntryAndExitShapes(const HloModule& module) {
           ShapeUtil::HumanString(param->shape()));
     }
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 // Checks if the given two instructions share the same channel id.
@@ -2041,7 +1240,7 @@ Status CheckSameChannel(const HloInstruction* instr1,
         instr1->ToString(), *instr1->channel_id(), instr2->ToString(),
         *instr2->channel_id());
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 // Checks if the given two instructions have the same is_host_transfer
@@ -2062,99 +1261,35 @@ Status CheckSameIsHostTransfer(const HloInstruction* instr1,
         "%s ",
         instr1->ToString(), instr2->ToString());
   }
-  return OkStatus();
+  return Status::OK();
 }
 
-Status VerifySingleUser(const HloInstruction* instruction,
-                        const absl::flat_hash_set<HloOpcode>& expected_users) {
-  TF_RET_CHECK(instruction->users().size() == 1)
-      << "The " << instruction->opcode()
-      << " instruction requires one consumer, found "
-      << instruction->users().size();
-
-  const HloInstruction* user = instruction->users().front();
-  TF_RET_CHECK(expected_users.contains(user->opcode()))
-      << "The consumer of a " << instruction->opcode()
-      << " instruction needs to be one of ("
-      << absl::StrJoin(expected_users, ", ",
-                       [](std::string* out, HloOpcode opcode) {
-                         absl::StrAppend(out, HloOpcodeString(opcode));
-                       })
-      << "), found " << user->opcode();
-  return OkStatus();
-}
-
-Status VerifySingleOperand(const HloInstruction* instruction,
-                           const std::vector<HloOpcode>& expected_operands) {
-  TF_RET_CHECK(instruction->operands().size() == 1)
-      << "The " << instruction->opcode()
-      << " instruction requires one consumer, found "
-      << instruction->users().size();
-
-  const HloInstruction* operand = instruction->operand(0);
-  TF_RET_CHECK(absl::c_find(expected_operands, operand->opcode()) !=
-               expected_operands.end())
-      << "The operand of a " << instruction->opcode()
-      << " instruction needs to be "
-      << absl::StrJoin(expected_operands, " or ",
-                       [](std::string* out, HloOpcode opcode) {
-                         absl::StrAppend(out, HloOpcodeString(opcode));
-                       })
-      << ", found " << operand->opcode();
-  return OkStatus();
-}
-
-// Checks asynchronous instruction pairs.
-Status VerifyAsynchronousInstructionPairs(const HloModule& module) {
+// Checks CopyStart and CopyDone nodes.
+Status VerifyAsynchronousCopies(const HloModule& module) {
   // CopyStart must have a single CopyDone user.
   for (const HloComputation* computation : module.computations()) {
     for (const HloInstruction* instruction : computation->instructions()) {
       switch (instruction->opcode()) {
-        case HloOpcode::kAsyncStart: {
-          TF_RETURN_IF_ERROR(VerifySingleUser(
-              instruction, {HloOpcode::kAsyncUpdate, HloOpcode::kAsyncDone}));
-          break;
-        }
-        case HloOpcode::kAsyncUpdate: {
-          TF_RETURN_IF_ERROR(VerifySingleOperand(
-              instruction, {HloOpcode::kAsyncStart, HloOpcode::kAsyncUpdate}));
-          TF_RETURN_IF_ERROR(VerifySingleUser(
-              instruction, {HloOpcode::kAsyncUpdate, HloOpcode::kAsyncDone}));
-          break;
-        }
-        case HloOpcode::kAsyncDone: {
-          TF_RETURN_IF_ERROR(VerifySingleOperand(
-              instruction, {HloOpcode::kAsyncStart, HloOpcode::kAsyncUpdate}));
-          break;
-        }
-        case HloOpcode::kAllReduceStart: {
-          TF_RETURN_IF_ERROR(
-              VerifySingleUser(instruction, {HloOpcode::kAllReduceDone}));
-          break;
-        }
-        case HloOpcode::kAllReduceDone: {
-          TF_RETURN_IF_ERROR(
-              VerifySingleOperand(instruction, {HloOpcode::kAllReduceStart}));
-          break;
-        }
         case HloOpcode::kCopyStart: {
-          TF_RETURN_IF_ERROR(
-              VerifySingleUser(instruction, {HloOpcode::kCopyDone}));
+          TF_RET_CHECK(instruction->users().size() == 1)
+              << "CopyStart instruction requires one consumer, found "
+              << instruction->users().size();
+          const HloInstruction* copy_done = instruction->users().front();
+          TF_RET_CHECK(copy_done->opcode() == HloOpcode::kCopyDone)
+              << "The consumer of a CopyStart instruction needs to be "
+                 "CopyDone, found "
+              << HloOpcodeString(copy_done->opcode());
           break;
         }
         case HloOpcode::kCopyDone: {
-          TF_RETURN_IF_ERROR(
-              VerifySingleOperand(instruction, {HloOpcode::kCopyStart}));
-          break;
-        }
-        case HloOpcode::kCollectivePermuteStart: {
-          TF_RETURN_IF_ERROR(VerifySingleUser(
-              instruction, {HloOpcode::kCollectivePermuteDone}));
-          break;
-        }
-        case HloOpcode::kCollectivePermuteDone: {
-          TF_RETURN_IF_ERROR(VerifySingleOperand(
-              instruction, {HloOpcode::kCollectivePermuteStart}));
+          TF_RET_CHECK(instruction->operands().size() == 1)
+              << "CopyDone instruction requires one operand, found "
+              << instruction->operands().size();
+          const HloInstruction* copy_start = instruction->operand(0);
+          TF_RET_CHECK(copy_start->opcode() == HloOpcode::kCopyStart)
+              << "The operand of a CopyDone instruction needs to be CopyStart, "
+                 "found "
+              << HloOpcodeString(copy_start->opcode());
           break;
         }
         default:
@@ -2162,51 +1297,40 @@ Status VerifyAsynchronousInstructionPairs(const HloModule& module) {
       }
     }
   }
-  return OkStatus();
+  return Status::OK();
 }
 
-// Checks that AllReduce instructions in the module are either all layout
-// constrained or all unconstrained.
-Status VerifyLayoutConstrainedAllReduce(const HloModule& module) {
-  const HloAllReduceInstruction* reference = nullptr;
-  for (const HloComputation* computation : module.computations()) {
-    for (const HloInstruction* instruction : computation->instructions()) {
-      if ((instruction->opcode() != HloOpcode::kAllReduce) &&
-          (instruction->opcode() != HloOpcode::kAllReduceStart)) {
-        continue;
-      }
-      auto all_reduce = DynCast<HloAllReduceInstruction>(instruction);
-      if (!reference) {
-        reference = all_reduce;
-      }
-      if (reference->constrain_layout() != all_reduce->constrain_layout()) {
+// Checks various invariants of send and recv instructions.
+Status VerifySendsAndRecvs(const HloModule& module) {
+  absl::flat_hash_map<int64, const HloInstruction*> host_channels;
+  // Host send/recv instructions must have their own unique channel.
+  auto check_unique_host_channel = [&](const HloInstruction* instruction) {
+    const HloSendRecvInstruction* sendrecv =
+        DynCast<const HloSendRecvInstruction>(instruction);
+    if (sendrecv->is_host_transfer()) {
+      auto it_inserted =
+          host_channels.insert({*sendrecv->channel_id(), sendrecv});
+      if (!it_inserted.second) {
         return FailedPrecondition(
-            "HloModule has a mix of layout constrained and unconstrained "
-            "AllReduce instructions.");
+            "Channel %d is used for multiple host send/recv instructions: "
+            "%s "
+            "and "
+            "%s",
+            *sendrecv->channel_id(), sendrecv->ToString(),
+            it_inserted.first->second->ToString());
       }
     }
-  }
-  return OkStatus();
-}
 
-// Checks various invariants of channel instructions (send/recv and
-// collectives).
-Status VerifyChannels(const HloModule& module) {
-  absl::flat_hash_map<int64_t, std::vector<const HloInstruction*>>
-      channel_instructions;
+    return Status::OK();
+  };
 
   // Send/Recv instruction must have a single user: the corresponding
   // SendDone/RecvDone. with matching channel.
   for (const HloComputation* computation : module.computations()) {
     for (const HloInstruction* instruction : computation->instructions()) {
-      auto channel_instr = DynCast<HloChannelInstruction>(instruction);
-      if (!channel_instr || !channel_instr->channel_id()) {
-        continue;
-      }
-      channel_instructions[*channel_instr->channel_id()].push_back(instruction);
-
       switch (instruction->opcode()) {
         case HloOpcode::kSend: {
+          TF_RETURN_IF_ERROR(check_unique_host_channel(instruction));
           TF_RET_CHECK(instruction->users().size() == 1);
           const HloInstruction* send_done = instruction->users().front();
           TF_RET_CHECK(send_done->opcode() == HloOpcode::kSendDone);
@@ -2215,6 +1339,7 @@ Status VerifyChannels(const HloModule& module) {
           break;
         }
         case HloOpcode::kRecv: {
+          TF_RETURN_IF_ERROR(check_unique_host_channel(instruction));
           TF_RET_CHECK(instruction->users().size() == 1);
           const HloInstruction* recv_done = instruction->users().front();
           TF_RET_CHECK(recv_done->opcode() == HloOpcode::kRecvDone);
@@ -2235,40 +1360,7 @@ Status VerifyChannels(const HloModule& module) {
       }
     }
   }
-
-  // Iterate over each channel to check invariants.
-  for (auto& pair : channel_instructions) {
-    auto& instructions = pair.second;
-    const HloInstruction* first = instructions[0];
-    auto sendrecv = DynCast<HloSendRecvInstruction>(first);
-    if (sendrecv) {
-      absl::flat_hash_set<HloOpcode> opcodes;
-      for (const HloInstruction* instr : instructions) {
-        opcodes.insert(instr->opcode());
-        auto cast = DynCast<HloSendRecvInstruction>(instr);
-        TF_RET_CHECK(cast != nullptr)
-            << "channel " << pair.first
-            << " is used for different types of channel instructions";
-      }
-      if (sendrecv->is_host_transfer()) {
-        TF_RET_CHECK(instructions.size() == 2)
-            << "channel " << pair.first
-            << " is used for multiple host send/recv instructions";
-      } else {
-        TF_RET_CHECK(instructions.size() == opcodes.size())
-            << "channel " << pair.first
-            << " is used for multiple send/recv instructions";
-      }
-    } else {
-      for (const HloInstruction* instr : instructions) {
-        TF_RET_CHECK(first->opcode() == instr->opcode())
-            << "channel " << pair.first
-            << " is used for different types of channel instructions";
-      }
-    }
-  }
-
-  return OkStatus();
+  return Status::OK();
 }
 
 // CHECKs various invariants of a fusion instruction.
@@ -2286,7 +1378,8 @@ Status CheckFusionInstruction(HloInstruction* fusion) {
   // Fused root instruction and fused parameters must all be owned by the
   // fusion computation.
   bool root_owned = false;
-  const auto& fused_parameters = fusion->fused_parameters();
+  const std::vector<HloInstruction*>& fused_parameters =
+      fusion->fused_parameters();
   const HloInstruction* fused_root = fusion->fused_expression_root();
   std::vector<bool> parameter_owned(fused_parameters.size(), false);
   for (auto* instruction : fused_computation->instructions()) {
@@ -2348,7 +1441,7 @@ Status CheckFusionInstruction(HloInstruction* fusion) {
   CHECK_EQ(fusion->operands().size(), fused_parameters.size());
   std::vector<bool> parameter_numbers(fused_parameters.size(), false);
   for (auto fused_param : fused_parameters) {
-    int64_t param_no = fused_param->parameter_number();
+    int64 param_no = fused_param->parameter_number();
     if (param_no < 0) {
       return InternalError("Unexpected negative parameter number %d in %s.",
                            param_no, fusion->ToString());
@@ -2394,7 +1487,7 @@ Status CheckFusionInstruction(HloInstruction* fusion) {
   // TODO(b/65423525): We'd like to check that all operands are distinct.
   // This is currently disabled due to the invariant being violated by
   // multi-output fusion.
-  return OkStatus();
+  return Status::OK();
 }
 
 // Checks that the operand shapes are compatible to the output shape, i.e.,
@@ -2413,54 +1506,21 @@ Status CheckElementwiseInstruction(HloInstruction* instruction) {
           ShapeUtil::HumanString(operand_shape));
     }
   }
-  if (auto* comparison = DynCast<HloCompareInstruction>(instruction)) {
-    const Shape& operand_shape = comparison->operand(1)->shape();
-    PrimitiveType operand_element_type = operand_shape.element_type();
-    Comparison::Type default_comparison_type =
-        Comparison::DefaultComparisonType(operand_element_type);
-    if (primitive_util::IsFloatingPointType(operand_element_type)) {
-      if (comparison->type() != Comparison::Type::kFloat &&
-          comparison->type() != Comparison::Type::kFloatTotalOrder) {
-        return FailedPrecondition(
-            "Expected comparison type %s or %s.\n"
-            "actual: %s\noperand: %s\n",
-            ComparisonTypeToString(Comparison::Type::kFloat),
-            ComparisonTypeToString(Comparison::Type::kFloatTotalOrder),
-            ComparisonTypeToString(comparison->type()),
-            ShapeUtil::HumanString(operand_shape));
-      }
-    } else if (comparison->type() != default_comparison_type) {
-      return FailedPrecondition(
-          "Expected comparison type %s.\n"
-          "actual: %s\noperand: %s\n",
-          ComparisonTypeToString(default_comparison_type),
-          ComparisonTypeToString(comparison->type()),
-          ShapeUtil::HumanString(operand_shape));
-    }
-  }
-  return OkStatus();
+  return Status::OK();
 }
 
 // Visitor which verifies various fields on the HLO instruction. This class does
 // not check result shape as that is checked in the ShapeVerifier.
 class InstructionVerifier : public DfsHloVisitorWithDefault {
  public:
-  InstructionVerifier(const HloModule* module, const HloVerifierOpts& opts)
-      : opts_(opts) {
-    // TODO(b/258285553): Eliminate this check when all paths that enable SPMD
-    // partitioning also set the num_partitions correctly.
-    const int64_t num_partitions = module->config().num_partitions();
-    if (module->config().use_spmd_partitioning() &&
-        opts.verify_sharding_device_numbers && num_partitions > 1) {
-      num_devices_ = module->config().num_partitions();
-    }
-  }
+  explicit InstructionVerifier(std::function<bool(const HloInstruction*)>
+                                   instruction_can_change_layout_func)
+      : instruction_can_change_layout_func_(
+            instruction_can_change_layout_func) {}
 
-  Status DefaultAction(HloInstruction*) override { return OkStatus(); }
+  Status DefaultAction(HloInstruction*) override { return Status::OK(); }
 
   Status HandleFusion(HloInstruction* fusion) override {
-    TF_RETURN_IF_ERROR(CheckCallableInstructionThreadName(
-        fusion, /*skip_nested_async_op_check*/ false));
     return CheckFusionInstruction(fusion);
   }
 
@@ -2475,17 +1535,7 @@ class InstructionVerifier : public DfsHloVisitorWithDefault {
         << ") has invalid number of dimensions: "
         << broadcast->dimensions().size()
         << " != " << broadcast->operand(0)->shape().rank();
-    if (opts_.verify_broadcast_dimensions_order) {
-      TF_RET_CHECK(absl::c_is_sorted(broadcast->dimensions()))
-          << "Broadcast dimensions should be ordered, got: "
-          << broadcast->ToString();
-    }
-    return OkStatus();
-  }
-
-  Status HandleBitcastConvert(HloInstruction* c) override {
-    // Shape verifier will check all we need.
-    return OkStatus();
+    return Status::OK();
   }
 
   Status HandleWhile(HloInstruction* xla_while) override {
@@ -2506,53 +1556,19 @@ class InstructionVerifier : public DfsHloVisitorWithDefault {
           "While loop must have exactly one operand; had %d : %s",
           xla_while->operand_count(), xla_while->ToString());
     }
-    // Allow kWhile to contain computations on separate thread.
-    TF_RETURN_IF_ERROR(CheckCallableInstructionThreadName(
-        xla_while, /*skip_nested_async_op_check=*/true));
-
-    // Verify consistency of sharding of while instructions and related
-    // instructions (parameters, root) in its called computations.
-    TF_RETURN_IF_ERROR(VerifyConsistentSharding(
-        xla_while, {xla_while, xla_while->while_body()->root_instruction(),
-                    xla_while->while_body()->parameter_instruction(0),
-                    xla_while->while_condition()->parameter_instruction(0)}));
-
-    return OkStatus();
-  }
-
-  Status HandleCall(HloInstruction* call) override {
-    // Allow kCall to contain computations on separate thread.
-    return CheckCallableInstructionThreadName(
-        call, /*skip_nested_async_op_check=*/true);
+    return Status::OK();
   }
 
   Status HandleConditional(HloInstruction* conditional) override {
-    const std::vector<HloComputation*> branch_computations =
-        conditional->branch_computations();
-    std::vector<const HloInstruction*> sharding_check_instructions;
-    sharding_check_instructions.reserve(branch_computations.size() + 1);
-    sharding_check_instructions.push_back(conditional);
-
-    for (const HloComputation* branch_computation : branch_computations) {
-      if (branch_computation->num_parameters() != 1) {
+    for (int b = 0; b < conditional->branch_count(); ++b) {
+      if (conditional->branch_computation(b)->num_parameters() != 1) {
         return FailedPrecondition(
-            "Branch computation %s of %s must have 1 parameter instead of %d",
-            branch_computation->name(), conditional->ToString(),
-            branch_computation->num_parameters());
+            "Branch computation %s of %s must have 1 parameter insted of %d",
+            conditional->branch_computation(b)->name(), conditional->ToString(),
+            conditional->branch_computation(b)->num_parameters());
       }
-      sharding_check_instructions.push_back(
-          branch_computation->root_instruction());
     }
-    // Allow kConditional to contain computations on separate thread.
-    TF_RETURN_IF_ERROR(CheckCallableInstructionThreadName(
-        conditional, /*skip_nested_async_op_check=*/true));
-
-    // Verify consistency of sharding of conditional instructions and roots of
-    // its branches.
-    TF_RETURN_IF_ERROR(
-        VerifyConsistentSharding(conditional, sharding_check_instructions));
-
-    return OkStatus();
+    return Status::OK();
   }
 
   Status HandleElementwiseUnary(HloInstruction* instruction) override {
@@ -2565,7 +1581,7 @@ class InstructionVerifier : public DfsHloVisitorWithDefault {
 
   Status HandleGetTupleElement(HloInstruction* gte) override {
     TF_RET_CHECK(gte->operand(0)->shape().IsTuple());
-    return OkStatus();
+    return Status::OK();
   }
 
   Status HandleTranspose(HloInstruction* transpose) override {
@@ -2575,13 +1591,13 @@ class InstructionVerifier : public DfsHloVisitorWithDefault {
     TF_RET_CHECK(shape.dimensions().size() ==
                  transpose->operand(0)->shape().dimensions().size());
     TF_RET_CHECK(std::equal(
-        shape.dimensions().begin(), shape.dimensions().end(),
-        Permute(operand->shape().dimensions(), transpose->dimensions())
-            .begin()))
+        operand->shape().dimensions().begin(),
+        operand->shape().dimensions().end(),
+        Permute(transpose->dimensions(), shape.dimensions()).begin()))
         << "shape: " << shape << ", operand->shape(): " << shape
         << ", dimensions: {" << absl::StrJoin(transpose->dimensions(), ", ")
         << "}";
-    return OkStatus();
+    return Status::OK();
   }
 
   Status HandleAllReduce(HloInstruction* crs) override {
@@ -2590,62 +1606,32 @@ class InstructionVerifier : public DfsHloVisitorWithDefault {
           << "All reduce channel id must be greater than 0 for "
           << crs->ToShortString();
     }
-    return OkStatus();
-  }
-
-  Status HandleReshape(HloInstruction* hlo) override {
-    if (opts_.verify_reshape_is_bitcast && !hlo->IsFused()) {
-      TF_RET_CHECK(
-          ShapeUtil::ReshapeIsBitcast(hlo->operand(0)->shape(), hlo->shape()))
-          << "Reshape should be a physical bitcast, got: " << hlo->ToString();
-    }
-    return OkStatus();
-  }
-
-  Status HandleCustomCall(HloInstruction* hlo) override {
-    if (opts_.verify_custom_call_nested_computation_thread_name) {
-      // Allow kCustomCall to contain computations on separate thread.
-      return CheckCallableInstructionThreadName(
-          hlo, /*skip_nested_async_op_check=*/true);
-    }
-    return OkStatus();
+    return Status::OK();
   }
 
   Status Preprocess(HloInstruction* instruction) override {
-    auto [it, inserted] =
-        instructions_by_name_.emplace(instruction->name(), instruction);
-    TF_RET_CHECK(inserted) << "HLO has name that is not unique within module:\n"
-                           << instruction->ToString() << " in computation: "
-                           << instruction->parent()->name()
-                           << "\nPrevious HLO with same name:\n"
-                           << it->second->ToString() << " in computation: "
-                           << it->second->parent()->name();
-
-    if (instruction->has_sharding()) {
-      Status status =
-          instruction->sharding().Validate(instruction->shape(), num_devices_);
-      if (!status.ok()) {
-        return Status(
-            status.code(),
-            absl::StrCat("Invalid sharding for instruction: ",
-                         instruction->ToString(), ": ", status.message()));
-      }
-    }
-
-    return OkStatus();
+    auto previous = instructions_by_name_.find(instruction->name());
+    TF_RET_CHECK(previous == instructions_by_name_.end())
+        << "HLO has name that is not unique within module:\n"
+        << instruction->ToString()
+        << " in computation: " << instruction->parent()->name()
+        << "\nPrevious HLO with same name:\n"
+        << previous->second->ToString()
+        << " in computation: " << previous->second->parent()->name();
+    instructions_by_name_[instruction->name()] = instruction;
+    return Status::OK();
   }
 
   Status Postprocess(HloInstruction* instruction) override {
-    if (!opts_.InstructionCanChangeLayout(instruction) &&
+    if (instruction_can_change_layout_func_ &&
         LayoutUtil::IsDenseArray(instruction->shape()) &&
-        instruction->shape().has_layout()) {
+        !instruction_can_change_layout_func_(instruction)) {
       const Shape& result_shape = instruction->shape();
       const Layout& result_layout = result_shape.layout();
       for (HloInstruction* operand : instruction->operands()) {
         const Shape& operand_shape = operand->shape();
         if (LayoutUtil::IsDenseArray(operand_shape) &&
-            operand_shape.rank() == result_shape.rank() &&
-            operand_shape.has_layout()) {
+            operand_shape.rank() == result_shape.rank()) {
           const Layout& operand_layout = operand_shape.layout();
           TF_RET_CHECK(LayoutUtil::Equal(result_layout, operand_layout))
               << "Instruction shouldn't change layouts "
@@ -2654,191 +1640,55 @@ class InstructionVerifier : public DfsHloVisitorWithDefault {
         }
       }
     }
-    TF_RETURN_IF_ERROR(VerifyS4U4Usage(instruction));
 
-    return OkStatus();
+    return Status::OK();
   }
 
  private:
-  static Status VerifyConsistentSharding(
-      const HloInstruction* parent,
-      absl::Span<const HloInstruction* const> instructions) {
-    const HloInstruction* common_sharding_inst = nullptr;
-    for (const HloInstruction* check_inst : instructions) {
-      if (!check_inst->has_sharding()) {
-        continue;
-      }
-      if (!common_sharding_inst) {
-        common_sharding_inst = check_inst;
-        continue;
-      }
-      TF_RET_CHECK(check_inst->sharding() == common_sharding_inst->sharding())
-          << "Inconsistent " << parent->opcode()
-          << " sharding among instructions: \n"
-          << common_sharding_inst->ToString() << "\n"
-          << check_inst->ToString();
-    }
-    return OkStatus();
-  }
-
-  static Status VerifyS4U4Usage(HloInstruction* instruction) {
-    // TODO(b/259306620): Support S4/U4 operands in all instructions that
-    // support inputs of other integer dtypes. Currently only aim to use it in
-    // matmul and convolution op.
-    if (instruction->opcode() != HloOpcode::kDot &&
-        instruction->opcode() != HloOpcode::kConvolution &&
-        instruction->opcode() != HloOpcode::kConvert &&
-        instruction->opcode() != HloOpcode::kFusion &&
-        instruction->opcode() != HloOpcode::kBitcast &&
-        instruction->opcode() != HloOpcode::kCopy &&
-        instruction->opcode() != HloOpcode::kCopyStart &&
-        instruction->opcode() != HloOpcode::kCopyDone &&
-        instruction->opcode() != HloOpcode::kGetTupleElement &&
-        instruction->opcode() != HloOpcode::kTuple &&
-        absl::c_any_of(instruction->operands(), [](HloInstruction* operand) {
-          return ShapeUtil::HasPrimitiveType(operand->shape(), S4) ||
-                 ShapeUtil::HasPrimitiveType(operand->shape(), U4);
-        })) {
-      return InvalidArgument(
-          "S4/U4 is currently only supported in matmul and convolution, but "
-          "got instruction with S4/U4 input: %s",
-          instruction->ToString());
-    }
-    return OkStatus();
-  }
-
-  absl::flat_hash_map<std::string, const HloInstruction*> instructions_by_name_;
-  const HloVerifierOpts& opts_;
-  std::optional<int64_t> num_devices_;
+  absl::flat_hash_map<string, const HloInstruction*> instructions_by_name_;
+  // Determines whether an instruction can change layouts.
+  std::function<bool(const HloInstruction*)>
+      instruction_can_change_layout_func_;
 };
 
 }  // namespace
 
-StatusOr<bool> HloVerifier::Run(
-    HloModule* module,
-    const absl::flat_hash_set<absl::string_view>& execution_threads) {
-  auto disabled = module->config().debug_options().xla_disable_hlo_passes();
-  if (std::find(disabled.begin(), disabled.end(), name()) != disabled.end()) {
-    return false;
-  }
-  auto status_or_changed = [&]() -> StatusOr<bool> {
-    TF_RET_CHECK(!module->name().empty());
+StatusOr<bool> HloVerifier::Run(HloModule* module) {
+  TF_RET_CHECK(!module->name().empty());
 
-    if (module->entry_computation()->IsFusionComputation()) {
-      return InvalidArgument(
-          "Module entry computation cannot be a fusion computation");
-    }
+  if (module->entry_computation()->IsFusionComputation()) {
+    return InvalidArgument(
+        "Module entry computation cannot be a fusion computation");
+  }
 
-    TF_RETURN_IF_ERROR(VerifyHloStructure(module));
-    TF_RETURN_IF_ERROR(VerifyAsynchronousInstructionPairs(*module));
-    TF_RETURN_IF_ERROR(VerifyChannels(*module));
+  TF_RETURN_IF_ERROR(VerifyHloStructure(module));
+  TF_RETURN_IF_ERROR(VerifyAsynchronousCopies(*module));
+  TF_RETURN_IF_ERROR(VerifySendsAndRecvs(*module));
 
-    std::unique_ptr<ShapeVerifier> shape_verifier =
-        target_metadata_->GetVerifier();
-    InstructionVerifier instruction_verifier(
-        module, target_metadata_->GetVerifierOpts());
-    for (auto* computation : module->computations(execution_threads)) {
-      TF_RETURN_IF_ERROR(computation->Accept(shape_verifier.get()));
-      TF_RETURN_IF_ERROR(computation->Accept(&instruction_verifier));
-    }
+  std::unique_ptr<ShapeVerifier> shape_verifier =
+      target_metadata_->GetVerifier();
+  InstructionVerifier instruction_verifier(instruction_can_change_layout_func_);
+  for (auto* computation : module->computations()) {
+    TF_RETURN_IF_ERROR(computation->Accept(shape_verifier.get()));
+    TF_RETURN_IF_ERROR(computation->Accept(&instruction_verifier));
+  }
 
-    TF_RETURN_IF_ERROR(shape_verifier->VerifyEntryComputationLayout(*module));
-    TF_RETURN_IF_ERROR(VerifyEntryAndExitShapes(*module));
+  TF_RETURN_IF_ERROR(shape_verifier->VerifyEntryComputationLayout(*module));
+  TF_RETURN_IF_ERROR(VerifyEntryAndExitShapes(*module));
 
-    // If the module has a schedule, it must be valid.
-    if (module->has_schedule()) {
-      TF_RETURN_IF_ERROR(module->schedule().Verify());
-    }
+  // If the module has a schedule, it must be valid.
+  if (module->has_schedule()) {
+    TF_RETURN_IF_ERROR(module->schedule().Verify());
+  }
 
-    TF_RETURN_IF_ERROR(module->input_output_alias_config().Verify(
-        *module, [this](const Shape& shape) -> int64_t {
-          if (target_metadata_->GetVerifierOpts().IsLayoutSensitive()) {
-            return target_metadata_->GetVerifierOpts().ShapeSize(shape);
-          } else {
-            return 0;
-          }
-        }));
+  TF_RETURN_IF_ERROR(module->input_output_alias_config().Verify(
+      *module, [this](const Shape& shape) {
+        return target_metadata_->ShapeSize(shape);
+      }));
 
-    TF_RETURN_IF_ERROR(module->dynamic_parameter_binding().Verify(*module));
-    TF_RETURN_IF_ERROR(VerifyLayoutConstrainedAllReduce(*module));
-    return false;
-  }();
-  if (status_or_changed.ok()) {
-    return status_or_changed.value();
-  }
-  return Status(status_or_changed.status().code(),
-                absl::StrCat("during context [", context_,
-                             "]: ", status_or_changed.status().message()));
-}
+  TF_RETURN_IF_ERROR(module->dynamic_parameter_binding().Verify(*module));
 
-MetadataTracker::MetadataTracker(absl::string_view prefix) : prefix_(prefix) {}
-
-MetadataTracker::~MetadataTracker() {
-  if (instruction_count_ == 0) {
-    return;
-  }
-  const std::map<std::string, double> values = {
-      {"instruction_count", 1.0 * instruction_count_},
-      {"op_type_coverage", 1.0 * has_op_type_count_ / instruction_count_},
-      {"op_name_coverage", 1.0 * has_op_name_count_ / instruction_count_},
-      {"source_file_coverage",
-       1.0 * has_source_file_count_ / instruction_count_},
-      {"dummy_source_file_coverage",
-       1.0 * has_dummy_source_file_count_ / instruction_count_},
-      {"source_line_coverage",
-       1.0 * has_source_line_count_ / instruction_count_},
-      {"creation_pass_coverage",
-       1.0 * has_creation_pass_id_count_ / instruction_count_},
-      {"logical_creation_pass_coverage",
-       1.0 * has_logical_creation_pass_id_count_ / instruction_count_},
-      {"size_of_generated_code_in_bytes_coverage",
-       1.0 * has_size_of_generated_code_in_bytes_count_ / instruction_count_},
-      {"size_of_memory_working_set_in_bytes_coverage",
-       1.0 * has_size_of_memory_working_set_in_bytes_count_ /
-           instruction_count_},
-      {"profile_info_coverage",
-       1.0 * has_profile_info_count_ / instruction_count_}};
-  LOG(INFO) << prefix_ << " "
-            << absl::StrJoin(values, ",", absl::PairFormatter("="));
-}
-
-void MetadataTracker::HandleMetadata(const OpMetadata& metadata) {
-  ++instruction_count_;
-  if (!metadata.op_type().empty()) {
-    ++has_op_type_count_;
-  }
-  if (!metadata.op_name().empty()) {
-    ++has_op_name_count_;
-  }
-  if (!metadata.source_file().empty()) {
-    ++has_source_file_count_;
-    if (absl::StrContains(metadata.source_file(), "dummy")) {
-      ++has_dummy_source_file_count_;
-    }
-  }
-  if (metadata.source_line() != 0) {
-    ++has_source_line_count_;
-  }
-  if (metadata.creation_pass_id() != 0) {
-    ++has_creation_pass_id_count_;
-  }
-  if (metadata.logical_creation_pass_id() != 0) {
-    ++has_logical_creation_pass_id_count_;
-  }
-  if (metadata.size_of_generated_code_in_bytes() != 0) {
-    ++has_size_of_generated_code_in_bytes_count_;
-  }
-  if (metadata.size_of_memory_working_set_in_bytes() != 0) {
-    ++has_size_of_memory_working_set_in_bytes_count_;
-  }
-  if (metadata.has_profile_info()) {
-    ++has_profile_info_count_;
-  }
-}
-
-Status MetadataTracker::DefaultAction(HloInstruction* instruction) {
-  HandleMetadata(instruction->metadata());
-  return OkStatus();
+  return false;
 }
 
 }  // namespace xla

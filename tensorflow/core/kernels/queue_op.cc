@@ -14,7 +14,6 @@ limitations under the License.
 ==============================================================================*/
 
 #include "tensorflow/core/kernels/queue_op.h"
-
 #include "tensorflow/core/framework/op_kernel.h"
 #include "tensorflow/core/framework/queue_interface.h"
 #include "tensorflow/core/framework/tensor.h"
@@ -22,7 +21,6 @@ limitations under the License.
 #include "tensorflow/core/framework/types.h"
 #include "tensorflow/core/lib/core/errors.h"
 #include "tensorflow/core/platform/macros.h"
-#include "tensorflow/core/platform/refcount.h"
 #include "tensorflow/core/platform/types.h"
 
 namespace tensorflow {
@@ -38,9 +36,9 @@ QueueOp::QueueOp(OpKernelConstruction* context) : ResourceOpKernel(context) {
 
 void QueueOp::Compute(OpKernelContext* context) {
   ResourceOpKernel<QueueInterface>::Compute(context);
-  core::RefCountPtr<QueueInterface> resource = get_resource();
-  if (resource != nullptr && context->track_allocations()) {
-    context->record_persistent_memory_allocation(resource->MemoryUsed());
+  mutex_lock l(mu_);
+  if (resource_ && context->track_allocations()) {
+    context->record_persistent_memory_allocation(resource_->MemoryUsed());
   }
 }
 
@@ -211,7 +209,7 @@ DequeueManyOp::DequeueManyOp(OpKernelConstruction* context)
 void DequeueManyOp::ComputeAsync(OpKernelContext* ctx, QueueInterface* queue,
                                  DoneCallback callback) {
   const Tensor& Tnum_elements = ctx->input(1);
-  int32_t num_elements = Tnum_elements.flat<int32>()(0);
+  int32 num_elements = Tnum_elements.flat<int32>()(0);
 
   OP_REQUIRES_ASYNC(ctx, num_elements >= 0,
                     errors::InvalidArgument("DequeueManyOp requested ",
@@ -284,7 +282,7 @@ DequeueUpToOp::DequeueUpToOp(OpKernelConstruction* context)
 void DequeueUpToOp::ComputeAsync(OpKernelContext* ctx, QueueInterface* queue,
                                  DoneCallback callback) {
   const Tensor& Tnum_elements = ctx->input(1);
-  int32_t num_elements = Tnum_elements.flat<int32>()(0);
+  int32 num_elements = Tnum_elements.flat<int32>()(0);
 
   OP_REQUIRES_ASYNC(ctx, num_elements >= 0,
                     errors::InvalidArgument("DequeueUpToOp requested ",

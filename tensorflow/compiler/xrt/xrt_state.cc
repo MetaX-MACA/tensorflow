@@ -39,11 +39,11 @@ typedef XRTBufferAllocation* XRTBufferAllocationPtr;
 class BufferAllocStats {
  public:
   struct Stats {
-    int64_t count = 0;
-    int64_t size = 0;
+    int64 count = 0;
+    int64 size = 0;
   };
 
-  Stats ReportAlloc(int64_t device, int64_t msize) {
+  Stats ReportAlloc(int64 device, int64 msize) {
     mutex_lock lock(lock_);
     Stats* device_stats = &stats_[device];
     device_stats->count += 1;
@@ -51,7 +51,7 @@ class BufferAllocStats {
     return *device_stats;
   }
 
-  Stats ReportFree(int64_t device, int64_t msize) {
+  Stats ReportFree(int64 device, int64 msize) {
     mutex_lock lock(lock_);
     Stats* device_stats = &stats_[device];
     device_stats->count -= 1;
@@ -61,7 +61,7 @@ class BufferAllocStats {
 
  private:
   mutable mutex lock_;
-  std::map<int64_t, Stats> stats_;
+  std::map<int64, Stats> stats_;
 };
 
 BufferAllocStats* GetAllocStats() {
@@ -71,8 +71,7 @@ BufferAllocStats* GetAllocStats() {
 
 Status AllocateScopedShapedBuffer(
     XRTMemoryManager* memory_manager, xla::Backend* backend, int device_ordinal,
-    const xla::Shape& shape, std::unique_ptr<xla::ScopedShapedBuffer>* buffer,
-    se::DeviceMemoryAllocator* allocator) {
+    const xla::Shape& shape, std::unique_ptr<xla::ScopedShapedBuffer>* buffer) {
   auto transfer_manager = backend->transfer_manager();
   TF_ASSIGN_OR_RETURN(auto stream, backend->BorrowStream(device_ordinal));
 
@@ -94,14 +93,14 @@ Status AllocateScopedShapedBuffer(
   // it goes out of scope. That's useful if we return early as the result of an
   // error allocating one of the later buffers.
   *buffer = absl::make_unique<xla::ScopedShapedBuffer>(
-      shape, on_device_shape, allocator, device_ordinal);
+      shape, on_device_shape, backend->memory_allocator(), device_ordinal);
   for (auto& index_to_buffer : (*buffer)->buffers()) {
     const xla::Shape& subshape =
         xla::ShapeUtil::GetSubshape(on_device_shape, index_to_buffer.first);
     uint64 size = transfer_manager->GetByteSizeRequirement(subshape);
     TF_ASSIGN_OR_RETURN(
         se::OwningDeviceMemory buffer,
-        memory_manager->Allocate(backend, device_ordinal, size, allocator));
+        memory_manager->Allocate(backend, device_ordinal, size));
     // Move our buffer into shaped_buffer, which takes ownership of it.
     index_to_buffer.second = buffer.Release();
     VLOG(2) << "Allocated buffer at " << index_to_buffer.second.opaque()
@@ -112,7 +111,7 @@ Status AllocateScopedShapedBuffer(
   TF_RETURN_IF_ERROR(
       transfer_manager->WriteTupleIndexTables(stream.get(), *(buffer->get())));
 
-  return OkStatus();
+  return Status::OK();
 }
 
 }  // namespace
@@ -169,13 +168,13 @@ void XRTTupleAllocation::ReleaseBuffers() {
 
 /*static*/ Status XRTTupleAllocation::CreateAndTransfer(
     const xla::LiteralBase& literal, XRTMemoryManager* memory_manager,
-    xla::Backend* backend, int device_ordinal, XRTTupleAllocation** allocation,
-    se::DeviceMemoryAllocator* allocator) {
+    xla::Backend* backend, int device_ordinal,
+    XRTTupleAllocation** allocation) {
   auto transfer_manager = backend->transfer_manager();
   std::unique_ptr<xla::ScopedShapedBuffer> scoped_buffer;
   TF_RETURN_IF_ERROR(AllocateScopedShapedBuffer(memory_manager, backend,
                                                 device_ordinal, literal.shape(),
-                                                &scoped_buffer, allocator));
+                                                &scoped_buffer));
   TF_ASSIGN_OR_RETURN(auto stream, backend->BorrowStream(device_ordinal));
   TF_RETURN_IF_ERROR(transfer_manager->TransferLiteralToDevice(
       stream.get(), literal, *scoped_buffer));
@@ -185,58 +184,51 @@ void XRTTupleAllocation::ReleaseBuffers() {
   // call. To avoid a leak, there must be no error-case returns from here until
   // the end of the method.
   auto shaped_buffer = scoped_buffer->release();
-  *allocation = new XRTTupleAllocation(device_ordinal, allocator,
-                                       shaped_buffer.on_host_shape(),
-                                       shaped_buffer.on_device_shape());
+  *allocation = new XRTTupleAllocation(
+      device_ordinal, backend->memory_allocator(),
+      shaped_buffer.on_host_shape(), shaped_buffer.on_device_shape());
   (*allocation)
-      ->InitializeFromShapedBuffer(shaped_buffer, allocator, device_ordinal);
+      ->InitializeFromShapedBuffer(shaped_buffer, backend->memory_allocator(),
+                                   device_ordinal);
   (*allocation)->SetDeviceMemorySize();
-  return OkStatus();
+  return Status::OK();
 }
 
 /*static*/ Status XRTTupleAllocation::CreateUninitialized(
     const xla::Shape& shape, XRTMemoryManager* memory_manager,
-    xla::Backend* backend, int device_ordinal, XRTTupleAllocation** allocation,
-    se::DeviceMemoryAllocator* allocator) {
+    xla::Backend* backend, int device_ordinal,
+    XRTTupleAllocation** allocation) {
   std::unique_ptr<xla::ScopedShapedBuffer> scoped_buffer;
-  TF_RETURN_IF_ERROR(AllocateScopedShapedBuffer(memory_manager, backend,
-                                                device_ordinal, shape,
-                                                &scoped_buffer, allocator));
+  TF_RETURN_IF_ERROR(AllocateScopedShapedBuffer(
+      memory_manager, backend, device_ordinal, shape, &scoped_buffer));
 
   // By releasing the ScopedShapedBuffer we ensure that the underlying storage
   // won't be freed when the buffer goes out of scope at the end of this
   // call. To avoid a leak, there must be no error-case returns from here until
   // the end of the method.
   auto shaped_buffer = scoped_buffer->release();
+  *allocation = new XRTTupleAllocation(
+      device_ordinal, backend->memory_allocator(),
+      shaped_buffer.on_host_shape(), shaped_buffer.on_device_shape());
+  (*allocation)
+      ->InitializeFromShapedBuffer(shaped_buffer, backend->memory_allocator(),
+                                   device_ordinal);
+  (*allocation)->SetDeviceMemorySize();
+  return Status::OK();
+}
+
+/*static*/ Status XRTTupleAllocation::CreateFromBuffer(
+    const xla::ShapedBuffer& shaped_buffer, xla::Backend* backend,
+    int device_ordinal, XRTTupleAllocation** allocation) {
+  auto allocator = backend->memory_allocator();
+
   *allocation = new XRTTupleAllocation(device_ordinal, allocator,
                                        shaped_buffer.on_host_shape(),
                                        shaped_buffer.on_device_shape());
   (*allocation)
       ->InitializeFromShapedBuffer(shaped_buffer, allocator, device_ordinal);
   (*allocation)->SetDeviceMemorySize();
-  return OkStatus();
-}
-
-/*static*/ Status XRTTupleAllocation::CreateFromBuffer(
-    const xla::ShapedBuffer& shaped_buffer, const xla::Shape& on_host_shape,
-    const xla::Shape& on_device_shape, xla::Backend* backend,
-    int device_ordinal, XRTTupleAllocation** allocation,
-    se::DeviceMemoryAllocator* allocator) {
-  *allocation = new XRTTupleAllocation(device_ordinal, allocator, on_host_shape,
-                                       on_device_shape);
-  (*allocation)
-      ->InitializeFromShapedBuffer(shaped_buffer, allocator, device_ordinal);
-  (*allocation)->SetDeviceMemorySize();
-  return OkStatus();
-}
-
-/*static*/ Status XRTTupleAllocation::CreateFromBuffer(
-    const xla::ShapedBuffer& shaped_buffer, xla::Backend* backend,
-    int device_ordinal, XRTTupleAllocation** allocation,
-    se::DeviceMemoryAllocator* allocator) {
-  return CreateFromBuffer(shaped_buffer, shaped_buffer.on_host_shape(),
-                          shaped_buffer.on_device_shape(), backend,
-                          device_ordinal, allocation, allocator);
+  return Status::OK();
 }
 
 Status XRTTupleAllocation::ToLiteral(xla::Backend* backend,
@@ -289,9 +281,8 @@ xla::StatusOr<bool> XRTTupleAllocation::SwapOut(xla::Backend* backend,
   return false;
 }
 
-xla::StatusOr<bool> XRTTupleAllocation::SwapIn(
-    XRTMemoryManager* memory_manager, xla::Backend* backend,
-    se::DeviceMemoryAllocator* allocator) {
+xla::StatusOr<bool> XRTTupleAllocation::SwapIn(XRTMemoryManager* memory_manager,
+                                               xla::Backend* backend) {
   // We need to call AllocateScopedShapedBuffer() outside the locks, since the
   // XRTMemoryManager might end up calling back into the SwapOut() API.
   // So we do a quick check before using the IsSwapped() API, and it can happen
@@ -307,7 +298,7 @@ xla::StatusOr<bool> XRTTupleAllocation::SwapIn(
   std::unique_ptr<xla::ScopedShapedBuffer> scoped_buffer;
   TF_RETURN_IF_ERROR(
       AllocateScopedShapedBuffer(memory_manager, backend, device_ordinal(),
-                                 on_host_shape(), &scoped_buffer, allocator));
+                                 on_host_shape(), &scoped_buffer));
   TF_ASSIGN_OR_RETURN(auto stream, backend->BorrowStream(device_ordinal()));
 
   mutex_lock lock(lock_);
@@ -316,7 +307,8 @@ xla::StatusOr<bool> XRTTupleAllocation::SwapIn(
         stream.get(), *literal_, *scoped_buffer));
 
     auto shaped_buffer = scoped_buffer->release();
-    InitializeFromShapedBuffer(shaped_buffer, allocator, device_ordinal());
+    InitializeFromShapedBuffer(shaped_buffer, backend->memory_allocator(),
+                               device_ordinal());
     literal_ = nullptr;
     return true;
   }
@@ -324,10 +316,9 @@ xla::StatusOr<bool> XRTTupleAllocation::SwapIn(
 }
 
 xla::StatusOr<bool> XRTTupleAllocation::PinAndSwapIn(
-    XRTMemoryManager* memory_manager, xla::Backend* backend,
-    se::DeviceMemoryAllocator* allocator) {
+    XRTMemoryManager* memory_manager, xla::Backend* backend) {
   Pin();
-  return SwapIn(memory_manager, backend, allocator);
+  return SwapIn(memory_manager, backend);
 }
 
 bool XRTTupleAllocation::IsSwapped() const {
@@ -335,9 +326,9 @@ bool XRTTupleAllocation::IsSwapped() const {
   return literal_ != nullptr;
 }
 
-int64_t XRTTupleAllocation::Pin() { return pin_count_.fetch_add(1); }
+int64 XRTTupleAllocation::Pin() { return pin_count_.fetch_add(1); }
 
-int64_t XRTTupleAllocation::Unpin() { return pin_count_.fetch_sub(1); }
+int64 XRTTupleAllocation::Unpin() { return pin_count_.fetch_sub(1); }
 
 bool XRTTupleAllocation::IsPinned() const { return pin_count_ != 0; }
 
@@ -398,7 +389,7 @@ const se::DeviceMemoryBase& XRTTupleAllocation::root_allocation() const {
             });
   }
   (*allocation)->SetDeviceMemorySize();
-  return OkStatus();
+  return Status::OK();
 }
 
 void XRTTupleAllocation::SetDeviceMemorySize() {
@@ -447,16 +438,17 @@ void XRTTupleAllocation::SetDeviceMemorySize() {
                 index.ToString());
           }
         }
-        return OkStatus();
+        return Status::OK();
       }));
-  return OkStatus();
+  return Status::OK();
 }
 
 /*static*/ Status XRTTupleAllocation::MakeTuple(
     XRTMemoryManager* memory_manager, xla::Backend* backend, int device_ordinal,
     const xla::ShapeTree<ExpandedTupleInput>& elements,
-    XRTTupleAllocation** allocation, se::DeviceMemoryAllocator* allocator) {
+    XRTTupleAllocation** allocation) {
   auto transfer_manager = backend->transfer_manager();
+  auto allocator = backend->memory_allocator();
   TF_ASSIGN_OR_RETURN(auto stream, backend->BorrowStream(device_ordinal));
 
   xla::Shape host_shape;
@@ -485,16 +477,16 @@ void XRTTupleAllocation::SetDeviceMemorySize() {
           const xla::Shape& subshape =
               xla::ShapeUtil::GetSubshape(device_shape, index);
           uint64 size = transfer_manager->GetByteSizeRequirement(subshape);
-          TF_ASSIGN_OR_RETURN(se::OwningDeviceMemory buffer,
-                              memory_manager->Allocate(backend, device_ordinal,
-                                                       size, allocator));
+          TF_ASSIGN_OR_RETURN(
+              se::OwningDeviceMemory buffer,
+              memory_manager->Allocate(backend, device_ordinal, size));
           VLOG(2) << "Allocated buffer at " << buffer->opaque() << " index "
                   << index.ToString();
           // Move the new buffer into new_tuple_buffers, which takes ownership
           // of it.
           new_tuple_buffers->set_buffer(std::move(buffer), index);
         }
-        return OkStatus();
+        return Status::OK();
       }));
   // Transfer from the ScopedShapedBuffer to a ShapedBuffer, which does not own
   // the newly-allocated index tables. Right now there's no owner for the new
@@ -553,7 +545,7 @@ void XRTTupleAllocation::SetDeviceMemorySize() {
   // Get another reference since allocation_tmp will be Unrefed automatically on
   // exit.
   (*allocation)->Ref();
-  return OkStatus();
+  return Status::OK();
 }
 
 bool XRTTupleAllocation::IsExclusiveOwner() const {
@@ -585,11 +577,10 @@ void XRTTupleAllocation::InitializeFromShapedBuffer(
 
 xla::StatusOr<xla::ShapedBuffer> XRTTupleAllocation::ToShapedBuffer() {
   xla::ShapedBuffer shaped_buffer(on_host_shape(), on_device_shape(),
-                                  device_ordinal_);
+                                  allocator_->platform(), device_ordinal_);
   for (const auto& index_buffer : buffers_) {
     if (index_buffer.second == nullptr ||
-        (index_buffer.second->allocation().is_null() &&
-         index_buffer.second->allocation().size() > 0)) {
+        index_buffer.second->allocation().is_null()) {
       return errors::InvalidArgument("Literal buffer at index ",
                                      index_buffer.first.ToString(),
                                      " has been released");
@@ -633,7 +624,7 @@ Status XRTTupleAllocation::AliasBufferFrom(const XRTTupleAllocation& source,
   *buffers_.mutable_element(dest_index) = source_buffer;
   source_buffer->Ref();
   if (dest_buffer != nullptr) {
-    // If we handed over the ownership of a buffer in ToExecutionInput(), we
+    // If we handed over the ownership of a buffer in ToDeviceMemoryTree(), we
     // will be called here on the way back from execution, to alias back the
     // buffer at that index. In that case the buffers will be the same. So we
     // need to discard the memory at the destination buffer, before releasing
@@ -644,35 +635,30 @@ Status XRTTupleAllocation::AliasBufferFrom(const XRTTupleAllocation& source,
     }
     dest_buffer->Unref();
   }
-  return OkStatus();
+  return Status::OK();
 }
 
-xla::StatusOr<xla::ExecutionInput> XRTTupleAllocation::ToExecutionInput(
-    const std::function<xla::StatusOr<bool>(const xla::ShapeIndex&)>&
-        alias_checker) {
-  xla::ExecutionInput result(on_device_shape(), on_host_shape());
+xla::StatusOr<xla::ShapeTree<xla::MaybeOwningDeviceMemory>>
+XRTTupleAllocation::ToDeviceMemoryTree(
+    const std::function<bool(const xla::ShapeIndex&)>& release_checker) {
+  xla::ShapeTree<xla::MaybeOwningDeviceMemory> shaped_tree(on_device_shape());
   for (const auto& index_buffer : buffers_) {
     if (index_buffer.second == nullptr ||
-        (index_buffer.second->allocation().is_null() &&
-         index_buffer.second->allocation().size() > 0)) {
+        index_buffer.second->allocation().is_null()) {
       return errors::InvalidArgument("Literal buffer at index ",
                                      index_buffer.first.ToString(),
                                      " has been released");
     }
-    TF_ASSIGN_OR_RETURN(bool should_alias, alias_checker(index_buffer.first));
-    if (!should_alias) {
-      result.SetBuffer(
-          index_buffer.first,
-          xla::MaybeOwningDeviceMemory(index_buffer.second->allocation()));
+    if (!release_checker(index_buffer.first)) {
+      *shaped_tree.mutable_element(index_buffer.first) =
+          index_buffer.second->allocation();
     } else {
       // We keep the ownership of the device memory here.
-      result.SetUnownedBuffer(
-          index_buffer.first,
-          xla::MaybeOwningDeviceMemory(se::OwningDeviceMemory(
-              index_buffer.second->allocation(), device_ordinal_, allocator_)));
+      *shaped_tree.mutable_element(index_buffer.first) = se::OwningDeviceMemory(
+          index_buffer.second->allocation(), device_ordinal_, allocator_);
     }
   }
-  return std::move(result);
+  return std::move(shaped_tree);
 }
 
 }  // namespace tensorflow

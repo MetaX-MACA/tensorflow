@@ -14,31 +14,24 @@ limitations under the License.
 ==============================================================================*/
 
 #include "tensorflow/core/util/guarded_philox_random.h"
-
 #include "tensorflow/core/lib/random/random.h"
-#include "tensorflow/core/util/determinism.h"
 
 namespace tensorflow {
 
 Status GuardedPhiloxRandom::Init(OpKernelConstruction* context) {
   // Grab seed Attrs.
-  int64_t seed, seed2;
+  int64 seed, seed2;
   auto status = context->GetAttr("seed", &seed);
   if (!status.ok()) return status;
   status = context->GetAttr("seed2", &seed2);
   if (!status.ok()) return status;
-  if (seed == 0 && seed2 == 0 && OpDeterminismRequired()) {
-    return errors::InvalidArgument(
-        "When determinism is enabled, random ops "
-        "must have a seed specified.");
-  }
 
   // Initialize with the given seeds
   Init(seed, seed2);
-  return OkStatus();
+  return Status::OK();
 }
 
-void GuardedPhiloxRandom::Init(int64_t seed, int64_t seed2) {
+void GuardedPhiloxRandom::Init(int64 seed, int64 seed2) {
   CHECK(!initialized_);
   if (seed == 0 && seed2 == 0) {
     // If both seeds are unspecified, use completely random seeds.
@@ -58,7 +51,7 @@ void GuardedPhiloxRandom::Init(random::PhiloxRandom::ResultType counter,
   initialized_ = true;
 }
 
-random::PhiloxRandom GuardedPhiloxRandom::ReserveSamples128(int64_t samples) {
+random::PhiloxRandom GuardedPhiloxRandom::ReserveSamples128(int64 samples) {
   CHECK(initialized_);
   mutex_lock lock(mu_);
   auto local = generator_;

@@ -18,14 +18,12 @@ limitations under the License.
 #include <stdio.h>
 #include <unistd.h>
 
-#include <memory>
-
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
-#include "tensorflow/compiler/xla/hlo/ir/dfs_hlo_visitor_with_default.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_clone_context.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_computation.h"
-#include "tensorflow/compiler/xla/service/compilation_environments.h"
+#include "absl/memory/memory.h"
+#include "tensorflow/compiler/xla/service/dfs_hlo_visitor_with_default.h"
+#include "tensorflow/compiler/xla/service/hlo_clone_context.h"
+#include "tensorflow/compiler/xla/service/hlo_computation.h"
 #include "tensorflow/compiler/xla/service/hlo_verifier.h"
 #include "tensorflow/compiler/xla/status.h"
 
@@ -45,9 +43,7 @@ class ExtractionVisitor : public ConstDfsHloVisitorWithDefault {
       const HloModule& old_module,
       absl::flat_hash_set<const HloInstruction*>* boundary)
       : old_module_(old_module),
-        module_(std::make_unique<HloModule>(
-            "extracted", config_,
-            std::make_unique<CompilationEnvironments>(old_module.comp_envs()))),
+        module_(absl::make_unique<HloModule>("extracted", config_)),
         clone_context_(module_.get()),
         builder_("entry_computation"),
         boundary_(boundary) {}
@@ -58,7 +54,7 @@ class ExtractionVisitor : public ConstDfsHloVisitorWithDefault {
         parameter_number_++, parameter->shape(), parameter->name());
     clone_context_.MapInstruction(parameter, new_parameter.get());
     builder_.AddInstruction(std::move(new_parameter));
-    return OkStatus();
+    return Status::OK();
   }
 
   Status DefaultAction(const HloInstruction* hlo) override {
@@ -70,7 +66,7 @@ class ExtractionVisitor : public ConstDfsHloVisitorWithDefault {
       parameter_number_++;
       clone_context_.MapInstruction(hlo, new_parameter.get());
       builder_.AddInstruction(std::move(new_parameter));
-      return OkStatus();
+      return Status::OK();
     }
     std::vector<HloInstruction*> new_operands;
     for (auto operand : hlo->operands()) {
@@ -79,7 +75,7 @@ class ExtractionVisitor : public ConstDfsHloVisitorWithDefault {
     auto instruction =
         hlo->CloneWithNewOperands(hlo->shape(), new_operands, &clone_context_);
     builder_.AddInstruction(std::move(instruction));
-    return OkStatus();
+    return Status::OK();
   }
 
   Status FinishVisit(const HloInstruction* /*root*/) override {
@@ -95,7 +91,7 @@ class ExtractionVisitor : public ConstDfsHloVisitorWithDefault {
         }
       }
     }
-    return OkStatus();
+    return Status::OK();
   }
 
   HloModule* module() { return module_.get(); }
@@ -109,19 +105,19 @@ class ExtractionVisitor : public ConstDfsHloVisitorWithDefault {
   HloCloneContext clone_context_;
   HloComputation::Builder builder_;
   absl::flat_hash_set<const HloInstruction*>* boundary_;
-  int64_t parameter_number_ = 0;
+  int64 parameter_number_ = 0;
 };
 
-void ComputeBoundary(const HloInstruction* root, int64_t limit,
+void ComputeBoundary(const HloInstruction* root, int64 limit,
                      absl::flat_hash_set<const HloInstruction*>* boundary) {
   std::deque<const HloInstruction*> worklist;
-  absl::flat_hash_map<const HloInstruction*, int64_t> visited;
+  absl::flat_hash_map<const HloInstruction*, int64> visited;
   worklist.push_back(root);
   visited.emplace(root, 0);
   while (!worklist.empty()) {
     auto hlo = worklist.front();
     worklist.pop_front();
-    int64_t hops = visited[hlo];
+    int64 hops = visited[hlo];
     if (hops > limit) {
       boundary->insert(hlo);
       continue;
@@ -139,7 +135,7 @@ void ComputeBoundary(const HloInstruction* root, int64_t limit,
 }  // namespace
 
 std::unique_ptr<HloModule> ExtractModule(HloInstruction* instruction,
-                                         int64_t height) {
+                                         int64 height) {
   absl::flat_hash_set<const HloInstruction*> boundary;
   if (height != -1) {
     ComputeBoundary(instruction, height, &boundary);

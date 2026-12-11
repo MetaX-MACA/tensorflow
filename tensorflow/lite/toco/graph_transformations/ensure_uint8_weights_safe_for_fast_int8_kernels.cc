@@ -149,16 +149,16 @@ namespace toco {
       // That's why at the moment we only handle operators that use a GEMM
       // (Conv, fully-connected --- note that LSTM merely wraps a
       // fully-connected operator).
-      return ::tensorflow::OkStatus();
+      return ::tensorflow::Status::OK();
   }
 
-  const std::string& name = op.inputs[weights_index];
+  const string& name = op.inputs[weights_index];
   auto& array = model->GetArray(name);
   if (!array.buffer) {
-    return ::tensorflow::OkStatus();
+    return ::tensorflow::Status::OK();
   }
   if (array.data_type != ArrayDataType::kUint8) {
-    return ::tensorflow::OkStatus();
+    return ::tensorflow::Status::OK();
   }
   auto& buffer_data = array.GetMutableBuffer<ArrayDataType::kUint8>().data;
 
@@ -166,7 +166,7 @@ namespace toco {
   int index_of_previous_bad_value = 0;
   bool changed = false;
 
-  for (int i = 0, end = buffer_data.size(); i < end; i++) {
+  for (int i = 0; i < buffer_data.size(); i++) {
     if (buffer_data[i] == 0) {
       count_bad++;
       if (count_bad > 1) {
@@ -214,7 +214,7 @@ namespace toco {
   }
 
   *modified = changed;
-  return ::tensorflow::OkStatus();
+  return ::tensorflow::Status::OK();
 }
 
 }  // namespace toco

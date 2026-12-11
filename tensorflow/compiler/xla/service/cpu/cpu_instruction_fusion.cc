@@ -14,9 +14,7 @@ limitations under the License.
 ==============================================================================*/
 
 #include "tensorflow/compiler/xla/service/cpu/cpu_instruction_fusion.h"
-
-#include "tensorflow/compiler/xla/hlo/ir/hlo_opcode.h"
-#include "tensorflow/compiler/xla/service/fusion_node_indexing_evaluation.h"
+#include "tensorflow/compiler/xla/service/hlo_opcode.h"
 #include "tensorflow/compiler/xla/service/llvm_ir/fused_ir_emitter.h"
 
 namespace xla {
@@ -68,8 +66,8 @@ bool CanBeOutputFusedIntoSomeOperand(const HloInstruction* consumer) {
 }
 }  // namespace
 
-FusionDecision CpuInstructionFusion::ShouldFuse(HloInstruction* consumer,
-                                                int64_t operand_index) {
+bool CpuInstructionFusion::ShouldFuse(HloInstruction* consumer,
+                                      int64 operand_index) {
   HloInstruction* producer = consumer->mutable_operand(operand_index);
   VLOG(2) << "Considering for fusion: operand " << operand_index << " of "
           << consumer->ToString();
@@ -78,58 +76,54 @@ FusionDecision CpuInstructionFusion::ShouldFuse(HloInstruction* consumer,
 
   if (CanBeOutputFused(producer, consumer)) {
     VLOG(2) << "Fusion OK: Can create output fusion.";
-    return {};
+    return true;
   }
 
   if (CanBeOutputFusedIntoSomeOperand(producer)) {
-    return "Bailing because producer can be output-fused into some operand.";
+    VLOG(2)
+        << "Bailing because producer can be output-fused into some operand.";
+    return false;
   }
 
   if (!CanBeLoopFused(*producer)) {
-    return "Producer is not loop-fusible.";
+    VLOG(2) << "Producer is not fusible.";
+    return false;
   }
 
   // Cost condition: not fuse (simple, expensive producers) and (consumers who
   // reuse operand elements).
-  if (producer->opcode() != HloOpcode::kFusion && is_expensive(*producer) &&
-      ReusesOperandElements(consumer, operand_index)) {
-    return "Fusion is not profitable.";
+  if (producer->opcode() != HloOpcode::kFusion &&
+      consumer->ReusesOperandElements(operand_index) &&
+      is_expensive(*producer)) {
+    VLOG(2) << "Fusion is not profitable.";
+    return false;
   }
 
-  if (NoFusionPossible should_fuse =
-          !InstructionFusion::ShouldFuse(consumer, operand_index)) {
-    return !should_fuse;
+  if (!InstructionFusion::ShouldFuse(consumer, operand_index)) {
+    VLOG(2) << "Not fusing: !ShouldFuse(consumer).";
+    return false;
   }
 
   // Fuse constants in general but avoid creating 2-instruction fusions with
   // just a constant and another node.
   if (producer->opcode() == HloOpcode::kConstant &&
       consumer->opcode() != HloOpcode::kFusion) {
-    return "Not fusing: insufficient non-constant nodes.";
+    VLOG(2) << "Not fusing: insufficient non-constant nodes.";
+    return false;
   }
 
   // Output fusion is not currently supported on CPUs.
   if (producer->opcode() == HloOpcode::kFusion) {
-    return "Not fusing: producer is itself a fusion node.";
+    VLOG(2) << "Not fusing: producer is itself a fusion node.";
+    return false;
   }
 
   // Don't fuse if fusing would cause too much code duplication because of
   // inefficiencies in the fusion emitter.
   // TODO(b/119692968): Remove this once the fusion emitter can handle
   // arbitrary fusion nodes.
-  if (consumer->opcode() == HloOpcode::kFusion) {
-    if (fusion_node_evaluations_.find(consumer) ==
-        fusion_node_evaluations_.end()) {
-      // We have no cached results for this fusion node yet. This can happen
-      // when we run the InstructionFusion pass more than once. We can only
-      // cache the results within one run.
-      fusion_node_evaluations_.emplace(consumer,
-                                       FusionNodeIndexingEvaluation(consumer));
-    }
-    if (fusion_node_evaluations_.at(consumer).CodeDuplicationTooHigh(
-            producer)) {
-      return "Code duplication too high";
-    }
+  if (FusedIrEmitter::IsFusedIrEmitterInefficient(consumer, producer)) {
+    return false;
   }
 
   if (consumer->opcode() == HloOpcode::kDot) {
@@ -151,43 +145,42 @@ FusionDecision CpuInstructionFusion::ShouldFuse(HloInstruction* consumer,
           ShapeUtil::ByteSizeOfElements(consumer->operand(0)->shape()) <
               kFusionThresholdBytes) {
         VLOG(2) << "Fusing small matrix-vector product.";
-        return {};
+        return true;
       } else if (consumer->operand(1)->shape().rank() == 1 &&
                  operand_index == 0 &&
                  ShapeUtil::ByteSizeOfElements(consumer->operand(1)->shape()) <
                      kFusionThresholdBytes) {
         VLOG(2) << "Fusing small matrix-vector product.";
-        return {};
+        return true;
       }
     }
   }
 
   // Don't fuse reductions over the major dimensions. These have an efficient
   // lowering that's only implemented for the unfused case.
-  if (consumer->opcode() == HloOpcode::kReduce &&
-      !absl::c_linear_search(
-          consumer->dimensions(),
-          LayoutUtil::Minor(consumer->operand(0)->shape().layout(), 0))) {
-    return "Not fusing reductions over major dimensions";
+  if (consumer->opcode() == HloOpcode::kReduce) {
+    return absl::c_linear_search(
+        consumer->dimensions(),
+        LayoutUtil::Minor(consumer->operand(0)->shape().layout(), 0));
   }
-  if (producer->opcode() == HloOpcode::kReduce &&
-      !absl::c_linear_search(
-          producer->dimensions(),
-          LayoutUtil::Minor(producer->operand(0)->shape().layout(), 0))) {
-    return "Not fusing reductions over major dimensions";
+  if (producer->opcode() == HloOpcode::kReduce) {
+    return absl::c_linear_search(
+        producer->dimensions(),
+        LayoutUtil::Minor(producer->operand(0)->shape().layout(), 0));
   }
 
   if (consumer->IsLoopFusion()) {
     VLOG(2) << "Fusing: consumer is a fusion node.";
-    return {};
+    return true;
   }
 
   if (CanBeLoopFused(*consumer)) {
     VLOG(2) << "Fusing: consumer is elementwise or fusible.";
-    return {};
+    return true;
   }
 
-  return "Not fusing: not found a fusible case";
+  VLOG(2) << "Not fusing.";
+  return false;
 }
 
 HloInstruction::FusionKind CpuInstructionFusion::ChooseKind(
@@ -195,22 +188,6 @@ HloInstruction::FusionKind CpuInstructionFusion::ChooseKind(
   return CanBeOutputFused(producer, consumer)
              ? HloInstruction::FusionKind::kOutput
              : HloInstruction::FusionKind::kLoop;
-}
-
-HloInstruction* CpuInstructionFusion::FuseInstruction(
-    HloInstruction* fusion_instruction, HloInstruction* producer) {
-  auto evaluation = fusion_node_evaluations_.find(fusion_instruction);
-  if (evaluation == fusion_node_evaluations_.end()) {
-    evaluation = fusion_node_evaluations_
-                     .emplace(fusion_instruction,
-                              FusionNodeIndexingEvaluation(fusion_instruction))
-                     .first;
-  }
-  auto indexing_users = evaluation->second.RemoveFusionOperand(producer);
-  HloInstruction* new_producer =
-      InstructionFusion::FuseInstruction(fusion_instruction, producer);
-  evaluation->second.UpdateEvaluationCache(new_producer, indexing_users);
-  return new_producer;
 }
 }  // namespace cpu
 }  // namespace xla

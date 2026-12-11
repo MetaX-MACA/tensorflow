@@ -21,61 +21,20 @@ limitations under the License.
 #include <vector>
 
 #include "absl/container/flat_hash_set.h"
-#include "absl/synchronization/notification.h"
 #include "third_party/eigen3/unsupported/Eigen/CXX11/Tensor"
+#include "tensorflow/core/lib/gtl/stl_util.h"
 #include "tensorflow/core/util/work_sharder.h"
 
 namespace tensorflow {
 
-DeviceBase::~DeviceBase() {
-  for (auto& temp : eigen_cpu_devices_) {
-    delete temp;
-  }
-  eigen_cpu_devices_.clear();
-}
-
-Status DeviceContext::CopyDeviceTensorToCPUSync(const Tensor* device_tensor,
-                                                StringPiece tensor_name,
-                                                Device* device,
-                                                Tensor* cpu_tensor) {
-  absl::Notification n;
-  Status status;
-  CopyDeviceTensorToCPU(device_tensor, tensor_name, device, cpu_tensor,
-                        [&](const Status& s) {
-                          status = s;
-                          n.Notify();
-                        });
-  n.WaitForNotification();
-  return status;
-}
-
-Status DeviceContext::CopyCPUTensorToDeviceSync(const Tensor* cpu_tensor,
-                                                Device* device,
-                                                Tensor* device_tensor) const {
-  absl::Notification n;
-  Status status;
-  CopyCPUTensorToDevice(cpu_tensor, device, device_tensor,
-                        [&](const Status& s) {
-                          status = s;
-                          n.Notify();
-                        });
-  n.WaitForNotification();
-  return status;
-}
+DeviceBase::~DeviceBase() { gtl::STLDeleteElements(&eigen_cpu_devices_); }
 
 const DeviceAttributes& DeviceBase::attributes() const {
-  LOG(FATAL) << "DeviceBase does not implement attributes()";  // Crash OK
-  std::abort();
+  LOG(FATAL) << "Device does not implement attributes()";
 }
 
 const string& DeviceBase::name() const {
-  LOG(FATAL) << "DeviceBase does not implement name()";  // Crash OK
-  std::abort();
-}
-
-const DeviceNameUtils::ParsedName& DeviceBase::parsed_name() const {
-  LOG(FATAL) << "DeviceBase does not implement parsed_name()";  // Crash OK
-  std::abort();
+  LOG(FATAL) << "Device does not implement name()";
 }
 
 void DeviceBase::set_eigen_cpu_device(Eigen::ThreadPoolDevice* d) {

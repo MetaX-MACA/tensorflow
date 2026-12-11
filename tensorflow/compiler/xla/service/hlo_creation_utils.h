@@ -16,12 +16,9 @@ limitations under the License.
 #ifndef TENSORFLOW_COMPILER_XLA_SERVICE_HLO_CREATION_UTILS_H_
 #define TENSORFLOW_COMPILER_XLA_SERVICE_HLO_CREATION_UTILS_H_
 
-#include <memory>
-#include <optional>
-
-#include "tensorflow/compiler/xla/hlo/ir/hlo_computation.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_instruction.h"
 #include "tensorflow/compiler/xla/literal_util.h"
+#include "tensorflow/compiler/xla/service/hlo_computation.h"
+#include "tensorflow/compiler/xla/service/hlo_instruction.h"
 #include "tensorflow/compiler/xla/statusor.h"
 
 namespace xla {
@@ -30,60 +27,42 @@ namespace xla {
 // ergonomic.  We don't have a complete set of helpers yet -- I expect we'll
 // expand this interface as needed on an ad-hoc basis.
 
-// Creates a unary HLO instruction and adds it to the computation containing
-// `operand`.
-StatusOr<HloInstruction*> MakeUnaryHlo(HloOpcode opcode,
-                                       HloInstruction* operand,
-                                       const OpMetadata* metadata = nullptr);
-
 // Creates a binary HLO instruction and adds it to the computation containing
 // `lhs` and `rhs` (`lhs` and `rhs` must be in the same computation).
 StatusOr<HloInstruction*> MakeBinaryHlo(HloOpcode opcode, HloInstruction* lhs,
-                                        HloInstruction* rhs,
-                                        const OpMetadata* metadata = nullptr);
-
-// Creates a kCopy HLO.
-HloInstruction* MakeCopyHlo(HloInstruction* from, const Shape& to);
+                                        HloInstruction* rhs);
 
 // Creates a compare HLO instruction and adds it to the computation containing
 // `lhs` and `rhs` (`lhs` and `rhs` must be in the same computation).
-StatusOr<HloInstruction*> MakeCompareHlo(Comparison::Direction direction,
+StatusOr<HloInstruction*> MakeCompareHlo(ComparisonDirection direction,
                                          HloInstruction* lhs,
-                                         HloInstruction* rhs,
-                                         const OpMetadata* metadata = nullptr);
+                                         HloInstruction* rhs);
 
 // Creates a pad HLO instruction and adds it to the computation containing
 // `operand` and `padding_value` (`operand` and `padding_value` must be in the
 // same computation).
 StatusOr<HloInstruction*> MakePadHlo(HloInstruction* operand,
                                      HloInstruction* padding_value,
-                                     const PaddingConfig& padding_config,
-                                     const OpMetadata* metadata = nullptr);
+                                     const PaddingConfig& padding_config);
 
 // Creates a slice HLO instruction and adds it to the computation containing
 // `operand`.
 StatusOr<HloInstruction*> MakeSliceHlo(HloInstruction* operand,
-                                       absl::Span<const int64_t> start_indices,
-                                       absl::Span<const int64_t> limit_indices,
-                                       absl::Span<const int64_t> strides,
-                                       const OpMetadata* metadata = nullptr);
+                                       absl::Span<const int64> start_indices,
+                                       absl::Span<const int64> limit_indices,
+                                       absl::Span<const int64> strides);
 
 // Creates a convolution HLO instruction and adds it to the computation
 // containing `lhs` and `rhs` (`lhs` and `rhs` must be in the same computation).
-// If the result shape has integral element type, an optional
-// preferred_element_type can be specified to override the element type.
 StatusOr<HloInstruction*> MakeConvolveHlo(
-    HloInstruction* lhs, HloInstruction* rhs, int64_t feature_group_count,
-    int64_t batch_group_count, const Window& window,
-    const ConvolutionDimensionNumbers& dimension_numbers,
-    const PrecisionConfig& precision_config,
-    std::optional<PrimitiveType> preferred_element_type,
-    const OpMetadata* metadata = nullptr);
+    HloInstruction* lhs, HloInstruction* rhs, int64 feature_group_count,
+    const Window& window, const ConvolutionDimensionNumbers& dimension_numbers,
+    const PrecisionConfig& precision_config);
 
 // Creates a transpose HLO instruction and adds it to the computation containing
 // `operand`.
-StatusOr<HloInstruction*> MakeTransposeHlo(
-    HloInstruction* operand, absl::Span<const int64_t> dimensions);
+StatusOr<HloInstruction*> MakeTransposeHlo(HloInstruction* operand,
+                                           absl::Span<const int64> dimensions);
 
 // Creates a reshape HLO instruction and adds it to the computation containing
 // `operand`.
@@ -91,142 +70,61 @@ StatusOr<HloInstruction*> MakeReshapeHlo(const Shape& result_shape,
                                          HloInstruction* operand);
 
 StatusOr<HloInstruction*> MakeReshapeHlo(
-    absl::Span<const int64_t> result_shape_dim_bounds, HloInstruction* operand);
+    absl::Span<const int64> result_shape_dim_bounds, HloInstruction* operand);
 
 // Creates a dynamic-slice HLO instruction and adds it to the computation
 // containing `operand` and `start_indices` (`operand` and `start_indices` must
 // be in the same computation).
 StatusOr<HloInstruction*> MakeDynamicSliceHlo(
-    HloInstruction* operand, absl::Span<HloInstruction* const> start_indices,
-    absl::Span<const int64_t> slice_sizes,
-    const OpMetadata* metadata = nullptr);
-StatusOr<HloInstruction*> MakeDynamicSliceHlo(
     HloInstruction* operand, HloInstruction* start_indices,
-    absl::Span<const int64_t> slice_sizes,
-    const OpMetadata* metadata = nullptr);
+    absl::Span<const int64> slice_sizes);
 
 // Creates a dynamic-update-slice HLO instruction and adds it to the computation
 // containing `operand`, `update` and `start_indices` (`operand`, `update` and
 // `start_indices` must be in the same computation).
 StatusOr<HloInstruction*> MakeDynamicUpdateSliceHlo(
     HloInstruction* operand, HloInstruction* update,
-    HloInstruction* start_indices, const OpMetadata* metadata = nullptr);
-
-// a variant of dynamic-update-slice where `start_indices` is a vector of HLO
-// instructions
-StatusOr<HloInstruction*> MakeDynamicUpdateSliceHlo(
-    HloInstruction* operand, HloInstruction* update,
-    absl::Span<HloInstruction* const> start_indices,
-    const OpMetadata* metadata = nullptr);
+    HloInstruction* start_indices);
 
 // Creates a broadcast HLO instruction and adds it to the computation containing
 // `operand`.
 HloInstruction* MakeBroadcastHlo(HloInstruction* operand,
-                                 absl::Span<const int64_t> broadcast_dimensions,
-                                 absl::Span<const int64_t> result_shape_bounds,
-                                 const OpMetadata* metadata = nullptr);
-HloInstruction* MakeBroadcastHlo(HloInstruction* operand,
-                                 absl::Span<const int64_t> broadcast_dimensions,
-                                 const Shape& shape,
-                                 const OpMetadata* metadata = nullptr);
+                                 absl::Span<const int64> broadcast_dimensions,
+                                 absl::Span<const int64> result_shape_bounds);
 
 // Creates a GetTupleElement HLO instruction and adds it to the computation
 // containing `operand`.
-StatusOr<HloInstruction*> MakeGetTupleElementHlo(
-    HloInstruction* operand, int64_t index,
-    const OpMetadata* metadata = nullptr);
+StatusOr<HloInstruction*> MakeGetTupleElementHlo(HloInstruction* operand,
+                                                 int64 index);
 
 // Creates a Concatenate HLO instruction and adds it to the computation
 // containing `operands` (`operands` must be non-empty and every element must be
 // contained in the same computation).
 StatusOr<HloInstruction*> MakeConcatHlo(
-    absl::Span<HloInstruction* const> operands, int64_t dimension,
-    const OpMetadata* metadata = nullptr);
+    absl::Span<HloInstruction* const> operands, int64 dimension);
 
 // Creates a Convert HLO instruction that converts the given instruction to have
 // the given primitive type.
-HloInstruction* MakeConvertToHlo(HloInstruction* hlo, PrimitiveType type,
-                                 const OpMetadata* metadata = nullptr);
-
-// Creates a Bitcast HLO instruction to the given shape+layout.
-HloInstruction* MakeBitcastHlo(HloInstruction* hlo, const Shape& shape,
-                               const OpMetadata* metadata = nullptr);
-
-// Creates a BitcastConvert HLO instruction.
-HloInstruction* MakeBitcastConvertToHlo(HloInstruction* hlo, PrimitiveType type,
-                                        const OpMetadata* metadata = nullptr);
-
-// Creates an Iota HLO instruction.
-HloInstruction* MakeIotaHlo(HloComputation* computation, const Shape& shape,
-                            int64_t iota_dimension);
+HloInstruction* MakeConvertToHlo(HloInstruction* hlo, PrimitiveType type);
 
 // Creates a Dot HLO instruction and adds it to the computation containing `lhs`
-// and `rhs` (both must be in the same computation). If the result shape has
-// integral element type, an optional preferred_element_type can be specified to
-// override the element type.
-StatusOr<HloInstruction*> MakeDotHlo(
-    HloInstruction* lhs, HloInstruction* rhs,
-    const DotDimensionNumbers& dim_numbers,
-    const PrecisionConfig& precision_config,
-    std::optional<PrimitiveType> preferred_element_type,
-    const OpMetadata* metadata = nullptr);
+// and `rhs` (both must be in the same computation).
+StatusOr<HloInstruction*> MakeDotHlo(HloInstruction* lhs, HloInstruction* rhs,
+                                     const DotDimensionNumbers& dim_numbers,
+                                     const PrecisionConfig& precision_config);
 
 // Creates a Map HLO instruction and adds it to the computation containing the
 // operands. All operands must be in the same computation.
 StatusOr<HloInstruction*> MakeMapHlo(absl::Span<HloInstruction* const> operands,
-                                     HloComputation* map_computation,
-                                     const OpMetadata* metadata = nullptr);
-
-// Creates a reduce-precision op, where operand is the data to reduce in
-// precision, and exponent_bits and mantissa_bits describe the precision to
-// reduce it to.
-HloInstruction* MakeReducePrecisionHlo(HloInstruction* operand,
-                                       int exponent_bits, int mantissa_bits,
-                                       const OpMetadata* metadata = nullptr);
-
-StatusOr<HloInstruction*> MakeReduceWindowHlo(
-    HloInstruction* operand, HloInstruction* init_value, const Window& window,
-    HloComputation* reduce_computation, const OpMetadata* metadata = nullptr);
+                                     HloComputation* map_computation);
 
 // Creates a Reduce HLO instruction and adds it to the computation containing
 // the operand. This will create the sub-computation needed for the reduction in
 // the given module. binary_opcode should represent a binary operation.
 StatusOr<HloInstruction*> MakeReduceHlo(HloInstruction* operand,
                                         HloInstruction* init_value,
-                                        absl::Span<const int64_t> dimensions,
                                         HloOpcode binary_opcode,
-                                        const OpMetadata* metadata = nullptr);
-
-StatusOr<HloInstruction*> MakeReduceHlo(HloInstruction* operand,
-                                        HloInstruction* init_value,
-                                        absl::Span<const int64_t> dimensions,
-                                        HloComputation* reduce_computation,
-                                        const OpMetadata* metadata = nullptr);
-
-StatusOr<HloInstruction*> MakeReduceHlo(HloInstruction* operand,
-                                        HloInstruction* init_value,
-                                        HloOpcode binary_opcode,
-                                        HloModule* module,
-                                        const OpMetadata* metadata = nullptr);
-
-// Generic helper function to create a reduction.
-//
-// Precondition: size of operands is equal to the size of init values and equal
-// to the size of the computation output shape.
-//
-// Creates a non-variadic reduction if the size is singular, and a variadic one
-// otherwise.
-StatusOr<HloInstruction*> MakeReduceHlo(
-    absl::Span<HloInstruction* const> operands,
-    absl::Span<HloInstruction* const> init_values,
-    absl::Span<const int64_t> dimensions, HloComputation* reduce_computation,
-    const OpMetadata* metadata = nullptr);
-
-// Creates a Reverse HLO instruction and adds it to the computation containing
-// `operand`.
-StatusOr<HloInstruction*> MakeReverseHlo(HloInstruction* operand,
-                                         absl::Span<const int64_t> dimensions,
-                                         const OpMetadata* metadata = nullptr);
+                                        HloModule* module);
 
 // Creates a Select HLO instruction and adds it to the computation containing
 // the predicate. The on_true and on_false instructions must also be contained
@@ -237,18 +135,14 @@ StatusOr<HloInstruction*> MakeSelectHlo(HloInstruction* pred,
                                         HloInstruction* on_false,
                                         HloInstruction* derived_from = nullptr);
 
-// Forwards the first operand if operands.size() == 1, or creates a tuple
-// instruction with all the operands. Crashes if `operands` is empty.
-HloInstruction* MaybeMakeTuple(absl::Span<HloInstruction* const> operands);
-
 // Creates a Sort HLO instruction and adds it to the computation containing the
 // operands. All operands must be in the same computation. Also creates a
 // default compare sub-computation which sorts the first operand into ascending
 // order. 'is_stable' specifies whether the sorting should be stable.
 StatusOr<HloInstruction*> MakeSortHlo(
     const Shape& sort_shape, absl::Span<HloInstruction* const> operands,
-    int64_t dimension_to_sort, bool is_stable, HloComputation::Builder* builder,
-    HloModule* module, const OpMetadata* metadata = nullptr);
+    int64 dimension_to_sort, bool is_stable, HloComputation::Builder* builder,
+    HloModule* module);
 
 // Creates an R1 Constant HLO instruction of the given PrimitiveType with the
 // given values and adds it to the given computation.
@@ -272,27 +166,6 @@ HloInstruction* MakeR0ConstantHlo(HloComputation* computation, NativeT value) {
       HloInstruction::CreateConstant(LiteralUtil::CreateR0<NativeT>(value)));
 }
 
-// Makes a scalar that is elementwise compatible with the shape of the base
-// instruction.
-template <class NativeT>
-HloInstruction* MakeScalarLike(HloInstruction* base, NativeT value) {
-  auto scalar = base->AddInstruction(
-      HloInstruction::CreateConstant(LiteralUtil::CreateR0<NativeT>(value)
-                                         .Convert(base->shape().element_type())
-                                         .value()));
-  if (base->shape().rank() == 0) {
-    *scalar->mutable_shape() = base->shape();
-    return scalar;
-  }
-  return base->AddInstruction(
-      HloInstruction::CreateBroadcast(base->shape(), scalar, {}));
-}
-
-// Creates a fusion instruction and fuses `fused` into the created fusion
-// instruction.
-StatusOr<HloInstruction*> MakeFusionInstruction(
-    HloInstruction* fused, HloInstruction::FusionKind kind);
-
 // -----------------------------------------------------------------------------
 // Some other miscellaneous helpers to generate common HLO patterns.  All of
 // these add all the instructions they generate into the computation containing
@@ -304,8 +177,7 @@ StatusOr<HloInstruction*> MakeFusionInstruction(
 //
 // For instance if `operand` has shape f32[7,8,9] and n is 2 then the output is
 // the `operand` reshaped to [56,9].
-StatusOr<HloInstruction*> CollapseFirstNDims(HloInstruction* operand,
-                                             int64_t n);
+StatusOr<HloInstruction*> CollapseFirstNDims(HloInstruction* operand, int64 n);
 
 // Prepends `n` degenerate dimensions (dimensions with bound = 1) to `operand`
 // using a reshape.
@@ -314,7 +186,7 @@ StatusOr<HloInstruction*> CollapseFirstNDims(HloInstruction* operand,
 // reshaped to f32[1,3,4,5].  If the operand is a f32 scalar (i.e. has shape
 // f32[]) then this returns the operand reshaped to f32[1].
 StatusOr<HloInstruction*> PrependDegenerateDims(HloInstruction* operand,
-                                                int64_t n);
+                                                int64 n);
 
 // Expands (via reshape) the first (logical) dimension of `operand` into a
 // sequence of `expanded_dims` dimensions.  `operand` must at least be of rank 1
@@ -324,7 +196,7 @@ StatusOr<HloInstruction*> PrependDegenerateDims(HloInstruction* operand,
 // For instance if `operand` has shape f32[200,9,7] and expanded_dims is
 // {2,5,20} the result is `operand` reshaped to [2,5,20,9,7].
 StatusOr<HloInstruction*> ExpandFirstDimIntoNDims(
-    HloInstruction* operand, absl::Span<const int64_t> expanded_dims);
+    HloInstruction* operand, absl::Span<const int64> expanded_dims);
 
 // Elides (via reshape) a set of degenerate dimensions (dimensions containing
 // exactly one element), `dims_to_elide` from `operand`.  Every dimension in
@@ -334,7 +206,7 @@ StatusOr<HloInstruction*> ExpandFirstDimIntoNDims(
 // For example if `operand` is of shape f32[19,1,20,1,7,1,9] and dims_to_elide
 // is {1,5} then the result is `operand` reshaped to [19,20,1,7,9].
 StatusOr<HloInstruction*> ElideDegenerateDims(
-    HloInstruction* operand, absl::Span<const int64_t> dims_to_elide);
+    HloInstruction* operand, absl::Span<const int64> dims_to_elide);
 
 // Inserts (via reshape) a set of degenerate dimensions (dimensions containing
 // exactly one element), `dims_to_insert` into `operand`. The dimensions in
@@ -344,39 +216,26 @@ StatusOr<HloInstruction*> ElideDegenerateDims(
 // For example, if `operand` is of shape f32[12,21,8,34] and dims_to_insert is
 // {0, 2}, then the result is `operand` reshaped to [1,12,1,21,8,34].
 StatusOr<HloInstruction*> InsertDegenerateDims(
-    HloInstruction* operand, absl::Span<const int64_t> dims_to_insert);
+    HloInstruction* operand, absl::Span<const int64> dims_to_insert);
 
 // Pads `operand` (which must have rank 1) with `zeros_to_prepend` zeros in the
 // front and `zeros_to_append` zeros in the back.
 StatusOr<HloInstruction*> PadVectorWithZeros(HloInstruction* operand,
-                                             int64_t zeros_to_prepend,
-                                             int64_t zeros_to_append);
+                                             int64 zeros_to_prepend,
+                                             int64 zeros_to_append);
 
 // Broadcasts a zero value of type `element_type` into a tensor with element
 // type `element_type` and dimension bounds `broadcast_dimensions`.  The
 // broadcast instruction is emitted into `computation`.
 HloInstruction* BroadcastZeros(HloComputation* computation,
                                PrimitiveType element_type,
-                               absl::Span<const int64_t> broadcast_dimensions);
-
-// Same as above, but allows to specify the broadcast shape.
-HloInstruction* BroadcastZeros(HloComputation* computation,
-                               const Shape& broadcast_shape);
-
-// Same as above, but fill the tensor with ones.
-HloInstruction* BroadcastOnes(HloComputation* computation,
-                              PrimitiveType element_type,
-                              absl::Span<const int64_t> broadcast_dimensions);
+                               absl::Span<const int64> broadcast_dimensions);
 
 // Creates a HLO computation that takes arguments of type `domain` and produces
 // a value of type `range`.
 StatusOr<std::unique_ptr<HloComputation>> CreateComputationWithSignature(
     absl::Span<const Shape* const> domain, const Shape& range,
     absl::string_view name);
-
-// Expands a general degenerate reshape operation to a sequence of degenerate
-// adding and removing reshapes that changes only a single dimension.
-HloInstruction* ExpandDegenerateReshape(HloInstruction* inst);
 
 }  // namespace xla
 

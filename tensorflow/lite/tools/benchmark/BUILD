@@ -1,47 +1,38 @@
 load("//tensorflow:tensorflow.bzl", "tf_cc_binary")
 load("//tensorflow/lite:special_rules.bzl", "tflite_portable_test_suite")
-load("//tensorflow/lite:build_def.bzl", "tflite_copts", "tflite_copts_warnings", "tflite_linkopts")
+load("//tensorflow/lite:build_def.bzl", "tflite_copts", "tflite_linkopts")
 
 package(
-    # copybara:uncomment default_applicable_licenses = ["//tensorflow:license"],
     default_visibility = [
         "//visibility:public",
     ],
-    licenses = ["notice"],
+    licenses = ["notice"],  # Apache 2.0
 )
 
-common_copts = tflite_copts() + tflite_copts_warnings()
+common_copts = ["-Wall"] + tflite_copts()
 
-# We create a library for benchmark_main.cc to faciliate the creation of a
-# customized benchmark model binary that only needs linking with extra
-# dependency, e.g., enabling creating of benchmark binaries with a custom
-# delegate provider.
 cc_library(
-    name = "benchmark_model_main",
-    srcs = [
-        "benchmark_main.cc",
-    ],
+    name = "logging",
+    hdrs = ["logging.h"],
     copts = common_copts,
-    deps = [
-        ":benchmark_tflite_model_lib",
-        "//tensorflow/lite/tools:logging",
-    ],
 )
 
 cc_binary(
     name = "benchmark_model",
+    srcs = [
+        "benchmark_main.cc",
+    ],
     copts = common_copts,
     linkopts = tflite_linkopts() + select({
         "//tensorflow:android": [
             "-pie",  # Android 5.0 and later supports only PIE
             "-lm",  # some builtin ops, e.g., tanh, need -lm
-            "-Wl,--rpath=/data/local/tmp/",  # Hexagon delegate libraries should be in /data/local/tmp
         ],
         "//conditions:default": [],
     }),
-    tags = ["builder_default_android_arm64"],
     deps = [
-        ":benchmark_model_main",
+        ":benchmark_tflite_model_lib",
+        ":logging",
     ],
 )
 
@@ -55,22 +46,16 @@ cc_binary(
         "//tensorflow:android": [
             "-pie",  # Android 5.0 and later supports only PIE
             "-lm",  # some builtin ops, e.g., tanh, need -lm
-            "-Wl,--rpath=/data/local/tmp/",  # Hexagon delegate libraries should be in /data/local/tmp
         ],
         "//conditions:default": [],
     }),
-    tags = ["builder_default_android_arm64"],
     deps = [
         ":benchmark_performance_options",
         ":benchmark_tflite_model_lib",
-        "//tensorflow/lite/tools:logging",
+        ":logging",
     ],
 )
 
-# As with most target binaries that use flex, this should be built with the
-# `--config=monolithic` build flag, e.g.,
-#    bazel build --config=monolithic --config=android_arm64 \
-#        -c opt --cxxopt='--std=c++17' :benchmark_model_plus_flex
 tf_cc_binary(
     name = "benchmark_model_plus_flex",
     srcs = [
@@ -86,9 +71,9 @@ tf_cc_binary(
     }),
     deps = [
         ":benchmark_tflite_model_lib",
+        ":logging",
         "//tensorflow/lite/delegates/flex:delegate",
         "//tensorflow/lite/testing:init_tensorflow",
-        "//tensorflow/lite/tools:logging",
     ],
 )
 
@@ -96,107 +81,42 @@ cc_test(
     name = "benchmark_test",
     srcs = ["benchmark_test.cc"],
     args = [
-        "--fp32_graph=$(location //tensorflow/lite:testdata/multi_add.bin)",
-        "--int8_graph=$(location //tensorflow/lite:testdata/add_quantized_int8.bin)",
-        "--string_graph=$(location //tensorflow/lite:testdata/string_input_model.bin)",
+        "--graph=$(location //tensorflow/lite:testdata/multi_add.bin)",
     ],
-    data = [
-        "//tensorflow/lite:testdata/add_quantized_int8.bin",
-        "//tensorflow/lite:testdata/multi_add.bin",
-        "//tensorflow/lite:testdata/string_input_model.bin",
-    ],
+    data = ["//tensorflow/lite:testdata/multi_add.bin"],
     tags = [
         "tflite_not_portable_android",
         "tflite_not_portable_ios",
     ],
     deps = [
-        ":benchmark_performance_options",
         ":benchmark_tflite_model_lib",
         "//tensorflow/lite:framework",
-        "//tensorflow/lite:string_util",
-        "//tensorflow/lite/core/c:c_api_types",
-        "//tensorflow/lite/core/c:common",
         "//tensorflow/lite/testing:util",
         "//tensorflow/lite/tools:command_line_flags",
-        "//tensorflow/lite/tools:logging",
-        "//tensorflow/lite/tools/delegates:delegate_provider_hdr",
-        "@com_google_absl//absl/algorithm",
-        "@com_google_absl//absl/memory",
-        "@com_google_absl//absl/strings:str_format",
         "@com_google_googletest//:gtest",
     ],
 )
 
 cc_library(
-    name = "profiling_listener",
-    srcs = ["profiling_listener.cc"],
-    hdrs = ["profiling_listener.h"],
-    copts = common_copts,
-    deps = [
-        ":benchmark_model_lib",
-        "//tensorflow/lite/profiling:profile_summarizer",
-        "//tensorflow/lite/profiling:profile_summary_formatter",
-        "//tensorflow/lite/profiling:profiler",
-        "//tensorflow/lite/tools:logging",
-    ],
-)
-
-cc_library(
     name = "benchmark_tflite_model_lib",
-    srcs = ["benchmark_tflite_model.cc"],
+    srcs = [
+        "benchmark_tflite_model.cc",
+        "logging.h",
+    ],
     hdrs = ["benchmark_tflite_model.h"],
-    copts = common_copts + select({
-        "//tensorflow:ios": [
-            "-xobjective-c++",
-        ],
-        "//conditions:default": [],
-    }),
+    copts = common_copts,
     deps = [
         ":benchmark_model_lib",
         ":benchmark_utils",
-        ":profiling_listener",
+        ":logging",
         "//tensorflow/lite:framework",
-        "//tensorflow/lite:simple_memory_arena_debug_dump",
         "//tensorflow/lite:string_util",
-        "//tensorflow/lite/core:framework",
-        "//tensorflow/lite/core/c:c_api_types",
-        "//tensorflow/lite/core/c:common",
-        "//tensorflow/lite/core/kernels:builtin_ops",
-        "//tensorflow/lite/kernels:cpu_backend_context",
-        "//tensorflow/lite/profiling:profile_summary_formatter",
+        "//tensorflow/lite/kernels:builtin_ops",
+        "//tensorflow/lite/profiling:profile_summarizer",
         "//tensorflow/lite/profiling:profiler",
-        "//tensorflow/lite/tools:logging",
-        "//tensorflow/lite/tools:model_loader",
-        "//tensorflow/lite/tools:utils",
-        "//tensorflow/lite/tools/delegates:delegate_provider_hdr",
-        "//tensorflow/lite/tools/delegates:tflite_execution_providers",
-        "@com_google_absl//absl/base:core_headers",
-        "@com_google_absl//absl/strings",
-        "@ruy//ruy/profiler",
+        "//tensorflow/lite/tools/evaluation:utils",
+        "@gemmlowp",
     ],
-)
-
-cc_test(
-    name = "benchmark_tflite_model_lib_test",
-    srcs = [
-        "benchmark_tflite_model_test.cc",
-    ],
-    data = ["@tflite_mobilenet_float//:mobilenet_v1_1.0_224.tflite"],
-    deps = [
-        ":benchmark_model_lib",
-        ":benchmark_params",
-        ":benchmark_tflite_model_lib",
-        "//tensorflow/lite/tools:tool_params",
-        "@com_google_absl//absl/strings",
-        "@com_google_googletest//:gtest_main",
-    ],
-)
-
-cc_library(
-    name = "benchmark_multirun_stats_recorder",
-    hdrs = ["benchmark_multirun_stats_recorder.h"],
-    copts = common_copts,
-    deps = [":benchmark_model_lib"],
 )
 
 cc_library(
@@ -208,21 +128,16 @@ cc_library(
     copts = common_copts,
     deps = [
         ":benchmark_model_lib",
-        ":benchmark_multirun_stats_recorder",
         ":benchmark_params",
         ":benchmark_utils",
-        "//tensorflow/core/util:stats_calculator_portable",
-        "//tensorflow/lite/core/c:c_api_types",
-        "//tensorflow/lite/core/c:common",
-        "//tensorflow/lite/delegates/hexagon:hexagon_delegate",
-        "//tensorflow/lite/nnapi:nnapi_util",
+        ":logging",
+        "//tensorflow/core:stats_calculator_portable",
+        "//tensorflow/lite/c:c_api_internal",
         "//tensorflow/lite/profiling:time",
         "//tensorflow/lite/tools:command_line_flags",
-        "//tensorflow/lite/tools:logging",
-        "@com_google_absl//absl/memory",
     ] + select({
         "//tensorflow:android": [
-            "//tensorflow/lite/delegates/gpu:delegate",
+            "//tensorflow/lite/delegates/gpu:gl_delegate",
         ],
         "//conditions:default": [],
     }),
@@ -230,9 +145,12 @@ cc_library(
 
 cc_library(
     name = "benchmark_params",
+    srcs = [
+        "benchmark_params.cc",
+    ],
     hdrs = ["benchmark_params.h"],
     copts = common_copts,
-    deps = ["//tensorflow/lite/tools:tool_params"],
+    deps = [":logging"],
 )
 
 cc_library(
@@ -245,14 +163,12 @@ cc_library(
     deps = [
         ":benchmark_params",
         ":benchmark_utils",
-        "//tensorflow/core/util:stats_calculator_portable",
+        ":logging",
+        "//tensorflow/core:stats_calculator_portable",
         "//tensorflow/lite:framework",
-        "//tensorflow/lite/core/c:common",
-        "//tensorflow/lite/profiling:memory_info",
-        "//tensorflow/lite/profiling:memory_usage_monitor",
+        "//tensorflow/lite/c:c_api_internal",
         "//tensorflow/lite/profiling:time",
         "//tensorflow/lite/tools:command_line_flags",
-        "//tensorflow/lite/tools:logging",
     ],
 )
 
@@ -271,6 +187,7 @@ cc_test(
     srcs = [
         "benchmark_utils_test.cc",
     ],
+    copts = common_copts,
     deps = [
         ":benchmark_utils",
         "//tensorflow/lite/profiling:time",

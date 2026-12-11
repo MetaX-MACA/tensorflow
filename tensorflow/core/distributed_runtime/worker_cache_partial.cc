@@ -51,7 +51,7 @@ void WorkerCachePartial::GetDeviceLocalityAsync(const string& device_name,
     });
     return;
   }
-  done(OkStatus());
+  done(Status::OK());
 }
 
 Status WorkerCachePartial::RefreshDeviceStatus(const string& device_name) {

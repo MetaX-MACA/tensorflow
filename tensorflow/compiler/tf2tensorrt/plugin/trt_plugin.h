@@ -20,7 +20,8 @@ limitations under the License.
 
 #include "tensorflow/core/platform/logging.h"
 
-#if GOOGLE_CUDA && GOOGLE_TENSORRT
+#if GOOGLE_CUDA
+#if GOOGLE_TENSORRT
 #include "third_party/tensorrt/NvInfer.h"
 
 namespace tensorflow {
@@ -29,6 +30,7 @@ namespace tensorrt {
 extern const char* kTfTrtPluginVersion;
 extern const char* kTfTrtPluginNamespace;
 
+#if NV_TENSORRT_MAJOR > 5 || (NV_TENSORRT_MAJOR == 5 && NV_TENSORRT_MINOR >= 1)
 // A wrapper class for TensorRT plugin. User application should inherit from
 // this class to write custom kernels.
 class TrtPlugin : public nvinfer1::IPluginV2Ext {
@@ -39,19 +41,17 @@ class TrtPlugin : public nvinfer1::IPluginV2Ext {
 
   TrtPlugin(const TrtPlugin& rhs) : namespace_(rhs.namespace_) {}
 
-  int initialize() noexcept override { return 0; }
+  int initialize() override { return 0; }
 
-  void terminate() noexcept override {}
+  void terminate() override {}
 
-  void destroy() noexcept override { delete this; }
+  void destroy() override { delete this; }
 
-  void setPluginNamespace(const char* plugin_namespace) noexcept override {
+  void setPluginNamespace(const char* plugin_namespace) override {
     namespace_ = plugin_namespace;
   }
 
-  const char* getPluginNamespace() const noexcept override {
-    return namespace_.c_str();
-  }
+  const char* getPluginNamespace() const override { return namespace_.c_str(); }
 
  protected:
   template <typename T>
@@ -70,6 +70,7 @@ class TrtPlugin : public nvinfer1::IPluginV2Ext {
  private:
   std::string namespace_;
 };
+#endif
 
 template <typename T>
 class TrtPluginRegistrar {
@@ -89,6 +90,7 @@ class TrtPluginRegistrar {
 }  // namespace tensorrt
 }  // namespace tensorflow
 
-#endif  // GOOGLE_CUDA && GOOGLE_TENSORRT
+#endif  // GOOGLE_TENSORRT
+#endif  // GOOGLE_CUDA
 
 #endif  // TENSORFLOW_COMPILER_TF2TENSORRT_PLUGIN_TRT_PLUGIN_H_

@@ -16,11 +16,15 @@ limitations under the License.
 #include "tensorflow/core/util/padding.h"
 
 #include "tensorflow/core/framework/attr_value.pb.h"
+#include "tensorflow/core/framework/node_def_util.h"
 #include "tensorflow/core/lib/core/errors.h"
 
 namespace tensorflow {
 
-Status GetPaddingFromString(StringPiece str_value, Padding* value) {
+Status GetNodeAttr(const NodeDef& node_def, StringPiece attr_name,
+                   Padding* value) {
+  string str_value;
+  TF_RETURN_IF_ERROR(GetNodeAttr(node_def, attr_name, &str_value));
   if (str_value == "SAME") {
     *value = SAME;
   } else if (str_value == "VALID") {
@@ -30,27 +34,26 @@ Status GetPaddingFromString(StringPiece str_value, Padding* value) {
   } else {
     return errors::NotFound(str_value, " is not an allowed padding type");
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 Status CheckValidPadding(Padding padding_type,
-                         const std::vector<int64_t>& explicit_paddings,
+                         const std::vector<int64>& explicit_paddings,
                          int num_dims, TensorFormat data_format) {
   if (padding_type == Padding::EXPLICIT) {
-    const int num_paddings = explicit_paddings.size();
-    if (num_paddings != 2 * num_dims) {
+    if (explicit_paddings.size() != 2 * num_dims) {
       return errors::InvalidArgument(
           "explicit_paddings attribute must contain ", 2 * num_dims,
           " values, but got: ", explicit_paddings.size());
     }
-    for (int64_t padding_value : explicit_paddings) {
+    for (int64 padding_value : explicit_paddings) {
       if (padding_value < 0) {
         return errors::InvalidArgument(
             "All elements of explicit_paddings must be nonnegative");
       }
     }
-    const int32_t batch_index = GetTensorBatchDimIndex(num_dims, data_format);
-    const int32_t depth_index = GetTensorFeatureDimIndex(num_dims, data_format);
+    const int32 batch_index = GetTensorBatchDimIndex(num_dims, data_format);
+    const int32 depth_index = GetTensorFeatureDimIndex(num_dims, data_format);
     if (explicit_paddings[2 * batch_index] != 0 ||
         explicit_paddings[2 * batch_index + 1] != 0 ||
         explicit_paddings[2 * depth_index] != 0 ||
@@ -64,7 +67,7 @@ Status CheckValidPadding(Padding padding_type,
         "explicit_paddings attribute must be empty if the padding attribute is "
         "not EXPLICIT");
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 string GetPaddingAttrString() { return "padding: {'SAME', 'VALID'}"; }

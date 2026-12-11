@@ -14,12 +14,10 @@ limitations under the License.
 ==============================================================================*/
 
 #include "tensorflow/compiler/xla/service/hlo_proto_util.h"
-
-#include <memory>
-#include <string>
-#include <vector>
-
 #include "tensorflow/compiler/xla/service/hlo_verifier.h"
+
+#include <string>
+
 #include "tensorflow/compiler/xla/util.h"
 
 namespace xla {
@@ -40,17 +38,15 @@ HloProto MakeHloProto(const HloModule& module) {
 }
 
 StatusOr<std::unique_ptr<HloModule>> CreateModuleFromProto(
-    const HloModuleProto& proto, const HloModuleConfig& module_config,
-    bool is_module_post_optimizations) {
+    const HloModuleProto& proto, const HloModuleConfig& module_config) {
   VLOG(4) << proto.ShortDebugString();
   TF_ASSIGN_OR_RETURN(std::unique_ptr<HloModule> module,
                       HloModule::CreateFromProto(proto, module_config));
   TF_RETURN_IF_ERROR(
-      HloVerifier(/*layout_sensitive=*/false,
-                  /*allow_mixed_precision=*/is_module_post_optimizations)
+      HloVerifier(/*layout_sensitive=*/false, /*allow_mixed_precision=*/false)
           .Run(module.get())
           .status());
-  return module;
+  return std::move(module);
 }
 
 StatusOr<std::vector<const ShapeProto*>> EntryComputationParameterShapes(

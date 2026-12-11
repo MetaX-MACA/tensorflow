@@ -15,10 +15,8 @@ limitations under the License.
 
 #include "tensorflow/core/framework/variant.h"
 
-#include <cstddef>
-#if defined(__x86_64__)
 #include <xmmintrin.h>
-#endif
+
 #include <vector>
 
 #include "tensorflow/core/framework/tensor.h"
@@ -37,7 +35,7 @@ namespace {
 template <typename T, bool BIG>
 struct Wrapper {
   T value;
-  char big[BIG ? 256 : 1];
+  char big[BIG ? 256 : 0];
   string TypeName() const { return "POD"; }
 };
 
@@ -93,7 +91,7 @@ class MaybeAlive {
 
  private:
   bool alive_;
-  char big_[BIG ? 256 : 1];
+  char big_[BIG ? 256 : 0];
   static int live_counter_;
 };
 
@@ -124,7 +122,7 @@ class DeleteCounter {
     rhs.counter_ = nullptr;
   }
   DeleteCounter(const DeleteCounter& rhs) = default;
-  char big_[BIG ? 256 : 1];
+  char big_[BIG ? 256 : 0];
   int* counter_;
 
   string TypeName() const { return "DeleteCounter"; }
@@ -216,88 +214,6 @@ TEST(VariantTest, MoveAndCopyBetweenBigAndSmallVariants) {
   EXPECT_EQ(deleted_small, 1);
 }
 
-namespace {
-
-template <bool BIG>
-class MoveAndCopyCounter {
- public:
-  MoveAndCopyCounter()
-      : big_{}, move_counter_(nullptr), copy_counter_(nullptr) {}
-  explicit MoveAndCopyCounter(int* move_counter, int* copy_counter)
-      : big_{}, move_counter_(move_counter), copy_counter_(copy_counter) {}
-
-  MoveAndCopyCounter& operator=(const MoveAndCopyCounter& rhs) {
-    copy_counter_ = rhs.copy_counter_;
-    if (copy_counter_) ++*copy_counter_;
-    return *this;
-  }
-  MoveAndCopyCounter& operator=(MoveAndCopyCounter&& rhs) {
-    move_counter_ = rhs.move_counter_;
-    if (move_counter_) ++*move_counter_;
-    return *this;
-  }
-  MoveAndCopyCounter(MoveAndCopyCounter&& rhs) {
-    move_counter_ = rhs.move_counter_;
-    if (move_counter_) ++*move_counter_;
-  }
-  MoveAndCopyCounter(const MoveAndCopyCounter& rhs) {
-    copy_counter_ = rhs.copy_counter_;
-    if (copy_counter_) ++*copy_counter_;
-  }
-  char big_[BIG ? 256 : 1];
-  int* move_counter_;
-  int* copy_counter_;
-
-  string TypeName() const { return "MoveAndCopyCounter"; }
-  void Encode(VariantTensorData* data) const {}
-  bool Decode(VariantTensorData data) { return false; }
-};
-
-}  // namespace
-
-TEST(VariantTest, EmplaceBigAndSmallVariants) {
-  {
-    int moved_big = 0;
-    int moved_small = 0;
-    int copied_big = 0;
-    int copied_small = 0;
-    Variant x = MoveAndCopyCounter</*BIG=*/true>(&moved_big, &copied_big);
-    EXPECT_EQ(moved_big, 1);
-    EXPECT_EQ(copied_big, 0);
-    Variant y = MoveAndCopyCounter</*BIG=*/false>(&moved_small, &copied_small);
-    EXPECT_EQ(moved_small, 1);
-    EXPECT_EQ(copied_small, 0);
-  }
-
-  {
-    int moved_big = 0;
-    int moved_small = 0;
-    int copied_big = 0;
-    int copied_small = 0;
-    Variant x(MoveAndCopyCounter</*BIG=*/true>(&moved_big, &copied_big));
-    EXPECT_EQ(moved_big, 1);
-    EXPECT_EQ(copied_big, 0);
-    Variant y(MoveAndCopyCounter</*BIG=*/false>(&moved_small, &copied_small));
-    EXPECT_EQ(moved_small, 1);
-    EXPECT_EQ(copied_small, 0);
-  }
-
-  {
-    int moved_big = 0;
-    int moved_small = 0;
-    int copied_big = 0;
-    int copied_small = 0;
-    Variant x;
-    x.emplace<MoveAndCopyCounter</*BIG=*/true>>(&moved_big, &copied_big);
-    EXPECT_EQ(moved_big, 0);
-    EXPECT_EQ(copied_big, 0);
-    Variant y;
-    y.emplace<MoveAndCopyCounter</*BIG=*/false>>(&moved_small, &copied_small);
-    EXPECT_EQ(moved_small, 0);
-    EXPECT_EQ(copied_small, 0);
-  }
-}
-
 template <bool BIG>
 void TestDestructOnVariantMove() {
   CHECK_EQ(MaybeAlive<BIG>::LiveCounter(), 0);
@@ -324,7 +240,7 @@ TEST(VariantTest, Int) {
   EXPECT_EQ(*x.get<int>(), 3);
   EXPECT_EQ(x.TypeName(), "int");
 }
-#if defined(__x86_64__)
+
 struct MayCreateAlignmentDifficulties {
   int a;
   __m128 b;
@@ -353,7 +269,7 @@ TEST(VariantTest, NotAlignable) {
   EXPECT_EQ(z_val->a, -1);
   EXPECT_TRUE(M128AllEqual(z_val->b, v));
 }
-#endif
+
 template <bool BIG>
 void TestBasic() {
   Variant x;
@@ -455,19 +371,6 @@ TEST(VariantTest, Tensor) {
   x.get<Tensor>()->flat<float>()(0) += 1.0f;
   EXPECT_EQ(x.get<Tensor>()->flat<float>()(0), 43.0f);
   EXPECT_EQ(x.TypeName(), "tensorflow::Tensor");
-
-  Tensor& foo_t = x.emplace<Tensor>("foo");
-  EXPECT_NE(x.get<Tensor>(), nullptr);
-  EXPECT_EQ(x.get<Tensor>()->scalar<tstring>()(), "foo");
-  EXPECT_EQ(&foo_t, x.get<Tensor>());
-  EXPECT_EQ(x.TypeName(), "tensorflow::Tensor");
-
-  Tensor& bar_t = x.emplace<Tensor>(DT_INT64, TensorShape({1}));
-  EXPECT_EQ(&bar_t, x.get<Tensor>());
-  bar_t.vec<int64_t>()(0) = 17;
-  EXPECT_EQ(x.get<Tensor>()->vec<int64_t>()(0), 17);
-  bar_t.vec<int64_t>()(0) += 1;
-  EXPECT_EQ(x.get<Tensor>()->vec<int64_t>()(0), 18);
 }
 
 TEST(VariantTest, NontrivialTensorVariantCopy) {
@@ -589,7 +492,7 @@ TEST(VariantTest, TensorListTest) {
   serialized.ToProto(&data);
   const Variant y_unknown = data;
   EXPECT_EQ(y_unknown.TypeName(), "TensorList");
-  EXPECT_EQ(y_unknown.TypeId(), TypeIndex::Make<VariantTensorDataProto>());
+  EXPECT_EQ(y_unknown.TypeId(), MakeTypeIndex<VariantTensorDataProto>());
   EXPECT_EQ(y_unknown.DebugString(),
             strings::StrCat(
                 "Variant<type: TensorList value: ", data.DebugString(), ">"));
@@ -614,7 +517,7 @@ void PodUpdateTest() {
   struct Pod {
     int x;
     float y;
-    char big[BIG ? 256 : 1];
+    char big[BIG ? 256 : 0];
 
     string TypeName() const { return "POD"; }
   };
@@ -637,7 +540,7 @@ void TestEncodeDecodePod() {
   struct Pod {
     int x;
     float y;
-    char big[BIG ? 256 : 1];
+    char big[BIG ? 256 : 0];
 
     string TypeName() const { return "POD"; }
   };
@@ -675,18 +578,6 @@ TEST(VariantTest, EncodeDecodeTensor) {
             "Variant<type: tensorflow::Tensor value: Tensor<type: int32 shape: "
             "[] values: 42>>");
   EXPECT_EQ(x.get<Tensor>()->flat<int>()(0), y.get<Tensor>()->flat<int>()(0));
-}
-
-TEST(BoolVariantTest, DecodeNonBool) {
-  Tensor parsed(DT_VARIANT);
-  TensorProto tensor_proto;
-  tensor_proto.set_dtype(DT_VARIANT);
-  VariantTensorDataProto* variant = tensor_proto.add_variant_val();
-  variant->set_type_name("bool");
-  variant->set_metadata("-");  // 42
-  EXPECT_TRUE(parsed.FromProto(tensor_proto));
-  EXPECT_EQ(parsed.NumElements(), 1);
-  EXPECT_TRUE(parsed.flat<Variant>()(0).get<bool>());
 }
 
 }  // end namespace tensorflow

@@ -13,6 +13,10 @@
 # limitations under the License.
 # ==============================================================================
 
+from __future__ import absolute_import
+from __future__ import division
+from __future__ import print_function
+
 from tensorflow.python.client import session
 from tensorflow.python.framework import constant_op
 from tensorflow.python.framework import dtypes
@@ -20,7 +24,7 @@ from tensorflow.python.framework import ops
 from tensorflow.python.framework import smart_cond
 from tensorflow.python.framework import test_util
 from tensorflow.python.ops import array_ops
-from tensorflow.python.ops import cond
+from tensorflow.python.ops import control_flow_ops
 from tensorflow.python.ops import math_ops
 from tensorflow.python.platform import googletest
 
@@ -31,6 +35,7 @@ def raise_exception():
 
 class SmartCondTest(test_util.TensorFlowTestCase):
 
+  @test_util.run_deprecated_v1
   def testTrue(self):
     with ops.Graph().as_default():
       with session.Session():
@@ -38,8 +43,9 @@ class SmartCondTest(test_util.TensorFlowTestCase):
         y = constant_op.constant(5)
         z = smart_cond.smart_cond(True, lambda: math_ops.multiply(x, 16),
                                   lambda: math_ops.multiply(y, 5))
-        self.assertEqual(self.evaluate(z), 32)
+        self.assertEqual(z.eval(), 32)
 
+  @test_util.run_deprecated_v1
   def testFalse(self):
     with ops.Graph().as_default():
       with session.Session():
@@ -47,7 +53,7 @@ class SmartCondTest(test_util.TensorFlowTestCase):
         y = constant_op.constant(3)
         z = smart_cond.smart_cond(False, lambda: math_ops.multiply(x, 16),
                                   lambda: math_ops.multiply(y, 3))
-        self.assertEqual(self.evaluate(z), 9)
+        self.assertEqual(z.eval(), 9)
 
   def testUnknown(self):
     with ops.Graph().as_default():
@@ -75,7 +81,7 @@ class SmartCondTest(test_util.TensorFlowTestCase):
         x = array_ops.placeholder_with_default(1, shape=())
         y = smart_cond.smart_cond(x > 0, lambda: constant_op.constant(1),
                                   lambda: constant_op.constant(2))
-        self.assertEqual(self.evaluate(y), 1)
+        self.assertEqual(y.eval(), 1)
         self.assertEqual(y.eval(feed_dict={x: -1}), 2)
 
   def testMissingArg1(self):
@@ -146,9 +152,9 @@ class SmartConstantValueTest(test_util.TensorFlowTestCase):
   def testCond(self):
     with ops.Graph().as_default():
       pred = array_ops.placeholder_with_default(True, shape=())
-      x = cond.cond(pred,
-                    lambda: constant_op.constant(1),
-                    lambda: constant_op.constant(2))
+      x = control_flow_ops.cond(pred,
+                                lambda: constant_op.constant(1),
+                                lambda: constant_op.constant(2))
       self.assertIsNone(smart_cond.smart_constant_value(x))
 
 

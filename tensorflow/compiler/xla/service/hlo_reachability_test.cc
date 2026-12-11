@@ -13,12 +13,12 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "tensorflow/compiler/xla/hlo/ir/hlo_reachability.h"
+#include "tensorflow/compiler/xla/service/hlo_reachability.h"
 
 #include <set>
 
-#include "tensorflow/compiler/xla/hlo/ir/hlo_instruction.h"
-#include "tensorflow/compiler/xla/service/computation_placer.h"
+#include "tensorflow/compiler/xla/service/hlo_instruction.h"
+#include "tensorflow/compiler/xla/service/hlo_parser.h"
 #include "tensorflow/compiler/xla/test.h"
 #include "tensorflow/compiler/xla/test_helpers.h"
 #include "tensorflow/compiler/xla/tests/hlo_test_base.h"
@@ -200,8 +200,6 @@ TEST_F(HloReachabilityTest, ChannelReachability) {
   auto recv_done = builder.AddInstruction(HloInstruction::CreateRecvDone(recv));
 
   auto module = CreateNewVerifiedModule();
-  module->config().set_use_spmd_partitioning(false);
-  module->config().set_static_device_assignment(DeviceAssignment(1, 2));
   auto computation = module->AddEntryComputation(builder.Build(recv_done));
   auto reachability = HloReachabilityMap::Build(computation);
   EXPECT_TRUE(reachability->IsReachable(param, recv_done));
@@ -210,14 +208,14 @@ TEST_F(HloReachabilityTest, ChannelReachability) {
 }
 
 TEST_F(HloReachabilityTest, ReplaceInstructions) {
-  auto module = ParseAndReturnVerifiedModule(R"(
+  auto module = ParseAndReturnUnverifiedModule(R"(
     HloModule test
 
     ENTRY entry {
       p0 = f32[28,28]{1,0} parameter(0)
       ROOT add = f32[28,28]{1,0} add(p0, p0)
     })")
-                    .value();
+                    .ValueOrDie();
   auto computation = module->entry_computation();
   auto reachability = HloReachabilityMap::Build(computation);
   auto* add = module->entry_computation()->root_instruction();

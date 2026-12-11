@@ -16,17 +16,16 @@ limitations under the License.
 #include <cmath>
 #include <limits>
 #include <memory>
-#include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
-#include "tensorflow/core/platform/logging.h"
 #include "tensorflow/lite/toco/graph_transformations/graph_transformations.h"
 #include "tensorflow/lite/toco/graph_transformations/quantization_util.h"
 #include "tensorflow/lite/toco/model.h"
 #include "tensorflow/lite/toco/model_flags.pb.h"
 #include "tensorflow/lite/toco/tooling_util.h"
+#include "tensorflow/core/platform/logging.h"
 
 namespace toco {
 
@@ -43,72 +42,43 @@ bool SupportsQuantization(Model* model, const Operator& op) {
     return (array.data_type != ArrayDataType::kFloat &&
             array.data_type != ArrayDataType::kFloat16);
   }
-  // Please add op in alpha-beta sequence.
-  static const std::set<OperatorType> supported_ops{
-      OperatorType::kAdd,
-      OperatorType::kArgMax,
-      OperatorType::kAveragePool,
-      OperatorType::kBatchToSpaceND,
-      OperatorType::kConcatenation,
-      OperatorType::kConv,
-      OperatorType::kDepthToSpace,
-      OperatorType::kDepthwiseConv,
-      OperatorType::kDiv,
-      OperatorType::kEqual,
-      OperatorType::kExpandDims,
-      OperatorType::kFullyConnected,
-      OperatorType::kGather,
-      OperatorType::kGreater,
-      OperatorType::kGreaterEqual,
-      OperatorType::kHardSwish,
-      OperatorType::kL2Normalization,
-      OperatorType::kLeakyRelu,
-      OperatorType::kLess,
-      OperatorType::kLessEqual,
-      OperatorType::kLogistic,
-      OperatorType::kLogSoftmax,
-      OperatorType::kLstmCell,
-      OperatorType::kMatrixDiag,
-      OperatorType::kMatrixSetDiag,
-      OperatorType::kMaximum,
-      OperatorType::kMaxPool,
-      OperatorType::kMean,
-      OperatorType::kMinimum,
-      OperatorType::kMirrorPad,
-      OperatorType::kMul,
-      OperatorType::kPack,
-      OperatorType::kPad,
-      OperatorType::kPadV2,
-      OperatorType::kPRelu,
-      OperatorType::kRandomUniform,
-      OperatorType::kReduceMax,
-      OperatorType::kReduceMin,
-      OperatorType::kRelu,
-      OperatorType::kRelu1,
-      OperatorType::kRelu6,
-      OperatorType::kReshape,
-      OperatorType::kResizeBilinear,
-      OperatorType::kResizeNearestNeighbor,
-      OperatorType::kSelect,
-      OperatorType::kShape,
-      OperatorType::kSlice,
-      OperatorType::kSoftmax,
-      OperatorType::kSpaceToBatchND,
-      OperatorType::kSpaceToDepth,
-      OperatorType::kSparseToDense,
-      OperatorType::kSplit,
-      OperatorType::kSplitV,
-      OperatorType::kSqueeze,
-      OperatorType::kStridedSlice,
-      OperatorType::kSub,
-      OperatorType::kSum,
-      OperatorType::kTanh,
-      OperatorType::kTopK_V2,
-      OperatorType::kTranspose,
-      OperatorType::kTransposeConv,
-      OperatorType::kUnpack,
-  };
-  return supported_ops.find(type) != supported_ops.end();
+  return type == OperatorType::kConv || type == OperatorType::kDepthwiseConv ||
+         type == OperatorType::kFullyConnected ||
+         type == OperatorType::kConcatenation ||
+         type == OperatorType::kL2Normalization || type == OperatorType::kAdd ||
+         type == OperatorType::kAveragePool || type == OperatorType::kMaxPool ||
+         type == OperatorType::kMinimum || type == OperatorType::kMaximum ||
+         type == OperatorType::kLogistic || type == OperatorType::kSoftmax ||
+         type == OperatorType::kLogSoftmax || type == OperatorType::kSlice ||
+         type == OperatorType::kResizeBilinear ||
+         type == OperatorType::kSplit || type == OperatorType::kSplitV ||
+         type == OperatorType::kSub || type == OperatorType::kSqueeze ||
+         type == OperatorType::kPad || type == OperatorType::kPadV2 ||
+         type == OperatorType::kReshape || type == OperatorType::kTanh ||
+         type == OperatorType::kMul || type == OperatorType::kBatchToSpaceND ||
+         type == OperatorType::kSum || type == OperatorType::kSpaceToBatchND ||
+         type == OperatorType::kSpaceToDepth ||
+         type == OperatorType::kStridedSlice ||
+         type == OperatorType::kDepthToSpace ||
+         type == OperatorType::kLstmCell || type == OperatorType::kGather ||
+         type == OperatorType::kTranspose || type == OperatorType::kMean ||
+         type == OperatorType::kEqual || type == OperatorType::kGreater ||
+         type == OperatorType::kGreaterEqual || type == OperatorType::kLess ||
+         type == OperatorType::kLessEqual || type == OperatorType::kSelect ||
+         type == OperatorType::kArgMax || type == OperatorType::kRelu ||
+         type == OperatorType::kRelu1 || type == OperatorType::kRelu6 ||
+         type == OperatorType::kLeakyRelu || type == OperatorType::kShape ||
+         type == OperatorType::kExpandDims || type == OperatorType::kPack ||
+         type == OperatorType::kUnpack || type == OperatorType::kTopK_V2 ||
+         type == OperatorType::kRandomUniform ||
+         type == OperatorType::kResizeNearestNeighbor ||
+         type == OperatorType::kPRelu || type == OperatorType::kReduceMax ||
+         type == OperatorType::kReduceMin ||
+         type == OperatorType::kTransposeConv ||
+         type == OperatorType::kMatrixSetDiag ||
+         type == OperatorType::kMatrixDiag ||
+         type == OperatorType::kSparseToDense ||
+         type == OperatorType::kMirrorPad || type == OperatorType::kHardSwish;
 }
 
 // The quantized op allows output arrays of type float using
@@ -121,7 +91,7 @@ bool SupportOutputTypeFloatInQuantizedOp(const Operator& op) {
   }
   return false;
 }
-const MinMax& GetOrComputeMinMax(Model* model, const std::string& array_name) {
+const MinMax& GetOrComputeMinMax(Model* model, const string& array_name) {
   auto& array = model->GetArray(array_name);
   // Normally we should have a MinMax recorded on this Array,
   // so we just use it.
@@ -190,9 +160,9 @@ const MinMax& GetOrComputeMinMax(Model* model, const std::string& array_name) {
 }
 
 struct QuantizationPoints {
-  int64_t min_value;
-  int64_t max_value;
-  int64_t central_value;
+  int64 min_value;
+  int64 max_value;
+  int64 central_value;
 };
 
 template <ArrayDataType A>
@@ -241,13 +211,6 @@ bool ChooseQuantizationForOperatorInput(
     if (input_index == 2) {
       is_bias_vector = true;
       activations_input_index = 0;
-      weights_input_index = 1;
-    }
-  }
-  if (op.type == OperatorType::kTransposeConv) {
-    if (input_index == 3) {
-      is_bias_vector = true;
-      activations_input_index = 2;
       weights_input_index = 1;
     }
   }
@@ -411,11 +374,7 @@ bool ChooseQuantizationForOperatorOutput(
       op.type == OperatorType::kSpaceToDepth ||
       op.type == OperatorType::kReshape || op.type == OperatorType::kSplit ||
       op.type == OperatorType::kRelu || op.type == OperatorType::kRelu1 ||
-      op.type == OperatorType::kRelu6 || op.type == OperatorType::kPRelu ||
-      op.type == OperatorType::kUnpack || op.type == OperatorType::kSlice ||
-      op.type == OperatorType::kStridedSlice ||
-      op.type == OperatorType::kAveragePool ||
-      op.type == OperatorType::kMaxPool) {
+      op.type == OperatorType::kRelu6 || op.type == OperatorType::kPRelu) {
     int data_input_index = 0;
     if (op.type == OperatorType::kSplit) {
       data_input_index = 1;
@@ -518,7 +477,7 @@ void FixMinMaxPostQuantization(GraphTransformation* transformation,
   auto& op = *model->operators[op_index];
   if (op.type == OperatorType::kDequantize ||
       op.type == OperatorType::kFakeQuant) {
-    return ::tensorflow::OkStatus();
+    return ::tensorflow::Status::OK();
   }
 
   // Our assumption here is that the input arrays are already quantized -
@@ -555,7 +514,7 @@ void FixMinMaxPostQuantization(GraphTransformation* transformation,
       if (!array.minmax && !array.buffer) {
         LOG(WARNING) << "Can't quantize input array " << input
                      << " because it lacks min/max info";
-        return ::tensorflow::OkStatus();
+        return ::tensorflow::Status::OK();
       }
       const auto* other_op = GetOpWithOutput(*model, input);
       if (other_op && other_op->type != OperatorType::kDequantize) {
@@ -565,7 +524,7 @@ void FixMinMaxPostQuantization(GraphTransformation* transformation,
             "which means that we should yield and let other ops "
             "get quantized first",
             LogName(op), input);
-        return ::tensorflow::OkStatus();
+        return ::tensorflow::Status::OK();
       }
     }
   }
@@ -727,7 +686,7 @@ void FixMinMaxPostQuantization(GraphTransformation* transformation,
   }
 
   *modified = changed;
-  return ::tensorflow::OkStatus();
+  return ::tensorflow::Status::OK();
 }
 
 }  // namespace toco

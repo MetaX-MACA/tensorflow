@@ -15,7 +15,6 @@ limitations under the License.
 
 #include "tensorflow/lite/delegates/gpu/gl/kernels/mul.h"
 
-#include <utility>
 #include <vector>
 
 #include <gmock/gmock.h>
@@ -42,12 +41,12 @@ TEST(MulTest, Scalar) {
   output.ref = 1;
   output.shape = BHWC(1, 2, 2, 1);
 
-  ElementwiseAttributes attr;
-  attr.param = 2.f;
+  MultiplyScalarAttributes attr;
+  attr.param = 2;
 
   SingleOpModel model({ToString(OperationType::MUL), attr}, {input}, {output});
   ASSERT_TRUE(model.PopulateTensor(0, {1, 2, 3, 4}));
-  ASSERT_OK(model.Invoke(*NewMultiplyNodeShader()));
+  ASSERT_OK(model.Invoke(*NewMultiplyScalarNodeShader()));
   EXPECT_THAT(model.GetOutput(0), Pointwise(FloatNear(1e-6), {2, 4, 6, 8}));
 }
 
@@ -62,7 +61,7 @@ TEST(MulTest, Linear) {
   output.ref = 1;
   output.shape = BHWC(1, 1, 2, 2);
 
-  ElementwiseAttributes attr;
+  MultiplyScalarAttributes attr;
   Tensor<Linear, DataType::FLOAT32> tensor;
   tensor.shape.v = 2;
   tensor.id = 1;
@@ -71,37 +70,11 @@ TEST(MulTest, Linear) {
 
   SingleOpModel model({ToString(OperationType::MUL), attr}, {input}, {output});
   ASSERT_TRUE(model.PopulateTensor(0, {1, 2, 3, 4}));
-  ASSERT_OK(model.Invoke(*NewMultiplyNodeShader()));
+  ASSERT_OK(model.Invoke(*NewMultiplyScalarNodeShader()));
   EXPECT_THAT(model.GetOutput(0), Pointwise(FloatNear(1e-6), {2, 6, 6, 12}));
 }
 
-TEST(MulTest, ConstTensor3D) {
-  TensorRef<BHWC> input;
-  input.type = DataType::FLOAT32;
-  input.ref = 0;
-  input.shape = BHWC(1, 1, 2, 2);
-
-  TensorRef<BHWC> output;
-  output.type = DataType::FLOAT32;
-  output.ref = 1;
-  output.shape = BHWC(1, 1, 2, 2);
-
-  ElementwiseAttributes attr;
-  Tensor<HWC, DataType::FLOAT32> tensor_3d;
-  tensor_3d.shape.h = 1;
-  tensor_3d.shape.w = 2;
-  tensor_3d.shape.c = 2;
-  tensor_3d.id = 2;
-  tensor_3d.data = {-2, 2, -3, 3};
-  attr.param = std::move(tensor_3d);
-
-  SingleOpModel model({ToString(OperationType::MUL), attr}, {input}, {output});
-  ASSERT_TRUE(model.PopulateTensor(0, {1, 2, 3, 4}));
-  ASSERT_OK(model.Invoke(*NewMultiplyNodeShader()));
-  EXPECT_THAT(model.GetOutput(0), Pointwise(FloatNear(1e-6), {-2, 4, -9, 12}));
-}
-
-TEST(MulTest, MaskChannel1) {
+TEST(ApplyMaskTest, MaskChannel1) {
   TensorRef<BHWC> input;
   input.type = DataType::FLOAT32;
   input.ref = 0;
@@ -117,15 +90,15 @@ TEST(MulTest, MaskChannel1) {
   output.ref = 2;
   output.shape = BHWC(1, 1, 2, 2);
 
-  SingleOpModel model({ToString(OperationType::MUL), {}}, {input, mask},
+  SingleOpModel model({ToString(OperationType::APPLY_MASK), {}}, {input, mask},
                       {output});
   ASSERT_TRUE(model.PopulateTensor(0, {1, 2, 3, 4}));
   ASSERT_TRUE(model.PopulateTensor(1, {2, 3}));
-  ASSERT_OK(model.Invoke(*NewMultiplyNodeShader()));
+  ASSERT_OK(model.Invoke(*NewApplyMaskNodeShader()));
   EXPECT_THAT(model.GetOutput(0), Pointwise(FloatNear(1e-6), {2, 4, 9, 12}));
 }
 
-TEST(MulTest, MaskChannelEqualsToInputChannel) {
+TEST(ApplyMaskTest, MaskChannelEqualsToInputChannel) {
   TensorRef<BHWC> input;
   input.type = DataType::FLOAT32;
   input.ref = 0;
@@ -141,11 +114,11 @@ TEST(MulTest, MaskChannelEqualsToInputChannel) {
   output.ref = 2;
   output.shape = BHWC(1, 1, 2, 2);
 
-  SingleOpModel model({ToString(OperationType::MUL), {}}, {input, mask},
+  SingleOpModel model({ToString(OperationType::APPLY_MASK), {}}, {input, mask},
                       {output});
   ASSERT_TRUE(model.PopulateTensor(0, {1, 2, 3, 4}));
   ASSERT_TRUE(model.PopulateTensor(1, {1, 2, 3, 4}));
-  ASSERT_OK(model.Invoke(*NewMultiplyNodeShader()));
+  ASSERT_OK(model.Invoke(*NewApplyMaskNodeShader()));
   EXPECT_THAT(model.GetOutput(0), Pointwise(FloatNear(1e-6), {1, 4, 9, 16}));
 }
 

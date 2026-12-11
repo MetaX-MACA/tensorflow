@@ -31,11 +31,9 @@ REGISTER_OP("TPUReplicateMetadata")
     // Deprecated. Use num_cores_per_replica instead.
     .Attr("computation_shape: list(int) = []")
     .Attr("host_compute_core: list(string) = []")
-    .Attr("padding_map: list(string) = []")  // Deprecated.
+    .Attr("padding_map: list(string) = []")
     .Attr("step_marker_location: string = \"STEP_MARK_AT_ENTRY\"")
     .Attr("allow_soft_placement: bool = false")
-    .Attr("use_spmd_for_xla_partitioning: bool = false")
-    .Attr("tpu_compile_options_proto: string = \"\"")
     .SetShapeFn(shape_inference::UnknownShape);
 
 REGISTER_OP("TPUReplicatedInput")
@@ -43,11 +41,6 @@ REGISTER_OP("TPUReplicatedInput")
     .Output("output: T")
     .Attr("N: int >= 1")
     .Attr("T: type")
-    .Attr("is_mirrored_variable: bool = false")
-    // `index` attribute is unused
-    .Attr("index: int = -1")
-    // All inputs are packed into one input
-    .Attr("is_packed: bool = false")
     .SetShapeFn([](InferenceContext* c) {
       ShapeHandle cur = c->input(c->num_inputs() - 1);
       for (int i = c->num_inputs() - 2; i >= 0; --i) {
@@ -68,7 +61,7 @@ REGISTER_OP("TPUReplicatedInput")
             // The return value of MergeInputHandleShapesAndTypes indicates
             // the shape was refined, not that there was an error.
             // TODO(phawkins): there seems to be no way to discover errors.
-            (void)!c->MergeInputHandleShapesAndTypes(i, *shapes_and_types);
+            (void)c->MergeInputHandleShapesAndTypes(i, *shapes_and_types);
           } else {
             shapes_and_types = c->input_handle_shapes_and_types(i);
           }
@@ -77,7 +70,7 @@ REGISTER_OP("TPUReplicatedInput")
           c->set_output_handle_shapes_and_types(0, *shapes_and_types);
         }
       }
-      return OkStatus();
+      return Status::OK();
     });
 
 REGISTER_OP("TPUReplicatedOutput")
@@ -89,7 +82,7 @@ REGISTER_OP("TPUReplicatedOutput")
       for (int i = 0; i < c->num_outputs(); ++i) {
         c->set_output(i, c->input(0));
       }
-      return OkStatus();
+      return Status::OK();
     });
 
 REGISTER_OP("TPUCompilationResult")
@@ -109,12 +102,9 @@ REGISTER_OP("_TPUReplicate")
     .Attr("NumVariables: int >= 0")
     .Attr("Tguaranteed_constants: list(type) >= 0")
     .Attr("output_types: list(type) >= 0")
-    .Attr("padding_map: list(string) = []")  // Deprecated.
+    .Attr("padding_map: list(string) = []")
     .Attr("step_marker_location: string = \"STEP_MARK_AT_ENTRY\"")
     .Attr("allow_soft_placement: bool = false")
-    .Attr("num_distributed_variables: int = 0")
-    .Attr("use_spmd_for_xla_partitioning: bool = false")
-    .Attr("tpu_compile_options_proto: string = \"\"")
     .Input("inputs: Tinputs")
     .Input("broadcast_inputs: Tbroadcast_inputs")
     .Input("variables: NumVariables * resource")

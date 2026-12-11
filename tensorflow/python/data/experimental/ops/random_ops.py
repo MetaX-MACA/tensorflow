@@ -13,23 +13,36 @@
 # limitations under the License.
 # ==============================================================================
 """Datasets for random number generators."""
+from __future__ import absolute_import
+from __future__ import division
+from __future__ import print_function
+
 import functools
 
-from tensorflow.python import tf2
 from tensorflow.python.data.ops import dataset_ops
-from tensorflow.python.data.ops import random_op
-from tensorflow.python.util import deprecation
+from tensorflow.python.data.util import random_seed
+from tensorflow.python.framework import dtypes
+from tensorflow.python.framework import tensor_spec
+from tensorflow.python.ops import gen_experimental_dataset_ops
 from tensorflow.python.util.tf_export import tf_export
 
 
-# TODO(b/260143413): Migrate users to `tf.data.Dataset.random`.
-@deprecation.deprecated(None, "Use `tf.data.Dataset.random(...)`.")
 @tf_export("data.experimental.RandomDataset", v1=[])
-class RandomDatasetV2(random_op._RandomDataset):  # pylint: disable=protected-access
+class RandomDatasetV2(dataset_ops.DatasetSource):
   """A `Dataset` of pseudorandom values."""
 
+  def __init__(self, seed=None):
+    """A `Dataset` of pseudorandom values."""
+    self._seed, self._seed2 = random_seed.get_seed(seed)
+    variant_tensor = gen_experimental_dataset_ops.random_dataset(
+        seed=self._seed, seed2=self._seed2, **self._flat_structure)
+    super(RandomDatasetV2, self).__init__(variant_tensor)
 
-@deprecation.deprecated(None, "Use `tf.data.Dataset.random(...)`.")
+  @property
+  def element_spec(self):
+    return tensor_spec.TensorSpec([], dtypes.int64)
+
+
 @tf_export(v1=["data.experimental.RandomDataset"])
 class RandomDatasetV1(dataset_ops.DatasetV1Adapter):
   """A `Dataset` of pseudorandom values."""
@@ -40,7 +53,6 @@ class RandomDatasetV1(dataset_ops.DatasetV1Adapter):
     super(RandomDatasetV1, self).__init__(wrapped)
 
 
-if tf2.enabled():
-  RandomDataset = RandomDatasetV2
-else:
-  RandomDataset = RandomDatasetV1
+# TODO(b/119044825): Until all `tf.data` unit tests are converted to V2, keep
+# this alias in place.
+RandomDataset = RandomDatasetV1

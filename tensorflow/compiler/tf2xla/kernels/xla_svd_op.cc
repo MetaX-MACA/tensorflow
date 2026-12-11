@@ -18,7 +18,6 @@ limitations under the License.
 #include "tensorflow/compiler/xla/client/lib/constants.h"
 #include "tensorflow/compiler/xla/client/lib/slicing.h"
 #include "tensorflow/compiler/xla/client/lib/svd.h"
-#include "tensorflow/core/lib/core/bits.h"
 
 namespace tensorflow {
 namespace {
@@ -33,7 +32,7 @@ class XlaSvdOp : public XlaOpKernel {
                    ctx->GetAttr("precision_config", &precision_config_attr));
     OP_REQUIRES(ctx,
                 precision_config_.ParsePartialFromString(precision_config_attr),
-                errors::InvalidArgument("Error parsing precision config."));
+                errors::InvalidArgument("Error parsing precison config."));
     if (precision_config_.operand_precision_size() == 0) {
       precision_config_.mutable_operand_precision()->Add(
           xla::PrecisionConfig::HIGHEST);
@@ -82,10 +81,8 @@ class SvdOp : public XlaOpKernel {
       ctx->SetOutput(1, result.u);
       ctx->SetOutput(2, result.v);
     } else {
-      auto shape =
-          xla::ShapeUtil::MakeShape(ctx->input_xla_type(0), /*dimensions=*/{0});
-      ctx->SetOutput(1, xla::Zeros(ctx->builder(), shape));
-      ctx->SetOutput(2, xla::Zeros(ctx->builder(), shape));
+      ctx->SetOutput(1, xla::ScalarLike(ctx->Input(0), 0.0));
+      ctx->SetOutput(2, xla::ScalarLike(ctx->Input(0), 0.0));
     }
   }
 

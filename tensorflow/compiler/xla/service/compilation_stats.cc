@@ -20,9 +20,10 @@ limitations under the License.
 #include <string>
 
 #include "absl/container/flat_hash_map.h"
+#include "absl/memory/memory.h"
 #include "absl/strings/str_format.h"
 #include "tensorflow/compiler/xla/types.h"
-#include "tensorflow/tsl/platform/env.h"
+#include "tensorflow/core/platform/env.h"
 
 namespace xla {
 
@@ -35,11 +36,6 @@ class NoopStats : public CompilationStats {
   void EndPass(absl::string_view pass_name) override {}
 
   void CompilationReport() override {}
-
-  int GetPassesSize() override { return 0; }
-
-  void RecordPassError(absl::string_view pass_name,
-                       absl::string_view err) override{};
 };
 
 class Stats : public CompilationStats {
@@ -52,17 +48,12 @@ class Stats : public CompilationStats {
 
   void CompilationReport() override;
 
-  int GetPassesSize() override;
-
-  void RecordPassError(absl::string_view pass_name,
-                       absl::string_view err) override{};
-
  private:
   struct PassInfo {
     PassInfo(absl::string_view name, double duration)
         : name(name), duration_ms(duration) {}
 
-    std::string name;
+    absl::string_view name;
     int num_runs = 1;
     double duration_ms;
   };
@@ -71,41 +62,41 @@ class Stats : public CompilationStats {
   std::vector<PassInfo> passes_;
   // Used to avoid nested calls to StartPass.
   bool pass_running_ = false;
-  std::string current_pass_;
+  absl::string_view current_pass_;
   // The start time of the currently running pass.
-  uint64_t start_micros_;
+  uint64 start_micros_;
 };
 
 /* static */
 std::unique_ptr<CompilationStats> CompilationStats::MakeNoopStats() {
-  return std::make_unique<NoopStats>();
+  return absl::make_unique<NoopStats>();
 }
 
 /* static */
 std::unique_ptr<CompilationStats> CompilationStats::MakeStats() {
-  return std::make_unique<Stats>();
+  return absl::make_unique<Stats>();
 }
 
 void Stats::StartPass(absl::string_view pass_name) {
   CHECK(!pass_running_) << "Can't start " << pass_name << " while running "
                         << current_pass_;
   pass_running_ = true;
-  current_pass_ = std::string(pass_name);
-  start_micros_ = tsl::Env::Default()->NowMicros();
+  current_pass_ = pass_name;
+  start_micros_ = tensorflow::Env::Default()->NowMicros();
 }
 
 void Stats::EndPass(absl::string_view pass_name) {
   CHECK(pass_running_);
-  CHECK_EQ(current_pass_, std::string(pass_name));
+  CHECK_EQ(current_pass_, pass_name);
   pass_running_ = false;
-  uint64_t end_micros = tsl::Env::Default()->NowMicros();
+  uint64 end_micros = tensorflow::Env::Default()->NowMicros();
   double duration_ms = (end_micros - start_micros_) / 1000.0;
   passes_.push_back(PassInfo(current_pass_, duration_ms));
 }
 
 void Stats::CompilationReport() {
   CHECK(!pass_running_) << "EndPass never called for " << current_pass_;
-  absl::flat_hash_map<std::string, PassInfo> summary;
+  absl::flat_hash_map<absl::string_view, PassInfo> summary;
   double total_duration = 0;
 
   for (auto& pass_run : passes_) {
@@ -137,7 +128,5 @@ void Stats::CompilationReport() {
               << pass_info.duration_ms;
   }
 }
-
-int Stats::GetPassesSize() { return passes_.size(); }
 
 }  // namespace xla

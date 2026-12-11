@@ -16,11 +16,11 @@ limitations under the License.
 #include "tensorflow/compiler/xla/client/lib/prng.h"
 
 #include <cmath>
-#include <vector>
 
+#include "absl/base/casts.h"
 #include "tensorflow/compiler/xla/client/lib/constants.h"
+#include "tensorflow/compiler/xla/client/lib/math.h"
 #include "tensorflow/compiler/xla/client/xla_builder.h"
-#include "tensorflow/compiler/xla/primitive_util.h"
 #include "tensorflow/compiler/xla/util.h"
 
 namespace xla {
@@ -37,8 +37,8 @@ namespace {
 
 // Rotates a 32-bit integer 'v' left by 'distance' bits.
 XlaOp RotateLeftU32(XlaOp v, int distance) {
-  return (v << ConstantR0<uint32_t>(v.builder(), distance)) |
-         ShiftRightLogical(v, ConstantR0<uint32_t>(v.builder(), 32 - distance));
+  return (v << ConstantR0<uint32>(v.builder(), distance)) |
+         ShiftRightLogical(v, ConstantR0<uint32>(v.builder(), 32 - distance));
 }
 
 // The internal state of the Three Fry implementation.
@@ -58,7 +58,7 @@ ThreeFry2x32State ThreeFry2x32(ThreeFry2x32State input, ThreeFry2x32State key) {
 
   std::array<XlaOp, 3> ks;
   // 0x1BD11BDA is a parity constant specified by the ThreeFry2x32 algorithm.
-  ks[2] = ConstantR0<uint32_t>(builder, 0x1BD11BDA);
+  ks[2] = ConstantR0<uint32>(builder, 0x1BD11BDA);
   for (int i = 0; i < 2; ++i) {
     ks[i] = key[i];
     x[i] = input[i];
@@ -84,40 +84,40 @@ ThreeFry2x32State ThreeFry2x32(ThreeFry2x32State input, ThreeFry2x32State key) {
   x = round(x, rotations[2]);
   x = round(x, rotations[3]);
   x[0] = x[0] + ks[1];
-  x[1] = x[1] + ks[2] + ConstantR0<uint32_t>(builder, 1);
+  x[1] = x[1] + ks[2] + ConstantR0<uint32>(builder, 1);
 
   x = round(x, rotations[4]);
   x = round(x, rotations[5]);
   x = round(x, rotations[6]);
   x = round(x, rotations[7]);
   x[0] = x[0] + ks[2];
-  x[1] = x[1] + ks[0] + ConstantR0<uint32_t>(builder, 2);
+  x[1] = x[1] + ks[0] + ConstantR0<uint32>(builder, 2);
 
   x = round(x, rotations[0]);
   x = round(x, rotations[1]);
   x = round(x, rotations[2]);
   x = round(x, rotations[3]);
   x[0] = x[0] + ks[0];
-  x[1] = x[1] + ks[1] + ConstantR0<uint32_t>(builder, 3);
+  x[1] = x[1] + ks[1] + ConstantR0<uint32>(builder, 3);
 
   x = round(x, rotations[4]);
   x = round(x, rotations[5]);
   x = round(x, rotations[6]);
   x = round(x, rotations[7]);
   x[0] = x[0] + ks[1];
-  x[1] = x[1] + ks[2] + ConstantR0<uint32_t>(builder, 4);
+  x[1] = x[1] + ks[2] + ConstantR0<uint32>(builder, 4);
 
   x = round(x, rotations[0]);
   x = round(x, rotations[1]);
   x = round(x, rotations[2]);
   x = round(x, rotations[3]);
   x[0] = x[0] + ks[2];
-  x[1] = x[1] + ks[0] + ConstantR0<uint32_t>(builder, 5);
+  x[1] = x[1] + ks[0] + ConstantR0<uint32>(builder, 5);
 
   return x;
 }
 
-// Converts a uint64_t to two uint32s.
+// Converts a uint64 to two uint32s.
 std::array<XlaOp, 2> Uint64ToUint32s(XlaOp u64) {
   XlaBuilder* builder = u64.builder();
   XlaOp const32 = ConstantR0WithType(builder, U64, 32);
@@ -126,7 +126,7 @@ std::array<XlaOp, 2> Uint64ToUint32s(XlaOp u64) {
   return {fst, snd};
 }
 
-// Converts two uint32s to a uint64_t.
+// Converts two uint32s to a uint64.
 XlaOp Uint32sToUint64(std::array<XlaOp, 2> u32s) {
   XlaBuilder* builder = u32s[0].builder();
   return ConvertElementType(u32s[0], U64) |
@@ -134,149 +134,47 @@ XlaOp Uint32sToUint64(std::array<XlaOp, 2> u32s) {
                    ConstantR0WithType(builder, U64, 32));
 }
 
-// Given the initial state and the request shape of random numbers to be
+// Given the initial state and the request number of random numbers to be
 // generated, returns the input for the random number generator and a new state.
 std::pair<ThreeFry2x32State, XlaOp> GetThreeFryInputsAndUpdatedState(
-    XlaOp initial_state, const Shape& shape) {
+    XlaOp initial_state, const int64 size) {
   XlaBuilder* builder = initial_state.builder();
-  auto u64_shape = ShapeUtil::MakeShape(U64, shape.dimensions());
-  // initial_state is an R1, so reshape it to a scalar.
-  auto input_u64 = Broadcast(Reshape(initial_state, {}), shape.dimensions());
-  int64_t trailing_dims_product = 1;
-  for (int64_t i = shape.rank() - 1; i >= 0; --i) {
-    if (shape.dimensions(i) < 2) {
-      continue;
-    }
-    input_u64 =
-        input_u64 + (Iota(builder, u64_shape, i) *
-                     ConstantR0<uint64_t>(builder, trailing_dims_product));
-    trailing_dims_product *= shape.dimensions(i);
-  }
-  XlaOp new_state = initial_state +
-                    ConstantR0<uint64_t>(builder, ShapeUtil::ElementsIn(shape));
+  XlaOp input_u64 = Iota(builder, U64, size);
+  input_u64 = input_u64 + initial_state;
+  XlaOp new_state = initial_state + ConstantR0<uint64>(builder, size);
   return std::make_pair(Uint64ToUint32s(input_u64), new_state);
-}
-
-// Result for SplitShapeIntoHalves().
-struct SplitShapePair {
-  Shape half_shape;
-  Shape concat_shape;
-  int64_t split_dim;
-  int64_t new_concat_dim;
-};
-
-// Split the shape on a dimension > 1 into two halves.
-SplitShapePair SplitShapeIntoHalves(const Shape& shape) {
-  SplitShapePair pair;
-  if (shape.rank() == 0) {
-    pair.half_shape = ShapeUtil::MakeShape(shape.element_type(), {1});
-    pair.concat_shape = ShapeUtil::MakeShape(shape.element_type(), {2});
-    pair.split_dim = 0;
-    pair.new_concat_dim = 0;
-    return pair;
-  }
-  pair.split_dim = -1;
-  for (int64_t i = 0; i < shape.rank(); ++i) {
-    if (shape.dimensions(i) % 2 == 0) {
-      pair.split_dim = i;
-      break;
-    }
-  }
-  if (pair.split_dim == -1) {
-    // No even dims. Find a dimension with maximum size.
-    for (int64_t i = 0; i < shape.rank(); ++i) {
-      if (pair.split_dim == -1 ||
-          shape.dimensions(i) > shape.dimensions(pair.split_dim)) {
-        pair.split_dim = i;
-      }
-    }
-  }
-  if (pair.split_dim < 0) {
-    LOG(ERROR) << "This point shouldn't have been reached.";
-  }
-  std::vector<int64_t> half_shape_dims;
-  std::vector<int64_t> concat_shape_dims;
-  const auto rank = shape.rank();
-  half_shape_dims.reserve(rank + 1);
-  concat_shape_dims.reserve(rank + 1);
-  for (int64_t i = 0; i < rank; ++i) {
-    if (i == pair.split_dim) {
-      // Create a new trivial dim for the later concat, which is more friendly
-      // to sharding propagation.
-      half_shape_dims.push_back(CeilOfRatio<int64_t>(shape.dimensions(i), 2));
-      half_shape_dims.push_back(1);
-      concat_shape_dims.push_back(half_shape_dims[i]);
-      concat_shape_dims.push_back(2);
-    } else {
-      half_shape_dims.push_back(shape.dimensions(i));
-      concat_shape_dims.push_back(shape.dimensions(i));
-    }
-  }
-  pair.new_concat_dim = pair.split_dim + 1;
-  pair.half_shape = ShapeUtil::MakeShape(shape.element_type(), half_shape_dims);
-  pair.concat_shape =
-      ShapeUtil::MakeShape(shape.element_type(), concat_shape_dims);
-  return pair;
-}
-
-// Combines a pair of split shapes. It works with scalar and non-scalar shapes.
-XlaOp CombineShapePair(absl::Span<const XlaOp> pair,
-                       const SplitShapePair& shape_pair,
-                       const Shape& original_shape) {
-  if (original_shape.rank() == 0) {
-    return Reshape(pair[0], {});
-  }
-  XlaBuilder* builder = pair[0].builder();
-  XlaOp result = ConcatInDim(builder, pair, shape_pair.new_concat_dim);
-  const int64_t pre_split_size =
-      original_shape.dimensions(shape_pair.split_dim);
-  std::vector<int64_t> reshape_dims(original_shape.dimensions().begin(),
-                                    original_shape.dimensions().end());
-  reshape_dims[shape_pair.split_dim] = RoundUpTo<int64_t>(pre_split_size, 2);
-  result = Reshape(result, reshape_dims);
-  if (reshape_dims[shape_pair.split_dim] != pre_split_size) {
-    result = Slice(result, std::vector<int64_t>(original_shape.rank(), 0),
-                   original_shape.dimensions(),
-                   std::vector<int64_t>(original_shape.rank(), 1));
-  }
-  return result;
 }
 
 // Generates random 32bits with the given shape using the Three Fry
 // implementation. Returns the random bits and the new state.
 RngOutput ThreeFryRngBit32(XlaOp key, XlaOp initial_state, const Shape& shape) {
-  auto shape_pair = SplitShapeIntoHalves(shape);
+  XlaBuilder* builder = key.builder();
+  const int64 size = ShapeUtil::ElementsIn(shape);
+  const int64 half_size = CeilOfRatio<int64>(size, 2);
+  const bool size_is_odd = (half_size * 2 != size);
   std::pair<ThreeFry2x32State, XlaOp> inputs_state =
-      GetThreeFryInputsAndUpdatedState(initial_state, shape_pair.half_shape);
+      GetThreeFryInputsAndUpdatedState(initial_state, half_size);
   ThreeFry2x32State inputs = inputs_state.first;
   ThreeFry2x32State outputs = ThreeFry2x32(inputs, Uint64ToUint32s(key));
-  XlaOp result = CombineShapePair(outputs, shape_pair, shape);
-  return {result, inputs_state.second};
-}
-
-// Generates random 16bits with the given shape using the Three Fry
-// implementation. Returns the random bits and the new state.
-RngOutput ThreeFryRngBitNarrow(XlaOp op_key, XlaOp initial_state,
-                               const Shape& shape) {
-  // TODO(b/256713018): Use a better approach to not waste the upper 16 bits.
-  auto new_shape = shape;
-  new_shape.set_element_type(U32);
-  auto output = ThreeFryRngBit32(op_key, initial_state, new_shape);
-  output.value = ConvertElementType(
-      output.value, primitive_util::UnsignedIntegralTypeForBitWidth(
-                        primitive_util::BitWidth(shape.element_type())));
-  return output;
+  if (size_is_odd) {
+    outputs[1] = Slice(outputs[1], {0}, {half_size - 1}, {1});
+  }
+  XlaOp result = ConcatInDim(builder, outputs, 0);
+  return {Reshape(result, AsInt64Slice(shape.dimensions())),
+          inputs_state.second};
 }
 
 // Generates random 64bits with the given shape using the Three Fry
 // implementation. Returns the random bits and the new state.
 RngOutput ThreeFryRngBit64(XlaOp key, XlaOp initial_state, const Shape& shape) {
+  const int64 size = ShapeUtil::ElementsIn(shape);
   std::pair<ThreeFry2x32State, XlaOp> inputs_state =
-      GetThreeFryInputsAndUpdatedState(initial_state, shape);
+      GetThreeFryInputsAndUpdatedState(initial_state, size);
   ThreeFry2x32State inputs = inputs_state.first;
   ThreeFry2x32State outputs = ThreeFry2x32(inputs, Uint64ToUint32s(key));
   XlaOp result = Uint32sToUint64(outputs);
-  return {result, inputs_state.second};
+  return {Reshape(result, AsInt64Slice(shape.dimensions())),
+          inputs_state.second};
 }
 
 // The key of the Philox random number generator.
@@ -287,10 +185,10 @@ using Philox4x32State = std::array<XlaOp, 4>;
 // Computes the Philox4x32 algorithm using 10 rounds.
 Philox4x32State Philox4x32(Philox4x32State state, Philox4x32Key key) {
   // Constants specified by the Philox algorithm.
-  static const uint32_t kPhiloxW32A = 0x9E3779B9;
-  static const uint32_t kPhiloxW32B = 0xBB67AE85;
-  static const uint32_t kPhiloxM4x32A = 0xD2511F53;
-  static const uint32_t kPhiloxM4x32B = 0xCD9E8D57;
+  static const uint32 kPhiloxW32A = 0x9E3779B9;
+  static const uint32 kPhiloxW32B = 0xBB67AE85;
+  static const uint32 kPhiloxM4x32A = 0xD2511F53;
+  static const uint32 kPhiloxM4x32B = 0xCD9E8D57;
 
   struct HighLowPair {
     XlaOp high;
@@ -298,12 +196,12 @@ Philox4x32State Philox4x32(Philox4x32State state, Philox4x32Key key) {
   };
 
   // Compute the high and low words from multiplying two 32-bit integers.
-  auto mul_hi_low = [](XlaOp x, uint32_t k) {
+  auto mul_hi_low = [](XlaOp x, uint32 k) {
     auto product =
-        ConvertElementType(x, U64) * ConstantR0<uint64_t>(x.builder(), k);
+        ConvertElementType(x, U64) * ConstantR0<uint64>(x.builder(), k);
     auto low = ConvertElementType(product, U32);
-    auto high = ConvertElementType(
-        product >> ConstantR0<uint64_t>(x.builder(), 32), U32);
+    auto high =
+        ConvertElementType(product >> ConstantR0<uint64>(x.builder(), 32), U32);
     return HighLowPair{high, low};
   };
 
@@ -318,8 +216,8 @@ Philox4x32State Philox4x32(Philox4x32State state, Philox4x32Key key) {
   // Update the key after a round of Philox algorithm.
   auto raise_key = [](Philox4x32Key key) {
     XlaBuilder* builder = key[0].builder();
-    return Philox4x32Key{key[0] + ConstantR0<uint32_t>(builder, kPhiloxW32A),
-                         key[1] + ConstantR0<uint32_t>(builder, kPhiloxW32B)};
+    return Philox4x32Key{key[0] + ConstantR0<uint32>(builder, kPhiloxW32A),
+                         key[1] + ConstantR0<uint32>(builder, kPhiloxW32B)};
   };
 
   static const int kNumRounds = 10;
@@ -342,10 +240,10 @@ std::pair<Philox4x32State, Philox4x32Key> ScramblePhiloxKey(Philox4x32Key key) {
       ConvertElementType(key1, U32),
       ConvertElementType(key1 >> ScalarLike(key1, 32), U32),
   };
-  key = {ConstantR0<uint32_t>(builder, 0x3ec8f720),
-         ConstantR0<uint32_t>(builder, 0x02461e29)};
+  key = {ConstantR0<uint32>(builder, 0x3ec8f720),
+         ConstantR0<uint32>(builder, 0x02461e29)};
   state = Philox4x32(state, key);
-  XlaOp zero = ConstantR0<uint32_t>(builder, 0);
+  XlaOp zero = ConstantR0<uint32>(builder, 0);
   return {Philox4x32State{zero, zero, state[2], state[3]},
           Philox4x32Key{state[0], state[1]}};
 }
@@ -356,11 +254,11 @@ std::pair<Philox4x32State, Philox4x32Key> ScramblePhiloxKey(Philox4x32Key key) {
 // dimensions prepended to its shape.
 std::array<XlaOp, 2> Uint128AddUint64(
     const std::array<XlaOp, 2>& u128, XlaOp u64,
-    absl::Span<const int64_t> broadcast_sizes = {}) {
+    absl::Span<const int64> broadcast_sizes = {}) {
   auto u128_low = u128[0];
   auto u128_high = u128[1];
   XlaOp new_u128_low = u128_low + u64;
-  XlaOp one = ConstantR0<uint64_t>(u128[0].builder(), 1);
+  XlaOp one = ConstantR0<uint64>(u128[0].builder(), 1);
   XlaOp new_u128_high = Select(Lt(new_u128_low, u128_low),
                                Broadcast(u128_high + one, broadcast_sizes),
                                Broadcast(u128_high, broadcast_sizes));
@@ -393,24 +291,32 @@ XlaOp Uint128ToOp(std::array<XlaOp, 2> u128) {
 // represented as 4 U32s in the order from the least significant one to the most
 // significant one.
 std::pair<Philox4x32State, XlaOp> GetPhiloxInputsAndUpdatedState(
-    const Philox4x32State& state, int64_t n) {
+    const Philox4x32State& state, int64 n) {
   XlaBuilder* builder = state[0].builder();
   XlaOp iota = Iota(builder, U64, n);
   auto state_u128 = Uint32sToUint128(state);
   auto inputs = Uint128ToUint32s(Uint128AddUint64(state_u128, iota, {n}));
-  XlaOp new_state = Uint128ToOp(
-      Uint128AddUint64(state_u128, ConstantR0<uint64_t>(builder, n)));
+  XlaOp new_state =
+      Uint128ToOp(Uint128AddUint64(state_u128, ConstantR0<uint64>(builder, n)));
   return std::make_pair(inputs, new_state);
 }
 
 // Generates CeilOfRatio(num_elems, 4)*4 32bit Philox random numbers, as Philox
 // numbers are generated in the unit of 128bits.
-std::pair<Philox4x32State, XlaOp> GeneratePhiloxBits(int64_t num_elems,
+std::pair<Philox4x32State, XlaOp> GeneratePhiloxBits(int64 num_elems,
                                                      XlaOp initial_state,
-                                                     Philox4x32Key key) {
+                                                     Philox4x32Key key,
+                                                     bool scramble) {
   Philox4x32State state;
-  state = Uint128ToUint32s(Uint128FromOp(initial_state));
-  const int64_t num_vector4 = CeilOfRatio<int64_t>(num_elems, 4);
+  if (scramble) {
+    // When `scramble` is true, `initial_state` is not used. This is because
+    // scramble is true only when this function is called by stateless random
+    // ops, for which `initial_state` is always zero.
+    std::tie(state, key) = ScramblePhiloxKey(key);
+  } else {
+    state = Uint128ToUint32s(Uint128FromOp(initial_state));
+  }
+  const int64 num_vector4 = CeilOfRatio<int64>(num_elems, 4);
   Philox4x32State inputs;
   XlaOp new_state;
   std::tie(inputs, new_state) =
@@ -422,18 +328,19 @@ std::pair<Philox4x32State, XlaOp> GeneratePhiloxBits(int64_t num_elems,
 // Generates an array of primitive type U32 with the given shape containing
 // random bits generated by the Philox algorithm. Returns the array and the new
 // state of the random number generator.
-RngOutput PhiloxRngBit32(XlaOp op_key, XlaOp initial_state,
-                         const Shape& shape) {
+RngOutput PhiloxRngBit32(XlaOp op_key, XlaOp initial_state, const Shape& shape,
+                         bool scramble) {
   XlaBuilder* builder = op_key.builder();
-  const int64_t num_elems = ShapeUtil::ElementsIn(shape);
+  const int64 num_elems = ShapeUtil::ElementsIn(shape);
 
   Philox4x32Key key = Uint64ToUint32s(op_key);
   Philox4x32State bits;
   XlaOp new_state;
-  std::tie(bits, new_state) = GeneratePhiloxBits(num_elems, initial_state, key);
+  std::tie(bits, new_state) =
+      GeneratePhiloxBits(num_elems, initial_state, key, scramble);
   // Combining bits[i] in a round-robin fashion, to align with non-XLA
   // implementations
-  int64_t bits_len = (num_elems + 3) / 4;
+  int64 bits_len = (num_elems + 3) / 4;
   for (auto i = 0; i < 4; ++i) {
     bits[i] = Reshape(bits[i], {bits_len, 1});
   }
@@ -443,39 +350,22 @@ RngOutput PhiloxRngBit32(XlaOp op_key, XlaOp initial_state,
   numbers = Slice(numbers, /*start_indices=*/{0},
                   /*limit_indices=*/{num_elems},
                   /*strides=*/{1});
-  return {Reshape(numbers, shape.dimensions()), new_state};
-}
-
-// Generates an array of primitive type U16 with the given shape containing
-// random bits generated by the Philox algorithm. Returns the array and the new
-// state of the random number generator.
-RngOutput PhiloxRngBitNarrow(XlaOp op_key, XlaOp initial_state,
-                             const Shape& shape) {
-  // We use PhiloxRngBit32 and throw away the upper 16 bits here, to align with
-  // the non-XLA kernels.
-  // TODO(b/256713018): Use a better approach to not waste the upper 16 bits.
-  auto new_shape = shape;
-  new_shape.set_element_type(U32);
-  auto output = PhiloxRngBit32(op_key, initial_state, new_shape);
-  output.value = ConvertElementType(
-      output.value, primitive_util::UnsignedIntegralTypeForBitWidth(
-                        primitive_util::BitWidth(shape.element_type())));
-  return output;
+  return {Reshape(numbers, AsInt64Slice(shape.dimensions())), new_state};
 }
 
 // Generates an array of primitive type U64 with the given shape containing
 // random bits generated by the Philox algorithm. Returns the array and the new
 // state of the random number generator.
-RngOutput PhiloxRngBit64(XlaOp op_key, XlaOp initial_state,
-                         const Shape& shape) {
+RngOutput PhiloxRngBit64(XlaOp op_key, XlaOp initial_state, const Shape& shape,
+                         bool scramble) {
   XlaBuilder* builder = op_key.builder();
-  const int64_t num_elems = ShapeUtil::ElementsIn(shape);
+  const int64 num_elems = ShapeUtil::ElementsIn(shape);
 
   Philox4x32Key key = Uint64ToUint32s(op_key);
   Philox4x32State bits32;
   XlaOp new_state;
   std::tie(bits32, new_state) =
-      GeneratePhiloxBits(num_elems * 2, initial_state, key);
+      GeneratePhiloxBits(num_elems * 2, initial_state, key, scramble);
 
   std::array<XlaOp, 2> bits64;
   bits64[0] = Uint32sToUint64({bits32[0], bits32[1]});
@@ -483,7 +373,7 @@ RngOutput PhiloxRngBit64(XlaOp op_key, XlaOp initial_state,
 
   // Combining bits64[i] in a round-robin fashion, to align with non-XLA
   // implementations
-  int64_t bits64_len = (num_elems + 1) / 2;
+  int64 bits64_len = (num_elems + 1) / 2;
   for (auto i = 0; i < 2; ++i) {
     bits64[i] = Reshape(bits64[i], {bits64_len, 1});
   }
@@ -493,72 +383,34 @@ RngOutput PhiloxRngBit64(XlaOp op_key, XlaOp initial_state,
   numbers = Slice(numbers, /*start_indices=*/{0},
                   /*limit_indices=*/{num_elems},
                   /*strides=*/{1});
-  return {Reshape(numbers, shape.dimensions()), new_state};
+  return {Reshape(numbers, AsInt64Slice(shape.dimensions())), new_state};
 }
 
 XlaOp ConvertRandomBitsToUniformFloatingPoint(XlaOp bits, XlaOp minval,
                                               XlaOp maxval) {
   XlaBuilder* builder = bits.builder();
-  return builder->ReportErrorOrReturn([&]() -> StatusOr<XlaOp> {
-    TF_ASSIGN_OR_RETURN(const Shape* minval_shape,
-                        builder->GetShapePtr(minval));
-    TF_ASSIGN_OR_RETURN(const Shape* bits_shape, builder->GetShapePtr(bits));
-    PrimitiveType value_type = minval_shape->element_type();
-    PrimitiveType bit_type = bits_shape->element_type();
-    auto is_f32_or_f64 = (value_type == F32 && bit_type == U32) ||
-                         (value_type == F64 && bit_type == U64);
-    auto is_f16 = value_type == F16 && bit_type == U16;
-    if (!(is_f32_or_f64 || is_f16)) {
-      return InvalidArgument(
-          "In ConvertRandomBitsToUniformFloatingPoint, value_type and bit_type "
-          "can only be one of those combinations: (float16, uint16), (float32, "
-          "uint32) and (float64, uint64). Got combination: (%s, %s).",
-          primitive_util::LowercasePrimitiveTypeName(value_type),
-          primitive_util::LowercasePrimitiveTypeName(bit_type));
-    }
+  PrimitiveType value_type =
+      builder->GetShape(minval).ConsumeValueOrDie().element_type();
+  PrimitiveType bit_type =
+      builder->GetShape(bits).ConsumeValueOrDie().element_type();
+  CHECK((value_type == F32 && bit_type == U32) ||
+        (value_type == F64 && bit_type == U64));
 
-    if (is_f32_or_f64) {
-      // TODO(b/256715195): Consider using the approach in the F16 case.
+  // Form random mantissa bits for float/double, with a leading 1 bit.
+  int float_bits = primitive_util::BitWidth(value_type);
+  // Subtract one as SignificandWidth includes the leading 1 bit.
+  int mantissa_bits = primitive_util::SignificandWidth(value_type) - 1;
 
-      // Form random mantissa bits for float/double, with a leading 1 bit.
-      int num_float_bits = primitive_util::BitWidth(value_type);
-      // Subtract one as SignificandWidth includes the leading 1 bit.
-      int num_mantissa_bits = primitive_util::SignificandWidth(value_type) - 1;
+  bits = ShiftRightLogical(bits, ScalarLike(bits, float_bits - mantissa_bits)) |
+         BitcastConvertType(ScalarLike(minval, 1.0), bit_type);
+  XlaOp values = BitcastConvertType(bits, value_type);
 
-      // Ignore the exponent bits and convert the mantissa bits to the floating
-      // point type.
-      bits = ShiftRightLogical(
-          bits, ScalarLike(bits, num_float_bits - num_mantissa_bits));
+  // We have a floating point number in the range [1.0, 2.0).
+  // Subtract 1.0f to shift to the range [0.0, 1.0)
+  values = values - ScalarLike(values, 1.0);
 
-      // We have an integer-valued floating point number in the range
-      // [0, 2**{num_mantissa_bits}).
-      XlaOp values = ConvertElementType(bits, value_type);
-
-      // Divide by 2**{-num_mantissa_bits} to get a number in the range
-      // [0.0, 1.0).
-      values = values * ScalarLike(values, std::ldexp(1., -num_mantissa_bits));
-
-      // Multiply and add to shift to the range [minval, maxval).
-      return values * (maxval - minval) + minval;
-    } else if (is_f16) {
-      // This path follows the approach of the non-XLA kernels (see
-      // `tsl::random::Uint16ToHalf`). IEEE754 halfs are formatted as follows
-      // (MSB first):
-      //    sign(1) exponent(5) mantissa(10)
-      // Conceptually construct the following:
-      //    sign == 0
-      //    exponent == 15  -- an excess 15 representation of a zero exponent
-      //    mantissa == 10 random bits
-
-      auto mantissa = bits & ScalarLike(bits, 0x3ffu);  // 10 bit mantissa
-      auto exponent = ScalarLike(bits, static_cast<uint16_t>(15) << 10);
-      auto u16_result = exponent | mantissa;
-      auto result = BitcastConvertType(u16_result, F16);
-      return result - ScalarLike(result, 1.0);
-    } else {
-      return InternalError("This point shouldn't have been reached.");
-    }
-  });
+  // Multiply and add to shift to the range [minval, maxval).
+  return values * (maxval - minval) + minval;
 }
 
 XlaOp ConvertRandomBitsToUniformInt(XlaOp bits, XlaOp minval, XlaOp maxval,
@@ -590,20 +442,10 @@ std::pair<XlaOp, XlaOp> BoxMullerTransform(XlaOp x0, XlaOp x1) {
 
 }  // namespace
 
-XlaOp PhiloxIncreaseCounter(XlaOp counter, XlaOp delta) {
-  return Uint128ToOp(Uint128AddUint64(Uint128FromOp(counter), delta));
-}
-
 RngOutput ThreeFryBitGenerator(XlaOp key, XlaOp initial_state,
                                const Shape& shape) {
   PrimitiveType type = shape.element_type();
   switch (type) {
-    case S8:
-    case U8:
-    case F16:
-    case U16:
-    case S16:
-      return ThreeFryRngBitNarrow(key, initial_state, shape);
     case F32:
     case U32:
     case S32:
@@ -613,48 +455,33 @@ RngOutput ThreeFryBitGenerator(XlaOp key, XlaOp initial_state,
     case S64:
       return ThreeFryRngBit64(key, initial_state, shape);
     default:
-      return {
-          key.builder()->ReportError(Unimplemented(
-              "Types other than F16, F32, F64, U16, S16, U32, S32, U64 and S64 "
-              "are not implemented by ThreeFryBitGenerator; got %s",
-              primitive_util::LowercasePrimitiveTypeName(type))),
-          initial_state};
+      return {key.builder()->ReportError(Unimplemented(
+                  "Types other than F32, F64, U32, S32, U64 and S64 "
+                  "are not implemented by ThreeFryBitGenerator; got %s",
+                  primitive_util::LowercasePrimitiveTypeName(type))),
+              initial_state};
   }
 }
 
-RngOutput PhiloxBitGenerator(XlaOp key, XlaOp initial_state,
-                             const Shape& shape) {
+RngOutput PhiloxBitGenerator(XlaOp key, XlaOp initial_state, const Shape& shape,
+                             bool scramble) {
   PrimitiveType type = shape.element_type();
   switch (type) {
-    case S8:
-    case U8:
-    case F16:
-    case U16:
-    case S16:
-      return PhiloxRngBitNarrow(key, initial_state, shape);
     case F32:
     case U32:
     case S32:
-      return PhiloxRngBit32(key, initial_state, shape);
+      return PhiloxRngBit32(key, initial_state, shape, scramble);
     case F64:
     case U64:
     case S64:
-      return PhiloxRngBit64(key, initial_state, shape);
+      return PhiloxRngBit64(key, initial_state, shape, scramble);
     default:
-      return {
-          key.builder()->ReportError(Unimplemented(
-              "Types other than F16, F32, F64, U16, S16, U32, S32, U64 and S64 "
-              "are not implemented by PhiloxBitGenerator; got %s",
-              primitive_util::LowercasePrimitiveTypeName(type))),
-          initial_state};
+      return {key.builder()->ReportError(Unimplemented(
+                  "Types other than F32, F64, U32, S32, U64 and S64 "
+                  "are not implemented by PhiloxFryBitGenerator; got %s",
+                  primitive_util::LowercasePrimitiveTypeName(type))),
+              initial_state};
   }
-}
-
-std::pair<XlaOp, XlaOp> ScramblePhiloxKey(XlaOp key) {
-  Philox4x32Key pkey = Uint64ToUint32s(key);
-  auto state_key = ScramblePhiloxKey(pkey);
-  return std::make_pair(Uint128ToOp(Uint32sToUint128(state_key.first)),
-                        Uint32sToUint64(state_key.second));
 }
 
 RngOutput UniformFloatingPointDistribution(XlaOp key, XlaOp initial_state,
@@ -678,14 +505,9 @@ RngOutput UniformIntDistribution(XlaOp key, XlaOp initial_state,
   PrimitiveType unsigned_type;
   if (type == U32 || type == S32) {
     unsigned_type = U32;
-  } else if (type == U64 || type == S64) {
-    unsigned_type = U64;
   } else {
-    return {key.builder()->ReportError(Unimplemented(
-                "Types other than U32, S32, U64 and S64 "
-                "are not implemented by UniformIntDistribution; got %s",
-                primitive_util::LowercasePrimitiveTypeName(type))),
-            initial_state};
+    DCHECK(type == U64 || type == S64);
+    unsigned_type = U64;
   }
   return {
       ConvertRandomBitsToUniformInt(bits, minval, maxval, type, unsigned_type),
@@ -695,39 +517,31 @@ RngOutput UniformIntDistribution(XlaOp key, XlaOp initial_state,
 RngOutput NormalFloatingPointDistribution(XlaOp key, XlaOp initial_state,
                                           BitGeneratorTy bit_generator,
                                           const Shape& shape) {
-  XlaBuilder* builder = key.builder();
   PrimitiveType primitive_type = shape.element_type();
-  if (!(primitive_type == F16 || primitive_type == F32 ||
-        primitive_type == F64)) {
-    return {
-        builder->ReportError(Unimplemented(
-            "Types other than F16, F32 and F64 "
-            "are not implemented by NormalFloatingPointDistribution; got %s",
-            primitive_util::LowercasePrimitiveTypeName(primitive_type))),
-        initial_state};
-  }
+  DCHECK(primitive_type == F32 || primitive_type == F64);
 
-  auto shape_pair = SplitShapeIntoHalves(shape);
+  XlaBuilder* builder = key.builder();
+  const int64 num_elems = ShapeUtil::ElementsIn(shape);
+  const int64 num_pairs = CeilOfRatio<int64>(num_elems, 2);
   RngOutput bits_state = UniformFloatingPointDistribution(
       key, initial_state, bit_generator,
       xla::ConstantR0WithType(builder, primitive_type, 0.0),
       xla::ConstantR0WithType(builder, primitive_type, 1.0),
-      shape_pair.concat_shape);
+      ShapeUtil::MakeShape(primitive_type, {num_pairs * 2}));
 
   // Separate the bits into two groups to perform the Box-Muller transform.
-  XlaOp bits_0 = Slice(bits_state.value,
-                       std::vector<int64_t>(shape_pair.half_shape.rank(), 0),
-                       shape_pair.half_shape.dimensions(),
-                       std::vector<int64_t>(shape_pair.half_shape.rank(), 1));
-  std::vector<int64_t> bits_1_starts(shape_pair.half_shape.rank(), 0);
-  bits_1_starts[shape_pair.new_concat_dim] = 1;
-  XlaOp bits_1 = Slice(bits_state.value, bits_1_starts,
-                       shape_pair.concat_shape.dimensions(),
-                       std::vector<int64_t>(shape_pair.half_shape.rank(), 1));
+  XlaOp bits_0 = Slice(bits_state.value, {0}, {num_pairs}, {1});
+  XlaOp bits_1 = Slice(bits_state.value, {num_pairs}, {2 * num_pairs}, {1});
   std::tie(bits_0, bits_1) = BoxMullerTransform(bits_0, bits_1);
 
   // Put the numbers in the two groups back to form the requested shape.
-  XlaOp normal = CombineShapePair({bits_0, bits_1}, shape_pair, shape);
+  XlaOp normal = ConcatInDim(builder, {bits_0, bits_1}, /*dimension=*/0);
+  if (num_elems != num_pairs * 2) {
+    normal = Slice(normal, /*start_indices=*/{0}, /*limit_indices=*/{num_elems},
+                   /*strides=*/{1});
+  }
+  normal = Reshape(normal, shape.dimensions());
+
   return {normal, bits_state.state};
 }
 

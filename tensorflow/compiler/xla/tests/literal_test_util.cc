@@ -17,31 +17,33 @@ limitations under the License.
 
 #include "absl/strings/str_format.h"
 #include "tensorflow/compiler/xla/literal_comparison.h"
-#include "tensorflow/tsl/platform/path.h"
-#include "tensorflow/tsl/platform/test.h"
+#include "tensorflow/core/lib/io/path.h"
+#include "tensorflow/core/platform/test.h"
 
 namespace xla {
 
 namespace {
 
 // Writes the given literal to a file in the test temporary directory.
-void WriteLiteralToTempFile(const LiteralSlice& literal,
-                            const std::string& name) {
+void WriteLiteralToTempFile(const LiteralSlice& literal, const string& name) {
   // Bazel likes for tests to write "debugging outputs" like these to
   // TEST_UNDECLARED_OUTPUTS_DIR.  This plays well with tools that inspect test
   // results, especially when they're run on remote machines.
-  std::string outdir;
-  if (!tsl::io::GetTestUndeclaredOutputsDir(&outdir)) {
-    outdir = tsl::testing::TmpDir();
+  string outdir;
+  const char* undeclared_outputs_dir = getenv("TEST_UNDECLARED_OUTPUTS_DIR");
+  if (undeclared_outputs_dir != nullptr) {
+    outdir = undeclared_outputs_dir;
+  } else {
+    outdir = tensorflow::testing::TmpDir();
   }
 
-  auto* env = tsl::Env::Default();
-  std::string filename = tsl::io::JoinPath(
+  auto* env = tensorflow::Env::Default();
+  string filename = tensorflow::io::JoinPath(
       outdir, absl::StrFormat("tempfile-%d-%s", env->NowMicros(), name));
-  TF_CHECK_OK(tsl::WriteBinaryProto(env, absl::StrCat(filename, ".pb"),
-                                    literal.ToProto()));
-  TF_CHECK_OK(tsl::WriteStringToFile(env, absl::StrCat(filename, ".txt"),
-                                     literal.ToString()));
+  TF_CHECK_OK(tensorflow::WriteBinaryProto(env, absl::StrCat(filename, ".pb"),
+                                           literal.ToProto()));
+  TF_CHECK_OK(tensorflow::WriteStringToFile(env, absl::StrCat(filename, ".txt"),
+                                            literal.ToString()));
   LOG(ERROR) << "wrote Literal to " << name << " file: " << filename
              << ".{pb,txt}";
 }
@@ -50,8 +52,7 @@ void WriteLiteralToTempFile(const LiteralSlice& literal,
 // miscomparison.
 void OnMiscompare(const LiteralSlice& expected, const LiteralSlice& actual,
                   const LiteralSlice& mismatches,
-                  const ShapeIndex& /*shape_index*/,
-                  const literal_comparison::ErrorBuckets& /*error_buckets*/) {
+                  const ShapeIndex& /*shape_index*/) {
   LOG(INFO) << "expected: " << ShapeUtil::HumanString(expected.shape()) << " "
             << literal_comparison::ToStringTruncated(expected);
   LOG(INFO) << "actual:   " << ShapeUtil::HumanString(actual.shape()) << " "
@@ -66,7 +67,7 @@ void OnMiscompare(const LiteralSlice& expected, const LiteralSlice& actual,
   if (s.ok()) {
     return ::testing::AssertionSuccess();
   }
-  return ::testing::AssertionFailure() << s.message();
+  return ::testing::AssertionFailure() << s.error_message();
 }
 
 }  // namespace
@@ -93,18 +94,18 @@ void OnMiscompare(const LiteralSlice& expected, const LiteralSlice& actual,
 
 /* static */ ::testing::AssertionResult LiteralTestUtil::Near(
     const LiteralSlice& expected, const LiteralSlice& actual,
-    const ErrorSpec& error_spec, std::optional<bool> detailed_message) {
+    const ErrorSpec& error_spec, absl::optional<bool> detailed_message) {
   return StatusToAssertion(literal_comparison::Near(
       expected, actual, error_spec, detailed_message, &OnMiscompare));
 }
 
 /* static */ ::testing::AssertionResult LiteralTestUtil::NearOrEqual(
     const LiteralSlice& expected, const LiteralSlice& actual,
-    const std::optional<ErrorSpec>& error) {
+    const absl::optional<ErrorSpec>& error) {
   if (error.has_value()) {
     VLOG(1) << "Expects near";
     return StatusToAssertion(literal_comparison::Near(
-        expected, actual, *error, /*detailed_message=*/std::nullopt,
+        expected, actual, *error, /*detailed_message=*/absl::nullopt,
         &OnMiscompare));
   }
   VLOG(1) << "Expects equal";

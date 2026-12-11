@@ -23,7 +23,7 @@ limitations under the License.
 #include "tensorflow/core/grappler/costs/robust_stats.h"
 #include "tensorflow/core/grappler/grappler_item.h"
 #include "tensorflow/core/kernels/ops_util.h"
-#include "tensorflow/core/platform/blocking_counter.h"
+#include "tensorflow/core/lib/core/blocking_counter.h"
 #include "tensorflow/core/platform/env.h"
 #include "tensorflow/core/public/session.h"
 
@@ -115,7 +115,8 @@ Status MeasuringCostEstimator::PredictCosts(const GraphDef& optimized_graph,
   measurement_fn(-1);
 
   if (!status.ok()) {
-    LOG(ERROR) << "Failed to run start measurements: " << status.message();
+    LOG(ERROR) << "Failed to run start measurements: "
+               << status.error_message();
     costs->execution_time = Costs::Duration::max();
     return status;
   }
@@ -134,7 +135,8 @@ Status MeasuringCostEstimator::PredictCosts(const GraphDef& optimized_graph,
   }
 
   if (!status.ok()) {
-    LOG(ERROR) << "Failed to measure graph performance: " << status.message();
+    LOG(ERROR) << "Failed to measure graph performance: "
+               << status.error_message();
     costs->execution_time = Costs::Duration::max();
     return status;
   }
@@ -144,7 +146,7 @@ Status MeasuringCostEstimator::PredictCosts(const GraphDef& optimized_graph,
   RobustStats stats(times);
   costs->execution_time = Costs::Duration(stats.mean());
 
-  return OkStatus();
+  return Status::OK();
 }
 }  // end namespace grappler
 }  // end namespace tensorflow

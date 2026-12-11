@@ -1,15 +1,21 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
+
 """Loads the Flatbuffers library, used by TF Lite."""
 
-load("//third_party:repo.bzl", "tf_http_archive", "tf_mirror_urls")
+load("//third_party:repo.bzl", "third_party_http_archive")
 
 def repo():
-    tf_http_archive(
+    third_party_http_archive(
         name = "flatbuffers",
-        strip_prefix = "flatbuffers-23.1.21",
-        sha256 = "d84cb25686514348e615163b458ae0767001b24b42325f426fd56406fd384238",
-        urls = tf_mirror_urls("https://github.com/google/flatbuffers/archive/v23.1.21.tar.gz"),
-        build_file = "//third_party/flatbuffers:flatbuffers.BUILD",
+        strip_prefix = "flatbuffers-1.11.0",
+        sha256 = "3f4a286642094f45b1b77228656fbd7ea123964f19502f9ecfd29933fd23a50b",
+        urls = [
+            "http://repo.sha-dc01.metax-tech.com/_/res/pkg/tf_115/flatbuffers-1.11.0.tar.gz",
+            "https://storage.googleapis.com/mirror.tensorflow.org/github.com/google/flatbuffers/archive/v1.11.0.tar.gz",
+        ],
+        build_file = "//third_party/flatbuffers:BUILD.bazel",
         system_build_file = "//third_party/flatbuffers:BUILD.system",
+        delete = ["build_defs.bzl"],
         link_files = {
             "//third_party/flatbuffers:build_defs.bzl": "build_defs.bzl",
         },

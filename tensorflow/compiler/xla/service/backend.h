@@ -30,9 +30,11 @@ limitations under the License.
 #include "tensorflow/compiler/xla/service/stream_pool.h"
 #include "tensorflow/compiler/xla/service/transfer_manager.h"
 #include "tensorflow/compiler/xla/statusor.h"
-#include "tensorflow/compiler/xla/stream_executor/device_memory_allocator.h"
-#include "tensorflow/compiler/xla/stream_executor/stream_executor.h"
 #include "tensorflow/compiler/xla/types.h"
+#include "tensorflow/core/platform/mutex.h"
+#include "tensorflow/core/platform/stream_executor_no_cuda.h"
+#include "tensorflow/core/platform/thread_annotations.h"
+#include "tensorflow/stream_executor/device_memory_allocator.h"
 
 namespace Eigen {
 struct ThreadPoolDevice;
@@ -56,13 +58,13 @@ class BackendOptions {
   // Sets the allowed_devices for selectively constructing stream executors
   // on the platform.
   BackendOptions& set_allowed_devices(
-      const std::optional<std::set<int>>& allowed_devices);
-  const std::optional<std::set<int>>& allowed_devices() const;
+      const absl::optional<std::set<int>>& allowed_devices);
+  const absl::optional<std::set<int>>& allowed_devices() const;
 
  private:
   se::Platform* platform_ = nullptr;
   int intra_op_parallelism_threads_ = -1;
-  std::optional<std::set<int>> allowed_devices_;
+  absl::optional<std::set<int>> allowed_devices_;
 };
 
 // Class which encapsulates an XLA backend. It includes everything necessary
@@ -70,7 +72,7 @@ class BackendOptions {
 //
 // It also offers a pooling API for creation/use of initialized streams:
 //
-//    StreamPool::Ptr stream = backend->BorrowStream().value();
+//    StreamPool::Ptr stream = backend->BorrowStream().ConsumeValueOrDie();
 class Backend {
  public:
   // Creates a new backend.
@@ -88,9 +90,6 @@ class Backend {
   Compiler* compiler() const { return compiler_; }
   se::DeviceMemoryAllocator* memory_allocator() const {
     return memory_allocator_.get();
-  }
-  std::shared_ptr<se::DeviceMemoryAllocator> shared_memory_allocator() const {
-    return memory_allocator_;
   }
   TransferManager* transfer_manager() const { return transfer_manager_; }
   ComputationPlacer* computation_placer() const { return computation_placer_; }
@@ -139,7 +138,7 @@ class Backend {
   }
 
   // Return a string identifier for the given device, eg: "GPU:3".
-  std::string device_name(int device_ordinal) const {
+  string device_name(int device_ordinal) const {
     return absl::StrCat(platform_->Name(), ":", device_ordinal);
   }
 
@@ -151,7 +150,7 @@ class Backend {
   // For the host platform, returns the configured eigen threadpool device to be
   // used for scheduling work. For other platforms, returns NULL.
   const Eigen::ThreadPoolDevice* eigen_intra_op_thread_pool_device() const;
-  tsl::thread::ThreadPool* eigen_intra_op_thread_pool() const;
+  tensorflow::thread::ThreadPool* eigen_intra_op_thread_pool() const;
 
   // Resets the devices associated with this backend.
   Status ResetDevices();
@@ -173,17 +172,14 @@ class Backend {
   // Vector of stream executors. stream_executors_[0] is the default executor.
   std::vector<se::StreamExecutor*> stream_executors_;
 
-  absl::Mutex mu_;
+  tensorflow::mutex mu_;
 
   // Mapping from stream executor to stream pools, used by `BorrowStream` above.
   absl::flat_hash_map<se::StreamExecutor*, std::unique_ptr<StreamPool>>
-      stream_pools_ ABSL_GUARDED_BY(mu_);
+      stream_pools_ GUARDED_BY(mu_);
 
   // The default memory allocator to use.
-  // This must be a shared_ptr, as this is passed all the way down to the
-  // cluster compilation. This allows asynchronous compilation to hold a
-  // referecence until the compilation is finished.
-  std::shared_ptr<se::StreamExecutorMemoryAllocator> memory_allocator_;
+  std::unique_ptr<se::StreamExecutorMemoryAllocator> memory_allocator_;
 
   // For the CPU backend, an Eigen threadpool device for use by Eigen code.
   struct IntraOpThreadPool;

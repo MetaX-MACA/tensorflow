@@ -25,9 +25,10 @@ limitations under the License.
 #include "tensorflow/compiler/xla/shape_util.h"
 #include "tensorflow/compiler/xla/status_macros.h"
 #include "tensorflow/compiler/xla/types.h"
-#include "tensorflow/tsl/platform/errors.h"
-#include "tensorflow/tsl/platform/logging.h"
-#include "tensorflow/tsl/platform/protobuf.h"
+#include "tensorflow/core/lib/core/errors.h"
+#include "tensorflow/core/platform/logging.h"
+#include "tensorflow/core/platform/protobuf.h"
+#include "tensorflow/core/platform/types.h"
 
 namespace xla {
 namespace llvm_ir {
@@ -35,37 +36,6 @@ namespace llvm_ir {
 LoopEmitter::LoopEmitter(const BodyEmitter& body_emitter, const Shape& shape,
                          llvm::IRBuilder<>* b)
     : body_emitter_(body_emitter), shape_(shape), b_(b) {}
-
-LoopEmitter::LoopEmitter(const BodyEmitter& body_emitter, const Shape& shape,
-                         std::vector<llvm::Value*> dynamic_dims,
-                         llvm::IRBuilder<>* b)
-    : LoopEmitter::LoopEmitter(body_emitter, shape, b) {
-  CHECK_EQ(dynamic_dims.size(), shape_.dimensions_size());
-  dynamic_dims_ = std::move(dynamic_dims);
-}
-
-LoopEmitter::LoopEmitter(const ElementGenerator& target_element_generator,
-                         const IrArray& target_array, llvm::IRBuilder<>* b)
-    : body_emitter_(MakeBodyEmitter(target_element_generator, {target_array}, b,
-                                    /*is_tuple=*/false)),
-      shape_(target_array.GetShape()),
-      b_(b) {}
-
-LoopEmitter::LoopEmitter(const ElementGenerator& target_element_generator,
-                         absl::Span<const IrArray> target_arrays,
-                         llvm::IRBuilder<>* b)
-    : body_emitter_(MakeBodyEmitter(target_element_generator, target_arrays, b,
-                                    /*is_tuple=*/true)),
-      shape_(target_arrays[0].GetShape()),
-      b_(b) {
-  // Sanity check: In multi-output fusion, all shapes produced must have the
-  // same dimensions.
-  for (const IrArray& array : target_arrays) {
-    CHECK(ShapeUtil::SameDimensions(shape_, array.GetShape()))
-        << ": '" << shape_.ShortDebugString() << "' does not match '"
-        << array.GetShape().ShortDebugString() << "'";
-  }
-}
 
 bool isPadOp(llvm::Value* target_element) {
   // TODO: want to double check for other cases.
@@ -87,7 +57,7 @@ bool isPadOp(llvm::Value* target_element) {
   return false;
 }
 
-BodyEmitter MakeBodyEmitter(const ElementGenerator& target_element_generator,
+LoopEmitter::BodyEmitter LoopEmitter::MakeBodyEmitter(const ElementGenerator& target_element_generator,
                             absl::Span<IrArray const> target_arrays,
                             llvm::IRBuilder<>* b, bool is_tuple, int batch_size) {
   std::vector<IrArray> target_arrays_vec(target_arrays.begin(),
@@ -107,7 +77,7 @@ BodyEmitter MakeBodyEmitter(const ElementGenerator& target_element_generator,
       } else {
           target_arrays_vec[0].EmitWriteArrayElement(array_index,
                                                      target_element, b);
-          return OkStatus();
+          return Status::OK();
       }
 
       if (cache.size() == batch_size) {
@@ -116,7 +86,7 @@ BodyEmitter MakeBodyEmitter(const ElementGenerator& target_element_generator,
         }
         cache.clear();
       }
-      return OkStatus();
+      return Status::OK();
     };
   }
 
@@ -138,7 +108,7 @@ BodyEmitter MakeBodyEmitter(const ElementGenerator& target_element_generator,
         target_arrays_vec[i].EmitWriteArrayElement(
               array_index, b->CreateExtractValue(target_element, i), b);
       }
-      return OkStatus();
+      return Status::OK();
     }
 
     if (cache.size() == batch_size) {
@@ -149,67 +119,77 @@ BodyEmitter MakeBodyEmitter(const ElementGenerator& target_element_generator,
       }
       cache.clear();
     }
-    return OkStatus();
+    return Status::OK();
   };
 }
 
-IrArray::Index LoopEmitter::EmitStaticIndex(ForLoopNest* loop_nest,
-                                            llvm::Type* index_type) {
-  // Create loop nest with one for-loop for each dimension of the target shape.
-  // Loops are added from outermost to innermost order with the ForLoopNest
-  // class so emit loops in order from most-major dimension down to most-minor
-  // dimension (of the target shape).
-  std::vector<llvm::Value*> array_multi_index(shape_.dimensions_size());
-  for (int i = 0; i < LayoutUtil::MinorToMajor(shape_).size(); ++i) {
-    int64_t dimension = LayoutUtil::Major(shape_.layout(), i);
-    std::unique_ptr<ForLoop> loop = loop_nest->AddLoop(
-        /*start_index=*/0,
-        /*end_index=*/shape_.dimensions(dimension),
-        /*suffix=*/absl::StrFormat("dim.%d", dimension));
-    array_multi_index[dimension] = loop->GetIndVarValue();
-  }
-  return IrArray::Index(array_multi_index, shape_, index_type);
+LoopEmitter::LoopEmitter(const ElementGenerator& target_element_generator,
+                         const IrArray& target_array, llvm::IRBuilder<>* b, int batch_size)
+    : body_emitter_(MakeBodyEmitter(target_element_generator, {target_array}, b,
+                                    /*is_tuple=*/false, batch_size)),
+      shape_(target_array.GetShape()),
+      b_(b) {}
+
+static LoopEmitter::BodyEmitter MakeBodyEmitterForMultiOutput(
+    const ElementGenerator& target_element_generator,
+    const std::vector<IrArray>& target_arrays, llvm::IRBuilder<>* b) {
+  return [=](const llvm_ir::IrArray::Index array_index) {
+    TF_ASSIGN_OR_RETURN(llvm::Value * target_element,
+                        target_element_generator(array_index));
+    CHECK(target_element->getType()->isStructTy())
+        << "This BodyEmitter is for multi-output, but target element "
+           "generator does not produce values of struct type.";
+    CHECK_EQ(target_element->getType()->getStructNumElements(),
+             target_arrays.size());
+
+    for (int64 i = 0; i < target_arrays.size(); ++i) {
+      target_arrays[i].EmitWriteArrayElement(
+          array_index, b->CreateExtractValue(target_element, i), b);
+    }
+    return Status::OK();
+  };
 }
 
-IrArray::Index LoopEmitter::EmitDynamicIndex(ForLoopNest* loop_nest,
-                                             llvm::Type* index_type) {
-  CHECK_EQ(shape_.is_dynamic(), true);
-  // Create loop nest with one for-loop for each dynamic dimensions.
-  // Loops are added from outermost to innermost order with the ForLoopNest
-  // class so emit loops in order from most-major dimension down to most-minor
-  // dimension (of the target shape).
-  std::vector<llvm::Value*> array_multi_index(shape_.dimensions_size());
-  for (int i = 0; i < LayoutUtil::MinorToMajor(shape_).size(); ++i) {
-    int64_t dimension = LayoutUtil::Major(shape_.layout(), i);
-    std::unique_ptr<ForLoop> loop = loop_nest->AddLoop(
-        /*suffix=*/absl::StrFormat("dim.%d", dimension),
-        /*start_index=*/llvm::ConstantInt::get(index_type, 0),
-        /*end_index=*/dynamic_dims_[dimension]);
-    array_multi_index[dimension] = loop->GetIndVarValue();
+LoopEmitter::LoopEmitter(const ElementGenerator& target_element_generator,
+                         absl::Span<const IrArray> target_arrays,
+                         llvm::IRBuilder<>* b, int batch_size)
+    : body_emitter_(MakeBodyEmitter(target_element_generator, target_arrays, b,
+                                    /*is_tuple=*/true, batch_size)),
+      shape_(target_arrays[0].GetShape()),
+      b_(b) {
+  // Sanity check: In multi-output fusion, all shapes produced must have the
+  // same dimensions.
+  for (const IrArray& array : target_arrays) {
+    CHECK(ShapeUtil::SameDimensions(shape_, array.GetShape()))
+        << ": '" << shape_.ShortDebugString() << "' does not match '"
+        << array.GetShape().ShortDebugString() << "'";
   }
-  return IrArray::Index(array_multi_index, shape_, index_type);
 }
 
 std::vector<IrArray::Index> LoopEmitter::EmitIndexAndSetExitBasicBlock(
-    absl::string_view loop_name, llvm::Type* index_type,
-    llvm::Value* base_index) {
+    absl::string_view loop_name, llvm::Type* index_type) {
   CHECK_NE(index_type, nullptr);
-  CHECK_EQ(base_index, nullptr)
-      << "XLA CPU implementation of"
-      << " LoopEmitter::EmitIndexAndSetExitBasicBlock doesn't support"
-      << " base_index, but it was requested.";
-
   if (ShapeUtil::IsScalar(shape_)) {
     // No loop needed, so set exit_bb_ to nullptr.
     exit_bb_ = nullptr;
     return {IrArray::Index(index_type)};
   }
 
+  // Create loop nest with one for-loop for each dimension of the target shape.
+  // Loops are added from outermost to innermost order with the ForLoopNest
+  // class so emit loops in order from most-major dimension down to most-minor
+  // dimension (of the target shape).
   ForLoopNest loop_nest(loop_name, b_);
-
-  IrArray::Index array_index = dynamic_dims_.empty()
-                                   ? EmitStaticIndex(&loop_nest, index_type)
-                                   : EmitDynamicIndex(&loop_nest, index_type);
+  std::vector<llvm::Value*> array_multi_index(shape_.dimensions_size());
+  for (int i = 0; i < LayoutUtil::MinorToMajor(shape_).size(); ++i) {
+    int64 dimension = LayoutUtil::Major(shape_.layout(), i);
+    std::unique_ptr<ForLoop> loop = loop_nest.AddLoop(
+        /*start_index=*/0,
+        /*end_index=*/shape_.dimensions(dimension),
+        /*suffix=*/absl::StrFormat("dim.%d", dimension));
+    array_multi_index[dimension] = loop->GetIndVarValue();
+  }
+  IrArray::Index array_index(array_multi_index, shape_, index_type);
 
   // Set IR builder insertion point to the loop body basic block of the
   // innermost loop.
@@ -231,8 +211,7 @@ Status LoopEmitter::EmitLoop(absl::string_view loop_name,
   }
 
   for (const IrArray::Index& array_index :
-       EmitIndexAndSetExitBasicBlock(loop_name, index_type,
-                                     /*base_index*/ nullptr)) {
+       EmitIndexAndSetExitBasicBlock(loop_name, index_type)) {
     TF_RETURN_IF_ERROR(body_emitter_(array_index));
   }
 
@@ -241,7 +220,7 @@ Status LoopEmitter::EmitLoop(absl::string_view loop_name,
   if (exit_bb_ != nullptr) {
     b_->SetInsertPoint(exit_bb_);
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 }  // namespace llvm_ir

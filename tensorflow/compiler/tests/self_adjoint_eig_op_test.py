@@ -14,8 +14,11 @@
 # ==============================================================================
 """Tests for tensorflow.ops.self_adjoint_eig."""
 
-import itertools
+from __future__ import absolute_import
+from __future__ import division
+from __future__ import print_function
 
+import itertools
 from absl.testing import parameterized
 import numpy as np
 

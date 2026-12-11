@@ -6,7 +6,6 @@
 #   :python_api_def
 #   :java_api_def
 
-load("//tensorflow/core/platform:rules_cc.bzl", "cc_library")
 load(
     "//tensorflow:tensorflow.bzl",
     "tf_cc_binary",
@@ -22,26 +21,25 @@ load(
 )
 
 package(
-    # copybara:uncomment default_applicable_licenses = ["//tensorflow:license"],
     default_visibility = ["//visibility:private"],
-    licenses = ["notice"],
+    licenses = ["notice"],  # Apache 2.0
 )
 
-alias(
+filegroup(
     name = "base_api_def",
-    actual = "//tensorflow/core/api_def/base_api:base_api_def",
+    srcs = glob(["base_api/*"]),
     visibility = ["//tensorflow:internal"],
 )
 
-alias(
+filegroup(
     name = "python_api_def",
-    actual = "//tensorflow/core/api_def/python_api:python_api_def",
+    srcs = glob(["python_api/*"]),
     visibility = ["//tensorflow:internal"],
 )
 
-alias(
+filegroup(
     name = "java_api_def",
-    actual = "//tensorflow/core/api_def/java_api:java_api_def",
+    srcs = glob(["java_api/*"]),
     visibility = ["//tensorflow:internal"],
 )
 
@@ -115,6 +113,5 @@ tf_cc_test(
         "//tensorflow/core:protos_all_cc",
         "//tensorflow/core:test",
         "//tensorflow/core:test_main",
-        "//tensorflow/core/platform:resource_loader",
     ],
 )

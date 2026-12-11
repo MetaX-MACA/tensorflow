@@ -25,8 +25,8 @@ limitations under the License.
 #include <vector>
 
 #include "tensorflow/core/common_runtime/constant_folding.h"
-#include "tensorflow/core/common_runtime/graph_constructor.h"
 #include "tensorflow/core/common_runtime/shape_refiner.h"
+#include "tensorflow/core/graph/graph_constructor.h"
 #include "tensorflow/core/graph/node_builder.h"
 #include "tensorflow/core/graph/subgraph.h"
 #include "tensorflow/core/lib/core/stringpiece.h"
@@ -113,7 +113,7 @@ Status ReplaceSendRecvs(const GraphDef& original_graph_def,
     output_graph_def->add_node()->MergeFrom(removed_node);
   }
 
-  return OkStatus();
+  return Status::OK();
 }
 
 Status RewriteInputsAsPlaceholders(const TransformFuncContext& context,
@@ -138,7 +138,7 @@ Status RewriteInputsAsPlaceholders(const TransformFuncContext& context,
           node.op());
     }
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 Status RemoveUnusedNodes(const GraphDef& input_graph_def,
@@ -191,7 +191,7 @@ Status RemoveUnusedNodes(const GraphDef& input_graph_def,
       output_graph_def);
   TF_RETURN_IF_ERROR(RewriteInputsAsPlaceholders(context, output_graph_def));
 
-  return OkStatus();
+  return Status::OK();
 }
 
 // Converts a shape inference handle to a PartialTensorShape.
@@ -199,10 +199,10 @@ Status ShapeHandleToTensorShape(const shape_inference::ShapeHandle& handle,
                                 shape_inference::InferenceContext* context,
                                 PartialTensorShape* shape) {
   // The default is already unknown.
-  if (!context->RankKnown(handle)) return OkStatus();
+  if (!context->RankKnown(handle)) return Status::OK();
 
-  std::vector<int64_t> dims(context->Rank(handle));
-  for (int32_t i = 0; i < dims.size(); ++i) {
+  std::vector<int64> dims(context->Rank(handle));
+  for (int32 i = 0; i < dims.size(); ++i) {
     dims[i] = context->Value(context->Dim(handle, i));
   }
   return PartialTensorShape::MakePartialShape(dims.data(), dims.size(), shape);
@@ -330,7 +330,7 @@ Status FoldConstants(const GraphDef& input_graph_def,
                                       &send_recvs_replaced));
   TF_RETURN_IF_ERROR(
       RemoveUnusedNodes(send_recvs_replaced, context, output_graph_def));
-  return OkStatus();
+  return Status::OK();
 }
 
 REGISTER_GRAPH_TRANSFORM("fold_constants", FoldConstants);

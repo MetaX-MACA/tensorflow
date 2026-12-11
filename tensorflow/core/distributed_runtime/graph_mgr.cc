@@ -24,9 +24,9 @@ limitations under the License.
 #include "tensorflow/core/common_runtime/device.h"
 #include "tensorflow/core/common_runtime/device_mgr.h"
 #include "tensorflow/core/common_runtime/function.h"
-#include "tensorflow/core/common_runtime/graph_constructor.h"
 #include "tensorflow/core/common_runtime/graph_optimizer.h"
 #include "tensorflow/core/common_runtime/memory_types.h"
+#include "tensorflow/core/common_runtime/metrics.h"
 #include "tensorflow/core/common_runtime/optimization_registry.h"
 #include "tensorflow/core/common_runtime/process_util.h"
 #include "tensorflow/core/common_runtime/rendezvous_util.h"
@@ -35,11 +35,11 @@ limitations under the License.
 #include "tensorflow/core/framework/cancellation.h"
 #include "tensorflow/core/framework/collective.h"
 #include "tensorflow/core/framework/log_memory.h"
-#include "tensorflow/core/framework/metrics.h"
 #include "tensorflow/core/framework/node_def.pb.h"
 #include "tensorflow/core/framework/node_def_util.h"
 #include "tensorflow/core/framework/versions.pb.h"
 #include "tensorflow/core/graph/graph.h"
+#include "tensorflow/core/graph/graph_constructor.h"
 #include "tensorflow/core/graph/graph_partition.h"
 #include "tensorflow/core/graph/validate.h"
 #include "tensorflow/core/lib/core/errors.h"
@@ -49,33 +49,32 @@ limitations under the License.
 #include "tensorflow/core/platform/mutex.h"
 #include "tensorflow/core/platform/tracing.h"
 #include "tensorflow/core/platform/types.h"
-#include "tensorflow/core/profiler/lib/connected_traceme.h"
-#include "tensorflow/core/profiler/lib/traceme_encode.h"
+#include "tensorflow/core/profiler/lib/traceme.h"
 #include "tensorflow/core/protobuf/worker.pb.h"
 #include "tensorflow/core/util/env_var.h"
 
 namespace tensorflow {
 
-GraphMgr::GraphMgr(const WorkerEnv* worker_env, const DeviceMgr* device_mgr)
+GraphMgr::GraphMgr(const WorkerEnv* worker_env, DeviceMgr* device_mgr)
     : worker_env_(worker_env), device_mgr_(device_mgr), table_(5) {
   // The default value of sync_on_finish will be flipped soon and this
   // environment variable will be removed as well.
   Status status =
       ReadBoolFromEnvVar("TF_SYNC_ON_FINISH", true, &sync_on_finish_);
   if (!status.ok()) {
-    LOG(ERROR) << status.message();
+    LOG(ERROR) << status.error_message();
   }
 }
 
 GraphMgr::~GraphMgr() {
-  for (const auto& p : table_) p.second->Unref();
+  for (auto p : table_) p.second->Unref();
 }
 
 GraphMgr::Item::~Item() {
   for (const auto& unit : this->units) {
     CHECK_NOTNULL(unit.device);
     if (!graph_mgr->skip_cost_models_) {
-      graph_mgr->cost_model_manager_.RemoveCostModelForGraph(unit.graph.get());
+      graph_mgr->cost_model_manager_.RemoveCostModelForGraph(unit.graph);
     }
     delete unit.root;
     unit.device->op_segment()->RemoveHold(this->session);
@@ -98,7 +97,7 @@ static Status ValidateGraphDefForDevices(const GraphDef& gdef) {
                                      FormatNodeDefForError(ndef));
     }
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 Status GraphMgr::DecorateAndPublishGraphForDebug(
@@ -108,7 +107,7 @@ Status GraphMgr::DecorateAndPublishGraphForDebug(
       DebugGraphDecoratorRegistry::CreateDecorator(debug_options, &decorator));
   TF_RETURN_IF_ERROR(decorator->DecorateGraph(graph, device));
   TF_RETURN_IF_ERROR(decorator->PublishGraph(*graph, device->name()));
-  return OkStatus();
+  return Status::OK();
 }
 
 // Creates executors given a graph definition "gdef" of a "session".
@@ -123,10 +122,10 @@ Status GraphMgr::DecorateAndPublishGraphForDebug(
 // "executors" are filled with one executor per device if success and
 // the caller takes the ownership of returned executors.
 Status GraphMgr::InitItem(const string& handle, const GraphDef& gdef,
+                          WorkerSession* session,
                           const GraphOptions& graph_options,
                           const DebugOptions& debug_options,
-                          const ConfigProto& config_proto,
-                          int64_t collective_graph_key, WorkerSession* session,
+                          int64 collective_graph_key,
                           DistributedFunctionLibraryRuntime* cluster_flr,
                           Item* item) {
   item->session = handle;
@@ -136,29 +135,22 @@ Status GraphMgr::InitItem(const string& handle, const GraphDef& gdef,
 
   TF_RETURN_IF_ERROR(ValidateGraphDefForDevices(gdef));
 
-  // We don't explicitly Validate the graph def because ConvertGraphDefToGraph
-  // does that below.
+  if (gdef.versions().producer() >= 5) {
+    // Validate the graph: we assume that merging two valid graphs
+    // should maintain graph validity.
+    TF_RETURN_IF_ERROR(graph::ValidateGraphDef(gdef, *item->lib_def));
+  }
+
   item->proc_flr.reset(new ProcessFunctionLibraryRuntime(
-      device_mgr_, worker_env_->env, /*config=*/&config_proto,
-      gdef.versions().producer(), item->lib_def.get(),
-      graph_options.optimizer_options(), worker_env_->compute_pool, cluster_flr,
-      /*session_metadata=*/nullptr,
-      Rendezvous::Factory{
-          [this, session](const int64_t step_id, const DeviceMgr*,
-                          tsl::core::RefCountPtr<Rendezvous>* r) -> Status {
-            tsl::core::RefCountPtr<RemoteRendezvous> remote_r =
-                this->worker_env_->rendezvous_mgr->Find(step_id);
-            TF_RETURN_IF_ERROR(remote_r->Initialize(session));
-            *r = std::move(remote_r);
-            return OkStatus();
-          }}));
+      device_mgr_, worker_env_->env, gdef.versions().producer(),
+      item->lib_def.get(), graph_options.optimizer_options(),
+      worker_env_->compute_pool, cluster_flr));
 
   // Constructs the graph out of "gdef".
   Graph graph(OpRegistry::Global());
   GraphConstructorOptions opts;
   opts.allow_internal_ops = true;
   opts.expect_device_spec = true;
-  opts.validate_nodes = true;
   TF_RETURN_IF_ERROR(ConvertGraphDefToGraph(opts, gdef, &graph));
 
   // Splits "graph" into multiple subgraphs by device names.
@@ -178,7 +170,7 @@ Status GraphMgr::InitItem(const string& handle, const GraphDef& gdef,
       return PartitionOptions::kIllegalIncarnation;
     }
   };
-  popts.flib_def = item->lib_def.get();
+  popts.flib_def = &graph.flib_def();
   popts.control_flow_added = true;
   popts.scheduling_for_recvs = graph_options.enable_recv_scheduling();
   TF_RETURN_IF_ERROR(Partition(popts, &graph, &partitions));
@@ -244,33 +236,39 @@ Status GraphMgr::InitItem(const string& handle, const GraphDef& gdef,
     // Construct the root executor for the subgraph.
     params.device = unit->device;
     params.function_library = lib;
-    params.create_kernel =
-        [handle, lib, opseg](const std::shared_ptr<const NodeProperties>& props,
-                             OpKernel** kernel) {
-          // NOTE(mrry): We must not share function kernels (implemented
-          // using `CallOp`) between subgraphs, because `CallOp::handle_`
-          // is tied to a particular subgraph. Even if the function itself
-          // is stateful, the `CallOp` that invokes it is not.
-          if (!OpSegment::ShouldOwnKernel(lib, props->node_def.op())) {
-            return lib->CreateKernel(props, kernel);
-          }
-          auto create_fn = [lib, &props](OpKernel** kernel) {
-            return lib->CreateKernel(props, kernel);
-          };
-          // Kernels created for subgraph nodes need to be cached.  On
-          // cache miss, create_fn() is invoked to create a kernel based
-          // on the function library here + global op registry.
-          return opseg->FindOrCreate(handle, props->node_def.name(), kernel,
-                                     create_fn);
-        };
+    params.create_kernel = [handle, lib, opseg](const NodeDef& ndef,
+                                                OpKernel** kernel) {
+      // NOTE(mrry): We must not share function kernels (implemented
+      // using `CallOp`) between subgraphs, because `CallOp::handle_`
+      // is tied to a particular subgraph. Even if the function itself
+      // is stateful, the `CallOp` that invokes it is not.
+      if (!OpSegment::ShouldOwnKernel(lib, ndef.op())) {
+        return lib->CreateKernel(ndef, kernel);
+      }
+      auto create_fn = [lib, &ndef](OpKernel** kernel) {
+        return lib->CreateKernel(ndef, kernel);
+      };
+      // Kernels created for subgraph nodes need to be cached.  On
+      // cache miss, create_fn() is invoked to create a kernel based
+      // on the function library here + global op registry.
+      return opseg->FindOrCreate(handle, ndef.name(), kernel, create_fn);
+    };
     params.delete_kernel = [lib](OpKernel* kernel) {
       if (kernel && !OpSegment::ShouldOwnKernel(lib, kernel->type_string())) {
         delete kernel;
       }
     };
+    params.rendezvous_factory = [this, session](const int64 step_id,
+                                                const DeviceMgr*,
+                                                Rendezvous** r) -> Status {
+      auto* remote_r = this->worker_env_->rendezvous_mgr->Find(step_id);
+      TF_RETURN_IF_ERROR(remote_r->Initialize(session));
+      *r = remote_r;
+      return Status::OK();
+    };
 
     optimizer.Optimize(lib, worker_env_->env, params.device, &subgraph,
-                       GraphOptimizer::Options());
+                       /*shape_map=*/nullptr);
 
     // TensorFlow Debugger (tfdbg) inserts debug nodes in the graph.
     if (!debug_options.debug_tensor_watch_opts().empty()) {
@@ -281,26 +279,27 @@ Status GraphMgr::InitItem(const string& handle, const GraphDef& gdef,
     TF_RETURN_IF_ERROR(
         EnsureMemoryTypes(DeviceType(unit->device->device_type()),
                           unit->device->name(), subgraph.get()));
-    unit->graph = std::move(subgraph);
+    unit->graph = subgraph.get();
     unit->build_cost_model = graph_options.build_cost_model();
     if (unit->build_cost_model > 0) {
       skip_cost_models_ = false;
     }
-    TF_RETURN_IF_ERROR(NewLocalExecutor(params, *unit->graph, &unit->root));
+    TF_RETURN_IF_ERROR(
+        NewLocalExecutor(params, std::move(subgraph), &unit->root));
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 Status GraphMgr::Register(const string& handle, const GraphDef& gdef,
+                          WorkerSession* session,
                           const GraphOptions& graph_options,
                           const DebugOptions& debug_options,
-                          const ConfigProto& config_proto,
-                          int64_t collective_graph_key, WorkerSession* session,
+                          int64 collective_graph_key,
                           DistributedFunctionLibraryRuntime* cluster_flr,
                           string* graph_handle) {
   Item* item = new Item;
-  Status s = InitItem(handle, gdef, graph_options, debug_options, config_proto,
-                      collective_graph_key, session, cluster_flr, item);
+  Status s = InitItem(handle, gdef, session, graph_options, debug_options,
+                      collective_graph_key, cluster_flr, item);
   if (!s.ok()) {
     item->Unref();
     return s;
@@ -309,12 +308,11 @@ Status GraphMgr::Register(const string& handle, const GraphDef& gdef,
   // Inserts one item into table_.
   {
     mutex_lock l(mu_);
-    *graph_handle =
-        strings::Printf("%016llx", static_cast<long long>(++next_id_));
+    *graph_handle = strings::Printf("%016llx", ++next_id_);
     item->handle = *graph_handle;
     CHECK(table_.insert({*graph_handle, item}).second);
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 Status GraphMgr::Deregister(const string& handle) {
@@ -331,7 +329,7 @@ Status GraphMgr::Deregister(const string& handle) {
     table_.erase(iter);
   }
   item->Unref();
-  return OkStatus();
+  return Status::OK();
 }
 
 Status GraphMgr::DeregisterAll() {
@@ -347,11 +345,11 @@ Status GraphMgr::DeregisterAll() {
   for (auto item : items) {
     item->Unref();
   }
-  return OkStatus();
+  return Status::OK();
 }
 
-Status GraphMgr::SendInputs(const int64_t step_id, const NamedTensors& in) {
-  Rendezvous* rendezvous = worker_env_->rendezvous_mgr->Find(step_id).release();
+Status GraphMgr::SendInputs(const int64 step_id, const NamedTensors& in) {
+  Rendezvous* rendezvous = worker_env_->rendezvous_mgr->Find(step_id);
   std::vector<string> keys;
   std::vector<Tensor> tensors_to_send;
   keys.reserve(in.size());
@@ -369,15 +367,15 @@ Status GraphMgr::SendInputs(const int64_t step_id, const NamedTensors& in) {
   return s;
 }
 
-Status GraphMgr::RecvOutputs(const int64_t step_id, NamedTensors* out) {
-  Rendezvous* rendezvous = worker_env_->rendezvous_mgr->Find(step_id).release();
+Status GraphMgr::RecvOutputs(const int64 step_id, NamedTensors* out) {
+  Rendezvous* rendezvous = worker_env_->rendezvous_mgr->Find(step_id);
   Status s = RecvOutputsFromRendezvous(rendezvous, out, Rendezvous::Args());
   rendezvous->Unref();
   if (!s.ok()) {
     // Failing to fetch the outputs should not be possible, so rewrite the error
     // status to an INTERNAL error.
     s = errors::Internal("Failed to fetch outputs for step ", step_id,
-                         ". (Original error message: ", s.message(), ")");
+                         ". (Original error message: ", s.ToString(), ")");
   }
   size_t output_size = 0;
   for (auto& p : *out) {
@@ -387,9 +385,9 @@ Status GraphMgr::RecvOutputs(const int64_t step_id, NamedTensors* out) {
   return s;
 }
 
-void GraphMgr::RecvOutputsAsync(const int64_t step_id, NamedTensors* out,
+void GraphMgr::RecvOutputsAsync(const int64 step_id, NamedTensors* out,
                                 StatusCallback done) {
-  Rendezvous* rendezvous = worker_env_->rendezvous_mgr->Find(step_id).release();
+  Rendezvous* rendezvous = worker_env_->rendezvous_mgr->Find(step_id);
   std::vector<string> keys;
   std::vector<Tensor>* received_keys = new std::vector<Tensor>;
   keys.reserve(out->size());
@@ -403,7 +401,7 @@ void GraphMgr::RecvOutputsAsync(const int64_t step_id, NamedTensors* out,
       [done, rendezvous, received_keys, out, keys](const Status s) {
         rendezvous->Unref();
         size_t output_size = 0;
-        for (int i = 0, end = keys.size(); i < end; ++i) {
+        for (int i = 0; i < keys.size(); ++i) {
           (*out)[keys[i]] = (*received_keys)[i];
           output_size += (*out)[keys[i]].AllocatedBytes();
         }
@@ -413,22 +411,16 @@ void GraphMgr::RecvOutputsAsync(const int64_t step_id, NamedTensors* out,
       });
 }
 
-void GraphMgr::ExecuteAsync(
-    const string& handle, const int64_t step_id, const ExecutorOpts& opts,
-    const NamedTensors& in, WorkerSession* session,
-    StepStatsCollector* collector, MutableRunGraphResponseWrapper* response,
-    CancellationManager* cancellation_manager,
-    tsl::CoordinationServiceAgent* coordination_service_agent,
-    StatusCallback done) {
+void GraphMgr::ExecuteAsync(const string& handle, const int64 step_id,
+                            WorkerSession* session, const ExecutorOpts& opts,
+                            StepStatsCollector* collector,
+                            MutableRunGraphResponseWrapper* response,
+                            CancellationManager* cancellation_manager,
+                            const NamedTensors& in, StatusCallback done) {
   const uint64 start_time_usecs = Env::Default()->NowMicros();
-  profiler::TraceMeProducer activity(
-      // To TraceMeConsumers in ExecutorState::Process/Finish or RunGraphDone.
-      [step_id] {
-        return profiler::TraceMeEncode(
-            "RunGraph", {{"id", step_id}, {"_r", 1} /*root_event*/});
-      },
-      profiler::ContextType::kTfExecutor, step_id,
-      profiler::TraceMeLevel::kInfo);
+  string session_id_meta = strings::StrCat("RunGraph #id=", step_id, "#");
+  auto* activity = new profiler::TraceMe(absl::string_view(session_id_meta),
+                                         profiler::TraceMeLevel::kInfo);
   // Lookup an item. Holds one ref while executing.
   Item* item = nullptr;
   {
@@ -442,6 +434,7 @@ void GraphMgr::ExecuteAsync(
 
   if (item == nullptr) {
     done(errors::Aborted("Graph handle is not found: ", handle));
+    delete activity;
     return;
   }
 
@@ -457,8 +450,7 @@ void GraphMgr::ExecuteAsync(
     }
   }
 
-  RemoteRendezvous* rendezvous =
-      worker_env_->rendezvous_mgr->Find(step_id).release();
+  RemoteRendezvous* rendezvous = worker_env_->rendezvous_mgr->Find(step_id);
   Status s = rendezvous->Initialize(session);
   CollectiveExecutor::Handle* ce_handle =
       item->collective_graph_key != BuildGraphOptions::kNoCollectiveGraphKey
@@ -483,42 +475,33 @@ void GraphMgr::ExecuteAsync(
 
   if (!s.ok()) {
     done(s);
+    delete activity;
     delete ce_handle;
     item->Unref();
     rendezvous->Unref();
     return;
   }
 
-  StartParallelExecutors(
-      handle, step_id, item, rendezvous, ce_handle, collector, cost_graph,
-      cancellation_manager, session, start_time_usecs,
-      coordination_service_agent,
-      [item, rendezvous, ce_handle, done, start_time_usecs, input_size,
-       step_id](const Status& s) {
-        profiler::TraceMeConsumer activity(
-            // From TraceMeProducer in GraphMgr::ExecuteAsync.
-            [step_id] {
-              return profiler::TraceMeEncode("RunGraphDone", {{"id", step_id}});
-            },
-            profiler::ContextType::kTfExecutor, step_id,
-            profiler::TraceMeLevel::kInfo);
-        done(s);
-        metrics::RecordGraphInputTensors(input_size);
-        metrics::UpdateGraphExecTime(Env::Default()->NowMicros() -
-                                     start_time_usecs);
-        rendezvous->Unref();
-        item->Unref();
-        delete ce_handle;
-      });
+  StartParallelExecutors(handle, step_id, item, rendezvous, ce_handle,
+                         collector, cost_graph, cancellation_manager, session,
+                         [item, rendezvous, ce_handle, done, start_time_usecs,
+                          input_size, activity](const Status& s) {
+                           done(s);
+                           metrics::RecordGraphInputTensors(input_size);
+                           metrics::UpdateGraphExecTime(
+                               Env::Default()->NowMicros() - start_time_usecs);
+                           rendezvous->Unref();
+                           item->Unref();
+                           delete activity;
+                           delete ce_handle;
+                         });
 }
 
 void GraphMgr::StartParallelExecutors(
-    const string& handle, int64_t step_id, Item* item, Rendezvous* rendezvous,
+    const string& handle, int64 step_id, Item* item, Rendezvous* rendezvous,
     CollectiveExecutor::Handle* ce_handle, StepStatsCollector* collector,
     CostGraphDef* cost_graph, CancellationManager* cancellation_manager,
-    WorkerSession* session, int64_t start_time_usecs,
-    tsl::CoordinationServiceAgent* coordination_service_agent,
-    StatusCallback done) {
+    WorkerSession* session, StatusCallback done) {
   const int num_units = item->units.size();
   CHECK_GE(num_units, 1);
   ScopedStepContainer* step_container = new ScopedStepContainer(
@@ -541,9 +524,6 @@ void GraphMgr::StartParallelExecutors(
   args.stats_collector = collector;
   args.step_container = step_container;
   args.sync_on_finish = sync_on_finish_;
-  args.start_time_usecs = start_time_usecs;
-  args.coordination_service_agent = coordination_service_agent;
-
   if (LogMemory::IsEnabled()) {
     LogMemory::RecordStep(args.step_id, handle);
   }
@@ -574,14 +554,14 @@ void GraphMgr::BuildCostModel(Item* item, StepStatsCollector* collector,
     std::unordered_map<string, const Graph*> device_to_graph;
     for (const auto& unit : item->units) {
       if (unit.build_cost_model > 0) {
-        device_to_graph[unit.device->name()] = unit.graph.get();
+        device_to_graph[unit.device->name()] = unit.graph;
       }
     }
     collector->BuildCostModel(&cost_model_manager_, device_to_graph);
 
     if (cost_graph != nullptr) {
       for (const auto& unit : item->units) {
-        cost_model_manager_.AddToCostGraphDef(unit.graph.get(), cost_graph)
+        cost_model_manager_.AddToCostGraphDef(unit.graph, cost_graph)
             .IgnoreError();
       }
     }

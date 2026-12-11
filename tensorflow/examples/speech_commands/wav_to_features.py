@@ -27,6 +27,10 @@ bazel run tensorflow/examples/speech_commands:wav_to_features -- \
 --input_wav=my.wav --output_c_file=my_wav_data.c
 
 """
+from __future__ import absolute_import
+from __future__ import division
+from __future__ import print_function
+
 import argparse
 import os.path
 import sys
@@ -49,7 +53,7 @@ def wav_to_features(sample_rate, clip_duration_ms, window_size_ms,
     sample_rate: Expected sample rate of the wavs.
     clip_duration_ms: Expected duration in milliseconds of the wavs.
     window_size_ms: How long each spectrogram timeslice is.
-    window_stride_ms: How far to move in time between spectrogram timeslices.
+    window_stride_ms: How far to move in time between spectogram timeslices.
     feature_bin_count: How many bins to use for the feature fingerprint.
     quantize: Whether to train the model for eight-bit deployment.
     preprocess: Spectrogram processing mode; "mfcc", "average" or "micro".
@@ -113,7 +117,7 @@ def wav_to_features(sample_rate, clip_duration_ms, window_size_ms,
       for value in features.flatten():
         if i == 0:
           f.write('\n  ')
-        f.write('%f, ' % value)
+        f.write(' ,%f' % value)
         i = (i + 1) % 10
     f.write('\n};\n')
 
@@ -149,8 +153,7 @@ if __name__ == '__main__':
       '--window_stride_ms',
       type=float,
       default=10.0,
-      help='How far to move in time between spectrogram timeslices.',
-  )
+      help='How far to move in time between spectogram timeslices.',)
   parser.add_argument(
       '--feature_bin_count',
       type=int,

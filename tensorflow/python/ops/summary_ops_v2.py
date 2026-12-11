@@ -15,12 +15,20 @@
 
 """Operations to emit summaries."""
 
+from __future__ import absolute_import
+from __future__ import division
+from __future__ import print_function
+
 import abc
 import collections
 import functools
+import getpass
 import os
 import re
 import threading
+import time
+
+import six
 
 from tensorflow.core.framework import graph_pb2
 from tensorflow.core.framework import summary_pb2
@@ -34,13 +42,11 @@ from tensorflow.python.framework import smart_cond
 from tensorflow.python.framework import tensor_util
 from tensorflow.python.ops import array_ops
 from tensorflow.python.ops import control_flow_ops
-from tensorflow.python.ops import gen_resource_variable_ops
 from tensorflow.python.ops import gen_summary_ops
 from tensorflow.python.ops import math_ops
 from tensorflow.python.ops import resource_variable_ops
 from tensorflow.python.ops import summary_op_util
 from tensorflow.python.platform import tf_logging as logging
-from tensorflow.python.trackable import resource
 from tensorflow.python.training import training_util
 from tensorflow.python.util import deprecation
 from tensorflow.python.util import tf_contextlib
@@ -50,97 +56,43 @@ from tensorflow.python.util.tf_export import tf_export
 # as a legacy API for tf.contrib.summary in TF 1.x.
 _SUMMARY_WRITER_INIT_COLLECTION_NAME = "_SUMMARY_WRITER_V2"
 
-
-class _SummaryState(threading.local):
-
-  def __init__(self):
-    super(_SummaryState, self).__init__()
-    self.is_recording = None
-    # TODO(slebedev): why a separate flag for DS and is it on by default?
-    self.is_recording_distribution_strategy = True
-    self.writer = None
-    self.step = None
-
-
-_summary_state = _SummaryState()
-
-
-class _SummaryContextManager:
-  """Context manager to implement SummaryWriter.as_default()."""
-  # Note: this is a class so that it's possible to implement `set_as_default()`
-  # simply via `as_default().__enter__()`. We can't do that with @contextmanager
-  # because the `finally` block will be executed when the generator is GCed.
-
-  def __init__(self, writer, step=None):
-    self._writer = writer
-    self._step = step
-    self._old_writer = None
-    self._old_step = None
-
-  def __enter__(self):
-    self._old_writer = _summary_state.writer
-    _summary_state.writer = self._writer
-    if self._step is not None:
-      self._old_step = _summary_state.step
-      _summary_state.step = self._step
-    return self._writer
-
-  def __exit__(self, *exc):
-    # Flushes the summary writer in eager mode or in graph functions, but
-    # not in legacy graph mode (you're on your own there).
-    _summary_state.writer.flush()
-    _summary_state.writer = self._old_writer
-    if self._step is not None:
-      _summary_state.step = self._old_step
-    return False
+_EXPERIMENT_NAME_PATTERNS = re.compile(r"^[^\x00-\x1F<>]{0,256}$")
+_RUN_NAME_PATTERNS = re.compile(r"^[^\x00-\x1F<>]{0,512}$")
+_USER_NAME_PATTERNS = re.compile(r"^[a-z]([-a-z0-9]{0,29}[a-z0-9])?$", re.I)
 
 
 def _should_record_summaries_internal(default_state):
   """Returns boolean Tensor if summaries should/shouldn't be recorded.
 
-  Now the summary condition is decided by logical "and" of below conditions:
-  First, summary writer must be set. Given this constraint is met,
-  ctx.summary_recording and ctx.summary_recording_distribution_strategy.
-  The former one is usually set by user, and the latter one is controlled
-  by DistributionStrategy (tf.distribute.ReplicaContext).
+  Now the summary condition is decided by logical "and" of two conditions:
+  ctx.summary_recording and ctx.summary_recording_distribution_strategy. The
+  former one is usually set by user, and the latter one is controlled by
+  DistributionStrategy (tf.distribute.ReplicaContext).
 
   Args:
-    default_state: can be True or False. The default summary behavior when
-    summary writer is set and the user does not specify
-    ctx.summary_recording and ctx.summary_recording_distribution_strategy
-    is True.
+    default_state: can be True or False. The default summary behavior when user
+      does not specify ctx.summary_recording and
+      ctx.summary_recording_distribution_strategy is True.
   """
-  if _summary_state.writer is None:
-    return constant_op.constant(False)
-
-  if not callable(_summary_state.is_recording):
-    static_cond = tensor_util.constant_value(_summary_state.is_recording)
-    if static_cond is not None and not static_cond:
-      return constant_op.constant(False)
-
+  ctx = context.context()
   resolve = lambda x: x() if callable(x) else x
-  cond_distributed = resolve(_summary_state.is_recording_distribution_strategy)
-  cond = resolve(_summary_state.is_recording)
+  cond_distributed = resolve(ctx.summary_recording_distribution_strategy)
+  cond = resolve(ctx.summary_recording)
   if cond is None:
     cond = default_state
   return math_ops.logical_and(cond_distributed, cond)
 
 
-@tf_export("summary.should_record_summaries", v1=[])
-def should_record_summaries():
-  """Returns boolean Tensor which is True if summaries will be recorded.
+def _should_record_summaries_v2():
+  """Returns boolean Tensor which is true if summaries should be recorded.
 
-  If no default summary writer is currently registered, this always returns
-  False. Otherwise, this reflects the recording condition has been set via
-  `tf.summary.record_if()` (except that it may return False for some replicas
-  when using `tf.distribute.Strategy`). If no recording condition is active,
-  it defaults to True.
+  If no recording status has been set, this defaults to True, unlike the public
+  should_record_summaries().
   """
   return _should_record_summaries_internal(default_state=True)
 
 
-# Legacy symbol used by tf.contrib.summary.should_record_summaries.
-def _legacy_contrib_should_record_summaries():
+def should_record_summaries():
   """Returns boolean Tensor which is true if summaries should be recorded."""
   return _should_record_summaries_internal(default_state=False)
 
@@ -152,13 +104,7 @@ def record_if(condition):
 
   The provided value can be a python boolean, a scalar boolean Tensor, or
   or a callable providing such a value; if a callable is passed it will be
-  invoked on-demand to determine whether summary writing will occur.  Note that
-  when calling record_if() in an eager mode context, if you intend to provide a
-  varying condition like `step % 100 == 0`, you must wrap this in a
-  callable to avoid immediate eager evaluation of the condition.  In particular,
-  using a callable is the only way to have your condition evaluated as part of
-  the traced body of an @tf.function that is invoked from within the
-  `record_if()` context.
+  invoked on-demand to determine whether summary writing will occur.
 
   Args:
     condition: can be True, False, a bool Tensor, or a callable providing such.
@@ -167,17 +113,12 @@ def record_if(condition):
     Returns a context manager that sets this value on enter and restores the
     previous value on exit.
   """
-  old = _summary_state.is_recording
+  old = context.context().summary_recording
   try:
-    _summary_state.is_recording = condition
+    context.context().summary_recording = condition
     yield
   finally:
-    _summary_state.is_recording = old
-
-
-def has_default_writer():
-  """Returns a boolean indicating whether a default summary writer exists."""
-  return _summary_state.writer is not None
+    context.context().summary_recording = old
 
 
 # TODO(apassos) consider how to handle local step here.
@@ -210,7 +151,7 @@ def get_step():
     The step set by `tf.summary.experimental.set_step()` if one has been set,
     otherwise None.
   """
-  return _summary_state.step
+  return context.context().summary_step
 
 
 @tf_export("summary.experimental.set_step", v1=[])
@@ -229,66 +170,24 @@ def set_step(step):
   Args:
     step: An `int64`-castable default step value, or None to unset.
   """
-  _summary_state.step = step
+  context.context().summary_step = step
 
 
 @tf_export("summary.SummaryWriter", v1=[])
-class SummaryWriter(metaclass=abc.ABCMeta):
+@six.add_metaclass(abc.ABCMeta)
+class SummaryWriter(object):
   """Interface representing a stateful summary writer object."""
 
-  def set_as_default(self, step=None):
-    """Enables this summary writer for the current thread.
+  @abc.abstractmethod
+  def set_as_default(self):
+    """Enables this summary writer for the current thread."""
+    raise NotImplementedError()
 
-    For convenience, if `step` is not None, this function also sets a default
-    value for the `step` parameter used in summary-writing functions elsewhere
-    in the API so that it need not be explicitly passed in every such
-    invocation. The value can be a constant or a variable.
-
-    Note: when setting `step` in a @tf.function, the step value will be
-    captured at the time the function is traced, so changes to the step outside
-    the function will not be reflected inside the function unless using
-    a `tf.Variable` step.
-
-    Args:
-      step: An `int64`-castable default step value, or `None`. When not `None`,
-        the current step is modified to the given value. When `None`, the
-        current step is not modified.
-    """
-    self.as_default(step).__enter__()
-
-  def as_default(self, step=None):
-    """Returns a context manager that enables summary writing.
-
-    For convenience, if `step` is not None, this function also sets a default
-    value for the `step` parameter used in summary-writing functions elsewhere
-    in the API so that it need not be explicitly passed in every such
-    invocation. The value can be a constant or a variable.
-
-    Note: when setting `step` in a @tf.function, the step value will be
-    captured at the time the function is traced, so changes to the step outside
-    the function will not be reflected inside the function unless using
-    a `tf.Variable` step.
-
-    For example, `step` can be used as:
-
-    ```python
-    with writer_a.as_default(step=10):
-      tf.summary.scalar(tag, value)   # Logged to writer_a with step 10
-      with writer_b.as_default(step=20):
-        tf.summary.scalar(tag, value) # Logged to writer_b with step 20
-      tf.summary.scalar(tag, value)   # Logged to writer_a with step 10
-    ```
-
-    Args:
-      step: An `int64`-castable default step value, or `None`. When not `None`,
-        the current step is captured, replaced by a given one, and the original
-        one is restored when the context manager exits. When `None`, the current
-        step is not modified (and not restored when the context manager exits).
-
-    Returns:
-      The context manager.
-    """
-    return _SummaryContextManager(self, step)
+  @abc.abstractmethod
+  @tf_contextlib.contextmanager
+  def as_default(self):
+    """Returns a context manager that enables summary writing."""
+    raise NotImplementedError()
 
   def init(self):
     """Initializes the summary writer."""
@@ -303,140 +202,80 @@ class SummaryWriter(metaclass=abc.ABCMeta):
     raise NotImplementedError()
 
 
-class _ResourceSummaryWriter(SummaryWriter):
+class ResourceSummaryWriter(SummaryWriter):
   """Implementation of SummaryWriter using a SummaryWriterInterface resource."""
 
-  def __init__(self, create_fn, init_op_fn):
-    self._resource = create_fn()
+  def  __init__(self, shared_name, init_op_fn, name=None, v2=False):
+    self._resource = gen_summary_ops.summary_writer(
+        shared_name=shared_name, name=name)
+    # TODO(nickfelt): cache other constructed ops in graph mode
+    self._init_op_fn = init_op_fn
     self._init_op = init_op_fn(self._resource)
+    self._v2 = v2
     self._closed = False
     if context.executing_eagerly():
-      self._set_up_resource_deleter()
+      self._resource_deleter = resource_variable_ops.EagerResourceDeleter(
+          handle=self._resource, handle_device="cpu:0")
     else:
       ops.add_to_collection(_SUMMARY_WRITER_INIT_COLLECTION_NAME, self._init_op)
 
-  # Extension point to be overridden by subclasses to customize deletion.
+  def set_as_default(self):
+    """Enables this summary writer for the current thread."""
+    if self._v2 and context.executing_eagerly() and self._closed:
+      raise RuntimeError("SummaryWriter is already closed")
+    context.context().summary_writer = self
 
-  def _set_up_resource_deleter(self):
-    self._resource_deleter = resource_variable_ops.EagerResourceDeleter(
-        handle=self._resource, handle_device="cpu:0")
-
-  def set_as_default(self, step=None):
-    """See `SummaryWriter.set_as_default`."""
-    if context.executing_eagerly() and self._closed:
-      raise RuntimeError(f"SummaryWriter {self!r} is already closed")
-    super().set_as_default(step)
-
-  def as_default(self, step=None):
-    """See `SummaryWriter.as_default`."""
-    if context.executing_eagerly() and self._closed:
-      raise RuntimeError(f"SummaryWriter {self!r} is already closed")
-    return super().as_default(step)
+  @tf_contextlib.contextmanager
+  def as_default(self):
+    """Returns a context manager that enables summary writing."""
+    if self._v2 and context.executing_eagerly() and self._closed:
+      raise RuntimeError("SummaryWriter is already closed")
+    old = context.context().summary_writer
+    try:
+      context.context().summary_writer = self
+      yield self
+      # Flushes the summary writer in eager mode or in graph functions, but
+      # not in legacy graph mode (you're on your own there).
+      self.flush()
+    finally:
+      context.context().summary_writer = old
 
   def init(self):
-    """See `SummaryWriter.init`."""
-    if context.executing_eagerly() and self._closed:
-      raise RuntimeError(f"SummaryWriter {self!r} is already closed")
-    return self._init_op
+    """Initializes the summary writer."""
+    if self._v2:
+      if context.executing_eagerly() and self._closed:
+        raise RuntimeError("SummaryWriter is already closed")
+      return self._init_op
+    # Legacy behavior allows re-initializing the resource.
+    return self._init_op_fn(self._resource)
 
   def flush(self):
-    """See `SummaryWriter.flush`."""
-    if context.executing_eagerly() and self._closed:
+    """Flushes any buffered data."""
+    if self._v2 and context.executing_eagerly() and self._closed:
       return
-    with ops.device("cpu:0"):
-      return gen_summary_ops.flush_summary_writer(self._resource)
+    return _flush_fn(writer=self)
 
   def close(self):
-    """See `SummaryWriter.close`."""
-    if context.executing_eagerly() and self._closed:
+    """Flushes and closes the summary writer."""
+    if self._v2 and context.executing_eagerly() and self._closed:
       return
     try:
       with ops.control_dependencies([self.flush()]):
         with ops.device("cpu:0"):
           return gen_summary_ops.close_summary_writer(self._resource)
     finally:
-      if context.executing_eagerly():
+      if self._v2 and context.executing_eagerly():
         self._closed = True
 
 
-class _MultiMetaclass(
-    type(_ResourceSummaryWriter), type(resource.TrackableResource)):
-  pass
-
-
-class _TrackableResourceSummaryWriter(
-    _ResourceSummaryWriter,
-    resource.TrackableResource,
-    metaclass=_MultiMetaclass):
-  """A `_ResourceSummaryWriter` subclass that implements `TrackableResource`."""
-
-  def __init__(self, create_fn, init_op_fn):
-    # Resolve multiple inheritance via explicit calls to __init__() on parents.
-    resource.TrackableResource.__init__(self, device="/CPU:0")
-    self._create_fn = create_fn
-    self._init_op_fn = init_op_fn
-    # Pass .resource_handle into _ResourceSummaryWriter parent class rather than
-    # create_fn, to ensure it accesses the resource handle only through the
-    # cached property so that everything is using a single resource handle.
-    _ResourceSummaryWriter.__init__(
-        self, create_fn=lambda: self.resource_handle, init_op_fn=init_op_fn)
-
-  # Override for TrackableResource implementation.
-  def _create_resource(self):
-    return self._create_fn()
-
-  # Override for TrackableResource implementation.
-  def _initialize(self):
-    return self._init_op_fn(self.resource_handle)
-
-  # Override for TrackableResource implementation.
-  def _destroy_resource(self):
-    gen_resource_variable_ops.destroy_resource_op(
-        self.resource_handle, ignore_lookup_error=True)
-
-  def _set_up_resource_deleter(self):
-    # Override to suppress ResourceSummaryWriter implementation; we don't need
-    # the deleter since TrackableResource.__del__() handles it for us.
-    pass
-
-
-class _LegacyResourceSummaryWriter(SummaryWriter):
-  """Legacy resource-backed SummaryWriter for tf.contrib.summary."""
-
-  def  __init__(self, resource, init_op_fn):
-    self._resource = resource
-    self._init_op_fn = init_op_fn
-    init_op = self.init()
-    if context.executing_eagerly():
-      self._resource_deleter = resource_variable_ops.EagerResourceDeleter(
-          handle=self._resource, handle_device="cpu:0")
-    else:
-      ops.add_to_collection(_SUMMARY_WRITER_INIT_COLLECTION_NAME, init_op)
-
-  def init(self):
-    """See `SummaryWriter.init`."""
-    return self._init_op_fn(self._resource)
-
-  def flush(self):
-    """See `SummaryWriter.flush`."""
-    with ops.device("cpu:0"):
-      return gen_summary_ops.flush_summary_writer(self._resource)
-
-  def close(self):
-    """See `SummaryWriter.close`."""
-    with ops.control_dependencies([self.flush()]):
-      with ops.device("cpu:0"):
-        return gen_summary_ops.close_summary_writer(self._resource)
-
-
-class _NoopSummaryWriter(SummaryWriter):
+class NoopSummaryWriter(SummaryWriter):
   """A summary writer that does nothing, for create_noop_writer()."""
 
-  def set_as_default(self, step=None):
+  def set_as_default(self):
     pass
 
   @tf_contextlib.contextmanager
-  def as_default(self, step=None):
+  def as_default(self):
     yield
 
   def init(self):
@@ -478,18 +317,17 @@ def initialize(
   """
   if context.executing_eagerly():
     return
-  if _summary_state.writer is None:
+  if context.context().summary_writer is None:
     raise RuntimeError("No default tf.contrib.summary.SummaryWriter found")
   if session is None:
     session = ops.get_default_session()
     if session is None:
-      raise ValueError("Argument `session must be passed if no default "
-                       "session exists")
+      raise ValueError("session must be passed if no default session exists")
   session.run(summary_writer_initializer_op())
   if graph is not None:
     data = _serialize_graph(graph)
     x = array_ops.placeholder(dtypes.string)
-    session.run(graph_v1(x, 0), feed_dict={x: data})
+    session.run(_graph(x, 0), feed_dict={x: data})
 
 
 @tf_export("summary.create_file_writer", v1=[])
@@ -497,8 +335,7 @@ def create_file_writer_v2(logdir,
                           max_queue=None,
                           flush_millis=None,
                           filename_suffix=None,
-                          name=None,
-                          experimental_trackable=False):
+                          name=None):
   """Creates a summary file writer for the given log directory.
 
   Args:
@@ -508,15 +345,12 @@ def create_file_writer_v2(logdir,
     flush_millis: the largest interval between flushes. Defaults to 120,000.
     filename_suffix: optional suffix for the event file name. Defaults to `.v2`.
     name: a name for the op that creates the writer.
-    experimental_trackable: a boolean that controls whether the returned writer
-      will be a `TrackableResource`, which makes it compatible with SavedModel
-      when used as a `tf.Module` property.
 
   Returns:
     A SummaryWriter object.
   """
   if logdir is None:
-    raise ValueError("Argument `logdir` cannot be None")
+    raise ValueError("logdir cannot be None")
   inside_function = ops.inside_function()
   with ops.name_scope(name, "create_file_writer") as scope, ops.device("cpu:0"):
     # Run init inside an init_scope() to hoist it out of tf.functions.
@@ -535,29 +369,26 @@ def create_file_writer_v2(logdir,
         flush_millis = constant_op.constant(2 * 60 * 1000)
       if filename_suffix is None:
         filename_suffix = constant_op.constant(".v2")
-
-      def create_fn():
-        # Use unique shared_name to prevent resource sharing in eager mode, but
-        # otherwise use a fixed shared_name to allow SavedModel TF 1.x loading.
-        if context.executing_eagerly():
-          shared_name = context.anonymous_name()
-        else:
-          shared_name = ops.name_from_scope_name(scope)  # pylint: disable=protected-access
-        return gen_summary_ops.summary_writer(
-            shared_name=shared_name, name=name)
-
-      init_op_fn = functools.partial(
-          gen_summary_ops.create_summary_file_writer,
-          logdir=logdir,
-          max_queue=max_queue,
-          flush_millis=flush_millis,
-          filename_suffix=filename_suffix)
-      if experimental_trackable:
-        return _TrackableResourceSummaryWriter(
-            create_fn=create_fn, init_op_fn=init_op_fn)
+      # Prepend the PID and a process-local UID to the filename suffix to avoid
+      # filename collisions within the machine (the filename already contains
+      # the hostname to avoid cross-machine collisions).
+      unique_prefix = constant_op.constant(".%s.%s" % (os.getpid(), ops.uid()))
+      filename_suffix = unique_prefix + filename_suffix
+      # Use a unique shared_name to prevent resource sharing.
+      if context.executing_eagerly():
+        shared_name = context.shared_name()
       else:
-        return _ResourceSummaryWriter(
-            create_fn=create_fn, init_op_fn=init_op_fn)
+        shared_name = ops.name_from_scope_name(scope)  # pylint: disable=protected-access
+      return ResourceSummaryWriter(
+          shared_name=shared_name,
+          init_op_fn=functools.partial(
+              gen_summary_ops.create_summary_file_writer,
+              logdir=logdir,
+              max_queue=max_queue,
+              flush_millis=flush_millis,
+              filename_suffix=filename_suffix),
+          name=name,
+          v2=True)
 
 
 def create_file_writer(logdir,
@@ -586,7 +417,7 @@ def create_file_writer(logdir,
     summary writer.
   """
   if logdir is None:
-    return _NoopSummaryWriter()
+    return NoopSummaryWriter()
   logdir = str(logdir)
   with ops.device("cpu:0"):
     if max_queue is None:
@@ -597,9 +428,8 @@ def create_file_writer(logdir,
       filename_suffix = constant_op.constant(".v2")
     if name is None:
       name = "logdir:" + logdir
-    resource = gen_summary_ops.summary_writer(shared_name=name)
-    return _LegacyResourceSummaryWriter(
-        resource=resource,
+    return ResourceSummaryWriter(
+        shared_name=name,
         init_op_fn=functools.partial(
             gen_summary_ops.create_summary_file_writer,
             logdir=logdir,
@@ -608,18 +438,70 @@ def create_file_writer(logdir,
             filename_suffix=filename_suffix))
 
 
+def create_db_writer(db_uri,
+                     experiment_name=None,
+                     run_name=None,
+                     user_name=None,
+                     name=None):
+  """Creates a summary database writer in the current context.
+
+  This can be used to write tensors from the execution graph directly
+  to a database. Only SQLite is supported right now. This function
+  will create the schema if it doesn't exist. Entries in the Users,
+  Experiments, and Runs tables will be created automatically if they
+  don't already exist.
+
+  Args:
+    db_uri: For example "file:/tmp/foo.sqlite".
+    experiment_name: Defaults to YYYY-MM-DD in local time if None.
+      Empty string means the Run will not be associated with an
+      Experiment. Can't contain ASCII control characters or <>. Case
+      sensitive.
+    run_name: Defaults to HH:MM:SS in local time if None. Empty string
+      means a Tag will not be associated with any Run. Can't contain
+      ASCII control characters or <>. Case sensitive.
+    user_name: Defaults to system username if None. Empty means the
+      Experiment will not be associated with a User. Must be valid as
+      both a DNS label and Linux username.
+    name: Shared name for this SummaryWriter resource stored to default
+      `tf.Graph`.
+
+  Returns:
+    A `tf.summary.SummaryWriter` instance.
+  """
+  with ops.device("cpu:0"):
+    if experiment_name is None:
+      experiment_name = time.strftime("%Y-%m-%d", time.localtime(time.time()))
+    if run_name is None:
+      run_name = time.strftime("%H:%M:%S", time.localtime(time.time()))
+    if user_name is None:
+      user_name = getpass.getuser()
+    experiment_name = _cleanse_string(
+        "experiment_name", _EXPERIMENT_NAME_PATTERNS, experiment_name)
+    run_name = _cleanse_string("run_name", _RUN_NAME_PATTERNS, run_name)
+    user_name = _cleanse_string("user_name", _USER_NAME_PATTERNS, user_name)
+    return ResourceSummaryWriter(
+        shared_name=name,
+        init_op_fn=functools.partial(
+            gen_summary_ops.create_summary_db_writer,
+            db_uri=db_uri,
+            experiment_name=experiment_name,
+            run_name=run_name,
+            user_name=user_name))
+
+
 @tf_export("summary.create_noop_writer", v1=[])
 def create_noop_writer():
   """Returns a summary writer that does nothing.
 
   This is useful as a placeholder in code that expects a context manager.
   """
-  return _NoopSummaryWriter()
+  return NoopSummaryWriter()
 
 
 def _cleanse_string(name, pattern, value):
-  if isinstance(value, str) and pattern.search(value) is None:
-    raise ValueError(f"{name} ({value}) must match {pattern.pattern}")
+  if isinstance(value, six.string_types) and pattern.search(value) is None:
+    raise ValueError("%s (%s) must match %s" % (name, value, pattern.pattern))
   return ops.convert_to_tensor(value, dtypes.string)
 
 
@@ -700,7 +582,7 @@ def summary_scope(name, default_name="summary", values=None):
   # Strip illegal characters from the scope name, and if that leaves nothing,
   # use None instead so we pick up the default name.
   name = _INVALID_SCOPE_CHARACTERS.sub("", name) or None
-  with ops.name_scope(name, default_name, values, skip_on_eager=False) as scope:
+  with ops.name_scope(name, default_name, values) as scope:
     yield tag, scope
 
 
@@ -715,10 +597,7 @@ def write(tag, tensor, step=None, metadata=None, name=None):
   Args:
     tag: string tag used to identify the summary (e.g. in TensorBoard), usually
       generated with `tf.summary.summary_scope`
-    tensor: the Tensor holding the summary data to write or a callable that
-      returns this Tensor. If a callable is passed, it will only be called when
-      a default SummaryWriter exists and the recording condition specified by
-      `record_if()` is met.
+    tensor: the Tensor holding the summary data to write
     step: Explicit `int64`-castable monotonic step value for this summary. If
       omitted, this defaults to `tf.summary.experimental.get_step()`, which must
       not be None.
@@ -734,10 +613,13 @@ def write(tag, tensor, step=None, metadata=None, name=None):
       `tf.summary.experimental.get_step()` is None.
   """
   with ops.name_scope(name, "write_summary") as scope:
-    if _summary_state.writer is None:
+    if context.context().summary_writer is None:
       return constant_op.constant(False)
     if step is None:
       step = get_step()
+      if step is None:
+        raise ValueError("No step set via 'step' argument or "
+                         "tf.summary.experimental.set_step()")
     if metadata is None:
       serialized_metadata = b""
     elif hasattr(metadata, "SerializeToString"):
@@ -747,30 +629,24 @@ def write(tag, tensor, step=None, metadata=None, name=None):
 
     def record():
       """Record the actual summary and return True."""
-      if step is None:
-        raise ValueError("No step set. Please specify one either through the "
-                         "`step` argument or through "
-                         "tf.summary.experimental.set_step()")
-
       # Note the identity to move the tensor to the CPU.
       with ops.device("cpu:0"):
-        summary_tensor = tensor() if callable(tensor) else array_ops.identity(
-            tensor)
         write_summary_op = gen_summary_ops.write_summary(
-            _summary_state.writer._resource,  # pylint: disable=protected-access
+            context.context().summary_writer._resource,  # pylint: disable=protected-access
             step,
-            summary_tensor,
+            array_ops.identity(tensor),
             tag,
             serialized_metadata,
             name=scope)
         with ops.control_dependencies([write_summary_op]):
           return constant_op.constant(True)
 
-    op = smart_cond.smart_cond(
-        should_record_summaries(), record, _nothing, name="summary_cond")
-    if not context.executing_eagerly():
-      ops.add_to_collection(ops.GraphKeys._SUMMARY_COLLECTION, op)  # pylint: disable=protected-access
-    return op
+    with ops.device("cpu:0"):
+      op = smart_cond.smart_cond(
+          _should_record_summaries_v2(), record, _nothing, name="summary_cond")
+      if not context.executing_eagerly():
+        ops.add_to_collection(ops.GraphKeys._SUMMARY_COLLECTION, op)  # pylint: disable=protected-access
+      return op
 
 
 @tf_export("summary.experimental.write_raw_pb", v1=[])
@@ -797,13 +673,12 @@ def write_raw_pb(tensor, step=None, name=None):
       `tf.summary.experimental.get_step()` is None.
   """
   with ops.name_scope(name, "write_raw_pb") as scope:
-    if _summary_state.writer is None:
+    if context.context().summary_writer is None:
       return constant_op.constant(False)
     if step is None:
       step = get_step()
       if step is None:
-        raise ValueError("No step set. Please specify one either through the "
-                         "`step` argument or through "
+        raise ValueError("No step set via 'step' argument or "
                          "tf.summary.experimental.set_step()")
 
     def record():
@@ -811,7 +686,7 @@ def write_raw_pb(tensor, step=None, name=None):
       # Note the identity to move the tensor to the CPU.
       with ops.device("cpu:0"):
         raw_summary_op = gen_summary_ops.write_raw_proto_summary(
-            _summary_state.writer._resource,  # pylint: disable=protected-access
+            context.context().summary_writer._resource,  # pylint: disable=protected-access
             step,
             array_ops.identity(tensor),
             name=scope)
@@ -820,7 +695,7 @@ def write_raw_pb(tensor, step=None, name=None):
 
     with ops.device("cpu:0"):
       op = smart_cond.smart_cond(
-          should_record_summaries(), record, _nothing, name="summary_cond")
+          _should_record_summaries_v2(), record, _nothing, name="summary_cond")
       if not context.executing_eagerly():
         ops.add_to_collection(ops.GraphKeys._SUMMARY_COLLECTION, op)  # pylint: disable=protected-access
       return op
@@ -848,11 +723,11 @@ def summary_writer_function(name, tensor, function, family=None):
       with ops.control_dependencies([function(tag, scope)]):
         return constant_op.constant(True)
 
-  if _summary_state.writer is None:
+  if context.context().summary_writer is None:
     return control_flow_ops.no_op()
   with ops.device("cpu:0"):
     op = smart_cond.smart_cond(
-        _legacy_contrib_should_record_summaries(), record, _nothing, name="")
+        should_record_summaries(), record, _nothing, name="")
     if not context.executing_eagerly():
       ops.add_to_collection(ops.GraphKeys._SUMMARY_COLLECTION, op)  # pylint: disable=protected-access
   return op
@@ -870,7 +745,7 @@ def generic(name, tensor, metadata=None, family=None, step=None):
       serialized_metadata = metadata
     # Note the identity to move the tensor to the CPU.
     return gen_summary_ops.write_summary(
-        _summary_state.writer._resource,  # pylint: disable=protected-access
+        context.context().summary_writer._resource,  # pylint: disable=protected-access
         _choose_step(step),
         array_ops.identity(tensor),
         tag,
@@ -902,7 +777,7 @@ def scalar(name, tensor, family=None, step=None):
   def function(tag, scope):
     # Note the identity to move the tensor to the CPU.
     return gen_summary_ops.write_scalar_summary(
-        _summary_state.writer._resource,  # pylint: disable=protected-access
+        context.context().summary_writer._resource,  # pylint: disable=protected-access
         _choose_step(step),
         tag,
         array_ops.identity(tensor),
@@ -917,7 +792,7 @@ def histogram(name, tensor, family=None, step=None):
   def function(tag, scope):
     # Note the identity to move the tensor to the CPU.
     return gen_summary_ops.write_histogram_summary(
-        _summary_state.writer._resource,  # pylint: disable=protected-access
+        context.context().summary_writer._resource,  # pylint: disable=protected-access
         _choose_step(step),
         tag,
         array_ops.identity(tensor),
@@ -934,7 +809,7 @@ def image(name, tensor, bad_color=None, max_images=3, family=None, step=None):
                   if bad_color is None else bad_color)
     # Note the identity to move the tensor to the CPU.
     return gen_summary_ops.write_image_summary(
-        _summary_state.writer._resource,  # pylint: disable=protected-access
+        context.context().summary_writer._resource,  # pylint: disable=protected-access
         _choose_step(step),
         tag,
         array_ops.identity(tensor),
@@ -951,7 +826,7 @@ def audio(name, tensor, sample_rate, max_outputs, family=None, step=None):
   def function(tag, scope):
     # Note the identity to move the tensor to the CPU.
     return gen_summary_ops.write_audio_summary(
-        _summary_state.writer._resource,  # pylint: disable=protected-access
+        context.context().summary_writer._resource,  # pylint: disable=protected-access
         _choose_step(step),
         tag,
         array_ops.identity(tensor),
@@ -962,7 +837,7 @@ def audio(name, tensor, sample_rate, max_outputs, family=None, step=None):
   return summary_writer_function(name, tensor, function, family=family)
 
 
-def graph_v1(param, step=None, name=None):
+def graph(param, step=None, name=None):
   """Writes a TensorFlow graph to the summary interface.
 
   The graph summary is, strictly speaking, not a summary. Conditions
@@ -993,10 +868,9 @@ def graph_v1(param, step=None, name=None):
     TypeError: If `param` isn't already a `tf.Tensor` in graph mode.
   """
   if not context.executing_eagerly() and not isinstance(param, ops.Tensor):
-    raise TypeError("graph() needs a argument `param` to be tf.Tensor "
-                    "(e.g. tf.placeholder) in graph mode, but received "
-                    f"param={param} of type {type(param).__name__}.")
-  writer = _summary_state.writer
+    raise TypeError("graph() needs a tf.Tensor (e.g. tf.placeholder) in graph "
+                    "mode, but was: %s" % type(param))
+  writer = context.context().summary_writer
   if writer is None:
     return control_flow_ops.no_op()
   with ops.device("cpu:0"):
@@ -1008,73 +882,7 @@ def graph_v1(param, step=None, name=None):
         writer._resource, _choose_step(step), tensor, name=name)  # pylint: disable=protected-access
 
 
-@tf_export("summary.graph", v1=[])
-def graph(graph_data):
-  """Writes a TensorFlow graph summary.
-
-  Write an instance of `tf.Graph` or `tf.compat.v1.GraphDef` as summary only
-  in an eager mode. Please prefer to use the trace APIs (`tf.summary.trace_on`,
-  `tf.summary.trace_off`, and `tf.summary.trace_export`) when using
-  `tf.function` which can automatically collect and record graphs from
-  executions.
-
-  Usage Example:
-  ```py
-  writer = tf.summary.create_file_writer("/tmp/mylogs")
-
-  @tf.function
-  def f():
-    x = constant_op.constant(2)
-    y = constant_op.constant(3)
-    return x**y
-
-  with writer.as_default():
-    tf.summary.graph(f.get_concrete_function().graph)
-
-  # Another example: in a very rare use case, when you are dealing with a TF v1
-  # graph.
-  graph = tf.Graph()
-  with graph.as_default():
-    c = tf.constant(30.0)
-  with writer.as_default():
-    tf.summary.graph(graph)
-  ```
-
-  Args:
-    graph_data: The TensorFlow graph to write, as a `tf.Graph` or a
-      `tf.compat.v1.GraphDef`.
-
-  Returns:
-    True on success, or False if no summary was written because no default
-    summary writer was available.
-
-  Raises:
-    ValueError: `graph` summary API is invoked in a graph mode.
-  """
-  if not context.executing_eagerly():
-    raise ValueError("graph() cannot be invoked inside a graph context.")
-  writer = _summary_state.writer
-  if writer is None:
-    return constant_op.constant(False)
-  with ops.device("cpu:0"):
-    if not should_record_summaries():
-      return constant_op.constant(False)
-
-    if isinstance(graph_data, (ops.Graph, graph_pb2.GraphDef)):
-      tensor = ops.convert_to_tensor(
-          _serialize_graph(graph_data), dtypes.string)
-    else:
-      raise ValueError("Argument 'graph_data' is not tf.Graph or "
-                       "tf.compat.v1.GraphDef. Received graph_data="
-                       f"{graph_data} of type {type(graph_data).__name__}.")
-
-    gen_summary_ops.write_graph_summary(
-        writer._resource,  # pylint: disable=protected-access
-        # Graph does not have step. Set to 0.
-        0,
-        tensor,
-    )
-    return constant_op.constant(True)
+_graph = graph  # for functions with a graph parameter
 
 
 def import_event(tensor, name=None):
@@ -1093,7 +901,7 @@ def import_event(tensor, name=None):
     The created `tf.Operation`.
   """
   return gen_summary_ops.import_event(
-      _summary_state.writer._resource, tensor, name=name)  # pylint: disable=protected-access
+      context.context().summary_writer._resource, tensor, name=name)  # pylint: disable=protected-access
 
 
 @tf_export("summary.flush", v1=[])
@@ -1103,47 +911,28 @@ def flush(writer=None, name=None):
   This operation blocks until that finishes.
 
   Args:
-    writer: The `tf.summary.SummaryWriter` to flush. If None, the current
-      default writer will be used instead; if there is no current writer, this
-      returns `tf.no_op`.
-    name: Ignored legacy argument for a name for the operation.
+    writer: The `tf.summary.SummaryWriter` resource to flush.
+      The thread default will be used if this parameter is None.
+      Otherwise a `tf.no_op` is returned.
+    name: A name for the operation (optional).
 
   Returns:
     The created `tf.Operation`.
   """
-  del name  # unused
   if writer is None:
-    writer = _summary_state.writer
+    writer = context.context().summary_writer
     if writer is None:
       return control_flow_ops.no_op()
-  if isinstance(writer, SummaryWriter):
-    return writer.flush()
-  raise ValueError("Invalid argument to flush(): %r" % (writer,))
-
-
-def legacy_raw_flush(writer=None, name=None):
-  """Legacy version of flush() that accepts a raw resource tensor for `writer`.
-
-  Do not use this function in any new code. Not supported and not part of the
-  public TF APIs.
-
-  Args:
-    writer: The `tf.summary.SummaryWriter` to flush. If None, the current
-      default writer will be used instead; if there is no current writer, this
-      returns `tf.no_op`. For this legacy version only, also accepts a raw
-      resource tensor pointing to the underlying C++ writer resource.
-    name: Ignored legacy argument for a name for the operation.
-
-  Returns:
-    The created `tf.Operation`.
-  """
-  if writer is None or isinstance(writer, SummaryWriter):
-    # Forward to the TF2 implementation of flush() when possible.
-    return flush(writer, name)
+  if isinstance(writer, ResourceSummaryWriter):
+    resource = writer._resource  # pylint: disable=protected-access
   else:
-    # Legacy fallback in case we were passed a raw resource tensor.
-    with ops.device("cpu:0"):
-      return gen_summary_ops.flush_summary_writer(writer, name=name)
+    # Assume we were passed a raw resource tensor.
+    resource = writer
+  with ops.device("cpu:0"):
+    return gen_summary_ops.flush_summary_writer(resource, name=name)
+
+
+_flush_fn = flush  # for within SummaryWriter.flush()
 
 
 def eval_dir(model_dir, name=None):
@@ -1186,17 +975,17 @@ def _check_create_file_writer_args(inside_function, **kwargs):
     ValueError: if the arguments are graph tensors.
   """
   for arg_name, arg in kwargs.items():
-    if not isinstance(arg, ops.EagerTensor) and tensor_util.is_tf_type(arg):
+    if not isinstance(arg, ops.EagerTensor) and tensor_util.is_tensor(arg):
       if inside_function:
         raise ValueError(
-            f"Invalid graph Tensor argument '{arg_name}={arg}' to "
-            "create_file_writer() inside an @tf.function. The create call will "
-            "be lifted into the outer eager execution context, so it cannot "
-            "consume graph tensors defined inside the function body.")
+            "Invalid graph Tensor argument \"%s=%s\" to create_file_writer() "
+            "inside an @tf.function. The create call will be lifted into the "
+            "outer eager execution context, so it cannot consume graph tensors "
+            "defined inside the function body." % (arg_name, arg))
       else:
         raise ValueError(
-            f"Invalid graph Tensor argument '{arg_name}={arg}' to eagerly "
-            "executed create_file_writer().")
+            "Invalid graph Tensor argument \"%s=%s\" to eagerly executed "
+            "create_file_writer()." % (arg_name, arg))
 
 
 def run_metadata(name, data, step=None):
@@ -1284,6 +1073,53 @@ def run_metadata_graphs(name, data, step=None):
         metadata=summary_metadata)
 
 
+def keras_model(name, data, step=None):
+  """Writes a Keras model as JSON to as a Summary.
+
+  Writing the Keras model configuration allows the TensorBoard graph plugin to
+  render a conceptual graph, as opposed to graph of ops. In case the model fails
+  to serialze as JSON, it ignores and returns False.
+
+  Args:
+    name: A name for this summary. The summary tag used for TensorBoard will be
+      this name prefixed by any active name scopes.
+    data: A Keras Model to write.
+    step: Explicit `int64`-castable monotonic step value for this summary. If
+      omitted, this defaults to `tf.summary.experimental.get_step()`, which must
+      not be None.
+
+  Returns:
+    True on success, or False if no summary was written because no default
+    summary writer was available.
+
+  Raises:
+    ValueError: if a default writer exists, but no step was provided and
+      `tf.summary.experimental.get_step()` is None.
+  """
+  summary_metadata = summary_pb2.SummaryMetadata()
+  # Hard coding a plugin name. Please refer to go/tb-plugin-name-hardcode for
+  # the rationale.
+  summary_metadata.plugin_data.plugin_name = "graph_keras_model"
+  # version number = 1
+  summary_metadata.plugin_data.content = b"1"
+
+  try:
+    json_string = data.to_json()
+  except Exception as exc:  # pylint: disable=broad-except
+    # An exception should not break a model code.
+    logging.warn("Model failed to serialize as JSON. Ignoring... %s" % exc)
+    return False
+
+  with summary_scope(name, "graph_keras_model", [data, step]) as (tag, _):
+    with ops.device("cpu:0"):
+      tensor = constant_op.constant(json_string, dtype=dtypes.string)
+    return write(
+        tag=tag,
+        tensor=tensor,
+        step=step,
+        metadata=summary_metadata)
+
+
 _TraceContext = collections.namedtuple("TraceContext", ("graph", "profiler"))
 _current_trace_context_lock = threading.Lock()
 _current_trace_context = None
@@ -1295,7 +1131,7 @@ def trace_on(graph=True, profiler=False):  # pylint: disable=redefined-outer-nam
 
   Must be invoked in eager mode.
 
-  When enabled, TensorFlow runtime will collect information that can later be
+  When enabled, TensorFlow runtime will collection information that can later be
   exported and consumed by TensorBoard. The trace is activated across the entire
   TensorFlow runtime and affects all threads of execution.
 
@@ -1315,7 +1151,7 @@ def trace_on(graph=True, profiler=False):  # pylint: disable=redefined-outer-nam
   if ops.inside_function():
     logging.warn("Cannot enable trace inside a tf.function.")
     return
-  if not context.executing_eagerly():
+  if not context.context().executing_eagerly():
     logging.warn("Must enable trace in eager mode.")
     return
 
@@ -1360,17 +1196,16 @@ def trace_export(name, step=None, profiler_outdir=None):
   if ops.inside_function():
     logging.warn("Cannot export trace inside a tf.function.")
     return
-  if not context.executing_eagerly():
+  if not context.context().executing_eagerly():
     logging.warn("Can only export trace while executing eagerly.")
     return
 
   with _current_trace_context_lock:
     if _current_trace_context is None:
-      raise ValueError("Must enable trace before export through "
-                       "tf.summary.trace_on.")
+      raise ValueError("Must enable trace before export.")
     graph, profiler = _current_trace_context  # pylint: disable=redefined-outer-name
     if profiler and profiler_outdir is None:
-      raise ValueError("Argument `profiler_outdir` is not specified.")
+      raise ValueError("Required profiler_outdir is not specified")
 
   run_meta = context.context().export_run_metadata()
 
@@ -1390,17 +1225,14 @@ def trace_off():
   """Stops the current trace and discards any collected information."""
   global _current_trace_context
   with _current_trace_context_lock:
-    if _current_trace_context is None:
-      return  # tracing already off
-    graph, profiler = _current_trace_context  # pylint: disable=redefined-outer-name, unpacking-non-sequence
     _current_trace_context = None
 
-  if graph:
-    # Disabling run_metadata disables graph collection as well.
-    context.context().disable_run_metadata()
+  # Disabling run_metadata disables graph collection as well.
+  context.context().disable_run_metadata()
 
-  if profiler:
-    try:
-      _profiler.stop()
-    except _profiler.ProfilerNotRunningError:
-      pass
+  # profiler only has start and stop. One needs to stop in order to export
+  # and stopping when it is not running will raise an error.
+  try:
+    _profiler.stop()
+  except _profiler.ProfilerNotRunningError:
+    pass

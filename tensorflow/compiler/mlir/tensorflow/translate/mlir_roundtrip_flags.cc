@@ -15,169 +15,154 @@ limitations under the License.
 
 #include "tensorflow/compiler/mlir/tensorflow/translate/mlir_roundtrip_flags.h"
 
-#include <optional>
-#include <ostream>
-#include <sstream>
-#include <type_traits>
-#include <utility>
-
 #include "absl/algorithm/container.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
 #include "absl/strings/str_split.h"
-#include "llvm/ADT/STLExtras.h"
 #include "tensorflow/compiler/xla/status_macros.h"
 #include "tensorflow/core/framework/tensor_shape.pb.h"
 #include "tensorflow/core/framework/types.h"
 #include "tensorflow/core/framework/types.pb.h"
 #include "tensorflow/core/lib/core/errors.h"
-#include "tensorflow/core/platform/errors.h"
 #include "tensorflow/core/platform/types.h"
 
 namespace tensorflow {
 
-std::string GraphImportConfig::str() const {
-  std::ostringstream ss;
-
-  ss << "graph_func_name: " << graph_func_name;
-  InputArrays inputs;
-  ss << "\ninputs: ";
-  for (auto& it : inputs) {
-    ss << "\n\t" << it.first << " -> "
-       << DataTypeString(it.second.imported_dtype) << " "
-       << it.second.shape.DebugString();
+bool IsQuantizationType(DataType dtype) {
+  switch (dtype) {
+    case DT_QINT8:
+    case DT_QUINT8:
+    case DT_QINT16:
+    case DT_QUINT16:
+    case DT_QINT32:
+      return true;
+    default:
+      return false;
   }
-  ss << "\noutputs:";
-  for (auto& output : outputs) ss << " " << output;
-  ss << "\ncontrol_outputs:";
-  for (auto& output : control_outputs) ss << " " << output;
-  ss << "\nprune_unused_nodes: " << prune_unused_nodes;
-  ss << "\nconvert_legacy_fed_inputs: " << convert_legacy_fed_inputs;
-  ss << "\ngraph_as_function: " << graph_as_function;
-  ss << "\nupgrade_legacy: " << upgrade_legacy;
-  ss << "\nrestrict_functionalization_to_compiled_nodes: "
-     << restrict_functionalization_to_compiled_nodes;
-  ss << "\nenable_shape_inference: " << enable_shape_inference;
-  ss << "\nunconditionally_use_set_output_shapes: "
-     << unconditionally_use_set_output_shapes;
-  ss << "\nxla_compile_device_type: " << xla_compile_device_type;
+}
 
-  return ss.str();
+int64_t GetQuantizationTypeWidth(DataType dtype) {
+  switch (dtype) {
+    case DT_QINT8:
+    case DT_QUINT8:
+      return 8;
+    case DT_QINT16:
+    case DT_QUINT16:
+      return 16;
+    case DT_QINT32:
+      return 32;
+    default:
+      return 0;
+  }
 }
 
 Status ParseOutputArrayInfo(absl::string_view array_names,
-                            std::vector<string>* outputs) {
-  TF_RETURN_IF_ERROR(ParseNodeNames(array_names, *outputs));
-  return OkStatus();
+                            absl::flat_hash_set<string>* array,
+                            std::vector<string>* order) {
+  std::vector<string> output_names = absl::StrSplit(array_names, ',');
+  return ParseOutputArrayInfo(output_names, array, order);
 }
 
 Status ParseOutputArrayInfo(const std::vector<string>& output_names,
-                            std::vector<string>* outputs) {
+                            absl::flat_hash_set<string>* array,
+                            std::vector<string>* order) {
   for (auto& output_name : output_names) {
     if (output_name.empty()) continue;
-    outputs->push_back(output_name);
+    array->insert(string(*absl::StrSplit(output_name, ':').begin()));
+    order->push_back(output_name);
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 Status ParseInputArrayInfo(absl::string_view array_names,
                            absl::string_view data_types,
                            absl::string_view shapes,
-                           GraphImportConfig::InputArrays* inputs) {
-  std::vector<string> node_names;
-  std::vector<string> node_dtypes;
-  std::vector<std::optional<std::vector<int>>> node_shapes;
-  TF_RETURN_IF_ERROR(ParseNodeNames(array_names, node_names));
-  TF_RETURN_IF_ERROR(ParseNodeDataTypes(data_types, node_dtypes));
-  TF_RETURN_IF_ERROR(ParseNodeShapes(shapes, node_shapes));
-  return ParseInputArrayInfo(node_names, node_dtypes, node_shapes, inputs);
-}
+                           absl::string_view inference_type,
+                           absl::string_view min_values,
+                           absl::string_view max_values,
+                           NodeSpecs::InputArrays* inputs) {
+  std::vector<string> node_names = absl::StrSplit(array_names, ',');
+  std::vector<string> node_dtypes = absl::StrSplit(data_types, ',');
 
-static StatusOr<std::vector<int>> ParseShapeStr(
-    absl::string_view node_shapes_str) {
-  std::vector<int> dims;
-  for (absl::string_view dim_str : absl::StrSplit(node_shapes_str, ',')) {
-    // Treats empty input shape as scalar
-    if (dim_str.empty()) continue;
-    if (dim_str == "?") {
-      dims.push_back(-1);
-      continue;
+  std::vector<string> node_shapes_str = absl::StrSplit(shapes, ':');
+  std::vector<std::vector<int>> node_shapes;
+  for (int i = 0; i < node_shapes_str.size(); i++) {
+    std::vector<int> dims;
+    for (auto& dim_str : absl::StrSplit(node_shapes_str[i], ',')) {
+      // Treats empty input shape as scalar
+      if (dim_str.empty()) continue;
+      int size;
+      TF_RET_CHECK(absl::SimpleAtoi(dim_str, &size));
+      dims.push_back(size);
     }
-    int size;
-    TF_RET_CHECK(absl::SimpleAtoi(dim_str, &size));
-    dims.push_back(size);
+    node_shapes.push_back(dims);
   }
-  return dims;
+
+  std::vector<float> node_mins;
+  if (!min_values.empty()) {
+    std::vector<string> node_mins_str = absl::StrSplit(min_values, ',');
+    for (int i = 0; i < node_mins_str.size(); i++) {
+      double value;
+      TF_RET_CHECK(absl::SimpleAtod(node_mins_str[i], &value));
+      node_mins.push_back(value);
+    }
+  }
+
+  std::vector<float> node_maxs;
+  if (!max_values.empty()) {
+    std::vector<string> node_maxs_str = absl::StrSplit(max_values, ',');
+    for (int i = 0; i < node_maxs_str.size(); i++) {
+      double value;
+      TF_RET_CHECK(absl::SimpleAtod(node_maxs_str[i], &value));
+      node_maxs.push_back(value);
+    }
+  }
+
+  DataType final_type = tensorflow::DT_FLOAT;
+  if (!inference_type.empty()) {
+    TF_RET_CHECK(DataType_Parse(string(inference_type), &final_type));
+  }
+  return ParseInputArrayInfo(node_names, node_dtypes, node_shapes, final_type,
+                             node_mins, node_maxs, inputs);
 }
 
-static Status HandleSubtype(absl::string_view subtype,
-                            ArrayInfo::SubTypeInfo* result) {
-  std::vector<std::string> shape_and_type = absl::StrSplit(subtype, ':');
-
-  std::vector<int> dims;
-  if (shape_and_type.size() > 2) {
-    return errors::FailedPrecondition("Invalid argument: '", subtype,
-                                      "', expected a single shape and type pair"
-                                      " seperated with a ':'");
-  } else if (shape_and_type.size() == 2) {
-    const auto& shape_str = shape_and_type[0];
-    TF_ASSIGN_OR_RETURN(dims, ParseShapeStr(shape_str));
-  }
-
-  const auto& subtype_str = shape_and_type.back();
-  DataType subtype_dtype;
-  if (!DataType_Parse(subtype_str, &subtype_dtype)) {
+Status ParseInputArrayInfo(const std::vector<string>& node_names,
+                           const std::vector<string>& node_dtypes,
+                           const std::vector<std::vector<int>>& node_shapes,
+                           DataType inference_type,
+                           const std::vector<float>& node_mins,
+                           const std::vector<float>& node_maxs,
+                           NodeSpecs::InputArrays* inputs) {
+  if (node_names.size() != node_dtypes.size() ||
+      node_names.size() != node_shapes.size()) {
     return errors::FailedPrecondition(
-        absl::StrCat("Invalid type: '", subtype_str, "'"));
+        absl::StrCat("Unmatched node, data type and shape numbers (#arrays ",
+                     node_names.size(), ", #data_types ", node_dtypes.size(),
+                     ", #input_shapes ", node_shapes.size(), ")"));
   }
 
-  TensorShapeProto subtype_tensor_shape;
-  for (auto& dim : dims) {
-    subtype_tensor_shape.add_dim()->set_size(dim);
-  }
-  *result = {subtype_dtype, subtype_tensor_shape};
-  return OkStatus();
-}
-
-Status ParseInputArrayInfo(
-    const std::vector<string>& node_names,
-    const std::vector<string>& node_dtypes,
-    const std::vector<std::optional<std::vector<int>>>& node_shapes,
-    GraphImportConfig::InputArrays* inputs) {
-  std::vector<std::string> used_node_dtypes;
-  if (node_dtypes.empty()) {
-    // Mark all the node dtypes Invalid, so the importer can handle them by
-    // using the type from the graph.
-    used_node_dtypes.resize(node_names.size(), DataType_Name(DT_INVALID));
-  } else if (node_names.size() == node_dtypes.size()) {
-    for (const auto& dtype : node_dtypes) {
-      if (dtype.empty()) {
-        used_node_dtypes.push_back(DataType_Name(DT_INVALID));
-      } else if (dtype != DataType_Name(DT_INVALID)) {
-        used_node_dtypes.push_back(dtype);
-      } else {
-        return errors::FailedPrecondition(
-            "Use '' if want to use the type from graph.");
-      }
+  if (IsQuantizationType(inference_type)) {
+    if (node_names.size() != node_mins.size() ||
+        node_names.size() != node_maxs.size()) {
+      return errors::FailedPrecondition(absl::StrCat(
+          "Unmatched node, min and max value numbers (#arrays ",
+          node_names.size(), ", #input_min_values ", node_mins.size(),
+          ", #input_max_values ", node_maxs.size(), ")"));
     }
   } else {
-    return errors::InvalidArgument(absl::StrCat(
-        "Length of input node array and data type doesn't match (#arrays ",
-        node_names.size(), ", #data_types ", node_dtypes.size(), ")"));
-  }
-
-  if (!node_shapes.empty() && node_names.size() != node_shapes.size()) {
-    return errors::InvalidArgument(absl::StrCat(
-        "Length of input node array and data shape doesn't match (#arrays ",
-        node_names.size(), ", #input_shapes ", node_shapes.size(), ")"));
+    if (!node_mins.empty()) {
+      LOG(WARNING) << "Ignored input_min_values.";
+    }
+    if (!node_maxs.empty()) {
+      LOG(WARNING) << "Ignored input_max_values.";
+    }
   }
 
   // StringMap doesn't support reserve else reserve input map size here.
-  for (int i = 0, end = node_names.size(); i < end; i++) {
+  for (int i = 0; i < node_names.size(); i++) {
     auto& name = node_names[i];
-    const string& type = used_node_dtypes[i];
     if (name.empty()) continue;
 
     auto it_inserted_pair = inputs->insert({name, {}});
@@ -186,111 +171,23 @@ Status ParseInputArrayInfo(
           absl::StrCat("tensor ", name, " is repeated in the arrays flag"));
 
     ArrayInfo& info = it_inserted_pair.first->second;
-    // Splitting the type and subtype into parts
-    std::vector<std::string> parts =
-        absl::StrSplit(type, absl::ByAnyChar("()"));
-    // If type has subtypes then parts[0] = type, parts[1] = subtypes,
-    // parts[2] = ""
-    if (parts.size() != 3 && parts.size() != 1) {
-      return errors::InvalidArgument("Invalid type '", type, "'");
-    } else if (parts.size() == 3) {
-      // First part is the type, second is the subtype
-      ArrayInfo::SubTypeInfo subtype;
-      TF_RETURN_IF_ERROR(HandleSubtype(parts[1], &subtype));
-      info.subtypes.push_back(std::move(subtype));
-    }
-    if (!DataType_Parse(parts[0], &info.imported_dtype)) {
+    if (!DataType_Parse(node_dtypes[i], &info.imported_dtype)) {
       return errors::FailedPrecondition(
           absl::StrCat("Invalid node type '", node_dtypes[i], "'"));
     }
+    TF_RET_CHECK(DataType_Parse(node_dtypes[i], &info.imported_dtype));
+    info.final_dtype = inference_type;
 
-    if (!node_shapes.empty()) {
-      if (!node_shapes[i].has_value()) {
-        info.shape.set_unknown_rank(true);
-        continue;
-      }
-      for (auto& dim : node_shapes[i].value()) {
-        info.shape.add_dim()->set_size(dim);
-      }
+    if (IsQuantizationType(inference_type)) {
+      info.min_value = node_mins[i];
+      info.max_value = node_maxs[i];
+    }
+
+    for (auto& dim : node_shapes[i]) {
+      info.shape.add_dim()->set_size(dim);
     }
   }
-  return OkStatus();
-}
-
-Status ParseNodeShapes(
-    absl::string_view shapes_str,
-    std::vector<std::optional<std::vector<int>>>& shapes_vector) {
-  shapes_vector.clear();
-  if (!shapes_str.empty()) {
-    std::vector<string> node_shapes_str = absl::StrSplit(shapes_str, ':');
-    for (int i = 0; i < node_shapes_str.size(); i++) {
-      if (node_shapes_str[i] == "*") {
-        shapes_vector.push_back(std::nullopt);
-        continue;
-      }
-      TF_ASSIGN_OR_RETURN(auto shape, ParseShapeStr(node_shapes_str[i]));
-      shapes_vector.push_back(std::move(shape));
-    }
-  }
-  return OkStatus();
-}
-
-Status ParseNodeNames(absl::string_view names_str,
-                      std::vector<std::string>& names_vector) {
-  names_vector = absl::StrSplit(names_str, ',', absl::SkipEmpty());
-  return OkStatus();
-}
-
-static StatusOr<std::vector<std::string>> ParseDTypesHelper(
-    absl::string_view data_types_str) {
-  bool inside_subtype = false;
-  int cur_pos = 0;
-  std::vector<std::string> dtypes;
-  for (const auto& it : llvm::enumerate(data_types_str)) {
-    char c = it.value();
-    int i = it.index();
-    // Skip parsing the subtypes of a type
-    if (c == '(') {
-      if (inside_subtype) {
-        return errors::FailedPrecondition(
-            absl::StrCat("Syntax error: unexpected '(' in input data types: '",
-                         data_types_str, "'"));
-      }
-      inside_subtype = true;
-    } else if (c == ')') {
-      if (!inside_subtype) {
-        return errors::FailedPrecondition(
-            absl::StrCat("Syntax error: unexpected ')' in input data types: '",
-                         data_types_str, "'"));
-      }
-      inside_subtype = false;
-    }
-    if (inside_subtype) continue;
-    if (c == ',') {
-      dtypes.push_back(
-          std::string(data_types_str.substr(cur_pos, i - cur_pos)));
-      cur_pos = i + 1;
-    }
-  }
-  if (inside_subtype) {
-    return errors::FailedPrecondition(
-        absl::StrCat("Syntax error: expected a ')' in input data types '",
-                     data_types_str, "'"));
-  }
-  if (!data_types_str.empty()) {
-    dtypes.push_back(std::string(
-        data_types_str.substr(cur_pos, data_types_str.size() - cur_pos)));
-  }
-  return dtypes;
-}
-
-Status ParseNodeDataTypes(absl::string_view data_types_str,
-                          std::vector<std::string>& data_type_vector) {
-  data_type_vector.clear();
-  if (!data_types_str.empty()) {
-    TF_ASSIGN_OR_RETURN(data_type_vector, ParseDTypesHelper(data_types_str));
-  }
-  return OkStatus();
+  return Status::OK();
 }
 
 }  // namespace tensorflow

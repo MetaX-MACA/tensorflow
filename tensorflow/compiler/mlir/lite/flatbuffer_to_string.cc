@@ -23,12 +23,9 @@ limitations under the License.
 #include <iostream>
 #include <string>
 
-#include "flatbuffers/flatbuffers.h"  // from @flatbuffers
-#include "flatbuffers/minireflect.h"  // from @flatbuffers
+#include "flatbuffers/flatbuffers.h"  // TF:flatbuffers
+#include "flatbuffers/minireflect.h"  // TF:flatbuffers
 #include "tensorflow/lite/schema/reflection/schema_generated.h"
-#if FLATBUFFERS_LITTLEENDIAN == 0
-#include "tensorflow/lite/core/model_builder.h"
-#endif
 
 namespace tflite {
 namespace {
@@ -140,9 +137,6 @@ int main(int argc, char** argv) {
 
   std::string serialized_model;
   if (tflite::ReadAndVerify(argv[1], &serialized_model)) return 1;
-#if FLATBUFFERS_LITTLEENDIAN == 0
-  tflite::FlatBufferModel::ByteSwapSerializedModel(&serialized_model);
-#endif
   tflite::ToString(serialized_model);
   return 0;
 }

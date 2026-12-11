@@ -36,15 +36,14 @@ limitations under the License.
 namespace tensorflow {
 namespace {
 
-constexpr std::array<DataType, 6> kScanOpTypes = {
-    {DT_HALF, DT_BFLOAT16, DT_FLOAT, DT_DOUBLE, DT_INT32, DT_INT64}};
-
-enum class Reducer { kProduct, kSum, kLogSumExp };
+// TODO(phawkins): implement double-sized windowed reductions in XLA and remove
+// the type constraint.
+constexpr std::array<DataType, 4> kScanOpTypes = {
+    {DT_HALF, DT_BFLOAT16, DT_FLOAT, DT_INT32}};
 
 class ScanOp : public XlaOpKernel {
  public:
-  ScanOp(OpKernelConstruction* ctx, Reducer reducer)
-      : XlaOpKernel(ctx), reducer_(reducer) {
+  ScanOp(OpKernelConstruction* ctx, bool sum) : XlaOpKernel(ctx), sum_(sum) {
     OP_REQUIRES_OK(ctx, ctx->GetAttr("reverse", &reverse_));
     OP_REQUIRES_OK(ctx, ctx->GetAttr("exclusive", &exclusive_));
   }
@@ -57,7 +56,7 @@ class ScanOp : public XlaOpKernel {
                 errors::InvalidArgument("ScanOp: axis must be a scalar, not ",
                                         tensor_axis_shape.DebugString()));
 
-    int64_t axis;
+    int64 axis;
     OP_REQUIRES_OK(ctx, ctx->ConstantInputAsIntScalar(1, &axis));
     if (axis < 0) {
       axis += input_shape.dims();
@@ -78,12 +77,11 @@ class ScanOp : public XlaOpKernel {
 
     xla::XlaBuilder* builder = ctx->builder();
 
-    std::vector<int64_t> window_strides(input_shape.dims(), 1);
-    std::vector<int64_t> window_dims(input_shape.dims(), 1);
+    std::vector<int64> window_strides(input_shape.dims(), 1);
+    std::vector<int64> window_dims(input_shape.dims(), 1);
     window_dims[axis] = input_shape.dim_size(axis);
 
-    std::vector<std::pair<int64_t, int64_t>> padding(input_shape.dims(),
-                                                     {0, 0});
+    std::vector<std::pair<int64, int64>> padding(input_shape.dims(), {0, 0});
     padding[axis].first = input_shape.dim_size(axis) - 1;
     // In exclusive mode, add an extra padding element so there is a complete
     // window of padding before the data starts.
@@ -96,19 +94,12 @@ class ScanOp : public XlaOpKernel {
 
     xla::XlaOp init;
     const xla::XlaComputation* reducer;
-    switch (reducer_) {
-      case Reducer::kSum:
-        init = XlaHelpers::Zero(builder, dtype);
-        reducer = ctx->GetOrCreateAdd(dtype);
-        break;
-      case Reducer::kProduct:
-        init = XlaHelpers::One(builder, dtype);
-        reducer = ctx->GetOrCreateMul(dtype);
-        break;
-      case Reducer::kLogSumExp:
-        init = XlaHelpers::FloatLiteral(builder, dtype, -INFINITY);
-        reducer = ctx->GetOrCreateLogAddExp(dtype);
-        break;
+    if (sum_) {
+      init = XlaHelpers::Zero(builder, dtype);
+      reducer = ctx->GetOrCreateAdd(dtype);
+    } else {
+      init = XlaHelpers::One(builder, dtype);
+      reducer = ctx->GetOrCreateMul(dtype);
     }
     auto output = xla::ReduceWindowWithGeneralPadding(
         XlaHelpers::ConvertElementType(ctx->Input(0), dtype), init, *reducer,
@@ -132,14 +123,14 @@ class ScanOp : public XlaOpKernel {
   }
 
  private:
-  const Reducer reducer_;
+  const bool sum_;  // True=cumulative sum. False=cumulative product.
   bool reverse_;
   bool exclusive_;
 };
 
 class CumsumOp : public ScanOp {
  public:
-  explicit CumsumOp(OpKernelConstruction* ctx) : ScanOp(ctx, Reducer::kSum) {}
+  explicit CumsumOp(OpKernelConstruction* ctx) : ScanOp(ctx, /*sum=*/true) {}
 };
 REGISTER_XLA_OP(Name("Cumsum")
                     .TypeConstraint("T", kScanOpTypes)
@@ -148,23 +139,12 @@ REGISTER_XLA_OP(Name("Cumsum")
 
 class CumprodOp : public ScanOp {
  public:
-  explicit CumprodOp(OpKernelConstruction* ctx)
-      : ScanOp(ctx, Reducer::kProduct) {}
+  explicit CumprodOp(OpKernelConstruction* ctx) : ScanOp(ctx, /*sum=*/false) {}
 };
 REGISTER_XLA_OP(Name("Cumprod")
                     .TypeConstraint("T", kScanOpTypes)
                     .CompileTimeConstantInput("axis"),
                 CumprodOp);
-
-class CumulativeLogsumexpOp : public ScanOp {
- public:
-  explicit CumulativeLogsumexpOp(OpKernelConstruction* ctx)
-      : ScanOp(ctx, Reducer::kLogSumExp) {}
-};
-REGISTER_XLA_OP(Name("CumulativeLogsumexp")
-                    .TypeConstraint("T", kScanOpTypes)
-                    .CompileTimeConstantInput("axis"),
-                CumulativeLogsumexpOp);
 
 }  // anonymous namespace
 }  // namespace tensorflow

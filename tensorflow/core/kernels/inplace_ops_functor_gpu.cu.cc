@@ -29,8 +29,7 @@ typedef Eigen::GpuDevice Device;
 template <typename T>
 __global__ void DoParallelConcatOpKernel(int nthreads, const int64 rows,
                                          const int64 cols, int32 loc,
-                                         const T* __restrict__ src,
-                                         T* __restrict__ dst) {
+                                         const T* src, T* dst) {
   GPU_1D_KERNEL_LOOP(idx, nthreads) {
     int64 c = idx % cols;
     int64 r = (loc % rows + rows) % rows;  // Guard index range.
@@ -53,7 +52,7 @@ Status DoParallelConcatUpdate(const Device& d, const Tensor& value, int32 loc,
   TF_CHECK_OK(GpuLaunchKernel(
       DoParallelConcatOpKernel<T>, cfg.block_count, cfg.thread_per_block, 0,
       d.stream(), cfg.virtual_thread_count, nrows, ncols, loc, src, dst));
-  return OkStatus();
+  return Status::OK();
 }
 
 template <>
@@ -69,7 +68,6 @@ Status DoParallelConcat(const Device& d, const Tensor& value, int32 loc,
     CASE(float)
     CASE(double)
     CASE(Eigen::half)
-    CASE(Eigen::bfloat16)
 // Using TF_CALL_GPU_NUMBER_TYPES(CASE) results in the compiler complaining
 // that CASE is not defined...hence the above construction
 #undef CASE
@@ -77,15 +75,13 @@ Status DoParallelConcat(const Device& d, const Tensor& value, int32 loc,
       return errors::InvalidArgument("Unsupported data type: ",
                                      DataTypeString(value.dtype()));
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 template <typename T, InplaceOpType op>
 __global__ void DoInplaceOpKernel(int nthreads, const int64 rows,
-                                  const int64 cols, const int64 n,
-                                  const T* __restrict__ src,
-                                  const int32* __restrict__ rowids,
-                                  T* __restrict__ dst) {
+                                  const int64 cols, const int64 n, const T* src,
+                                  const int32* rowids, T* dst) {
   GPU_1D_KERNEL_LOOP(idx, nthreads) {
     int64 r = idx / cols;
     int64 c = idx % cols;
@@ -176,14 +172,13 @@ Status DoInplace(const Device& d, InplaceOpType op, const Tensor& i,
     CASE(float)
     CASE(double)
     CASE(Eigen::half)
-    CASE(Eigen::bfloat16)
     CASE(int64)
 #undef CASE
     default:
       return errors::InvalidArgument("Unsupported data type: ",
                                      DataTypeString(v.dtype()));
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 template <>
@@ -199,16 +194,13 @@ Status DoCopy(const Device& d, const Tensor& x, Tensor* y) {
     CASE(float)
     CASE(double)
     CASE(Eigen::half)
-    CASE(Eigen::bfloat16)
-    CASE(complex64)
-    CASE(complex128)
     CASE(int64)
 #undef CASE
     default:
       return errors::InvalidArgument("Unsupported dtype: ",
                                      DataTypeString(x.dtype()));
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 }  // end namespace functor

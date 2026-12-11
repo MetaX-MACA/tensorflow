@@ -14,23 +14,19 @@ limitations under the License.
 ==============================================================================*/
 
 #include "tensorflow/compiler/xla/service/pattern_matcher.h"
-
-#include <string>
-
 #include "absl/strings/str_cat.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_instruction.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_opcode.h"
+#include "tensorflow/compiler/xla/service/hlo_instruction.h"
+#include "tensorflow/compiler/xla/service/hlo_opcode.h"
+#include "tensorflow/compiler/xla/service/hlo_parser.h"
 #include "tensorflow/compiler/xla/test.h"
-#include "tensorflow/compiler/xla/tests/hlo_test_base.h"
-#include "tensorflow/tsl/platform/test.h"
+#include "tensorflow/core/platform/test.h"
 
 namespace xla {
 namespace {
 
 namespace m = match;
-using PatternMatcherTest = HloTestBase;
 
-TEST_F(PatternMatcherTest, AddOp) {
+TEST(PatternMatcherTest, AddOp) {
   constexpr char kModuleStr[] = R"(HloModule two_plus_two_module
     ENTRY %two_plus_two_computation () -> f32[] {
       %two = f32[] constant(2)
@@ -38,18 +34,21 @@ TEST_F(PatternMatcherTest, AddOp) {
     }
   )";
   TF_ASSERT_OK_AND_ASSIGN(auto hlo_module,
-                          ParseAndReturnVerifiedModule(kModuleStr));
+                          ParseAndReturnUnverifiedModule(kModuleStr));
 
   const HloInstruction* matched_inst;
   HloInstruction* matched_operand;
   Shape* matched_shape;
+  Layout* matched_layout;
 
   ASSERT_TRUE(Match(
       hlo_module->entry_computation()->root_instruction(),
       match::Op(&matched_inst)
           .WithName("two_plus_two")
           .WithOpcode(HloOpcode::kAdd)
-          .WithShape(match::Shape(&matched_shape).IsDenseArray())
+          .WithShape(
+              match::Shape(&matched_shape)
+                  .WithLayout(match::Layout(&matched_layout).WithDenseFormat()))
           .WithOperand(
               0,
               match::Op(&matched_operand).WithOpcode(HloOpcode::kConstant))));
@@ -67,7 +66,7 @@ TEST_F(PatternMatcherTest, AddOp) {
                      match::Multiply(&matched_inst, match::Op(), match::Op())));
 }
 
-TEST_F(PatternMatcherTest, ScalarShape) {
+TEST(PatternMatcherTest, ScalarShape) {
   auto scalar_shape = ShapeUtil::MakeShape(F32, {});
   Shape* matched_shape;
   EXPECT_TRUE(Match(&scalar_shape, match::Shape(&matched_shape).IsScalar()));
@@ -82,12 +81,13 @@ TEST_F(PatternMatcherTest, ScalarShape) {
       match::Shape().WithSubshape({0}, match::Shape()).WithElementType(F32)));
 }
 
-TEST_F(PatternMatcherTest, DenseArrayShape) {
+TEST(PatternMatcherTest, DenseArrayShape) {
   auto array_shape = ShapeUtil::MakeShape(F32, {2, 3, 4});
   Shape* matched_shape;
   EXPECT_TRUE(Match(&array_shape, match::Shape(&matched_shape).IsArray()));
   EXPECT_EQ(matched_shape, &array_shape);
   EXPECT_TRUE(Match(&array_shape, match::Shape().IsDenseArray()));
+  EXPECT_FALSE(Match(&array_shape, match::Shape().IsSparseArray()));
   EXPECT_FALSE(Match(&array_shape, match::Shape().IsScalar()));
   EXPECT_FALSE(Match(&array_shape, match::Shape().IsTuple()));
   EXPECT_TRUE(Match(&array_shape, match::Shape().WithElementType(F32)));
@@ -95,13 +95,39 @@ TEST_F(PatternMatcherTest, DenseArrayShape) {
   EXPECT_FALSE(
       Match(&array_shape, match::Shape().WithSubshape({0}, match::Shape())));
   Layout* matched_layout;
+  EXPECT_FALSE(Match(&array_shape,
+                     match::Shape().WithLayout(
+                         match::Layout(&matched_layout).WithSparseFormat())));
   EXPECT_TRUE(Match(&array_shape,
-                    match::Shape().WithLayout(match::Layout(&matched_layout))));
+                    match::Shape().WithLayout(
+                        match::Layout(&matched_layout).WithDenseFormat())));
   EXPECT_EQ(matched_layout, &array_shape.layout());
-  EXPECT_TRUE(Match(&array_shape, match::Shape().IsDenseArray()));
 }
 
-TEST_F(PatternMatcherTest, TupleShape) {
+TEST(PatternMatcherTest, SparseArrayShape) {
+  auto array_shape = ShapeUtil::MakeShapeWithSparseLayout(F32, {2, 3, 4}, 10);
+  Shape* matched_shape;
+  EXPECT_TRUE(Match(&array_shape, match::Shape(&matched_shape).IsArray()));
+  EXPECT_EQ(matched_shape, &array_shape);
+  EXPECT_FALSE(Match(&array_shape, match::Shape().IsDenseArray()));
+  EXPECT_TRUE(Match(&array_shape, match::Shape().IsSparseArray()));
+  EXPECT_FALSE(Match(&array_shape, match::Shape().IsScalar()));
+  EXPECT_FALSE(Match(&array_shape, match::Shape().IsTuple()));
+  EXPECT_TRUE(Match(&array_shape, match::Shape().WithElementType(F32)));
+  EXPECT_TRUE(Match(&array_shape, match::Shape().WithRank(3)));
+  EXPECT_FALSE(
+      Match(&array_shape, match::Shape().WithSubshape({0}, match::Shape())));
+  Layout* matched_layout;
+  EXPECT_FALSE(Match(&array_shape,
+                     match::Shape().WithLayout(
+                         match::Layout(&matched_layout).WithDenseFormat())));
+  EXPECT_TRUE(Match(&array_shape,
+                    match::Shape().WithLayout(
+                        match::Layout(&matched_layout).WithSparseFormat())));
+  EXPECT_EQ(matched_layout, &array_shape.layout());
+}
+
+TEST(PatternMatcherTest, TupleShape) {
   auto tuple_shape = ShapeUtil::MakeTupleShape({
       ShapeUtil::MakeShape(F32, {1, 2, 3}),
       ShapeUtil::MakeShape(S32, {4, 5}),
@@ -149,7 +175,7 @@ TEST_F(PatternMatcherTest, TupleShape) {
       Match(&tuple_shape, match::Shape().WithSubshape({0, 0}, match::Shape())));
 }
 
-TEST_F(PatternMatcherTest, FusionKind) {
+TEST(PatternMatcherTest, FusionKind) {
   constexpr char kModuleStr[] = R"(
     HloModule test_module
 
@@ -162,7 +188,7 @@ TEST_F(PatternMatcherTest, FusionKind) {
       ROOT fusion = f32[] fusion(p0), kind=kLoop, calls=fused_computation
     })";
   TF_ASSERT_OK_AND_ASSIGN(auto hlo_module,
-                          ParseAndReturnVerifiedModule(kModuleStr));
+                          ParseAndReturnUnverifiedModule(kModuleStr));
 
   auto* root = hlo_module->entry_computation()->root_instruction();
   EXPECT_TRUE(Match(
@@ -173,7 +199,7 @@ TEST_F(PatternMatcherTest, FusionKind) {
                                            HloInstruction::FusionKind::kLoop)));
 }
 
-TEST_F(PatternMatcherTest, GetTupleElement) {
+TEST(PatternMatcherTest, GetTupleElement) {
   constexpr char kModuleStr[] = R"(
     HloModule test_module
 
@@ -182,7 +208,7 @@ TEST_F(PatternMatcherTest, GetTupleElement) {
       ROOT gte = f32[] get-tuple-element(p0), index=1
     })";
   TF_ASSERT_OK_AND_ASSIGN(auto hlo_module,
-                          ParseAndReturnVerifiedModule(kModuleStr));
+                          ParseAndReturnUnverifiedModule(kModuleStr));
 
   auto* root = hlo_module->entry_computation()->root_instruction();
   EXPECT_FALSE(Match(root, match::Op().WithTupleIndex(0)));
@@ -192,11 +218,11 @@ TEST_F(PatternMatcherTest, GetTupleElement) {
   EXPECT_TRUE(Match(root, match::GetTupleElement(match::Op(), 1)));
 }
 
-TEST_F(PatternMatcherTest, AnyOf) {
+TEST(PatternMatcherTest, AnyOf) {
   constexpr char kModuleStr[] = R"(
     HloModule test_module ENTRY test { ROOT constant = f16[] constant(1) })";
   TF_ASSERT_OK_AND_ASSIGN(auto hlo_module,
-                          ParseAndReturnVerifiedModule(kModuleStr));
+                          ParseAndReturnUnverifiedModule(kModuleStr));
   auto* root = hlo_module->entry_computation()->root_instruction();
 
   EXPECT_TRUE(
@@ -210,23 +236,7 @@ TEST_F(PatternMatcherTest, AnyOf) {
                                                match::ConstantScalar(2))));
 }
 
-TEST_F(PatternMatcherTest, AnyOfInstructionIsInstructionPattern) {
-  constexpr char kModuleStr[] = R"(
-    HloModule test_module ENTRY test { ROOT constant = f16[] constant(1) })";
-  TF_ASSERT_OK_AND_ASSIGN(auto hlo_module,
-                          ParseAndReturnVerifiedModule(kModuleStr));
-  auto* root = hlo_module->entry_computation()->root_instruction();
-
-  EXPECT_TRUE(
-      Match(root, match::AnyOf<HloInstruction>(match::ConstantScalar(0),
-                                               match::ConstantScalar(1))));
-  EXPECT_FALSE(
-      Match(root, match::AnyOf<HloInstruction>(match::ConstantScalar(0),
-                                               match::ConstantScalar(1))
-                      .WithName("foo")));
-}
-
-TEST_F(PatternMatcherTest, ConstantScalar) {
+TEST(PatternMatcherTest, ConstantScalar) {
   using match::ConstantEffectiveScalar;
   using match::ConstantScalar;
   using match::Op;
@@ -243,7 +253,7 @@ TEST_F(PatternMatcherTest, ConstantScalar) {
       ROOT tuple = (s32[], s32[1,1], s32[1,2], f32[], f32[]) tuple(a,b,c,d,e)
     })";
   TF_ASSERT_OK_AND_ASSIGN(auto hlo_module,
-                          ParseAndReturnVerifiedModule(kModuleStr));
+                          ParseAndReturnUnverifiedModule(kModuleStr));
   auto* root = hlo_module->entry_computation()->root_instruction();
 
   const HloInstruction* a = root->operand(0);
@@ -298,7 +308,7 @@ TEST_F(PatternMatcherTest, ConstantScalar) {
   EXPECT_EQ(instr, a);
 }
 
-TEST_F(PatternMatcherTest, MultiplyAnyOrder) {
+TEST(PatternMatcherTest, MultiplyAnyOrder) {
   using match::ConstantScalar;
   using match::MultiplyAnyOrder;
 
@@ -310,7 +320,7 @@ TEST_F(PatternMatcherTest, MultiplyAnyOrder) {
       ROOT multiply = f16[] multiply(lhs, rhs)
     })";
   TF_ASSERT_OK_AND_ASSIGN(auto hlo_module,
-                          ParseAndReturnVerifiedModule(kModuleStr));
+                          ParseAndReturnUnverifiedModule(kModuleStr));
   auto* root = hlo_module->entry_computation()->root_instruction();
   const HloInstruction* instr;
 
@@ -329,7 +339,7 @@ TEST_F(PatternMatcherTest, MultiplyAnyOrder) {
                       .IsNonConstant()));
 }
 
-TEST_F(PatternMatcherTest, AnyOfShortCircuit) {
+TEST(PatternMatcherTest, AnyOfShortCircuit) {
   using match::AnyOf;
   using match::Multiply;
   using match::Op;
@@ -342,7 +352,7 @@ TEST_F(PatternMatcherTest, AnyOfShortCircuit) {
       ROOT multiply = f16[] multiply(lhs, rhs)
     })";
   TF_ASSERT_OK_AND_ASSIGN(auto hlo_module,
-                          ParseAndReturnVerifiedModule(kModuleStr));
+                          ParseAndReturnUnverifiedModule(kModuleStr));
   auto* root = hlo_module->entry_computation()->root_instruction();
 
   {
@@ -365,7 +375,7 @@ TEST_F(PatternMatcherTest, AnyOfShortCircuit) {
   }
 }
 
-TEST_F(PatternMatcherTest, AllOf) {
+TEST(PatternMatcherTest, AllOf) {
   using match::AllOf;
   using match::Broadcast;
   using match::Constant;
@@ -374,7 +384,7 @@ TEST_F(PatternMatcherTest, AllOf) {
   constexpr char kModuleStr[] = R"(
     HloModule test_module ENTRY test { ROOT constant = f16[] constant(1) })";
   TF_ASSERT_OK_AND_ASSIGN(auto hlo_module,
-                          ParseAndReturnVerifiedModule(kModuleStr));
+                          ParseAndReturnUnverifiedModule(kModuleStr));
   auto* root = hlo_module->entry_computation()->root_instruction();
 
   auto f16_scalar = ShapeUtil::MakeShape(F16, {});
@@ -397,7 +407,7 @@ TEST_F(PatternMatcherTest, AllOf) {
       Match(root, AllOf<HloInstruction>(Broadcast(Op()), scalar_pattern)));
 }
 
-TEST_F(PatternMatcherTest, AllOfNoCaptureIfNotMatch) {
+TEST(PatternMatcherTest, AllOfNoCaptureIfNotMatch) {
   using match::AllOf;
   using match::Broadcast;
   using match::Constant;
@@ -409,7 +419,7 @@ TEST_F(PatternMatcherTest, AllOfNoCaptureIfNotMatch) {
       ROOT v = f16[] constant(42)
     })";
   TF_ASSERT_OK_AND_ASSIGN(auto hlo_module,
-                          ParseAndReturnVerifiedModule(kModuleStr));
+                          ParseAndReturnUnverifiedModule(kModuleStr));
   auto* root = hlo_module->entry_computation()->root_instruction();
 
   const HloInstruction* constant = nullptr;
@@ -420,7 +430,7 @@ TEST_F(PatternMatcherTest, AllOfNoCaptureIfNotMatch) {
   EXPECT_NE(nullptr, constant);
 }
 
-TEST_F(PatternMatcherTest, TestNoCapture) {
+TEST(PatternMatcherTest, TestNoCapture) {
   using match::Constant;
 
   constexpr char kModuleStr[] = R"(
@@ -429,7 +439,7 @@ TEST_F(PatternMatcherTest, TestNoCapture) {
       ROOT v = f16[] constant(42)
     })";
   TF_ASSERT_OK_AND_ASSIGN(auto hlo_module,
-                          ParseAndReturnVerifiedModule(kModuleStr));
+                          ParseAndReturnUnverifiedModule(kModuleStr));
   auto* root = hlo_module->entry_computation()->root_instruction();
 
   const HloInstruction* constant = nullptr;
@@ -437,7 +447,7 @@ TEST_F(PatternMatcherTest, TestNoCapture) {
   EXPECT_EQ(nullptr, constant);
 }
 
-TEST_F(PatternMatcherTest, TestCaptureMatchedSubPatternForAnyOf) {
+TEST(PatternMatcherTest, TestCaptureMatchedSubPatternForAnyOf) {
   using match::Add;
   using match::AddAnyOrder;
   using match::AnyOf;
@@ -451,7 +461,7 @@ TEST_F(PatternMatcherTest, TestCaptureMatchedSubPatternForAnyOf) {
       ROOT add = f16[] add(u, v)
     })";
   TF_ASSERT_OK_AND_ASSIGN(auto hlo_module,
-                          ParseAndReturnVerifiedModule(kModuleStr));
+                          ParseAndReturnUnverifiedModule(kModuleStr));
   auto* root = hlo_module->entry_computation()->root_instruction();
 
   const HloInstruction* addend0 = nullptr;
@@ -467,7 +477,7 @@ TEST_F(PatternMatcherTest, TestCaptureMatchedSubPatternForAnyOf) {
   EXPECT_EQ(nullptr, addend2);
 }
 
-TEST_F(PatternMatcherTest, TestConcat) {
+TEST(PatternMatcherTest, TestConcat) {
   using match::Concatenate;
   using match::ConstantScalar;
   using match::Op;
@@ -487,7 +497,7 @@ TEST_F(PatternMatcherTest, TestConcat) {
       ROOT concat = u32[4] concatenate(r1, r2, r3, r4), dimensions={0}
     })";
   TF_ASSERT_OK_AND_ASSIGN(auto hlo_module,
-                          ParseAndReturnVerifiedModule(kModuleStr));
+                          ParseAndReturnUnverifiedModule(kModuleStr));
   auto* root = hlo_module->entry_computation()->root_instruction();
   ASSERT_TRUE(Match(
       root,
@@ -505,88 +515,26 @@ TEST_F(PatternMatcherTest, TestConcat) {
                         Reshape(ConstantScalar(4)))));
 }
 
-TEST_F(PatternMatcherTest, TestWithElementType) {
-  constexpr char kModuleStr[] = R"(
-    HloModule test_module
-    ENTRY test {
-      ROOT v = f16[] constant(42)
-    })";
-  TF_ASSERT_OK_AND_ASSIGN(auto hlo_module,
-                          ParseAndReturnVerifiedModule(kModuleStr));
-  auto* root = hlo_module->entry_computation()->root_instruction();
-  EXPECT_TRUE(Match(root, m::Op().WithElementType(F16)));
-  EXPECT_FALSE(Match(root, m::Op().WithElementType(F32)));
-}
-
-TEST_F(PatternMatcherTest, TestWithOperandIfPresent) {
-  constexpr char kModuleStr[] = R"(
-    HloModule test_module
-    ENTRY test {
-      a = f16[] constant(42)
-      b = f16[] add(a, a)
-      ROOT root = tuple(a, b)
-    })";
-  TF_ASSERT_OK_AND_ASSIGN(auto hlo_module,
-                          ParseAndReturnVerifiedModule(kModuleStr));
-  auto* root = hlo_module->entry_computation()->root_instruction();
-  auto* a = root->operand(0);
-  auto* b = root->operand(1);
-
-  // No operand 0, but that's ok, still passes.
-  EXPECT_TRUE(Match(a, m::Op().WithOperandIfPresent(0, m::Iota())));
-
-  EXPECT_TRUE(Match(b, m::Op().WithOperandIfPresent(0, m::Constant())));
-  EXPECT_TRUE(Match(b, m::Op().WithOperandIfPresent(1, m::Constant())));
-  EXPECT_FALSE(Match(b, m::Op().WithOperandIfPresent(0, m::Iota())));
-  // No operand 2/3, but that's ok, still passes.
-  EXPECT_TRUE(Match(b, m::Op().WithOperandIfPresent(2, m::Iota())));
-  EXPECT_TRUE(Match(b, m::Op().WithOperandIfPresent(3, m::Iota())));
-}
-
-TEST_F(PatternMatcherTest, TestWithPredicate) {
-  constexpr char kModuleStr[] = R"(
-    HloModule test_module
-    ENTRY test {
-      ROOT a = f16[] constant(42)
-    })";
-  TF_ASSERT_OK_AND_ASSIGN(auto hlo_module,
-                          ParseAndReturnVerifiedModule(kModuleStr));
-  auto* root = hlo_module->entry_computation()->root_instruction();
-
-  EXPECT_TRUE(
-      Match(root, m::Op().WithPredicate([&](const HloInstruction* instr) {
-        return instr == root;
-      })));
-  EXPECT_FALSE(
-      Match(root, m::Op().WithPredicate([&](const HloInstruction* instr) {
-        return instr != root;
-      })));
-}
-
 template <typename Pattern>
-std::string Description(const Pattern& pattern) {
+string Description(const Pattern& pattern) {
   std::stringstream ss;
   pattern.DescribeTo(&ss);
   return ss.str();
 }
 
 template <typename Elem, typename Pattern>
-std::string Explanation(Elem* elem, const Pattern& pattern,
-                        bool single_user_only = false) {
+string Explanation(Elem* elem, const Pattern& pattern) {
   std::stringstream ss;
-  MatchOption options{/*.capture=*/true,
-                      /*.single_user_only=*/single_user_only,
-                      /*.explain_os=*/&ss};
+  MatchOption options{/*.capture=*/true, /*.explain_os=*/&ss};
   Match(elem, pattern, options);
   return ss.str();
 }
 template <typename Elem, typename Pattern>
-std::string Explanation(const std::unique_ptr<Elem>& elem,
-                        const Pattern& pattern) {
+string Explanation(const std::unique_ptr<Elem>& elem, const Pattern& pattern) {
   return Explanation(elem.get(), pattern);
 }
 template <typename Elem, typename Pattern>
-std::string Explanation(const Elem& elem, const Pattern& pattern) {
+string Explanation(const Elem& elem, const Pattern& pattern) {
   return Explanation(&elem, pattern);
 }
 
@@ -609,7 +557,7 @@ std::string Explanation(const Elem& elem, const Pattern& pattern) {
     EXPECT_EQ(Explanation((elem), (pattern)), expected_explanation); \
   } while (0)
 
-TEST_F(PatternMatcherTest, LayoutDescribeToAndExplain) {
+TEST(PatternMatcherTest, LayoutDescribeToAndExplain) {
   auto layout = LayoutUtil::MakeLayout({1, 2});
   auto layout2 = LayoutUtil::MakeLayout({2, 2});
 
@@ -618,9 +566,18 @@ TEST_F(PatternMatcherTest, LayoutDescribeToAndExplain) {
   EXPECT_DESC_AND_EXPLANATION(layout2, m::Layout().EqualTo(&layout),
                               "a layout equal to {1,2}",
                               "Layout {2,2} is not equal to expected {1,2}");
+  EXPECT_DESC_AND_EXPLANATION(layout2, m::Layout().WithSparseFormat(),
+                              "a layout with format SPARSE",
+                              "Layout has format DENSE but expected SPARSE");
+  EXPECT_DESC_AND_EXPLANATION(layout,
+                              m::Layout().EqualTo(&layout).WithSparseFormat(),
+                              "a layout:\n"
+                              " * equal to {1,2} AND\n"
+                              " * with format SPARSE",
+                              "Layout has format DENSE but expected SPARSE");
 }
 
-TEST_F(PatternMatcherTest, CustomCallTargetMatcherDescribeAndExplain) {
+TEST(PatternMatcherTest, CustomCallTargetMatcherDescribeAndExplain) {
   constexpr char kModuleStr[] = R"(
     HloModule test_module
 
@@ -630,41 +587,27 @@ TEST_F(PatternMatcherTest, CustomCallTargetMatcherDescribeAndExplain) {
   )";
 
   TF_ASSERT_OK_AND_ASSIGN(auto hlo_module,
-                          ParseAndReturnVerifiedModule(kModuleStr));
+                          ParseAndReturnUnverifiedModule(kModuleStr));
 
   auto* root = hlo_module->entry_computation()->root_instruction();
-  EXPECT_TRUE(Match(root, match::Op().WithCustomCallTarget({"test_target"})));
-  EXPECT_TRUE(Match(
-      root, match::Op().WithCustomCallTarget({"test_target", "other_target"})));
-  EXPECT_TRUE(Match(
-      root, match::Op().WithCustomCallTarget({"other_target", "test_target"})));
-  EXPECT_FALSE(Match(root, match::Op().WithCustomCallTarget({"other_target"})));
-  EXPECT_FALSE(Match(root, match::Op().WithCustomCallTarget(
-                               {"other_target", "other_target2"})));
+  EXPECT_TRUE(Match(root, match::Op().WithCustomCallTarget("test_target")));
+  EXPECT_FALSE(Match(root, match::Op().WithCustomCallTarget("other_target")));
 
   EXPECT_DESC_AND_EXPLANATION(
-      root, match::Op().WithCustomCallTarget({"other_target"}),
+      root, match::Op().WithCustomCallTarget("other_target"),
       "an HloInstruction custom call with target 'other_target'",
       "HloInstruction is not a custom call with a target 'other_target'\nin "
       "out = f32[] custom-call(), custom_call_target=\"test_target\"");
-
-  EXPECT_DESC_AND_EXPLANATION(
-      root, match::Op().WithCustomCallTarget({"other_target", "other_target2"}),
-      "an HloInstruction custom call with target in {other_target, "
-      "other_target2}",
-      "HloInstruction is not a custom call with a target in {other_target, "
-      "other_target2}\nin "
-      "out = f32[] custom-call(), custom_call_target=\"test_target\"");
 }
 
-TEST_F(PatternMatcherTest, ShapeDescribeToAndExplain) {
-  auto shape = ShapeUtil::MakeShapeWithDenseLayout(F32, {1, 2}, {0, 1});
+TEST(PatternMatcherTest, ShapeDescribeToAndExplain) {
+  auto shape = ShapeUtil::MakeShapeWithLayout(F32, {1, 2}, {0, 1});
   auto layout = shape.layout();
 
   EXPECT_DESC_AND_EXPLANATION(static_cast<const Shape*>(nullptr), m::Shape(),
                               "a shape", "Shape is null");
   EXPECT_DESC_AND_EXPLANATION(
-      ShapeUtil::MakeShapeWithDenseLayout(F32, {1, 2}, {1, 0}),
+      ShapeUtil::MakeShapeWithLayout(F32, {1, 2}, {1, 0}),
       m::Shape().EqualTo(&shape), "a shape equal to f32[1,2]{0,1}",
       "Shape not equal to f32[1,2]{0,1}\n"
       "in f32[1,2]{1,0}");
@@ -715,11 +658,16 @@ TEST_F(PatternMatcherTest, ShapeDescribeToAndExplain) {
                               "Shape is not an array\n"
                               "in ()");
   EXPECT_DESC_AND_EXPLANATION(
-      ShapeUtil::MakeShapeWithDenseLayout(F32, {1, 2}, {1, 0}),
+      ShapeUtil::MakeShapeWithLayout(F32, {1, 2}, {1, 0}),
       m::Shape().WithLayoutEqualTo(&layout),
       "a shape with\n  a layout equal to {0,1}",
       "Layout {1,0} is not equal to expected {0,1}\n"
       "in f32[1,2]{1,0}");
+  EXPECT_DESC_AND_EXPLANATION(
+      shape, m::Shape().WithLayout(m::Layout().WithSparseFormat()),
+      "a shape with\n  a layout with format SPARSE",
+      "Layout has format DENSE but expected SPARSE\n"
+      "in f32[1,2]{0,1}");
   EXPECT_DESC_AND_EXPLANATION(shape,
                               m::Shape().WithSubshapeEqualTo({10}, &shape),
                               "a shape with subshape at index {10} which is\n"
@@ -763,11 +711,11 @@ TEST_F(PatternMatcherTest, ShapeDescribeToAndExplain) {
 
 std::unique_ptr<HloInstruction> SetName(absl::string_view name,
                                         std::unique_ptr<HloInstruction> instr) {
-  instr->SetAndSanitizeName(name);
+  instr->SetAndSanitizeName(string(name));
   return instr;
 }
 
-TEST_F(PatternMatcherTest, HloInstructionDescribeToAndExplain) {
+TEST(PatternMatcherTest, HloInstructionDescribeToAndExplain) {
   std::unique_ptr<HloInstruction> iota =
       SetName("i", HloInstruction::CreateIota(ShapeUtil::MakeShape(S32, {42}),
                                               /*iota_dimension=*/0));
@@ -798,24 +746,6 @@ TEST_F(PatternMatcherTest, HloInstructionDescribeToAndExplain) {
                               "an HloInstruction outputting\n"
                               "  a shape that represents a tuple",
                               "Shape is not a tuple\n"
-                              "in s32[42]{0}\n"
-                              "in output shape\n"
-                              "in i = s32[42]{0} iota(), iota_dimension=0");
-  EXPECT_DESC_AND_EXPLANATION(iota, m::Op().WithShape(F32, {42}),
-                              "an HloInstruction outputting\n"
-                              "  a shape:\n"
-                              "   * with element type F32 AND\n"
-                              "   * with dimensions [42]",
-                              "Shape does not have element type F32\n"
-                              "in s32[42]{0}\n"
-                              "in output shape\n"
-                              "in i = s32[42]{0} iota(), iota_dimension=0");
-  EXPECT_DESC_AND_EXPLANATION(iota, m::Op().WithShape(S32, {128}),
-                              "an HloInstruction outputting\n"
-                              "  a shape:\n"
-                              "   * with element type S32 AND\n"
-                              "   * with dimensions [128]",
-                              "Shape does not have dimensions [128]\n"
                               "in s32[42]{0}\n"
                               "in output shape\n"
                               "in i = s32[42]{0} iota(), iota_dimension=0");
@@ -878,28 +808,9 @@ TEST_F(PatternMatcherTest, HloInstructionDescribeToAndExplain) {
                    absl::Hex(iota.get()),
                    " (i = s32[42]{0} iota(), iota_dimension=0)\n"
                    "in c = s32[] constant(0)"));
-
-  EXPECT_DESC_AND_EXPLANATION(
-      SetName("a",
-              HloInstruction::CreateBinary(constant->shape(), HloOpcode::kAdd,
-                                           constant.get(), constant.get())),
-      m::Op().WithOperandIfPresent(0, m::Iota()),  //
-      "an HloInstruction either with fewer than 1 operand, or with an operand "
-      "0 which is:\n"
-      "  an HloInstruction with opcode iota",
-      "HloInstruction doesn't have opcode iota\n"
-      "in c = s32[] constant(0)\n"
-      "in operand 0\n"
-      "in a = s32[] add(s32[] c, s32[] c)");
-
-  EXPECT_DESC_AND_EXPLANATION(
-      constant, m::Op().WithPredicate(HloPredicateFalse),
-      "an HloInstruction which matches a user-specified predicate",
-      "HloInstruction does not match user-specified predicate\n"
-      "in c = s32[] constant(0)");
 }
 
-TEST_F(PatternMatcherTest, HloInstructionMatcherAnyOrderDescribeTo) {
+TEST(PatternMatcherTest, HloInstructionMatcherAnyOrderDescribeTo) {
   auto scalar_s32 = ShapeUtil::MakeShape(S32, {});
   EXPECT_DESC_AND_EXPLANATION(
       SetName("a", HloInstruction::CreateBinary(
@@ -917,7 +828,7 @@ TEST_F(PatternMatcherTest, HloInstructionMatcherAnyOrderDescribeTo) {
       "    - an HloInstruction named \"b\"\n"
       "    - an HloInstruction named \"bar\"",
       "HloInstruction's operands (ignoring order) did not match second "
-      "matcher. Specifically,\n"
+      "matcher.  Specifically,\n"
       " - an HloInstruction named \"bar\"\n"
       "does not match LHS:\n"
       " - HloInstruction not named \"bar\"\n"
@@ -941,7 +852,7 @@ TEST_F(PatternMatcherTest, HloInstructionMatcherAnyOrderDescribeTo) {
       " * with two operands in either order:\n"
       "    - an HloInstruction which is a constant scalar\n"
       "    - an HloInstruction with opcode constant",
-      "HloInstruction's LHS operand did not match either of the two matchers. "
+      "HloInstruction's LHS operand did not match either of the two matchers.  "
       "Specifically,\n"
       " - an HloInstruction which is a constant scalar\n"
       "does not match LHS:\n"
@@ -955,27 +866,28 @@ TEST_F(PatternMatcherTest, HloInstructionMatcherAnyOrderDescribeTo) {
       "in a = s32[] add(s32[] p, s32[] c)");
 }
 
-TEST_F(PatternMatcherTest, AnyOfMatcherDescribeToAndExplain) {
+TEST(PatternMatcherTest, AnyOfMatcherDescribeToAndExplain) {
   EXPECT_DESC_AND_EXPLANATION(
-      ShapeUtil::MakeScalarShape(S32),
-      m::AnyOf<Shape>(m::Shape().WithRank(1), m::Shape().WithElementType(F32)),
+      SetName("c", HloInstruction::CreateConstant(LiteralUtil::CreateR0(0))),
+      m::AnyOf<HloInstruction>(m::Op().WithName("foo"),
+                               m::Op().WithName("bar")),
       "any of:\n"
-      " - a shape that has 1 dimension OR\n"
-      " - a shape with element type F32",
+      " - an HloInstruction named \"foo\" OR\n"
+      " - an HloInstruction named \"bar\"",
       "None of the following matchers succeeded:\n"
       "Matcher #1\n"
-      " - a shape that has 1 dimension\n"
+      " - an HloInstruction named \"foo\"\n"
       "failed with\n"
-      " - Shape does not have rank 1\n"
-      "   in s32[]\n"
+      " - HloInstruction not named \"foo\"\n"
+      "   in c = s32[] constant(0)\n"
       "Matcher #2\n"
-      " - a shape with element type F32\n"
+      " - an HloInstruction named \"bar\"\n"
       "failed with\n"
-      " - Shape does not have element type F32\n"
-      "   in s32[]");
+      " - HloInstruction not named \"bar\"\n"
+      "   in c = s32[] constant(0)");
 }
 
-TEST_F(PatternMatcherTest, Parameter) {
+TEST(PatternMatcherTest, Parameter) {
   auto param =
       HloInstruction::CreateParameter(1, ShapeUtil::MakeShape(F32, {}), "p1");
   auto non_param =
@@ -999,7 +911,7 @@ TEST_F(PatternMatcherTest, Parameter) {
             "in p0 = f32[] parameter(0)");
 }
 
-TEST_F(PatternMatcherTest, OneUseAndOneUser) {
+TEST(PatternMatcherTest, OneUseAndOneUser) {
   auto param =
       HloInstruction::CreateParameter(0, ShapeUtil::MakeShape(F32, {}), "p0");
 
@@ -1054,121 +966,7 @@ TEST_F(PatternMatcherTest, OneUseAndOneUser) {
             "in p0 = f32[] parameter(0)");
 }
 
-TEST_F(PatternMatcherTest, MatchSingleUserOnlyUnaryOpOneUser) {
-  auto param =
-      HloInstruction::CreateParameter(0, ShapeUtil::MakeShape(F32, {}), "p");
-  auto reshape =
-      SetName("reshape", HloInstruction::CreateReshape(
-                             ShapeUtil::MakeShape(F32, {1}), param.get()));
-  EXPECT_TRUE(MatchSingleUserOnly(reshape.get(), m::Reshape(m::Op())));
-  // Equivalent call of Match:
-  EXPECT_TRUE(Match(reshape.get(), m::Reshape(m::Op().WithOneUser())));
-}
-
-TEST_F(PatternMatcherTest, MatchSingleUserOnlyUnaryOpTwoUsers) {
-  auto param =
-      HloInstruction::CreateParameter(0, ShapeUtil::MakeShape(F32, {}), "p");
-  auto reshape =
-      SetName("reshape", HloInstruction::CreateReshape(
-                             ShapeUtil::MakeShape(F32, {1}), param.get()));
-  auto bitcast =
-      SetName("bitcast", HloInstruction::CreateBitcast(
-                             ShapeUtil::MakeShape(F32, {1}), param.get()));
-  EXPECT_TRUE(MatchSingleUserOnly(param.get(), m::Op()));
-  // Equivalent call of Match:
-  EXPECT_TRUE(Match(param.get(), m::Op()));
-
-  EXPECT_TRUE(MatchSingleUserOnly(bitcast.get(), m::Bitcast()));
-  EXPECT_TRUE(Match(bitcast.get(), m::Bitcast()));
-
-  EXPECT_FALSE(MatchSingleUserOnly(bitcast.get(), m::Bitcast(m::Op())));
-  EXPECT_FALSE(Match(bitcast.get(), m::Bitcast(m::Op().WithOneUser())));
-  EXPECT_EQ(Explanation(bitcast.get(), m::Bitcast(m::Op()),
-                        /*single_user_only=*/true),
-            "Operand 0 of HloInstruction has 2 users. Expected 1.\nin bitcast "
-            "= f32[1]{0} bitcast(f32[] p)");
-}
-
-TEST_F(PatternMatcherTest, MatchSingleUserOnlyBinaryOpOneUser) {
-  auto param0 =
-      HloInstruction::CreateParameter(0, ShapeUtil::MakeShape(F32, {}), "p0");
-  auto add = SetName("add", HloInstruction::CreateBinary(
-                                ShapeUtil::MakeShape(F32, {}), HloOpcode::kAdd,
-                                param0.get(), param0.get()));
-  EXPECT_TRUE(MatchSingleUserOnly(add.get(), m::Add(m::Op(), m::Op())));
-  // Equivalent call of Match:
-  EXPECT_TRUE(
-      Match(add.get(), m::Add(m::Op().WithOneUser(), m::Op().WithOneUser())));
-}
-
-TEST_F(PatternMatcherTest, MatchSingleUserOnlyBinaryOpTwoUsers) {
-  auto param0 =
-      HloInstruction::CreateParameter(0, ShapeUtil::MakeShape(F32, {}), "p0");
-  auto param1 =
-      HloInstruction::CreateParameter(0, ShapeUtil::MakeShape(F32, {}), "p1");
-  auto add = SetName("add", HloInstruction::CreateBinary(
-                                ShapeUtil::MakeShape(F32, {}), HloOpcode::kAdd,
-                                param0.get(), param0.get()));
-  auto mul =
-      SetName("mul", HloInstruction::CreateBinary(ShapeUtil::MakeShape(F32, {}),
-                                                  HloOpcode::kMultiply,
-                                                  param1.get(), param0.get()));
-  EXPECT_TRUE(MatchSingleUserOnly(mul.get(), m::Multiply()));
-  // Equivalent call of Match:
-  EXPECT_TRUE(Match(mul.get(), m::Multiply()));
-
-  EXPECT_FALSE(MatchSingleUserOnly(mul.get(), m::Multiply(m::Op(), m::Op())));
-  EXPECT_FALSE(Match(
-      mul.get(), m::Multiply(m::Op().WithOneUser(), m::Op().WithOneUser())));
-  EXPECT_EQ(Explanation(mul.get(), m::Multiply(m::Op(), m::Op()),
-                        /*single_user_only=*/true),
-            "Operand 1 of HloInstruction has 2 users. Expected 1.\nin mul = "
-            "f32[] multiply(f32[] p1, f32[] p0)");
-
-  EXPECT_FALSE(MatchSingleUserOnly(add.get(), m::Add(m::Op(), m::Op())));
-  EXPECT_FALSE(
-      Match(add.get(), m::Add(m::Op().WithOneUser(), m::Op().WithOneUser())));
-  EXPECT_EQ(Explanation(add.get(), m::Add(m::Op(), m::Op()),
-                        /*single_user_only=*/true),
-            "Operand 0 of HloInstruction has 2 users. Expected 1.\nin add = "
-            "f32[] add(f32[] p0, f32[] p0)");
-}
-
-TEST_F(PatternMatcherTest, MatchSingleUserOnlyBinaryOpTwoUsersLowerLevel) {
-  auto param0 =
-      HloInstruction::CreateParameter(0, ShapeUtil::MakeShape(F32, {}), "p0");
-  auto param1 =
-      HloInstruction::CreateParameter(0, ShapeUtil::MakeShape(F32, {}), "p1");
-  auto add = SetName("add", HloInstruction::CreateBinary(
-                                ShapeUtil::MakeShape(F32, {}), HloOpcode::kAdd,
-                                param0.get(), param0.get()));
-  auto mul =
-      SetName("mul", HloInstruction::CreateBinary(ShapeUtil::MakeShape(F32, {}),
-                                                  HloOpcode::kMultiply,
-                                                  param1.get(), param0.get()));
-  auto div = SetName("div", HloInstruction::CreateBinary(
-                                ShapeUtil::MakeShape(F32, {}),
-                                HloOpcode::kDivide, add.get(), mul.get()));
-  EXPECT_TRUE(
-      MatchSingleUserOnly(div.get(), m::Divide(m::Add(), m::Multiply())));
-  // Equivalent call of Match:
-  EXPECT_TRUE(Match(div.get(), m::Divide(m::Add().WithOneUser(),
-                                         m::Multiply().WithOneUser())));
-
-  EXPECT_FALSE(MatchSingleUserOnly(
-      div.get(), m::Divide(m::Add(m::Op(), m::Op()), m::Multiply())));
-  EXPECT_FALSE(Match(
-      div.get(),
-      m::Divide(
-          m::Add(m::Op().WithOneUser(), m::Op().WithOneUser()).WithOneUser(),
-          m::Multiply().WithOneUser())));
-  EXPECT_EQ(Explanation(add.get(), m::Add(m::Op(), m::Op()),
-                        /*single_user_only=*/true),
-            "Operand 0 of HloInstruction has 2 users. Expected 1.\nin add = "
-            "f32[] add(f32[] p0, f32[] p0)");
-}
-
-TEST_F(PatternMatcherTest, Comparison) {
+TEST(HloMatchersTest, Comparison) {
   auto shape = ShapeUtil::MakeShape(F32, {1});
   auto p0 = HloInstruction::CreateParameter(0, shape, "param.0");
   auto p1 = HloInstruction::CreateParameter(1, shape, "param.1");
@@ -1209,50 +1007,6 @@ TEST_F(PatternMatcherTest, Comparison) {
       "HloInstruction is not comparison NE\n"
       "in compare = f32[1]{0} compare(f32[1]{0} param.0, f32[1]{0} param.1), "
       "direction=EQ");
-}
-
-TEST_F(PatternMatcherTest, CustomCallMatchers) {
-  constexpr char kModuleStr[] = R"(
-    HloModule test_module
-
-    ENTRY test {
-      p0 = f32[] parameter(0)
-      p1 = f32[] parameter(1)
-      ROOT out = f32[] custom-call(p0, p1), custom_call_target="test_target"
-    }
-  )";
-  TF_ASSERT_OK_AND_ASSIGN(auto hlo_module,
-                          ParseAndReturnVerifiedModule(kModuleStr));
-  auto* root = hlo_module->entry_computation()->root_instruction();
-
-  EXPECT_TRUE(Match(root, m::CustomCall()));
-  EXPECT_TRUE(Match(root, m::CustomCall({"test_target"})));
-  EXPECT_TRUE(Match(
-      root, m::CustomCall({"test_target"}, m::Parameter(0), m::Parameter(1))));
-
-  EXPECT_TRUE(Match(root, m::CustomCall({"test_target", "other_target"})));
-  EXPECT_TRUE(Match(root, m::CustomCall({"other_target", "test_target"})));
-  EXPECT_TRUE(Match(root, m::CustomCall({"test_target", "other_target"},
-                                        m::Parameter(0), m::Parameter(1))));
-  EXPECT_TRUE(Match(root, m::CustomCall({"other_target", "test_target"},
-                                        m::Parameter(0), m::Parameter(1))));
-
-  HloInstruction* instr;
-  EXPECT_TRUE(Match(root, m::CustomCall(&instr)));
-  EXPECT_TRUE(Match(root, m::CustomCall(&instr, {"test_target"})));
-  EXPECT_TRUE(Match(root, m::CustomCall(&instr, {"test_target"},
-                                        m::Parameter(0), m::Parameter(1))));
-
-  const HloInstruction* const_instr;
-  EXPECT_TRUE(Match(root, m::CustomCall(&const_instr)));
-  EXPECT_TRUE(Match(root, m::CustomCall(&const_instr, {"test_target"})));
-  EXPECT_TRUE(Match(root, m::CustomCall(&const_instr, {"test_target"},
-                                        m::Parameter(0), m::Parameter(1))));
-
-  EXPECT_FALSE(Match(root, m::CustomCall({"other_target"})));
-  EXPECT_FALSE(Match(root, m::CustomCall({"other_target", "other_target2"})));
-  EXPECT_FALSE(Match(
-      root, m::CustomCall({"test_target"}, m::Parameter(1), m::Parameter(0))));
 }
 
 }  // namespace

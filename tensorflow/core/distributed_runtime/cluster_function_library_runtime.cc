@@ -15,20 +15,16 @@ limitations under the License.
 #include "tensorflow/core/distributed_runtime/cluster_function_library_runtime.h"
 
 #include <map>
-#include <memory>
-#include <utility>
-#include <vector>
 
-#include "tensorflow/core/common_runtime/function_def_utils.h"
-#include "tensorflow/core/common_runtime/inline_function_utils.h"
+#include "tensorflow/core/common_runtime/function.h"
+#include "tensorflow/core/common_runtime/process_function_library_runtime.h"
 #include "tensorflow/core/distributed_runtime/worker_session.h"
 #include "tensorflow/core/framework/function.h"
-#include "tensorflow/core/framework/graph_def_util.h"
 #include "tensorflow/core/framework/node_def.pb.h"
 #include "tensorflow/core/framework/node_def_builder.h"
-#include "tensorflow/core/framework/tensor.pb.h"
 #include "tensorflow/core/graph/node_builder.h"
 #include "tensorflow/core/lib/gtl/cleanup.h"
+#include "tensorflow/core/lib/random/random.h"
 #include "tensorflow/core/protobuf/named_tensor.pb.h"
 #include "tensorflow/core/protobuf/worker.pb.h"
 
@@ -41,20 +37,8 @@ Status ClusterFunctionLibraryRuntime::ConstructFunctionGraph(
     const FunctionLibraryDefinition& flib_def, GraphDef* gdef,
     std::vector<string>* send_keys, std::vector<string>* recv_keys) {
   const string& target = options.target;
-  const string& func_name = sig.name();
-  const FunctionDef* func_def = flib_def.Find(sig.name());
-  if (func_def == nullptr) {
-    return errors::InvalidArgument("Function ", func_name,
-                                   " not found in flib_def.");
-  }
 
-  // Build a smaller flib_def containing only the functions used by the given
-  // function, plus that function itself.
-  FunctionLibraryDefinition pruned_flib_def =
-      flib_def.ReachableDefinitions(*func_def);
-  TF_RETURN_IF_ERROR(pruned_flib_def.CopyFunctionDefFrom(func_name, flib_def));
-
-  Graph g(pruned_flib_def);
+  Graph g(flib_def);
 
   std::vector<Node*> input_nodes;
   input_nodes.reserve(sig.input_arg_size());
@@ -97,15 +81,16 @@ Status ClusterFunctionLibraryRuntime::ConstructFunctionGraph(
   }
 
   NodeDef function_node_def;
-  function_node_def.set_name(func_name);
-  function_node_def.set_op(func_name);
+  function_node_def.set_name(sig.name());
+  function_node_def.set_op(sig.name());
   i = 0;
   function_node_def.set_device(target);
   for (const auto& p : attrs) {
     (*function_node_def.mutable_attr())[p.first] = p.second;
   }
-  TF_ASSIGN_OR_RETURN(Node * function_node,
-                      g.AddNode(std::move(function_node_def)));
+  Status status;
+  Node* function_node = g.AddNode(std::move(function_node_def), &status);
+  TF_RETURN_IF_ERROR(status);
   for (size_t i = 0; i < input_nodes.size(); ++i) {
     g.AddEdge(input_nodes[i], 0, function_node, i);
   }
@@ -126,7 +111,7 @@ Status ClusterFunctionLibraryRuntime::ConstructFunctionGraph(
 
     auto output_node_builder =
         NodeDefBuilder(strings::StrCat("_send_", out.name(), "_", i), "_Send")
-            .Input(func_name, i, dtypes[0])
+            .Input(sig.name(), i, dtypes[0])
             .Attr("tensor_name", out.name())
             .Attr("send_device", target)
             .Attr("recv_device", target)
@@ -158,9 +143,9 @@ Status ClusterFunctionLibraryRuntime::ConstructFunctionGraph(
   // inlined graph.
   inline_options.uniquify_frame_names = false;
   std::unique_ptr<FunctionBody> function_body;
-  TF_RETURN_IF_ERROR(FunctionDefToBodyHelper(*func_def, attrs, &pruned_flib_def,
-                                             &function_body));
-  TF_RETURN_IF_ERROR(InlineFunctionBody(pruned_flib_def, &g, function_node,
+  TF_RETURN_IF_ERROR(FunctionDefToBodyHelper(*flib_def.Find(sig.name()), attrs,
+                                             &flib_def, &function_body));
+  TF_RETURN_IF_ERROR(InlineFunctionBody(flib_def, &g, function_node,
                                         function_body.get(), inline_options));
 
   g.ToGraphDef(gdef);
@@ -169,90 +154,67 @@ Status ClusterFunctionLibraryRuntime::ConstructFunctionGraph(
   // from the library.
   *(gdef->mutable_library()) = flib_def.ReachableDefinitions(*gdef).ToProto();
 
-  return OkStatus();
+  return Status::OK();
 }
 
 ClusterFunctionLibraryRuntime::~ClusterFunctionLibraryRuntime() {
   for (auto& function_data : function_data_) {
-    worker_session_->worker_cache()->ReleaseWorker(function_data.target,
-                                                   function_data.wi);
+    worker_session_->worker_cache->ReleaseWorker(function_data.target,
+                                                 function_data.wi);
   }
 }
 
-void ClusterFunctionLibraryRuntime::Instantiate(
+Status ClusterFunctionLibraryRuntime::Instantiate(
     const string& function_name, const FunctionLibraryDefinition& lib_def,
     AttrSlice attrs, const FunctionLibraryRuntime::InstantiateOptions& options,
-    FunctionLibraryRuntime::LocalHandle* handle,
-    FunctionLibraryRuntime::DoneCallback done) {
-  auto target = options.target;
-  VLOG(1) << "CFLR::Instantiate: " << function_name << " on " << target
+    FunctionLibraryRuntime::LocalHandle* handle) {
+  VLOG(1) << "CFLR::Instantiate: " << function_name << " on " << options.target
           << " (this: " << this << ")";
-  std::shared_ptr<WorkerCacheInterface> worker_cache =
-      worker_session_->GetSharedWorkerCache();
-  WorkerInterface* wi = worker_cache->GetOrCreateWorker(target);
+  WorkerInterface* wi =
+      worker_session_->worker_cache->GetOrCreateWorker(options.target);
 
   if (wi == nullptr) {
     std::vector<string> workers;
-    worker_session_->worker_cache()->ListWorkers(&workers);
-    done(errors::InvalidArgument(
-        "Could not find worker with target: ", target,
-        " Available workers: ", absl::StrJoin(workers, ", ")));
-    return;
+    worker_session_->worker_cache->ListWorkers(&workers);
+    return errors::InvalidArgument(
+        "Could not find worker with target: ", options.target,
+        " Available workers: ", absl::StrJoin(workers, ", "));
   }
 
   // Make RPC and obtain a graph handle.
   GraphDef gdef;
-  auto* send_keys = new std::vector<string>;
-  auto* recv_keys = new std::vector<string>;
+  std::vector<string> send_keys, recv_keys;
   auto construct_graph_fn = [&](const FunctionLibraryDefinition* lib_def) {
     const FunctionDef* fdef = lib_def->Find(function_name);
     const OpDef& sig = fdef->signature();
     TF_RETURN_IF_ERROR(ConstructFunctionGraph(sig, attrs, options, *lib_def,
-                                              &gdef, send_keys, recv_keys));
-    return OkStatus();
+                                              &gdef, &send_keys, &recv_keys));
+    return Status::OK();
   };
-  Status s;
   if (options.lib_def) {
-    s = construct_graph_fn(options.lib_def);
+    TF_RETURN_IF_ERROR(construct_graph_fn(options.lib_def));
   } else {
-    s = construct_graph_fn(&lib_def);
-  }
-  if (!s.ok()) {
-    done(s);
-    return;
+    TF_RETURN_IF_ERROR(construct_graph_fn(&lib_def));
   }
 
-  auto* req = new RegisterGraphRequest;
-  req->set_session_handle(worker_session_->session_name());
-  req->set_create_worker_session_called(create_worker_session_called_);
-  *req->mutable_graph_def() = std::move(gdef);
-  StripDefaultAttributes(*OpRegistry::Global(),
-                         req->mutable_graph_def()->mutable_node());
-  req->mutable_graph_options()
+  RegisterGraphRequest req;
+  req.set_session_handle(worker_session_->session_name);
+  req.set_create_worker_session_called(create_worker_session_called_);
+  *req.mutable_graph_def() = std::move(gdef);
+  req.mutable_graph_options()
       ->mutable_optimizer_options()
       ->set_do_function_inlining(true);
-  auto* resp = new RegisterGraphResponse;
+  RegisterGraphResponse resp;
+  TF_RETURN_IF_ERROR(wi->RegisterGraph(&req, &resp));
 
-  wi->RegisterGraphAsync(
-      req, resp,
-      [this, handle, req, resp, worker_cache, wi, function_name, target,
-       send_keys, recv_keys, done](const Status& status) {
-        if (status.ok()) {
-          mutex_lock l(mu_);
-          *handle = function_data_.size();
-          function_data_.push_back(FunctionData(resp->graph_handle(), target,
-                                                worker_cache, wi, *send_keys,
-                                                *recv_keys));
-          VLOG(1) << "CFLR::Instantiate: [Success] " << function_name << " on "
-                  << target << " (this: " << this << ")"
-                  << " with handle: " << *handle;
-        }
-        done(status);
-        delete recv_keys;
-        delete send_keys;
-        delete req;
-        delete resp;
-      });
+  mutex_lock l(mu_);
+  *handle = function_data_.size();
+  function_data_.push_back(FunctionData(resp.graph_handle(), options.target, wi,
+                                        send_keys, recv_keys));
+  VLOG(1) << "CFLR::Instantiate: [Success] " << function_name << " on "
+          << options.target << " (this: " << this << ")"
+          << " with handle: " << *handle;
+  return Status::OK();
 }
 
 void ClusterFunctionLibraryRuntime::Run(
@@ -274,7 +236,7 @@ void ClusterFunctionLibraryRuntime::Run(
   }
 
   RunGraphRequest* req = new RunGraphRequest;
-  req->set_session_handle(worker_session_->session_name());
+  req->set_session_handle(worker_session_->session_name);
   req->set_create_worker_session_called(create_worker_session_called_);
   req->set_graph_handle(function_data->graph_handle);
   req->set_step_id(opts.step_id);
@@ -329,35 +291,6 @@ void ClusterFunctionLibraryRuntime::Run(
           }
         }
       });
-}
-
-void ClusterFunctionLibraryRuntime::Run(
-    const FunctionLibraryRuntime::Options& opts,
-    FunctionLibraryRuntime::LocalHandle handle,
-    gtl::ArraySlice<FunctionArg> args, std::vector<FunctionRet>* rets,
-    FunctionLibraryRuntime::DoneCallback done) {
-  std::vector<Tensor> tensors;
-  for (const auto& arg : args) {
-    if (arg.index() == 0) {
-      tensors.push_back(std::get<Tensor>(arg));
-    } else {
-      done(
-          errors::Internal("ClusterFunctionLibraryRuntime doesn't support "
-                           "eager::RemoteTensorHandle."));
-      return;
-    }
-  }
-  std::vector<Tensor>* ret_tensors = new std::vector<Tensor>;
-  return Run(opts, handle, tensors, ret_tensors,
-             [rets, ret_tensors, done = std::move(done)](const Status& s) {
-               if (s.ok()) {
-                 for (const auto& t : *ret_tensors) {
-                   rets->push_back(t);
-                 }
-               }
-               delete ret_tensors;
-               done(s);
-             });
 }
 
 void ClusterFunctionLibraryRuntime::CleanUp(

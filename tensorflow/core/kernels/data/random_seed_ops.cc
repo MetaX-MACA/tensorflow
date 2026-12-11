@@ -21,29 +21,21 @@ limitations under the License.
 #include "tensorflow/core/lib/random/philox_random.h"
 #include "tensorflow/core/lib/random/random.h"
 #include "tensorflow/core/lib/random/random_distributions.h"
-#include "tensorflow/core/platform/errors.h"
 
 namespace tensorflow {
 namespace data {
 namespace {
 
-const char kSeedGenerator[] = "SeedGenerator";
+const char kNumRandomSamples[] = "num_random_samples";
+const char kRandomSeedGenerator[] = "RandomSeedGenerator";
 const char kSeed[] = "seed";
 const char kSeed2[] = "seed2";
-const char kReshuffle[] = "reshuffle";
 
 }  // namespace
 
-string SeedGeneratorManager::DebugString() const { return kSeedGenerator; }
+string RandomSeedGenerator::DebugString() const { return kRandomSeedGenerator; }
 
-void FixedSeedGenerator::GenerateSeeds(int64_t* seed1, int64_t* seed2) {
-  mutex_lock l(mu_);
-  num_random_samples_++;
-  *seed1 = seeds_.seed();
-  *seed2 = seeds_.seed2();
-}
-
-void RandomSeedGenerator::GenerateSeeds(int64_t* seed1, int64_t* seed2) {
+void RandomSeedGenerator::GenerateRandomSeeds(int64* seed1, int64* seed2) {
   mutex_lock l(mu_);
   num_random_samples_++;
   *seed1 = generator_();
@@ -51,72 +43,91 @@ void RandomSeedGenerator::GenerateSeeds(int64_t* seed1, int64_t* seed2) {
   *seed2 = generator_();
 }
 
+int64 RandomSeedGenerator::num_random_samples() {
+  tf_shared_lock l(mu_);
+  return num_random_samples_;
+}
+
+void RandomSeedGenerator::set_num_random_samples(int64 num_random_samples) {
+  mutex_lock l(mu_);
+  num_random_samples_ = num_random_samples;
+}
+
 void RandomSeedGenerator::Reset() {
   mutex_lock l(mu_);
   // Reset the generators based on the current seeds.
-  parent_generator_ = random::PhiloxRandom(seeds_.seed(), seeds_.seed2());
+  parent_generator_ = random::PhiloxRandom(seed_, seed2_);
   generator_ =
       random::SingleSampleAdapter<random::PhiloxRandom>(&parent_generator_);
   generator_.Skip(num_random_samples_);
 }
 
-AnonymousSeedGeneratorHandleOp::AnonymousSeedGeneratorHandleOp(
-    OpKernelConstruction* ctx)
-    : AnonymousResourceOp<SeedGeneratorManager>(ctx,
-                                                /* ref_counting */ true,
-                                                /* return_deleter */ true) {}
-
-void AnonymousSeedGeneratorHandleOp::Compute(OpKernelContext* ctx) {
-  int64_t seed;
-  OP_REQUIRES_OK(ctx, ParseScalarArgument<int64_t>(ctx, kSeed, &seed));
-  int64_t seed2;
-  OP_REQUIRES_OK(ctx, ParseScalarArgument<int64_t>(ctx, kSeed2, &seed2));
-  // Seeds will be consumed by `CreateResource`, which is called via `Compute`.
+void RandomSeedGenerator::Serialize(OpKernelContext* ctx) {
   mutex_lock l(mu_);
-  seeds_ = std::make_unique<RandomSeeds>(seed, seed2);
-  OP_REQUIRES_OK(ctx, ParseScalarArgument<bool>(ctx, kReshuffle, &reshuffle_));
-  AnonymousResourceOp<SeedGeneratorManager>::Compute(ctx);
+  Tensor* num_random_samples;
+  OP_REQUIRES_OK(ctx, ctx->allocate_output(kNumRandomSamples, TensorShape({}),
+                                           &num_random_samples));
+  num_random_samples->scalar<int64>()() = num_random_samples_;
+  Tensor* seed;
+  OP_REQUIRES_OK(ctx, ctx->allocate_output(kSeed, TensorShape({}), &seed));
+  seed->scalar<int64>()() = seed_;
+  Tensor* seed2;
+  OP_REQUIRES_OK(ctx, ctx->allocate_output(kSeed2, TensorShape({}), &seed2));
+  seed2->scalar<int64>()() = seed2_;
 }
 
-std::string AnonymousSeedGeneratorHandleOp::name() { return kSeedGenerator; }
+AnonymousRandomSeedGeneratorHandleOp::AnonymousRandomSeedGeneratorHandleOp(
+    OpKernelConstruction* ctx)
+    : AnonymousResourceOp<RandomSeedGenerator>(ctx) {}
 
-Status AnonymousSeedGeneratorHandleOp::CreateResource(
+void AnonymousRandomSeedGeneratorHandleOp::Compute(OpKernelContext* ctx) {
+  int64 seed;
+  OP_REQUIRES_OK(ctx, ParseScalarArgument<int64>(ctx, kSeed, &seed));
+  int64 seed2;
+  OP_REQUIRES_OK(ctx, ParseScalarArgument<int64>(ctx, kSeed2, &seed2));
+  if (seed == 0 && seed2 == 0) {
+    seed = random::New64();
+    seed2 = random::New64();
+  }
+  seed_ = seed;
+  seed2_ = seed2;
+  AnonymousResourceOp<RandomSeedGenerator>::Compute(ctx);
+}
+
+string AnonymousRandomSeedGeneratorHandleOp::name() {
+  return kRandomSeedGenerator;
+}
+
+Status AnonymousRandomSeedGeneratorHandleOp::CreateResource(
     OpKernelContext* ctx, std::unique_ptr<FunctionLibraryDefinition> flib_def,
     std::unique_ptr<ProcessFunctionLibraryRuntime> pflr,
-    FunctionLibraryRuntime* lib, SeedGeneratorManager** manager)
-    TF_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
-  if (reshuffle_) {
-    *manager = new SeedGeneratorManager(new RandomSeedGenerator(*seeds_));
-  } else {
-    *manager = new SeedGeneratorManager(new FixedSeedGenerator(*seeds_));
-  }
-  seeds_ = nullptr;
-  return OkStatus();
+    FunctionLibraryRuntime* lib, RandomSeedGenerator** resource) {
+  *resource = new RandomSeedGenerator(seed_, seed2_);
+  return Status::OK();
 }
 
-void DeleteSeedGeneratorOp::Compute(OpKernelContext* ctx) {
+void DeleteRandomSeedGeneratorOp::Compute(OpKernelContext* ctx) {
   ResourceHandle handle = ctx->input(0).flat<ResourceHandle>()(0);
   // The resource is guaranteed to exist because the variant tensor wrapping the
   // deleter is provided as an unused input to this op, which guarantees that it
   // has not run yet.
-  OP_REQUIRES_OK(ctx, ctx->resource_manager()->Delete(handle));
+  Status s = ctx->resource_manager()->Delete(handle);
+  if (errors::IsNotFound(s)) {
+    // TODO(b/135948230): Investigate why is the above statement not true and
+    // then get rid of the special case.
+    ctx->SetStatus(Status::OK());
+    return;
+  }
+  ctx->SetStatus(s);
 }
 
 namespace {
-REGISTER_KERNEL_BUILDER(Name("AnonymousSeedGenerator").Device(DEVICE_CPU),
-                        AnonymousSeedGeneratorHandleOp);
-
-REGISTER_KERNEL_BUILDER(Name("DeleteSeedGenerator").Device(DEVICE_CPU),
-                        DeleteSeedGeneratorOp);
 
 REGISTER_KERNEL_BUILDER(Name("AnonymousRandomSeedGenerator").Device(DEVICE_CPU),
-                        AnonymousSeedGeneratorHandleOp);
+                        AnonymousRandomSeedGeneratorHandleOp);
 
 REGISTER_KERNEL_BUILDER(Name("DeleteRandomSeedGenerator").Device(DEVICE_CPU),
-                        DeleteSeedGeneratorOp);
-
-REGISTER_KERNEL_BUILDER(Name("DummySeedGenerator").Device(DEVICE_CPU),
-                        DummyResourceOp<SeedGenerator>);
+                        DeleteRandomSeedGeneratorOp);
 
 }  // namespace
 }  // namespace data

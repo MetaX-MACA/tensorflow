@@ -13,11 +13,15 @@
 # limitations under the License.
 # ==============================================================================
 """A utility function for importing TensorFlow graphs."""
+from __future__ import absolute_import
+from __future__ import division
+from __future__ import print_function
+
 import contextlib
 
 from tensorflow.core.framework import graph_pb2
+from tensorflow.python import pywrap_tensorflow as c_api
 from tensorflow.python import tf2
-from tensorflow.python.client import pywrap_tf_session as c_api
 from tensorflow.python.framework import c_api_util
 from tensorflow.python.framework import device as pydev
 from tensorflow.python.framework import errors
@@ -60,17 +64,13 @@ def _ParseTensorName(tensor_name):
     try:
       output_index = int(components[1])
     except ValueError:
-      raise ValueError(f'Cannot convert {tensor_name!r} to a tensor name. '
-                       'Second component of the name following the `:` should '
-                       f'be an int. Got {components[1]}.')
+      raise ValueError('Cannot convert %r to a tensor name.' % (tensor_name,))
     return components[0], output_index
   elif len(components) == 1:
     # Expected format: 'operation_name' (implicit 0th output).
     return components[0], 0
   else:
-    raise ValueError(f"Cannot convert '{tensor_name}' to a tensor name. Tensor "
-                     'names should not contain more than 1 `:`. Obtained '
-                     f'{len(components) - 1}')
+    raise ValueError('Cannot convert %r to a tensor name.' % (tensor_name,))
 
 
 @contextlib.contextmanager
@@ -83,7 +83,7 @@ def _MaybeDevice(device):
     yield
 
 
-def _ProcessGraphDefParam(graph_def):
+def _ProcessGraphDefParam(graph_def, op_dict):
   """Type-checks and possibly canonicalizes `graph_def`."""
   if not isinstance(graph_def, graph_pb2.GraphDef):
     # `graph_def` could be a dynamically-created message, so try a duck-typed
@@ -93,7 +93,7 @@ def _ProcessGraphDefParam(graph_def):
       graph_def = graph_pb2.GraphDef()
       graph_def.MergeFrom(old_graph_def)
     except TypeError:
-      raise TypeError('Argument `graph_def` must be a GraphDef proto.')
+      raise TypeError('graph_def must be a GraphDef proto.')
   else:
     # If we're using the graph_def provided by the caller, modify graph_def
     # in-place to add attr defaults to the NodeDefs (this is visible to the
@@ -103,11 +103,11 @@ def _ProcessGraphDefParam(graph_def):
     # import_graph_def not modify the graph_def argument (we'd have to make sure
     # this doesn't break anything else.)
     for node in graph_def.node:
-      op_def = op_def_registry.get(node.op)
-      if op_def is None:
+      if node.op not in op_dict:
         # Assume unrecognized ops are functions for now. TF_ImportGraphDef will
         # report an error if the op is actually missing.
         continue
+      op_def = op_dict[node.op]
       _SetDefaultAttrValues(node, op_def)
 
   return graph_def
@@ -118,13 +118,10 @@ def _ProcessInputMapParam(input_map):
   if input_map is None:
     input_map = {}
   else:
-    if not isinstance(input_map, dict):
-      raise TypeError('Argument `input_map` must be a dictionary. Obtained '
-                      f'{type(input_map).__name__}')
-    if not all(
-        isinstance(k, compat.bytes_or_text_types) for k in input_map.keys()):
-      raise TypeError('All keys for argument `input_map` must be strings. '
-                      f'Obtained keys: {list(input_map.keys())}')
+    if not (isinstance(input_map, dict) and all(
+        isinstance(k, compat.bytes_or_text_types) for k in input_map.keys())):
+      raise TypeError('input_map must be a dictionary mapping strings to '
+                      'Tensor objects.')
   return input_map
 
 
@@ -134,8 +131,7 @@ def _ProcessReturnElementsParam(return_elements):
     return None
   if not all(
       isinstance(x, compat.bytes_or_text_types) for x in return_elements):
-    raise TypeError('Argument `return_elements` must be a list of strings. '
-                    f'Obtained {return_elements}.')
+    raise TypeError('return_elements must be a list of strings.')
   return tuple(compat.as_str(x) for x in return_elements)
 
 
@@ -146,25 +142,25 @@ def _FindAttrInOpDef(attr_name, op_def):
   return None
 
 
-def _RemoveDefaultAttrs(producer_op_list, graph_def):
+def _RemoveDefaultAttrs(op_dict, producer_op_list, graph_def):
   """Removes unknown default attrs according to `producer_op_list`.
 
   Removes any unknown attrs in `graph_def` (i.e. attrs that do not appear in
-  registered OpDefs) that have a default value in `producer_op_list`.
+  the OpDefs in `op_dict`) that have a default value in `producer_op_list`.
 
   Args:
+    op_dict: dict mapping operation name to OpDef.
     producer_op_list: OpList proto.
     graph_def: GraphDef proto
   """
   producer_op_dict = {op.name: op for op in producer_op_list.op}
   for node in graph_def.node:
     # Remove any default attr values that aren't in op_def.
-    if node.op in producer_op_dict:
-      op_def = op_def_registry.get(node.op)
-      if op_def is None:
+    if (node.op in producer_op_dict
         # Some custom op registrations won't show up here. That's OK, attribute
         # stripping just won't be available.
-        continue
+        and node.op in op_dict):
+      op_def = op_dict[node.op]
       producer_op_def = producer_op_dict[node.op]
       # We make a copy of node.attr to iterate through since we may modify
       # node.attr inside the loop.
@@ -207,13 +203,10 @@ def _ConvertInputMapValues(name, input_map):
 
 def _PopulateTFImportGraphDefOptions(options, prefix, input_map,
                                      return_elements,
-                                     validate_colocation_constraints,
-                                     propagate_device_spec=False):
+                                     validate_colocation_constraints):
   """Populates the TF_ImportGraphDefOptions `options`."""
   c_api.TF_ImportGraphDefOptionsSetPrefix(options, prefix)
   c_api.TF_ImportGraphDefOptionsSetUniquifyNames(options, True)
-  c_api.TF_ImportGraphDefOptionsSetPropagateDeviceSpec(options,
-                                                       propagate_device_spec)
 
   for input_src, input_dst in input_map.items():
     input_src = compat.as_str(input_src)
@@ -278,14 +271,15 @@ def _ProcessNewOps(graph):
     # implementing a compatibility function for device specs in python.
     for coloc_op_name in coloc_op_list:
       try:
-        coloc_op = graph._get_operation_by_name(coloc_op_name)  # pylint: disable=protected-access
+        coloc_op = graph._get_operation_by_name_unsafe(coloc_op_name)  # pylint: disable=protected-access
       except KeyError:
         # Do not error in TF2 if the colocation cannot be guaranteed
         if tf2.enabled() or control_flow_util.EnableControlFlowV2(graph):
           continue
 
-        raise ValueError(f'Specified colocation to an op: {coloc_op_name} that '
-                         f'does not exist during import for op: {op.name}')
+        raise ValueError('Specified colocation to an op that '
+                         'does not exist during import: %s in %s' %
+                         (coloc_op_name, op.name))
       if coloc_op.device:
         coloc_device = pydev.DeviceSpec.from_string(coloc_op.device)
         break
@@ -402,23 +396,20 @@ def import_graph_def(graph_def,
       do not appear in `graph_def`, or `graph_def` is not well-formed (e.g.
       it refers to an unknown tensor).
   """
-  del op_dict
   return _import_graph_def_internal(
       graph_def,
       input_map=input_map,
       return_elements=return_elements,
       name=name,
+      op_dict=op_dict,
       producer_op_list=producer_op_list)
 
 
 def import_graph_def_for_function(  # pylint: disable=invalid-name
-    graph_def, name=None, propagate_device_spec=False):
+    graph_def, name=None):
   """Like import_graph_def but does not validate colocation constraints."""
   return _import_graph_def_internal(
-      graph_def,
-      validate_colocation_constraints=False,
-      name=name,
-      propagate_device_spec=propagate_device_spec)
+      graph_def, validate_colocation_constraints=False, name=name)
 
 
 def _import_graph_def_internal(  # pylint: disable=invalid-name
@@ -427,8 +418,8 @@ def _import_graph_def_internal(  # pylint: disable=invalid-name
     return_elements=None,
     validate_colocation_constraints=True,
     name=None,
-    producer_op_list=None,
-    propagate_device_spec=False):
+    op_dict=None,
+    producer_op_list=None):
   """Imports the graph from `graph_def` into the current default `Graph`.
 
   This function provides a way to import a serialized TensorFlow
@@ -452,13 +443,12 @@ def _import_graph_def_internal(  # pylint: disable=invalid-name
     name: (Optional.) A prefix that will be prepended to the names in
       `graph_def`. Note that this does not apply to imported function names.
       Defaults to `"import"`.
+    op_dict: (Optional.) Deprecated, do not use.
     producer_op_list: (Optional.) An `OpList` proto with the (possibly stripped)
       list of `OpDef`s used by the producer of the graph. If provided,
       unrecognized attrs for ops in `graph_def` that have their default value
       according to `producer_op_list` will be removed. This will allow some more
       `GraphDef`s produced by later binaries to be accepted by earlier binaries.
-    propagate_device_spec: Whether to propagate assigned device information
-      when importing a graph from a GraphDef into the current default `Graph`.
 
   Returns:
     A list of `Operation` and/or `Tensor` objects from the imported graph,
@@ -473,13 +463,15 @@ def _import_graph_def_internal(  # pylint: disable=invalid-name
       do not appear in `graph_def`, or `graph_def` is not well-formed (e.g.
       it refers to an unknown tensor).
   """
-  graph_def = _ProcessGraphDefParam(graph_def)
+  op_dict = op_def_registry.get_registered_ops()
+
+  graph_def = _ProcessGraphDefParam(graph_def, op_dict)
   input_map = _ProcessInputMapParam(input_map)
   return_elements = _ProcessReturnElementsParam(return_elements)
 
   if producer_op_list is not None:
     # TODO(skyewm): make a copy of graph_def so we're not mutating the argument?
-    _RemoveDefaultAttrs(producer_op_list, graph_def)
+    _RemoveDefaultAttrs(op_dict, producer_op_list, graph_def)
 
   graph = ops.get_default_graph()
   with ops.name_scope(name, 'import', input_map.values()) as scope:
@@ -496,8 +488,7 @@ def _import_graph_def_internal(  # pylint: disable=invalid-name
   scoped_options = c_api_util.ScopedTFImportGraphDefOptions()
   options = scoped_options.options
   _PopulateTFImportGraphDefOptions(options, prefix, input_map, return_elements,
-                                   validate_colocation_constraints,
-                                   propagate_device_spec)
+                                   validate_colocation_constraints)
 
   # _ProcessNewOps mutates the new operations. _mutation_lock ensures a
   # Session.run call cannot occur between creating the TF_Operations in the
@@ -506,9 +497,8 @@ def _import_graph_def_internal(  # pylint: disable=invalid-name
   with graph._mutation_lock():  # pylint: disable=protected-access
     with c_api_util.tf_buffer(graph_def.SerializeToString()) as serialized:
       try:
-        with graph._c_graph.get() as c_graph:  # pylint: disable=protected-access
-          results = c_api.TF_GraphImportGraphDefWithResults(
-              c_graph, serialized, options)
+        results = c_api.TF_GraphImportGraphDefWithResults(
+            graph._c_graph, serialized, options)  # pylint: disable=protected-access
         results = c_api_util.ScopedTFImportGraphDefResults(results)
       except errors.InvalidArgumentError as e:
         # Convert to ValueError for backwards compatibility.
@@ -540,10 +530,9 @@ def _import_graph_def_internal(  # pylint: disable=invalid-name
     missing_unused_input_keys = [
         compat.as_str(s) for s in missing_unused_input_keys
     ]
-    missing_keys = ', '.join(missing_unused_input_keys)
     raise ValueError(
-        'Attempted to map inputs that were not found in graph_def: '
-        f'[{missing_keys}]')
+        'Attempted to map inputs that were not found in graph_def: [%s]' %
+        ', '.join(missing_unused_input_keys))
 
   if return_elements is None:
     return None

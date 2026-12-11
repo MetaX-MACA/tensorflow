@@ -19,16 +19,9 @@ limitations under the License.
 #ifndef TENSORFLOW_COMPILER_JIT_XLA_COMPILE_ON_DEMAND_OP_H_
 #define TENSORFLOW_COMPILER_JIT_XLA_COMPILE_ON_DEMAND_OP_H_
 
-#include <vector>
-
-#include "tensorflow/compiler/jit/device_compilation_profiler.h"
-#include "tensorflow/compiler/jit/variable_info.h"
-#include "tensorflow/compiler/jit/variable_info_util.h"
-#include "tensorflow/compiler/jit/xla_launch_util.h"
-#include "tensorflow/compiler/jit/xla_platform_info.h"
+#include "tensorflow/compiler/jit/xla_device.h"
 #include "tensorflow/compiler/tf2xla/xla_compiler.h"
 #include "tensorflow/compiler/xla/client/local_client.h"
-#include "tensorflow/compiler/xla/pjrt/pjrt_client.h"
 #include "tensorflow/core/framework/function.h"
 #include "tensorflow/core/framework/tensor.h"
 #include "tensorflow/core/framework/types.h"
@@ -41,35 +34,23 @@ namespace tensorflow {
 // vanilla TensorFlow op as long as the bridge supports it.
 class XlaCompileOnDemandOp : public OpKernel {
  public:
-  explicit XlaCompileOnDemandOp(OpKernelConstruction* ctx)
-      : OpKernel(ctx),
-        platform_info_(XlaPlatformInfoFromDevice(ctx->device())) {}
+  explicit XlaCompileOnDemandOp(OpKernelConstruction* ctx) : OpKernel(ctx) {}
   void Compute(OpKernelContext* ctx) override;
 
  private:
-  Status Compile(const std::vector<XlaCompiler::Argument>& args,
-                 OpKernelContext* ctx,
-                 DeviceCompiler<xla::LocalExecutable, xla::LocalClient>**
-                     xla_device_compiler,
-                 DeviceCompilationProfiler** profiler,
+  XlaCompiler::Argument CreateCompilerArgument(OpKernelContext* ctx, int64 i);
+  Status ShouldArgumentBeConstant(const OpKernel* op_kernel, int64 argument_idx,
+                                  FunctionLibraryRuntime* flib_runtime,
+                                  bool* result);
+  Status MustArgumentBeConstant(const OpKernel* op_kernel, int64 argument_idx,
+                                FunctionLibraryRuntime* flib_runtime,
+                                bool* result);
+  Status Compile(OpKernelContext* ctx, const XlaDevice::Metadata& metadata,
                  const XlaCompiler::CompilationResult** result,
                  xla::LocalExecutable** executable);
-
-  Status Compile(const std::vector<XlaCompiler::Argument>& args,
-                 OpKernelContext* ctx,
-                 DeviceCompiler<xla::PjRtLoadedExecutable, xla::PjRtClient>**
-                     pjrt_device_compiler,
-                 DeviceCompilationProfiler** profiler,
-                 const XlaCompiler::CompilationResult** result,
-                 xla::PjRtLoadedExecutable** executable);
-
-  Status Run(const ResourceVarsSnapshot& variable_args,
+  Status Run(OpKernelContext* ctx, const XlaDevice::Metadata& metadata,
              const XlaCompiler::CompilationResult* result,
-             const DeviceCompiler<xla::LocalExecutable, xla::LocalClient>*
-                 xla_device_compiler,
-             xla::LocalExecutable* executable, OpKernelContext* ctx);
-
-  const XlaPlatformInfo platform_info_;
+             xla::LocalExecutable* executable);
 };
 
 }  // namespace tensorflow

@@ -5,7 +5,6 @@ load(":build_defs.bzl", "JAVACOPTS")
 load(":src/gen/gen_ops.bzl", "tf_java_op_gen_srcjar")
 load(
     "//tensorflow:tensorflow.bzl",
-    "VERSION",
     "tf_binary_additional_srcs",
     "tf_cc_binary",
     "tf_cc_test",
@@ -15,9 +14,8 @@ load(
 )
 
 package(
-    # copybara:uncomment default_applicable_licenses = ["//tensorflow:license"],
     default_visibility = ["//visibility:private"],
-    licenses = ["notice"],
+    licenses = ["notice"],  # Apache 2.0
 )
 
 java_library(
@@ -26,24 +24,10 @@ java_library(
         ":java_op_sources",
         ":java_sources",
     ],
-    data = tf_binary_additional_srcs() + [":libtensorflow_jni"],
+    data = [":libtensorflow_jni"] + tf_binary_additional_srcs(),
     javacopts = JAVACOPTS,
     plugins = [":processor"],
-    resources = [":java_resources"],
     visibility = ["//visibility:public"],
-)
-
-genrule(
-    name = "version-info",
-    outs = ["src/main/resources/tensorflow-version-info"],
-    cmd = "echo version=%s > $@" % VERSION,
-    output_to_bindir = 1,
-)
-
-filegroup(
-    name = "java_resources",
-    srcs = [":version-info"],
-    visibility = ["//visibility:private"],
 )
 
 # NOTE(ashankar): Rule to include the Java API in the Android Inference Library
@@ -54,7 +38,10 @@ filegroup(
         "src/main/java/org/tensorflow/*.java",
         "src/main/java/org/tensorflow/types/*.java",
     ]),
-    visibility = ["//tensorflow/tools/android/inference_interface:__pkg__"],
+    visibility = [
+        "//tensorflow/contrib/android:__pkg__",
+        "//tensorflow/java:__pkg__",
+    ],
 )
 
 java_plugin(
@@ -79,7 +66,9 @@ java_library(
 filegroup(
     name = "java_op_sources",
     srcs = glob(["src/main/java/org/tensorflow/op/**/*.java"]) + [":java_op_gen_sources"],
-    visibility = ["//visibility:private"],
+    visibility = [
+        "//tensorflow/java:__pkg__",
+    ],
 )
 
 tf_java_op_gen_srcjar(

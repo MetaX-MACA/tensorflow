@@ -36,6 +36,8 @@ NOTES:
   //third_party/gpus/crosstool/v*/*/clang/bin/crosstool_wrapper_is_not_gcc
 """
 
+from __future__ import print_function
+
 __author__ = 'keveman@google.com (Manjunath Kudlur)'
 
 from argparse import ArgumentParser
@@ -52,8 +54,6 @@ GCC_HOST_COMPILER_PATH = ('%{gcc_host_compiler_path}')
 NVCC_PATH = '%{nvcc_path}'
 PREFIX_DIR = os.path.dirname(GCC_HOST_COMPILER_PATH)
 NVCC_VERSION = '%{cuda_version}'
-MACA_PATH = '%{maca_path}'
-CUBRIDGE_HOME = '%{cubridge_home}'
 
 def Log(s):
   print('gpus/crosstool: {0}'.format(s))
@@ -64,7 +64,7 @@ def GetOptionValue(argv, option):
 
   Args:
     argv: A list of strings, possibly the argv passed to main().
-    option: The option whose value to extract, with the leading '-'.
+    option: The option whose value to extract, without the leading '-'.
 
   Returns:
     A list of values, either directly following the option,
@@ -73,8 +73,7 @@ def GetOptionValue(argv, option):
   """
 
   parser = ArgumentParser()
-  parser.add_argument(option, nargs='*', action='append')
-  option = option.lstrip('-').replace('-', '_')
+  parser.add_argument('-' + option, nargs='*', action='append')
   args, _ = parser.parse_known_args(argv)
   if not args or not vars(args)[option]:
     return []
@@ -147,21 +146,6 @@ def GetNvccOptions(argv):
     return ' '.join(['--'+a for a in options])
   return ''
 
-def system(cmd):
-  """Invokes cmd with os.system().
-
-  Args:
-    cmd: The command.
-
-  Returns:
-    The exit code if the process exited with exit() or -signal
-    if the process was terminated by a signal.
-  """
-  retv = os.system(cmd)
-  if os.WIFEXITED(retv):
-    return os.WEXITSTATUS(retv)
-  else:
-    return -os.WTERMSIG(retv)
 
 def InvokeNvcc(argv, log=False):
   """Call nvcc with arguments assembled from argv.
@@ -171,39 +155,30 @@ def InvokeNvcc(argv, log=False):
     log: True if logging is requested.
 
   Returns:
-    The return value of calling system('nvcc ' + args)
+    The return value of calling os.system('nvcc ' + args)
   """
 
   host_compiler_options = GetHostCompilerOptions(argv)
   nvcc_compiler_options = GetNvccOptions(argv)
-  opt_option = GetOptionValue(argv, '-O')
-  m_options = GetOptionValue(argv, '-m')
+  opt_option = GetOptionValue(argv, 'O')
+  m_options = GetOptionValue(argv, 'm')
   m_options = ''.join([' -m' + m for m in m_options if m in ['32', '64']])
-  m_host_options = ''.join([' -m' + m for m in m_options if m not in ['32', '64']])
-  host_compiler_options = ' '.join([host_compiler_options, m_host_options])
-  include_options = GetOptionValue(argv, '-I')
-  out_file = GetOptionValue(argv, '-o')
-  depfiles = GetOptionValue(argv, '-MF')
-  defines = GetOptionValue(argv, '-D')
+  include_options = GetOptionValue(argv, 'I')
+  out_file = GetOptionValue(argv, 'o')
+  depfiles = GetOptionValue(argv, 'MF')
+  defines = GetOptionValue(argv, 'D')
   defines = ''.join([' -D' + define for define in defines])
-  undefines = GetOptionValue(argv, '-U')
+  undefines = GetOptionValue(argv, 'U')
   undefines = ''.join([' -U' + define for define in undefines])
-  std_options = GetOptionValue(argv, '-std')
-  # Supported -std flags as of CUDA 9.0. Only keep last to mimic gcc/clang.
-  nvcc_allowed_std_options = ["c++03", "c++11", "c++14"]
-  nvcc_std_map = {}
-  if int(NVCC_VERSION.split('.')[0]) >= 11:
-      nvcc_std_map["c++1z"] = "c++17"
-      nvcc_allowed_std_options += ["c++17", "c++1z"]
-  std_options = ''.join([' -std=' +
-      (nvcc_std_map[define] if define in nvcc_std_map else define)
-      for define in std_options if define in nvcc_allowed_std_options][-1:])
-  fatbin_options = ''.join([' --fatbin-options=' + option
-      for option in GetOptionValue(argv, '-Xcuda-fatbinary')])
+  std_options = GetOptionValue(argv, 'std')
+  # currently only c++11 is supported by Cuda 7.0 std argument
+  nvcc_allowed_std_options = ["c++11"]
+  std_options = ''.join([' -std=' + define
+      for define in std_options if define in nvcc_allowed_std_options])
 
   # The list of source files get passed after the -c option. I don't know of
   # any other reliable way to just get the list of source files to be compiled.
-  src_files = GetOptionValue(argv, '-c')
+  src_files = GetOptionValue(argv, 'c')
 
   # Pass -w through from host to nvcc, but don't do anything fancier with
   # warnings-related flags, since they're not necessarily the same across
@@ -215,12 +190,16 @@ def InvokeNvcc(argv, log=False):
   if len(out_file) != 1:
     return 1
 
-  opt = (' -g' if (len(opt_option) > 0 and int(opt_option[0]) > 0)
-         else ' -g')
+  opt = (' -O2' if (len(opt_option) > 0 and int(opt_option[0]) > 0)
+         else ' -g -G')
 
   includes = (' -I ' + ' -I '.join(include_options)
-              if len(include_options) > 0
-              else '')
+             if len(include_options) > 0
+             else '')
+  maca_path = os.getcwd() + '/external/maca_archive' # MACA_PATH is here, execroot/external/maca_archive
+  maca_path_options = ' --maca-path=' + maca_path
+  maca_llvm_path = maca_path + '/mxgpu_llvm/lib/clang/19'
+  maca_llvm_path_options = ' -resource-dir=' + maca_llvm_path
 
   # Unfortunately, there are other options that have -c prefix too.
   # So allowing only those look like C/C++ files.
@@ -229,34 +208,18 @@ def InvokeNvcc(argv, log=False):
   srcs = ' '.join(src_files)
   out = ' -o ' + out_file[0]
 
+  supported_cuda_compute_capabilities = [ %{cuda_compute_capabilities} ]
   nvccopts = '-D_FORCE_INLINES '
-  capabilities_sm = set(GetOptionValue(argv, "--cuda-gpu-arch"))
-  capabilities_compute = set(GetOptionValue(argv, '--cuda-include-ptx'))
-  # When both "code=sm_xy" and "code=compute_xy" are requested for a single
-  # arch, they can be combined using "code=xy,compute_xy" which avoids a
-  # redundant PTX generation during compilation.
-  capabilities_both = capabilities_sm.intersection(capabilities_compute)
-  for capability in capabilities_both:
-    capability = capability[len('sm_'):]
-    nvccopts += r'-gencode=arch=compute_%s,code=\"sm_%s,compute_%s\" ' % (
+  for capability in supported_cuda_compute_capabilities:
+    capability = capability.replace('.', '')
+    nvccopts += r'-gencode=arch=compute_%s,\"code=sm_%s,compute_%s\" ' % (
         capability, capability, capability)
-  for capability in capabilities_sm - capabilities_both:
-    capability = capability[len('sm_'):]
-    nvccopts += r'-gencode=arch=compute_%s,\"code=sm_%s\" ' % (capability,
-                                                               capability)
-  for capability in capabilities_compute - capabilities_both:
-    capability = capability[len('sm_'):]
-    nvccopts += r'-gencode=arch=compute_%s,\"code=compute_%s\" ' % (capability,
-                                                                    capability)
-  nvccopts += nvcc_compiler_options
+  nvccopts += ' ' + nvcc_compiler_options
   nvccopts += undefines
   nvccopts += defines
   nvccopts += std_options
   nvccopts += m_options
   nvccopts += warning_options
-  # Force C++17 dialect (note, everything in just one string!)
-  nvccopts += ' --std c++17 '
-  nvccopts += fatbin_options
 
   if depfiles:
     # Generate the dependency file
@@ -265,10 +228,9 @@ def InvokeNvcc(argv, log=False):
            ' --compiler-options "' + host_compiler_options + '"' +
            ' --compiler-bindir=' + GCC_HOST_COMPILER_PATH +
            ' -I .' +
-           ' -x cu ' + opt + ' -nobuiltininc -nogpuinc -aop --maca-device-lib=maca_mathlib.bc --maca-device-lib=maca_kernellib.bc --maca-device-lib-path=external/maca_archive/lib/ -isystem external/maca_archive/mxgpu_llvm/lib/clang/19/include ' + includes + ' ' + srcs + ' -M -o ' + depfile)
-    Log(cmd)
-    #if log: Log(cmd)
-    exit_status = system(cmd)
+           ' -x cu ' + maca_path_options + maca_llvm_path_options + opt + includes + ' ' + srcs + ' -M -o ' + depfile)
+    if log: Log(cmd)
+    exit_status = os.system(cmd)
     if exit_status != 0:
       return exit_status
 
@@ -276,30 +238,27 @@ def InvokeNvcc(argv, log=False):
          ' --compiler-options "' + host_compiler_options + ' -fPIC"' +
          ' --compiler-bindir=' + GCC_HOST_COMPILER_PATH +
          ' -I .' +
-         ' -x cu ' + opt + ' -nobuiltininc -nogpuinc -aop --maca-device-lib=maca_mathlib.bc --maca-device-lib=maca_kernellib.bc --maca-device-lib-path=external/maca_archive/lib/ -isystem external/maca_archive/mxgpu_llvm/lib/clang/19/include ' + includes + ' -c ' + srcs + out)
+         ' -x cu ' + maca_path_options + maca_llvm_path_options + opt + includes + ' -c ' + srcs + out)
 
   # TODO(zhengxq): for some reason, 'gcc' needs this help to find 'as'.
   # Need to investigate and fix.
   cmd = 'PATH=' + PREFIX_DIR + ':$PATH ' + cmd
-  #if log: Log(cmd)
-  Log(cmd)
-  return system(cmd)
+  if log: Log(cmd)
+  return os.system(cmd)
 
 
 def main():
   parser = ArgumentParser()
   parser.add_argument('-x', nargs=1)
   parser.add_argument('--cuda_log', action='store_true')
+  parser.add_argument('-DGOOGLE_CUDA', nargs=1)
   args, leftover = parser.parse_known_args(sys.argv[1:])
-  # os.environ['MACA_PATH'] = '/opt/maca'
-  os.environ['CUBRIDGE_HOME'] = CUBRIDGE_HOME
-  os.environ['CUCC_PATH'] = MACA_PATH + '/tools/cu-bridge'
-  os.environ['MACA_PATH'] = MACA_PATH
-  os.environ['WCUDA_DEBUG'] = '1'
 
   if args.x and args.x[0] == 'cuda':
     if args.cuda_log: Log('-x cuda')
     leftover = [pipes.quote(s) for s in leftover]
+    if args.DGOOGLE_CUDA: # GOOGLE_CUDA -> EIGEN_USE_GPU(TF) -> need EIGEN_USE_MACA 
+      leftover += ['-DGOOGLE_CUDA=1', '-DEIGEN_USE_MACA']
     if args.cuda_log: Log('using nvcc')
     return InvokeNvcc(leftover, log=args.cuda_log)
 
@@ -322,23 +281,18 @@ def main():
     '-isystem', 'external/maca_archive/include/mcsolver',
     '-isystem', 'external/maca_archive/include/mcfft',
     '-isystem', 'external/maca_archive/include/mckl',
-    '-isystem', 'external/maca_archive/include/mcpti',
-    '-isystem', 'external/maca_archive/include/mcjpeg',
-    '-isystem', 'external/maca_archive/include/mcimage',
-    '-isystem', 'external/maca_archive/include/mcsml',
+    '-isystem', 'external/maca_archive/include/mcpti'
   ]
-
   cpu_compiler_flags = [flag for flag in sys.argv[1:]
                              if not flag.startswith(('--cuda_log'))] + maca_include_options
-
+  if args.DGOOGLE_CUDA:
+    cpu_compiler_flags += ['-DEIGEN_USE_MACA']
 
   if not '--version' in cpu_compiler_flags:
-    Log(CPU_COMPILER + ' ' + ' '.join(cpu_compiler_flags))
+    #Log(CPU_COMPILER + ' ' + ' '.join(cpu_compiler_flags))
     return subprocess.call([CPU_COMPILER] + cpu_compiler_flags)
   else:
-    return subprocess.call(['/usr/bin/gcc'] + ['--version'])
-
-
+    return subprocess.call(['/usr/bin/gcc'] + ['--version']) # wordaround for gcc --version, head -1 should return version
 
 if __name__ == '__main__':
   sys.exit(main())

@@ -1,7 +1,6 @@
 package(
-    # copybara:uncomment default_applicable_licenses = ["//tensorflow:license"],
     default_visibility = ["//visibility:public"],
-    licenses = ["notice"],
+    licenses = ["notice"],  # Apache 2.0
 )
 
 cc_library(
@@ -33,16 +32,15 @@ cc_library(
     deps = select({
         "//tensorflow/lite/delegates/gpu:tflite_gpu_binary_release": [],
         "//conditions:default": [
-            ":calculator",
             ":default_calculator",
-            "//tensorflow/lite/delegates/gpu/common:gpu_info",
-            "//tensorflow/lite/delegates/gpu/common:types",
             "//tensorflow/lite/delegates/gpu/gl:common_cc_fbs",
-            "//tensorflow/lite/delegates/gpu/gl:metadata_cc_fbs",
             "//tensorflow/lite/delegates/gpu/gl:workgroups_cc_fbs",
-            "@com_google_absl//absl/container:flat_hash_map",
+            "//tensorflow/lite/delegates/gpu/common:gpu_info",
+            "//tensorflow/lite/delegates/gpu/gl:metadata_cc_fbs",
+            ":calculator",
             "@com_google_absl//absl/memory",
             "@flatbuffers",
+            "//tensorflow/lite/delegates/gpu/common:types",
         ],
     }),
 )

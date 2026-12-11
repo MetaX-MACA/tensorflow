@@ -29,8 +29,8 @@ namespace xla {
 class XlaComputation {
  public:
   XlaComputation() : unique_id_(-1) {}
-  XlaComputation(HloModuleProto proto)
-      : unique_id_(proto.id()), proto_(std::move(proto)) {}
+  XlaComputation(const HloModuleProto& proto)
+      : unique_id_(proto.id()), proto_(proto) {}
 
   ~XlaComputation() {}
 
@@ -45,10 +45,7 @@ class XlaComputation {
   // computation.
   StatusOr<ProgramShape> GetProgramShape() const;
 
-  const std::string& name() const { return proto().name(); }
-
   const HloModuleProto& proto() const { return proto_; }
-  HloModuleProto* mutable_proto() { return &proto_; }
 
   // Requests that we snapshot the computation into a serializable protocol
   // buffer form.
@@ -58,10 +55,11 @@ class XlaComputation {
   bool IsNull() const { return unique_id_ == -1; }
 
  private:
-  XlaComputation(const int64_t unique_id) : unique_id_(unique_id) {}
+  XlaComputation(const int64 unique_id) : unique_id_(unique_id) {}
+  HloModuleProto* mutable_proto() { return &proto_; }
   friend class XlaBuilder;
 
-  int64_t unique_id_;
+  int64 unique_id_;
   HloModuleProto proto_;
 };
 

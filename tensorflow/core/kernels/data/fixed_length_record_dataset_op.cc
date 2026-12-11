@@ -14,11 +14,10 @@ limitations under the License.
 ==============================================================================*/
 #include "tensorflow/core/kernels/data/fixed_length_record_dataset_op.h"
 
-#include "tensorflow/core/data/name_utils.h"
-#include "tensorflow/core/data/utils.h"
-#include "tensorflow/core/framework/metrics.h"
+#include "tensorflow/core/common_runtime/metrics.h"
 #include "tensorflow/core/framework/partial_tensor_shape.h"
 #include "tensorflow/core/framework/tensor.h"
+#include "tensorflow/core/kernels/data/name_utils.h"
 #include "tensorflow/core/lib/io/buffered_inputstream.h"
 #include "tensorflow/core/lib/io/inputbuffer.h"
 #include "tensorflow/core/lib/io/random_inputstream.h"
@@ -51,9 +50,9 @@ constexpr char kGZIP[] = "GZIP";
 class FixedLengthRecordDatasetOp::Dataset : public DatasetBase {
  public:
   explicit Dataset(OpKernelContext* ctx, std::vector<string> filenames,
-                   int64_t header_bytes, int64_t record_bytes,
-                   int64_t footer_bytes, int64_t buffer_size,
-                   const string& compression_type, int op_version)
+                   int64 header_bytes, int64 record_bytes, int64 footer_bytes,
+                   int64 buffer_size, const string& compression_type,
+                   int op_version)
       : DatasetBase(DatasetContext(ctx)),
         filenames_(std::move(filenames)),
         header_bytes_(header_bytes),
@@ -68,11 +67,11 @@ class FixedLengthRecordDatasetOp::Dataset : public DatasetBase {
     name_utils::IteratorPrefixParams params;
     params.op_version = op_version_;
     if (compression_type_.empty()) {
-      return std::make_unique<UncompressedIterator>(
+      return absl::make_unique<UncompressedIterator>(
           UncompressedIterator::Params{
               this, name_utils::IteratorPrefix(kDatasetType, prefix, params)});
     } else {
-      return std::make_unique<CompressedIterator>(CompressedIterator::Params{
+      return absl::make_unique<CompressedIterator>(CompressedIterator::Params{
           this, name_utils::IteratorPrefix(kDatasetType, prefix, params)});
     }
   }
@@ -94,11 +93,7 @@ class FixedLengthRecordDatasetOp::Dataset : public DatasetBase {
     return name_utils::DatasetDebugString(kDatasetType, params);
   }
 
-  Status InputDatasets(std::vector<const DatasetBase*>* inputs) const override {
-    return OkStatus();
-  }
-
-  Status CheckExternalState() const override { return OkStatus(); }
+  Status CheckExternalState() const override { return Status::OK(); }
 
  protected:
   Status AsGraphDefInternal(SerializationContext* ctx,
@@ -121,7 +116,7 @@ class FixedLengthRecordDatasetOp::Dataset : public DatasetBase {
                       {filenames, header_bytes, record_bytes, footer_bytes,
                        buffer_size, compression_type},
                       output));
-    return OkStatus();
+    return Status::OK();
   }
 
  private:
@@ -137,22 +132,21 @@ class FixedLengthRecordDatasetOp::Dataset : public DatasetBase {
       do {
         // We are currently processing a file, so try to read the next record.
         if (input_buffer_) {
-          const int64_t current_pos = input_buffer_->Tell();
+          const int64 current_pos = input_buffer_->Tell();
           DCHECK_GE(file_pos_limit_, 0);
           if (current_pos < file_pos_limit_) {
             string record;
             TF_RETURN_IF_ERROR(
                 input_buffer_->ReadNBytes(dataset()->record_bytes_, &record));
-            static monitoring::CounterCell* bytes_counter =
-                metrics::GetTFDataBytesReadCounter(kDatasetType);
-            bytes_counter->IncrementBy(dataset()->record_bytes_);
+            metrics::RecordTFDataBytesRead(kDatasetType,
+                                           dataset()->record_bytes_);
 
             // Produce the record as output.
             Tensor record_tensor(ctx->allocator({}), DT_STRING, {});
             record_tensor.scalar<tstring>()() = record;
             out_tensors->emplace_back(std::move(record_tensor));
             *end_of_sequence = false;
-            return OkStatus();
+            return Status::OK();
           }
 
           // We have reached the end of the current file, so maybe move on to
@@ -165,14 +159,13 @@ class FixedLengthRecordDatasetOp::Dataset : public DatasetBase {
         // Iteration ends when there are no more files to process.
         if (current_file_index_ == dataset()->filenames_.size()) {
           *end_of_sequence = true;
-          return OkStatus();
+          return Status::OK();
         }
 
         // Actually move on to next file.
         uint64 file_size;
-        const std::string& next_filename =
-            dataset()->filenames_[current_file_index_];
-        TF_RETURN_IF_ERROR(ctx->env()->GetFileSize(next_filename, &file_size));
+        TF_RETURN_IF_ERROR(ctx->env()->GetFileSize(
+            dataset()->filenames_[current_file_index_], &file_size));
         file_pos_limit_ = file_size - dataset()->footer_bytes_;
 
         uint64 body_size =
@@ -182,22 +175,22 @@ class FixedLengthRecordDatasetOp::Dataset : public DatasetBase {
           return errors::InvalidArgument(
               "Excluding the header (", dataset()->header_bytes_,
               " bytes) and footer (", dataset()->footer_bytes_,
-              " bytes), input file \"", next_filename, "\" has body length ",
+              " bytes), input file \"",
+              dataset()->filenames_[current_file_index_], "\" has body length ",
               body_size,
               " bytes, which is not an exact multiple of the record length (",
               dataset()->record_bytes_, " bytes).");
         }
         TF_RETURN_IF_ERROR(ctx->env()->NewRandomAccessFile(
-            TranslateFileName(next_filename), &file_));
-        input_buffer_ = std::make_unique<io::InputBuffer>(
+            dataset()->filenames_[current_file_index_], &file_));
+        input_buffer_ = absl::make_unique<io::InputBuffer>(
             file_.get(), dataset()->buffer_size_);
         TF_RETURN_IF_ERROR(input_buffer_->SkipNBytes(dataset()->header_bytes_));
       } while (true);
     }
 
    protected:
-    Status SaveInternal(SerializationContext* ctx,
-                        IteratorStateWriter* writer) override {
+    Status SaveInternal(IteratorStateWriter* writer) override {
       mutex_lock l(mu_);
       TF_RETURN_IF_ERROR(writer->WriteScalar(full_name(kCurrentFileIndex),
                                              current_file_index_));
@@ -205,20 +198,20 @@ class FixedLengthRecordDatasetOp::Dataset : public DatasetBase {
       // `input_buffer_` is empty if
       // 1. GetNext has not been called even once.
       // 2. All files have been read and iterator has been exhausted.
-      int64_t current_pos = input_buffer_ ? input_buffer_->Tell() : -1;
+      int64 current_pos = input_buffer_ ? input_buffer_->Tell() : -1;
       TF_RETURN_IF_ERROR(
           writer->WriteScalar(full_name(kCurrentPos), current_pos));
-      return OkStatus();
+      return Status::OK();
     }
 
     Status RestoreInternal(IteratorContext* ctx,
                            IteratorStateReader* reader) override {
       mutex_lock l(mu_);
-      int64_t current_file_index;
+      int64 current_file_index;
       TF_RETURN_IF_ERROR(reader->ReadScalar(full_name(kCurrentFileIndex),
                                             &current_file_index));
       current_file_index_ = size_t(current_file_index);
-      int64_t current_pos;
+      int64 current_pos;
       TF_RETURN_IF_ERROR(
           reader->ReadScalar(full_name(kCurrentPos), &current_pos));
 
@@ -227,28 +220,26 @@ class FixedLengthRecordDatasetOp::Dataset : public DatasetBase {
       file_.reset();
       if (current_pos >= 0) {  // There was an active input_buffer_.
         uint64 file_size;
-        const std::string& current_filename =
-            dataset()->filenames_[current_file_index_];
-        TF_RETURN_IF_ERROR(
-            ctx->env()->GetFileSize(current_filename, &file_size));
+        TF_RETURN_IF_ERROR(ctx->env()->GetFileSize(
+            dataset()->filenames_[current_file_index_], &file_size));
         file_pos_limit_ = file_size - dataset()->footer_bytes_;
         TF_RETURN_IF_ERROR(ctx->env()->NewRandomAccessFile(
-            TranslateFileName(current_filename), &file_));
-        input_buffer_ = std::make_unique<io::InputBuffer>(
+            dataset()->filenames_[current_file_index_], &file_));
+        input_buffer_ = absl::make_unique<io::InputBuffer>(
             file_.get(), dataset()->buffer_size_);
         TF_RETURN_IF_ERROR(input_buffer_->Seek(current_pos));
       }
 
-      return OkStatus();
+      return Status::OK();
     }
 
    private:
     mutex mu_;
-    size_t current_file_index_ TF_GUARDED_BY(mu_) = 0;
+    size_t current_file_index_ GUARDED_BY(mu_) = 0;
     std::unique_ptr<RandomAccessFile> file_
-        TF_GUARDED_BY(mu_);  // must outlive input_buffer_
-    std::unique_ptr<io::InputBuffer> input_buffer_ TF_GUARDED_BY(mu_);
-    int64_t file_pos_limit_ TF_GUARDED_BY(mu_) = -1;
+        GUARDED_BY(mu_);  // must outlive input_buffer_
+    std::unique_ptr<io::InputBuffer> input_buffer_ GUARDED_BY(mu_);
+    int64 file_pos_limit_ GUARDED_BY(mu_) = -1;
   };
 
   class CompressedIterator : public DatasetIterator<Dataset> {
@@ -259,46 +250,44 @@ class FixedLengthRecordDatasetOp::Dataset : public DatasetBase {
     Status GetNextInternal(IteratorContext* ctx,
                            std::vector<Tensor>* out_tensors,
                            bool* end_of_sequence) override {
-      static monitoring::CounterCell* bytes_counter =
-          metrics::GetTFDataBytesReadCounter(kDatasetType);
       mutex_lock l(mu_);
       do {
         // We are currently processing a file, so try to read the next record.
         if (buffered_input_stream_) {
-          const int64_t current_pos = buffered_input_stream_->Tell();
+          const int64 current_pos = buffered_input_stream_->Tell();
           if (dataset()->compression_type_.empty()) {
             DCHECK_GE(file_pos_limit_, 0);
             if (current_pos < file_pos_limit_) {
-              tstring record;
+              string record;
               TF_RETURN_IF_ERROR(buffered_input_stream_->ReadNBytes(
                   dataset()->record_bytes_, &record));
-              bytes_counter->IncrementBy(dataset()->record_bytes_);
+              metrics::RecordTFDataBytesRead(kDatasetType,
+                                             dataset()->record_bytes_);
 
               // Produce the record as output.
               Tensor record_tensor(ctx->allocator({}), DT_STRING, {});
               record_tensor.scalar<tstring>()() = std::move(record);
               out_tensors->emplace_back(std::move(record_tensor));
               *end_of_sequence = false;
-              return OkStatus();
+              return Status::OK();
             }
           } else {
-            tstring record;
+            string record;
             Status s = buffered_input_stream_->ReadNBytes(
                 dataset()->record_bytes_, &record);
             if (s.ok()) {
-              bytes_counter->IncrementBy(dataset()->record_bytes_);
+              metrics::RecordTFDataBytesRead(kDatasetType,
+                                             dataset()->record_bytes_);
               lookahead_cache_.append(record);
-              StringPiece lookahead_cache_view(lookahead_cache_);
-              record = tstring(
-                  lookahead_cache_view.substr(0, dataset()->record_bytes_));
-              lookahead_cache_ = tstring(
-                  lookahead_cache_view.substr(dataset()->record_bytes_));
+              record = lookahead_cache_.substr(0, dataset()->record_bytes_);
+              lookahead_cache_ =
+                  lookahead_cache_.substr(dataset()->record_bytes_);
               // Produce the record as output.
               Tensor record_tensor(ctx->allocator({}), DT_STRING, {});
               record_tensor.scalar<tstring>()() = std::move(record);
               out_tensors->emplace_back(std::move(record_tensor));
               *end_of_sequence = false;
-              return OkStatus();
+              return Status::OK();
             }
             if (errors::IsOutOfRange(s) && !record.empty()) {
               uint64 body_size =
@@ -326,7 +315,7 @@ class FixedLengthRecordDatasetOp::Dataset : public DatasetBase {
         // Iteration ends when there are no more files to process.
         if (current_file_index_ == dataset()->filenames_.size()) {
           *end_of_sequence = true;
-          return OkStatus();
+          return Status::OK();
         }
 
         // Actually move on to next file.
@@ -352,20 +341,19 @@ class FixedLengthRecordDatasetOp::Dataset : public DatasetBase {
           }
         }
         TF_RETURN_IF_ERROR(ctx->env()->NewRandomAccessFile(
-            TranslateFileName(dataset()->filenames_[current_file_index_]),
-            &file_));
+            dataset()->filenames_[current_file_index_], &file_));
         if (!dataset()->compression_type_.empty()) {
           const io::ZlibCompressionOptions zlib_options =
               dataset()->compression_type_ == kZLIB
                   ? io::ZlibCompressionOptions::DEFAULT()
                   : io::ZlibCompressionOptions::GZIP();
           file_stream_ =
-              std::make_unique<io::RandomAccessInputStream>(file_.get());
-          buffered_input_stream_ = std::make_unique<io::ZlibInputStream>(
+              absl::make_unique<io::RandomAccessInputStream>(file_.get());
+          buffered_input_stream_ = absl::make_unique<io::ZlibInputStream>(
               file_stream_.get(), dataset()->buffer_size_,
               dataset()->buffer_size_, zlib_options);
         } else {
-          buffered_input_stream_ = std::make_unique<io::BufferedInputStream>(
+          buffered_input_stream_ = absl::make_unique<io::BufferedInputStream>(
               file_.get(), dataset()->buffer_size_);
         }
         TF_RETURN_IF_ERROR(
@@ -384,8 +372,7 @@ class FixedLengthRecordDatasetOp::Dataset : public DatasetBase {
       return model::MakeSourceNode(std::move(args));
     }
 
-    Status SaveInternal(SerializationContext* ctx,
-                        IteratorStateWriter* writer) override {
+    Status SaveInternal(IteratorStateWriter* writer) override {
       mutex_lock l(mu_);
       TF_RETURN_IF_ERROR(writer->WriteScalar(full_name(kCurrentFileIndex),
                                              current_file_index_));
@@ -393,21 +380,21 @@ class FixedLengthRecordDatasetOp::Dataset : public DatasetBase {
       // `buffered_input_stream_` is empty if
       // 1. GetNext has not been called even once.
       // 2. All files have been read and iterator has been exhausted.
-      int64_t current_pos =
+      int64 current_pos =
           buffered_input_stream_ ? buffered_input_stream_->Tell() : -1;
       TF_RETURN_IF_ERROR(
           writer->WriteScalar(full_name(kCurrentPos), current_pos));
-      return OkStatus();
+      return Status::OK();
     }
 
     Status RestoreInternal(IteratorContext* ctx,
                            IteratorStateReader* reader) override {
       mutex_lock l(mu_);
-      int64_t current_file_index;
+      int64 current_file_index;
       TF_RETURN_IF_ERROR(reader->ReadScalar(full_name(kCurrentFileIndex),
                                             &current_file_index));
       current_file_index_ = size_t(current_file_index);
-      int64_t current_pos;
+      int64 current_pos;
       TF_RETURN_IF_ERROR(
           reader->ReadScalar(full_name(kCurrentPos), &current_pos));
 
@@ -416,15 +403,14 @@ class FixedLengthRecordDatasetOp::Dataset : public DatasetBase {
       file_.reset();
       if (current_pos >= 0) {  // There was an active buffered_input_stream_.
         TF_RETURN_IF_ERROR(ctx->env()->NewRandomAccessFile(
-            TranslateFileName(dataset()->filenames_[current_file_index_]),
-            &file_));
+            dataset()->filenames_[current_file_index_], &file_));
         const io::ZlibCompressionOptions zlib_options =
             dataset()->compression_type_ == kZLIB
                 ? io::ZlibCompressionOptions::DEFAULT()
                 : io::ZlibCompressionOptions::GZIP();
         file_stream_ =
-            std::make_unique<io::RandomAccessInputStream>(file_.get());
-        buffered_input_stream_ = std::make_unique<io::ZlibInputStream>(
+            absl::make_unique<io::RandomAccessInputStream>(file_.get());
+        buffered_input_stream_ = absl::make_unique<io::ZlibInputStream>(
             file_stream_.get(), dataset()->buffer_size_,
             dataset()->buffer_size_, zlib_options);
         lookahead_cache_.clear();
@@ -434,27 +420,27 @@ class FixedLengthRecordDatasetOp::Dataset : public DatasetBase {
             dataset()->footer_bytes_, &lookahead_cache_));
       }
 
-      return OkStatus();
+      return Status::OK();
     }
 
    private:
     mutex mu_;
-    size_t current_file_index_ TF_GUARDED_BY(mu_) = 0;
+    size_t current_file_index_ GUARDED_BY(mu_) = 0;
     std::unique_ptr<RandomAccessFile> file_
-        TF_GUARDED_BY(mu_);  // must outlive buffered_input_stream_
+        GUARDED_BY(mu_);  // must outlive buffered_input_stream_
     std::unique_ptr<io::RandomAccessInputStream>
         file_stream_;  // must outlive buffered_input_stream_
     std::unique_ptr<io::InputStreamInterface> buffered_input_stream_
-        TF_GUARDED_BY(mu_);
-    int64_t file_pos_limit_ TF_GUARDED_BY(mu_) = -1;
-    tstring lookahead_cache_ TF_GUARDED_BY(mu_);
+        GUARDED_BY(mu_);
+    int64 file_pos_limit_ GUARDED_BY(mu_) = -1;
+    string lookahead_cache_ GUARDED_BY(mu_);
   };
 
   const std::vector<string> filenames_;
-  const int64_t header_bytes_;
-  const int64_t record_bytes_;
-  const int64_t footer_bytes_;
-  const int64_t buffer_size_;
+  const int64 header_bytes_;
+  const int64 record_bytes_;
+  const int64 footer_bytes_;
+  const int64 buffer_size_;
   const tstring compression_type_;
   const int op_version_;
 };
@@ -476,30 +462,29 @@ void FixedLengthRecordDatasetOp::MakeDataset(OpKernelContext* ctx,
   filenames.reserve(filenames_tensor->NumElements());
   for (int i = 0; i < filenames_tensor->NumElements(); ++i) {
     filenames.push_back(filenames_tensor->flat<tstring>()(i));
-    metrics::RecordTFDataFilename(kDatasetType, filenames[i]);
   }
 
-  int64_t header_bytes = -1;
-  OP_REQUIRES_OK(
-      ctx, ParseScalarArgument<int64_t>(ctx, kHeaderBytes, &header_bytes));
+  int64 header_bytes = -1;
+  OP_REQUIRES_OK(ctx,
+                 ParseScalarArgument<int64>(ctx, kHeaderBytes, &header_bytes));
   OP_REQUIRES(ctx, header_bytes >= 0,
               errors::InvalidArgument("`header_bytes` must be >= 0"));
 
-  int64_t record_bytes = -1;
-  OP_REQUIRES_OK(
-      ctx, ParseScalarArgument<int64_t>(ctx, kRecordBytes, &record_bytes));
+  int64 record_bytes = -1;
+  OP_REQUIRES_OK(ctx,
+                 ParseScalarArgument<int64>(ctx, kRecordBytes, &record_bytes));
   OP_REQUIRES(ctx, record_bytes > 0,
               errors::InvalidArgument("`record_bytes` must be > 0"));
 
-  int64_t footer_bytes = -1;
-  OP_REQUIRES_OK(
-      ctx, ParseScalarArgument<int64_t>(ctx, kFooterBytes, &footer_bytes));
+  int64 footer_bytes = -1;
+  OP_REQUIRES_OK(ctx,
+                 ParseScalarArgument<int64>(ctx, kFooterBytes, &footer_bytes));
   OP_REQUIRES(ctx, footer_bytes >= 0,
               errors::InvalidArgument("`footer_bytes` must be >= 0"));
 
-  int64_t buffer_size = -1;
+  int64 buffer_size = -1;
   OP_REQUIRES_OK(ctx,
-                 ParseScalarArgument<int64_t>(ctx, kBufferSize, &buffer_size));
+                 ParseScalarArgument<int64>(ctx, kBufferSize, &buffer_size));
   OP_REQUIRES(ctx, buffer_size >= 0,
               errors::InvalidArgument("`buffer_size` must be >= 0"));
   if (buffer_size == 0) {

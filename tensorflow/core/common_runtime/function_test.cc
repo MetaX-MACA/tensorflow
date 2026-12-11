@@ -16,7 +16,6 @@ limitations under the License.
 #include "tensorflow/core/common_runtime/function.h"
 
 #include <atomic>
-#include <functional>
 #include <utility>
 
 #include "absl/memory/memory.h"
@@ -33,27 +32,21 @@ limitations under the License.
 #include "tensorflow/core/common_runtime/executor.h"
 #include "tensorflow/core/common_runtime/executor_factory.h"
 #include "tensorflow/core/common_runtime/function_testlib.h"
-#include "tensorflow/core/common_runtime/graph_constructor.h"
 #include "tensorflow/core/common_runtime/rendezvous_mgr.h"
 #include "tensorflow/core/common_runtime/step_stats_collector.h"
-#include "tensorflow/core/framework/full_type.pb.h"
 #include "tensorflow/core/framework/function.h"
 #include "tensorflow/core/framework/function_testlib.h"
-#include "tensorflow/core/framework/metrics.h"
 #include "tensorflow/core/framework/op.h"
 #include "tensorflow/core/framework/op_kernel.h"
-#include "tensorflow/core/framework/op_requires.h"
 #include "tensorflow/core/framework/tensor_testutil.h"
 #include "tensorflow/core/framework/versions.pb.h"
+#include "tensorflow/core/graph/graph_constructor.h"
 #include "tensorflow/core/lib/core/notification.h"
 #include "tensorflow/core/lib/core/status.h"
 #include "tensorflow/core/lib/core/status_test_util.h"
 #include "tensorflow/core/lib/core/threadpool.h"
 #include "tensorflow/core/lib/strings/str_util.h"
-#include "tensorflow/core/platform/errors.h"
 #include "tensorflow/core/platform/test.h"
-#include "tensorflow/core/platform/threadpool_interface.h"
-#include "tensorflow/core/protobuf/error_codes.pb.h"
 #include "tensorflow/core/public/session_options.h"
 #include "tensorflow/core/public/version.h"
 #include "tensorflow/core/util/equal_graph_def.h"
@@ -69,9 +62,8 @@ Status GetOpSig(const string& op, const OpDef** sig) {
   return OpRegistry::Global()->LookUpOpDef(op, sig);
 }
 
-void HasError(const Status& s, const error::Code code, StringPiece substr) {
-  EXPECT_EQ(s.code(), code) << s;
-  EXPECT_TRUE(absl::StrContains(s.message(), substr))
+void HasError(const Status& s, StringPiece substr) {
+  EXPECT_TRUE(absl::StrContains(s.ToString(), substr))
       << s << ", expected substring " << substr;
 }
 
@@ -98,17 +90,21 @@ class FunctionTest : public ::testing::Test {
     const int version = g->versions().producer();
     LocalExecutorParams params;
     params.device = device_.get();
-    params.create_kernel =
-        [this, version](const std::shared_ptr<const NodeProperties>& props,
-                        OpKernel** kernel) {
-          return CreateNonCachedKernel(device_.get(), nullptr, props, version,
-                                       kernel);
-        };
+    params.create_kernel = [this, version](const NodeDef& ndef,
+                                           OpKernel** kernel) {
+      return CreateNonCachedKernel(device_.get(), nullptr, ndef, version,
+                                   kernel);
+    };
     params.delete_kernel = [](OpKernel* kernel) {
       DeleteNonCachedKernel(kernel);
     };
+    params.rendezvous_factory = [](const int64, const DeviceMgr* device_mgr,
+                                   Rendezvous** r) {
+      *r = new IntraProcessRendezvous(device_mgr);
+      return Status::OK();
+    };
     Executor* exec;
-    TF_CHECK_OK(NewLocalExecutor(params, *g, &exec));
+    TF_CHECK_OK(NewLocalExecutor(params, std::move(g), &exec));
     exec_.reset(exec);
   }
 
@@ -166,17 +162,10 @@ class FunctionLibraryRuntimeTest : public ::testing::Test {
     for (const auto& fdef : flib) *(proto.add_function()) = fdef;
     lib_def_.reset(new FunctionLibraryDefinition(OpRegistry::Global(), proto));
     OptimizerOptions opts;
-    device_mgr_ = std::make_unique<StaticDeviceMgr>(std::move(devices));
+    device_mgr_ = absl::make_unique<DeviceMgr>(std::move(devices));
     pflr_.reset(new ProcessFunctionLibraryRuntime(
-        device_mgr_.get(), Env::Default(), &options.config,
-        TF_GRAPH_DEF_VERSION, lib_def_.get(), opts, /*thread_pool=*/nullptr,
-        /*parent=*/nullptr, /*session_metadata=*/nullptr,
-        Rendezvous::Factory{[](const int64_t, const DeviceMgr* device_mgr,
-                               tsl::core::RefCountPtr<Rendezvous>* r) {
-          *r = tsl::core::RefCountPtr<Rendezvous>(
-              new IntraProcessRendezvous(device_mgr));
-          return OkStatus();
-        }}));
+        device_mgr_.get(), Env::Default(), TF_GRAPH_DEF_VERSION, lib_def_.get(),
+        opts));
     flr0_ = pflr_->GetFLR("/job:localhost/replica:0/task:0/cpu:0");
     flr1_ = pflr_->GetFLR("/job:localhost/replica:0/task:0/cpu:1");
     flr2_ = pflr_->GetFLR("/job:localhost/replica:0/task:0/cpu:2");
@@ -185,12 +174,19 @@ class FunctionLibraryRuntimeTest : public ::testing::Test {
 
   Status Run(FunctionLibraryRuntime* flr, FunctionLibraryRuntime::Handle handle,
              FunctionLibraryRuntime::Options opts,
-             const std::vector<Tensor>& args, std::vector<Tensor*> rets) {
+             const std::vector<Tensor>& args, std::vector<Tensor*> rets,
+             bool add_runner = true) {
+    std::atomic<int32> call_count(0);
     std::function<void(std::function<void()>)> runner =
-        [](std::function<void()> fn) {
+        [&call_count](std::function<void()> fn) {
+          ++call_count;
           test::function::FunctionTestSchedClosure(fn);
         };
-    opts.runner = &runner;
+    if (add_runner) {
+      opts.runner = &runner;
+    } else {
+      opts.runner = nullptr;
+    }
     Notification done;
     std::vector<Tensor> out;
     Status status;
@@ -206,7 +202,12 @@ class FunctionLibraryRuntimeTest : public ::testing::Test {
     for (size_t i = 0; i < rets.size(); ++i) {
       *rets[i] = out[i];
     }
-    return OkStatus();
+
+    if (add_runner) {
+      EXPECT_GE(call_count, 1);  // Test runner is used.
+    }
+
+    return Status::OK();
   }
 
   Status Instantiate(FunctionLibraryRuntime* flr, const string& name,
@@ -225,24 +226,25 @@ class FunctionLibraryRuntimeTest : public ::testing::Test {
   Status InstantiateAndRun(FunctionLibraryRuntime* flr, const string& name,
                            test::function::Attrs attrs,
                            const std::vector<Tensor>& args,
-                           std::vector<Tensor*> rets) {
+                           std::vector<Tensor*> rets, bool add_runner = true) {
     return InstantiateAndRun(flr, name, attrs,
                              FunctionLibraryRuntime::InstantiateOptions(), args,
-                             std::move(rets));
+                             std::move(rets), add_runner);
   }
 
   Status InstantiateAndRun(
       FunctionLibraryRuntime* flr, const string& name,
       test::function::Attrs attrs,
       const FunctionLibraryRuntime::InstantiateOptions& options,
-      const std::vector<Tensor>& args, std::vector<Tensor*> rets) {
+      const std::vector<Tensor>& args, std::vector<Tensor*> rets,
+      bool add_runner = true) {
     FunctionLibraryRuntime::Handle handle;
     Status status = flr->Instantiate(name, attrs, options, &handle);
     if (!status.ok()) {
       return status;
     }
     FunctionLibraryRuntime::Options opts;
-    status = Run(flr, handle, opts, args, rets);
+    status = Run(flr, handle, opts, args, rets, add_runner);
     if (!status.ok()) return status;
 
     // Release the handle and try running again. It should not succeed.
@@ -252,20 +254,28 @@ class FunctionLibraryRuntimeTest : public ::testing::Test {
     Status status2 = Run(flr, handle, opts, args, std::move(rets));
     EXPECT_TRUE(errors::IsNotFound(status2))
         << "Actual status: " << status2.ToString();
-    EXPECT_TRUE(absl::StrContains(status2.message(), "Handle"));
-    EXPECT_TRUE(absl::StrContains(status2.message(), "not found"));
+    EXPECT_TRUE(absl::StrContains(status2.error_message(), "Handle"));
+    EXPECT_TRUE(absl::StrContains(status2.error_message(), "not found"));
 
     return status;
   }
 
   Status Run(FunctionLibraryRuntime* flr, FunctionLibraryRuntime::Handle handle,
-             FunctionLibraryRuntime::Options opts, CallFrameInterface* frame) {
+             FunctionLibraryRuntime::Options opts, CallFrameInterface* frame,
+             bool add_runner = true) {
+    std::atomic<int32> call_count(0);
     std::function<void(std::function<void()>)> runner =
-        [](std::function<void()> fn) {
+        [&call_count](std::function<void()> fn) {
+          ++call_count;
           test::function::FunctionTestSchedClosure(fn);
         };
-    opts.runner = &runner;
+    if (add_runner) {
+      opts.runner = &runner;
+    } else {
+      opts.runner = nullptr;
+    }
     Notification done;
+    std::vector<Tensor> out;
     Status status;
     flr->Run(opts, handle, frame, [&status, &done](const Status& s) {
       status = s;
@@ -276,7 +286,11 @@ class FunctionLibraryRuntimeTest : public ::testing::Test {
       return status;
     }
 
-    return OkStatus();
+    if (add_runner) {
+      EXPECT_GE(call_count, 1);  // Test runner is used.
+    }
+
+    return Status::OK();
   }
 
   Status InstantiateAndRunViaCallFrameInterface(FunctionLibraryRuntime* flr,
@@ -310,8 +324,8 @@ class FunctionLibraryRuntimeTest : public ::testing::Test {
 
     Status status2 = Run(flr, handle, opts, args, std::move(rets));
     EXPECT_TRUE(errors::IsNotFound(status2));
-    EXPECT_TRUE(absl::StrContains(status2.message(), "Handle"));
-    EXPECT_TRUE(absl::StrContains(status2.message(), "not found"));
+    EXPECT_TRUE(absl::StrContains(status2.error_message(), "Handle"));
+    EXPECT_TRUE(absl::StrContains(status2.error_message(), "not found"));
 
     return status;
   }
@@ -378,139 +392,6 @@ TEST_F(FunctionLibraryRuntimeTest, XTimesTwo) {
   test::ExpectTensorEqual<float>(y, test::AsTensor<float>({2, 4, 6, 8}));
 }
 
-TEST_F(FunctionLibraryRuntimeTest, InstantiationStackTraceCopying) {
-  class DummyStackTrace : public AbstractStackTrace {
-    absl::Span<StackFrame const> ToFrames() const override { return {}; }
-
-    std::string ToString(const TracePrintingOptions& opts) const override {
-      return "DummyStackTrace";
-    }
-
-    StackFrame LastUserFrame() const override { return StackFrame{}; }
-  };
-
-  FunctionDef func = test::function::XTimesTwo();
-  Init({});
-
-  StackTracesMap stack_traces;
-  stack_traces["two"] = std::make_shared<DummyStackTrace>();
-
-  TF_CHECK_OK(lib_def_->AddFunctionDef(func, stack_traces));
-
-  FunctionLibraryRuntime::Handle handle;
-  TF_CHECK_OK(Instantiate(flr0_, "XTimesTwo", {{"T", DT_FLOAT}}, {}, &handle));
-
-  const FunctionBody* func_body = flr0_->GetFunctionBody(handle);
-  for (const Node* node : func_body->graph->nodes()) {
-    if (node->name() == "two") {
-      EXPECT_EQ(node->GetStackTrace()->ToString({}), "DummyStackTrace");
-    }
-  }
-  TF_CHECK_OK(flr0_->ReleaseHandle(handle));
-}
-
-TEST_F(FunctionLibraryRuntimeTest, XTimesTwo_MultiDeviceBacked) {
-  Init({test::function::XTimesTwo()});
-  auto x = test::AsTensor<float>({1, 2, 3, 4});
-  Tensor y;
-
-  FunctionLibraryRuntime::InstantiateOptions options;
-  options.is_multi_device_function = true;
-
-  TF_CHECK_OK(InstantiateAndRun(flr0_, "XTimesTwo", {{"T", DT_FLOAT}}, options,
-                                {x}, {&y}));
-  test::ExpectTensorEqual<float>(y, test::AsTensor<float>({2, 4, 6, 8}));
-}
-
-class ConsumeArgumentCallFrame : public CallFrameInterface {
- public:
-  ConsumeArgumentCallFrame(Tensor* arg, Tensor* retval)
-      : arg_(arg), retval_(retval) {}
-
-  size_t num_args() const override { return 1; }
-  size_t num_retvals() const override { return 1; }
-
-  Status GetArg(int index, const Tensor** val) override {
-    LOG(FATAL) << "Should not be called.";
-  }
-
-  bool CanConsumeArg(int index) const override { return index == 0; }
-
-  void ConsumeArg(int index, Tensor* val) override { *val = std::move(*arg_); }
-
-  Status SetRetval(int index, const Tensor& val) override {
-    CHECK_EQ(index, 0);
-    *retval_ = val;
-    return OkStatus();
-  }
-
- private:
-  Tensor* const arg_;
-  Tensor* const retval_;
-};
-
-TEST_F(FunctionLibraryRuntimeTest, XTimesTwo_ConsumeArgument_DefaultExecutor) {
-  Init({test::function::XTimesTwo()});
-  auto default_executor = metrics::TestDelta("flr_executor", "default");
-  auto single_threaded = metrics::TestDelta("flr_executor", "single_threaded");
-  FunctionLibraryRuntime::Handle handle;
-  TF_CHECK_OK(flr0_->Instantiate(
-      "XTimesTwo", test::function::Attrs({{"T", DT_FLOAT}}), &handle));
-
-  auto x = test::AsTensor<float>({1, 2, 3, 4});
-  float* x_base_ptr = &x.flat<float>()(0);
-  Tensor y;
-  ConsumeArgumentCallFrame frame(&x, &y);
-
-  FunctionLibraryRuntime::Options opts;
-  TF_CHECK_OK(Run(flr0_, handle, opts, &frame));
-
-  test::ExpectTensorEqual<float>(y, test::AsTensor<float>({2, 4, 6, 8}));
-
-  // Expect that the buffer for `x` has been forwarded to and used as the buffer
-  // for `y`.
-  float* y_base_ptr = &y.flat<float>()(0);
-  EXPECT_EQ(x_base_ptr, y_base_ptr);
-  EXPECT_FALSE(x.IsInitialized());
-
-  TF_CHECK_OK(flr0_->ReleaseHandle(handle));
-  EXPECT_GT(default_executor.Get(), 0);
-  EXPECT_EQ(single_threaded.Get(), 0);
-}
-
-TEST_F(FunctionLibraryRuntimeTest,
-       XTimesTwo_ConsumeArgument_SingleThreadedExecutor) {
-  Init({test::function::XTimesTwo()});
-  auto default_executor = metrics::TestDelta("flr_executor", "default");
-  auto single_threaded = metrics::TestDelta("flr_executor", "single_threaded");
-  FunctionLibraryRuntime::InstantiateOptions instantiate_opts;
-  instantiate_opts.executor_type = "SINGLE_THREADED_EXECUTOR";
-  FunctionLibraryRuntime::Handle handle;
-  TF_CHECK_OK(flr0_->Instantiate("XTimesTwo",
-                                 test::function::Attrs({{"T", DT_FLOAT}}),
-                                 instantiate_opts, &handle));
-
-  auto x = test::AsTensor<float>({1, 2, 3, 4});
-  float* x_base_ptr = &x.flat<float>()(0);
-  Tensor y;
-  ConsumeArgumentCallFrame frame(&x, &y);
-
-  FunctionLibraryRuntime::Options opts;
-  TF_CHECK_OK(Run(flr0_, handle, opts, &frame));
-
-  test::ExpectTensorEqual<float>(y, test::AsTensor<float>({2, 4, 6, 8}));
-
-  // Expect that the buffer for `x` has been forwarded to and used as the buffer
-  // for `y`.
-  float* y_base_ptr = &y.flat<float>()(0);
-  EXPECT_EQ(x_base_ptr, y_base_ptr);
-  EXPECT_FALSE(x.IsInitialized());
-
-  TF_CHECK_OK(flr0_->ReleaseHandle(handle));
-  EXPECT_EQ(default_executor.Get(), 0);
-  EXPECT_GT(single_threaded.Get(), 0);
-}
-
 TEST_F(FunctionLibraryRuntimeTest, XTimesN) {
   Init({test::function::XTimesTwo(), test::function::XTimesFour(),
         test::function::XTimes16()});
@@ -545,7 +426,7 @@ TEST_F(FunctionLibraryRuntimeTest, XTimesNInLibDef) {
   // Ensure that the function is not installed in the base library.
   HasError(InstantiateAndRun(flr0_, "XTimesTwo", {{"T", DT_FLOAT}},
                              {} /* options */, {x}, {&y}),
-           error::NOT_FOUND, "Function XTimesTwo is not defined.");
+           "Not found: Function XTimesTwo is not defined.");
 
   TF_CHECK_OK(InstantiateAndRun(flr0_, "XTimesTwo", {{"T", DT_FLOAT}}, options,
                                 {x}, {&y}));
@@ -560,7 +441,7 @@ TEST_F(FunctionLibraryRuntimeTest, XTimesNInLibDef) {
   // Ensure that the function is still not installed in the base library.
   HasError(InstantiateAndRun(flr0_, "XTimesTwo", {{"T", DT_FLOAT}},
                              {} /* options */, {x}, {&y}),
-           error::NOT_FOUND, "Function XTimesTwo is not defined.");
+           "Not found: Function XTimesTwo is not defined.");
 }
 
 TEST_F(FunctionLibraryRuntimeTest, XTimesNInLibDefAndDelayedInstantiation) {
@@ -644,8 +525,8 @@ TEST_F(FunctionLibraryRuntimeTest, StateHandle) {
   Tensor y;
   {
     // Simple case: instantiating with no state_handle.
-    for (int32_t expected : {6, 4}) {
-      TF_CHECK_OK(Run(flr0_, handle, opts, {}, {&y}));
+    for (int32 expected : {6, 4}) {
+      TF_CHECK_OK(Run(flr0_, handle, opts, {}, {&y}, true));
       test::ExpectTensorEqual<int>(y, test::AsTensor<int32>({expected}));
     }
   }
@@ -657,8 +538,8 @@ TEST_F(FunctionLibraryRuntimeTest, StateHandle) {
     TF_CHECK_OK(
         Instantiate(flr0_, "RandomUniformWrapper", {}, &handle_non_isolated));
     EXPECT_EQ(handle, handle_non_isolated);
-    for (int32_t expected : {0, 1}) {
-      TF_CHECK_OK(Run(flr0_, handle_non_isolated, opts, {}, {&y}));
+    for (int32 expected : {0, 1}) {
+      TF_CHECK_OK(Run(flr0_, handle_non_isolated, opts, {}, {&y}, true));
       test::ExpectTensorEqual<int>(y, test::AsTensor<int32>({expected}));
     }
   }
@@ -672,8 +553,8 @@ TEST_F(FunctionLibraryRuntimeTest, StateHandle) {
     TF_CHECK_OK(Instantiate(flr0_, "RandomUniformWrapper", {}, options,
                             &handle_isolated));
     EXPECT_NE(handle, handle_isolated);
-    for (int32_t expected : {6, 4, 0, 1}) {
-      TF_CHECK_OK(Run(flr0_, handle_isolated, opts, {}, {&y}));
+    for (int32 expected : {6, 4, 0, 1}) {
+      TF_CHECK_OK(Run(flr0_, handle_isolated, opts, {}, {&y}, true));
       test::ExpectTensorEqual<int>(y, test::AsTensor<int32>({expected}));
     }
   }
@@ -687,8 +568,8 @@ TEST_F(FunctionLibraryRuntimeTest, StateHandle) {
     TF_CHECK_OK(Instantiate(flr0_, "RandomUniformWrapper", {}, options,
                             &handle_isolated));
     EXPECT_NE(handle, handle_isolated);
-    for (int32_t expected : {6, 4, 0, 1}) {
-      TF_CHECK_OK(Run(flr0_, handle_isolated, opts, {}, {&y}));
+    for (int32 expected : {6, 4, 0, 1}) {
+      TF_CHECK_OK(Run(flr0_, handle_isolated, opts, {}, {&y}, true));
       test::ExpectTensorEqual<int>(y, test::AsTensor<int32>({expected}));
     }
   }
@@ -704,8 +585,8 @@ TEST_F(FunctionLibraryRuntimeTest, StateHandle) {
       TF_CHECK_OK(Instantiate(flr0_, "RandomUniformWrapper", {}, options,
                               &handle_isolated));
       EXPECT_NE(handle, handle_isolated);
-      for (int32_t expected : {6, 4, 0, 1}) {
-        TF_CHECK_OK(Run(flr0_, handle_isolated, opts, {}, {&y}));
+      for (int32 expected : {6, 4, 0, 1}) {
+        TF_CHECK_OK(Run(flr0_, handle_isolated, opts, {}, {&y}, true));
         test::ExpectTensorEqual<int>(y, test::AsTensor<int32>({expected}));
       }
       TF_CHECK_OK(flr0_->ReleaseHandle(handle_isolated));
@@ -722,7 +603,8 @@ class DummyExecutorRegistrar {
 
  private:
   class Factory : public ExecutorFactory {
-    Status NewExecutor(const LocalExecutorParams& params, const Graph& graph,
+    Status NewExecutor(const LocalExecutorParams& params,
+                       std::unique_ptr<const Graph> graph,
                        std::unique_ptr<Executor>* out_executor) override {
       return errors::Internal("This is a dummy.");
     }
@@ -761,7 +643,7 @@ TEST_F(FunctionLibraryRuntimeTest, ExecutorFactory) {
     options.executor_type = "DUMMY";
     HasError(InstantiateAndRun(flr0_, "XTimesTwo", {{"T", DT_FLOAT}}, options,
                                {x}, {&y}),
-             error::INTERNAL, "This is a dummy.");
+             "Internal: This is a dummy.");
   }
 
   // Test that a non-default executor factory can be invoked via an attr.
@@ -770,7 +652,7 @@ TEST_F(FunctionLibraryRuntimeTest, ExecutorFactory) {
     HasError(InstantiateAndRun(flr0_, "XTimesTwo",
                                {{"T", DT_FLOAT}, {"_executor", "DUMMY"}},
                                options, {x}, {&y}),
-             error::INTERNAL, "This is a dummy.");
+             "Internal: This is a dummy.");
   }
 
   // Test that a non-default executor factory specified via an
@@ -782,7 +664,7 @@ TEST_F(FunctionLibraryRuntimeTest, ExecutorFactory) {
         InstantiateAndRun(flr0_, "XTimesTwo",
                           {{"T", DT_FLOAT}, {"_executor", "UNKNOWN_EXECUTOR"}},
                           options, {x}, {&y}),
-        error::INTERNAL, "This is a dummy.");
+        "Internal: This is a dummy.");
   }
 
   // Test that non-existent executor types trigger an error.
@@ -791,8 +673,7 @@ TEST_F(FunctionLibraryRuntimeTest, ExecutorFactory) {
     options.executor_type = "UNKNOWN_EXECUTOR";
     HasError(InstantiateAndRun(flr0_, "XTimesTwo", {{"T", DT_FLOAT}}, options,
                                {x}, {&y}),
-             error::NOT_FOUND,
-             "No executor factory registered for the given executor "
+             "Not found: No executor factory registered for the given executor "
              "type: UNKNOWN_EXECUTOR");
   }
   {
@@ -801,8 +682,7 @@ TEST_F(FunctionLibraryRuntimeTest, ExecutorFactory) {
         InstantiateAndRun(flr0_, "XTimesTwo",
                           {{"T", DT_FLOAT}, {"_executor", "UNKNOWN_EXECUTOR"}},
                           options, {x}, {&y}),
-        error::NOT_FOUND,
-        "No executor factory registered for the given executor "
+        "Not found: No executor factory registered for the given executor "
         "type: UNKNOWN_EXECUTOR");
   }
 }
@@ -855,10 +735,10 @@ TEST_F(FunctionLibraryRuntimeTest, ExpandInlineFunctions) {
   {
     Scope s = Scope::NewRootScope();
     auto x = ops::_Arg(s.WithOpName("x"), DT_FLOAT, 0);
-    auto x4_x2_two = ops::Const<int64_t>(s.WithOpName("x4/x2/two"), int64_t{2});
-    auto x4_y_two = ops::Const<int64_t>(s.WithOpName("x4/y/two"), int64_t{2});
-    auto y_x2_two = ops::Const<int64_t>(s.WithOpName("y/x2/two"), int64_t{2});
-    auto y_y_two = ops::Const<int64_t>(s.WithOpName("y/y/two"), int64_t{2});
+    auto x4_x2_two = ops::Const<int64>(s.WithOpName("x4/x2/two"), 2LL);
+    auto x4_y_two = ops::Const<int64>(s.WithOpName("x4/y/two"), 2LL);
+    auto y_x2_two = ops::Const<int64>(s.WithOpName("y/x2/two"), 2LL);
+    auto y_y_two = ops::Const<int64>(s.WithOpName("y/y/two"), 2LL);
     auto x4_x2_scale =
         ops::Cast(s.WithOpName("x4/x2/scale"), x4_x2_two, DT_FLOAT);
     auto x4_y_scale = ops::Cast(s.WithOpName("x4/y/scale"), x4_y_two, DT_FLOAT);
@@ -901,10 +781,10 @@ TEST_F(FunctionLibraryRuntimeTest, ExpandInlineFunctions) {
   {
     Scope s = Scope::NewRootScope();
     auto x = ops::_Arg(s.WithOpName("x"), DT_FLOAT, 0);
-    auto x4_x2_two = ops::Const<int64_t>(s.WithOpName("x4/x2/two"), int64_t{2});
-    auto x4_y_two = ops::Const<int64_t>(s.WithOpName("x4/y/two"), int64_t{2});
-    auto y_x2_two = ops::Const<int64_t>(s.WithOpName("y/x2/two"), int64_t{2});
-    auto y_y_two = ops::Const<int64_t>(s.WithOpName("y/y/two"), int64_t{2});
+    auto x4_x2_two = ops::Const<int64>(s.WithOpName("x4/x2/two"), 2LL);
+    auto x4_y_two = ops::Const<int64>(s.WithOpName("x4/y/two"), 2LL);
+    auto y_x2_two = ops::Const<int64>(s.WithOpName("y/x2/two"), 2LL);
+    auto y_y_two = ops::Const<int64>(s.WithOpName("y/y/two"), 2LL);
     auto x4_x2_scale =
         ops::Cast(s.WithOpName("x4/x2/scale"), x4_x2_two, DT_FLOAT);
     auto x4_y_scale = ops::Cast(s.WithOpName("x4/y/scale"), x4_y_two, DT_FLOAT);
@@ -982,7 +862,7 @@ TEST_F(FunctionLibraryRuntimeTest, ExpandInlineFunctionsWithInputControlEdges) {
         s.WithOpName("Func/b/x2/input/_4").WithControlDependencies({func3}),
         func1);
     auto b_x2_two = ops::Const(
-        s.WithOpName("b/x2/two").WithControlDependencies({func3}), int64_t{2});
+        s.WithOpName("b/x2/two").WithControlDependencies({func3}), 2LL);
     auto b_x2_scale = ops::Cast(s.WithOpName("b/x2/scale"), b_x2_two, DT_FLOAT);
     auto b_x2_y = ops::Mul(s.WithOpName("b/x2/y"), func4, b_x2_scale);
     auto func5 = ops::Identity(s.WithOpName("Func/b/x2/output/_5"), b_x2_y);
@@ -993,7 +873,7 @@ TEST_F(FunctionLibraryRuntimeTest, ExpandInlineFunctionsWithInputControlEdges) {
         s.WithOpName("Func/b/y/input/_7").WithControlDependencies({func6}),
         func5);
     auto b_y_two = ops::Const(
-        s.WithOpName("b/y/two").WithControlDependencies({func6}), int64_t{2});
+        s.WithOpName("b/y/two").WithControlDependencies({func6}), 2LL);
     auto b_y_scale = ops::Cast(s.WithOpName("b/y/scale"), b_y_two, DT_FLOAT);
     auto b_y_y = ops::Mul(s.WithOpName("b/y/y"), func7, b_y_scale);
     auto func8 = ops::Identity(s.WithOpName("Func/b/y/output/_8"), b_y_y);
@@ -1032,7 +912,7 @@ TEST_F(FunctionLibraryRuntimeTest,
   //   c = NoOp(^b)
   //   ret = RetVal(b, ^c)
   const auto init_graph = [this](std::unique_ptr<Graph>* g) -> void {
-    *g = std::make_unique<Graph>(OpRegistry::Global());
+    *g = absl::make_unique<Graph>(OpRegistry::Global());
 
     Scope s = Scope::NewRootScope();
     TF_ASSERT_OK(s.graph()->AddFunctionLibrary(fdef_lib_));
@@ -1120,7 +1000,7 @@ TEST_F(FunctionLibraryRuntimeTest, ExpandInlineFunctionsAndKeepCallerNode) {
     auto a = ops::_Arg(s.WithOpName("a"), DT_FLOAT, 0);
     auto b = test::function::Call(&s, "b", "AddAndMul", {a});
     TF_RETURN_IF_ERROR(s.ToGraph(g->get()));
-    return OkStatus();
+    return Status::OK();
   };
 
   const string input_node = "Func/b/input/_0";
@@ -1149,7 +1029,7 @@ TEST_F(FunctionLibraryRuntimeTest, ExpandInlineFunctionsAndKeepCallerNode) {
   {
     opts.native_options.keep_caller_node = KeepCallerNode::kFetchable;
 
-    std::unique_ptr<Graph> g = std::make_unique<Graph>(OpRegistry::Global());
+    std::unique_ptr<Graph> g = absl::make_unique<Graph>(OpRegistry::Global());
     TF_ASSERT_OK(construct_graph(&g));
 
     ExpandInlineFunctions(flr0_, g.get(), opts);
@@ -1168,7 +1048,7 @@ TEST_F(FunctionLibraryRuntimeTest, ExpandInlineFunctionsAndKeepCallerNode) {
   {
     opts.native_options.keep_caller_node = KeepCallerNode::kTargetable;
 
-    std::unique_ptr<Graph> g = std::make_unique<Graph>(OpRegistry::Global());
+    std::unique_ptr<Graph> g = absl::make_unique<Graph>(OpRegistry::Global());
     TF_ASSERT_OK(construct_graph(&g));
 
     ExpandInlineFunctions(flr0_, g.get(), opts);
@@ -1208,7 +1088,7 @@ TEST_F(FunctionLibraryRuntimeTest, ExpandInlineFunctionsAndPlaceInlinedNodes) {
     for (Node* node : (*g)->op_nodes()) {
       if (node->name() == "b") node->set_requested_device(call_device);
     }
-    return OkStatus();
+    return Status::OK();
   };
 
   const string input_node = "Func/b/input/_0";
@@ -1239,7 +1119,7 @@ TEST_F(FunctionLibraryRuntimeTest, ExpandInlineFunctionsAndPlaceInlinedNodes) {
     opts.native_options.inlined_function_body_placer =
         InlinedFunctionBodyPlacer::Default();
 
-    auto g = std::make_unique<Graph>(OpRegistry::Global());
+    auto g = absl::make_unique<Graph>(OpRegistry::Global());
     TF_ASSERT_OK(construct_graph(&g));
 
     ExpandInlineFunctions(flr0_, g.get(), opts);
@@ -1260,7 +1140,7 @@ TEST_F(FunctionLibraryRuntimeTest, ExpandInlineFunctionsAndPlaceInlinedNodes) {
     opts.native_options.inlined_function_body_placer =
         InlinedFunctionBodyPlacer::SingleDevice();
 
-    auto g = std::make_unique<Graph>(OpRegistry::Global());
+    auto g = absl::make_unique<Graph>(OpRegistry::Global());
     TF_ASSERT_OK(construct_graph(&g));
 
     ExpandInlineFunctions(flr0_, g.get(), opts);
@@ -1281,10 +1161,10 @@ TEST_F(FunctionLibraryRuntimeTest, ExpandInlineFunctionsAndPlaceInlinedNodes) {
     opts.native_options.inlined_function_body_placer =
         InlinedFunctionBodyPlacer::MultiDevice();
 
-    auto g = std::make_unique<Graph>(OpRegistry::Global());
+    auto g = absl::make_unique<Graph>(OpRegistry::Global());
     TF_ASSERT_OK(construct_graph(&g));
 
-    const string merged_device = "/job:body/replica:0/task:1/device:CPU:*";
+    const string merged_device = "/job:call/replica:0/task:1/device:CPU:*";
 
     ExpandInlineFunctions(flr0_, g.get(), opts);
     GraphDef expected = expected_graph({/*a*/ arg_device,                //
@@ -1404,18 +1284,51 @@ TEST_F(FunctionLibraryRuntimeTest, DoNotPruneControlOutputsFromBody) {
   EXPECT_EQ(expected_node_names, executed_node_names);
 }
 
+// Constant folding generates names using a global counter.
+// This function invokes constant folding and parses the counter
+// from the generated node name.
+int GetConstantFoldingCounter() {
+  Graph g(OpRegistry::Global());
+  Scope s = Scope::NewRootScope();
+  auto a = ops::Const<float>(s, {1.0}, {});
+  auto b = ops::Const<float>(s, {2.0}, {});
+
+  auto add = ops::Add(s.WithOpName("add"), a, b);
+  auto send =
+      ops::_Send(s.WithOpName("s1"), add, "add", "sender", 0, "receiver");
+
+  TF_CHECK_OK(s.ToGraph(&g));
+  bool was_mutated;
+  ConstantFoldingOptions opt{};
+  TF_CHECK_OK(
+      ConstantFold(opt, nullptr, Env::Default(), nullptr, &g, &was_mutated));
+  GraphDef def;
+  g.ToGraphDef(&def);
+  for (const NodeDef& node : def.node()) {
+    if (absl::StartsWith(node.name(), "add/")) {
+      std::vector<std::string> v = absl::StrSplit(node.name(), "__cf__");
+      CHECK_GT(v.size(), 1);
+      int counter;
+      CHECK(absl::SimpleAtoi(v[v.size() - 1], &counter));
+      return counter;
+    }
+  }
+  LOG(FATAL) << "Should have found a node that replcaed add";
+}
+
 TEST_F(FunctionLibraryRuntimeTest, OptimizeGraph) {
   Init({test::function::XTimesTwo(), test::function::XTimesFour(),
         test::function::XTimes16()});
   std::unique_ptr<Graph> g = GetFuncBody(flr0_, "XTimes16", {{"T", DT_FLOAT}});
   ASSERT_TRUE(g != nullptr);
   ExpandInlineFunctions(flr0_, g.get());
+  int cf_counter = GetConstantFoldingCounter();
   OptimizeGraph(flr0_, &g);
   {
     Scope s = Scope::NewRootScope();
     auto x = ops::_Arg(s.WithOpName("x"), DT_FLOAT, 0);
     auto x4_x2_scale = ops::Const<float>(
-        s.WithOpName("x4/x2/scale/_12__cf__0")
+        s.WithOpName("x4/x2/scale/_12__cf__" + std::to_string(cf_counter + 1))
             .WithDevice("/job:localhost/replica:0/task:0/device:CPU:0"),
         2.0f);
     auto x4_x2_y = ops::Mul(s.WithOpName("x4/x2/y"), x, x4_x2_scale);
@@ -1524,7 +1437,7 @@ TEST_F(FunctionLibraryRuntimeTest, Error_NotFound) {
   auto x = test::AsTensor<float>({1, 2, 3, 4});
   Tensor y;
   HasError(InstantiateAndRun(flr0_, "Foo", {{"T", DT_FLOAT}}, {x}, {&y}),
-           error::NOT_FOUND, "Function Foo is not defined.");
+           "Not found: Function Foo is not defined.");
 }
 
 TEST_F(FunctionLibraryRuntimeTest, Error_InstantiationError) {
@@ -1548,7 +1461,7 @@ TEST_F(FunctionLibraryRuntimeTest, Error_InstantiationError) {
   FunctionLibraryRuntime::Handle handle;
   HasError(flr0_->Instantiate(
                "XTimesTwo", test::function::Attrs({{"T", DT_FLOAT}}), &handle),
-           error::NOT_FOUND, "type attr not found");
+           "Not found: type attr not found");
 
   // But XTimesFour and XTimes16 instantiation should succeed. Only
   // when they run, they fail because XTimesTwo is bad.
@@ -1560,7 +1473,7 @@ TEST_F(FunctionLibraryRuntimeTest, Error_InstantiationError) {
   auto x = test::AsTensor<float>({1, 2, 3, 4});
   Tensor y;
   HasError(InstantiateAndRun(flr0_, "XTimes16", {{"T", DT_FLOAT}}, {x}, {&y}),
-           error::NOT_FOUND, "type attr not found");
+           "type attr not found");
 }
 
 TEST_F(FunctionLibraryRuntimeTest, Error_BadControlFlow) {
@@ -1569,7 +1482,6 @@ TEST_F(FunctionLibraryRuntimeTest, Error_BadControlFlow) {
   DCHECK_EQ(x.dtype(), DT_INT32);
   Tensor y;
   HasError(InstantiateAndRun(flr0_, "InvalidControlFlow", {}, {x}, {&y}),
-           error::INVALID_ARGUMENT,
            "{{node add}} has inputs from different frames. The input"
            " {{node enter}} is in frame 'while'. The input {{node i}} is in"
            " frame ''.");
@@ -1582,7 +1494,7 @@ TEST_F(FunctionLibraryRuntimeTest, Gradient_XTimesTwo) {
   {
     Scope s = Scope::NewRootScope();
     auto x = ops::_Arg(s.WithOpName("x"), DT_FLOAT, 0);
-    auto two = ops::Const(s.WithOpName("two"), int64_t{2});
+    auto two = ops::Const(s.WithOpName("two"), 2LL);
     auto scale = ops::Cast(s.WithOpName("scale"), two, DT_FLOAT);
     auto y = ops::Mul(s.WithOpName("y"), x, scale);
     auto ret = ops::_Retval(s.WithOpName("y_RetVal"), y, 0);
@@ -1600,24 +1512,16 @@ TEST_F(FunctionLibraryRuntimeTest, Gradient_XTimesTwo) {
     Scope s = Scope::NewRootScope();
     auto x = ops::_Arg(s.WithOpName("x"), DT_FLOAT, 0);
     auto func0 = ops::_Arg(s.WithOpName("Func/_0"), DT_FLOAT, 1);
-    auto two = ops::Const(s.WithOpName("two"), int64_t{2});
+    auto two = ops::Const(s.WithOpName("two"), 2LL);
     auto scale = ops::Cast(s.WithOpName("scale"), two, DT_FLOAT);
     auto y = ops::Mul(s.WithOpName("y"), x, scale);
-    NameAttrList fn0;
-    fn0.set_name("Mul");
-    (*fn0.mutable_attr())["T"].set_type(DT_FLOAT);
+    NameAttrList fn;
+    fn.set_name("Mul");
+    (*fn.mutable_attr())["T"].set_type(DT_FLOAT);
     auto func1 = ops::SymbolicGradient(
         s.WithOpName("Func/_1"), std::initializer_list<Input>{x, scale, func0},
-        {DT_FLOAT, DT_FLOAT}, fn0);
-    NameAttrList fn1;
-    fn1.set_name("Cast");
-    (*fn1.mutable_attr())["SrcT"].set_type(DT_INT64);
-    (*fn1.mutable_attr())["DstT"].set_type(DT_FLOAT);
-    (*fn1.mutable_attr())["Truncate"].set_b(false);
-    auto func2 = ops::SymbolicGradient(
-        s.WithOpName("Func/_2"),
-        std::initializer_list<Input>{two, func1.output[1]}, {DT_INT64}, fn1);
-    auto func3 = ops::_Retval(s.WithOpName("Func/_3"), func1[0], 0);
+        {DT_FLOAT, DT_FLOAT}, fn);
+    auto func2 = ops::_Retval(s.WithOpName("Func/_2"), func1[0], 0);
     GraphDef expected;
     TF_ASSERT_OK(s.ToGraphDef(&expected));
 
@@ -1626,19 +1530,20 @@ TEST_F(FunctionLibraryRuntimeTest, Gradient_XTimesTwo) {
     TF_EXPECT_GRAPH_EQ(expected, actual);
   }
 
+  int cf_counter = GetConstantFoldingCounter();
   OptimizeGraph(flr0_, &g);
   {
     Scope s = Scope::NewRootScope();
     auto x = ops::_Arg(s.WithOpName("x"), DT_FLOAT, 0);
     auto func0 = ops::_Arg(s.WithOpName("Func/_0"), DT_FLOAT, 1);
     auto scale = ops::Const(
-        s.WithOpName("scale/_6__cf__1")
+        s.WithOpName("scale/_6__cf__" + std::to_string(cf_counter + 2))
             .WithDevice("/job:localhost/replica:0/task:0/device:CPU:0"),
         2.0f);
     auto func1_gx = ops::Mul(s.WithOpName("Func/_1/gx"), func0, scale);
     auto func1_sx = ops::Shape(s.WithOpName("Func/_1/sx"), x);
     auto const0 = ops::Const(
-        s.WithOpName("Func/_1/sy/_5__cf__0")
+        s.WithOpName("Func/_1/sy/_5__cf__" + std::to_string(cf_counter + 1))
             .WithDevice("/job:localhost/replica:0/task:0/device:CPU:0"),
         0, {0});
     auto func1_rx = ops::internal::BroadcastGradientArgs(
@@ -1647,7 +1552,7 @@ TEST_F(FunctionLibraryRuntimeTest, Gradient_XTimesTwo) {
         ops::Sum(s.WithOpName("Func/_1/sum_gx"), func1_gx, func1_rx.r0);
     auto func1_dx =
         ops::Reshape(s.WithOpName("Func/_1/dx"), func1_sum_gx, func1_sx);
-    auto func2 = ops::_Retval(s.WithOpName("Func/_3"), func1_dx, 0);
+    auto func2 = ops::_Retval(s.WithOpName("Func/_2"), func1_dx, 0);
     GraphDef expected;
     TF_ASSERT_OK(s.ToGraphDef(&expected));
 
@@ -1850,23 +1755,20 @@ TEST_F(FunctionLibraryRuntimeTest, Gradient_AddSum) {
         std::initializer_list<Input>{grad0_z, grad0_indices, func2},
         {DT_FLOAT, DT_INT32}, sum);
 
-    auto grad0_func2 =
-        ops::ZerosLike(s.WithOpName("grad0/Func/_2"), grad0_zero);
-    auto grad0_func3 = ops::ZerosLike(s.WithOpName("grad0/Func/_3"), grad0_r);
-    auto grad0_func4 = ops::ZerosLike(s.WithOpName("grad0/Func/_4"), grad0_one);
+    auto grad0_func2 = ops::ZerosLike(s.WithOpName("grad0/Func/_2"), grad0_r);
 
     NameAttrList add;
     add.set_name("Add");
     (*add.mutable_attr())["T"].set_type(DT_FLOAT);
-    auto grad0_func5 = ops::SymbolicGradient(
-        s.WithOpName("grad0/Func/_5"),
+    auto grad0_func3 = ops::SymbolicGradient(
+        s.WithOpName("grad0/Func/_3"),
         std::initializer_list<Input>{func0, func1, grad0_func1[0]},
         {DT_FLOAT, DT_FLOAT}, add);
 
     auto func3 =
-        ops::Identity(s.WithOpName("Func/grad0/output/_3"), grad0_func5[0]);
+        ops::Identity(s.WithOpName("Func/grad0/output/_3"), grad0_func3[0]);
     auto func4 =
-        ops::Identity(s.WithOpName("Func/grad0/output/_4"), grad0_func5[1]);
+        ops::Identity(s.WithOpName("Func/grad0/output/_4"), grad0_func3[1]);
     auto dx = ops::Identity(s.WithOpName("dx"), func3);
     auto dy = ops::Identity(s.WithOpName("dy"), func4);
     auto dx_retval = ops::_Retval(s.WithOpName("dx_RetVal"), dx, 0);
@@ -1942,179 +1844,22 @@ TEST_F(FunctionLibraryRuntimeTest, CrossDevice) {
 
   Tensor y;
   FunctionLibraryRuntime::Options opts;
-  PrivateIntraProcessRendezvous rendezvous(device_mgr_.get());
-  opts.rendezvous = &rendezvous;
+  opts.rendezvous = new IntraProcessRendezvous(device_mgr_.get());
   opts.source_device = "/device:CPU:1";
   // Run on flr1_, flr2_ and make sure that the device it ran on was cpu:1.
-  TF_CHECK_OK(Run(flr1_, handle, opts, {}, {&y}));
+  TF_CHECK_OK(Run(flr1_, handle, opts, {}, {&y}, true));
   test::ExpectTensorEqual<tstring>(
       y,
       test::AsTensor<tstring>({"/job:localhost/replica:0/task:0/device:CPU:1"},
                               TensorShape({})));
   opts.remote_execution = true;
   opts.source_device = "/job:localhost/replica:0/task:0/cpu:2";
-  TF_CHECK_OK(Run(flr2_, handle, opts, {}, {&y}));
+  TF_CHECK_OK(Run(flr2_, handle, opts, {}, {&y}, true));
   test::ExpectTensorEqual<tstring>(
       y,
       test::AsTensor<tstring>({"/job:localhost/replica:0/task:0/device:CPU:1"},
                               TensorShape({})));
-}
-
-class AreAllKernelsInlineOp : public OpKernel {
- public:
-  using OpKernel::OpKernel;
-
-  void Compute(OpKernelContext* ctx) override {
-    Tensor* output;
-    OP_REQUIRES_OK(ctx, ctx->allocate_output(0, {}, &output));
-    output->scalar<bool>()() = ctx->run_all_kernels_inline();
-  }
-};
-
-REGISTER_OP("AreAllKernelsInline").Output("result : bool").SetIsStateful();
-REGISTER_KERNEL_BUILDER(Name("AreAllKernelsInline").Device(DEVICE_CPU),
-                        AreAllKernelsInlineOp);
-
-TEST_F(FunctionLibraryRuntimeTest, RunAllKernelsInline) {
-  // Create a function "F" that includes an AreAllKernelsInline op, and a
-  // function "G" that calls "F".
-  auto f = FDH::Create(
-      // Name
-      "F",
-      // Args
-      {},
-      // Return values
-      {"ret: bool"},
-      // Attrs
-      {},
-      // Nodes
-      {// y = AreAllKernelsInline()
-       {{"y"}, "AreAllKernelsInline", {}, {}}},
-      {{"ret", "y:result:0"}});
-
-  auto g = FDH::Create(
-      // Name
-      "G",
-      // Args
-      {},
-      // Return values
-      {"ret: bool"},
-      // Attrs
-      {},
-      // Nodes
-      {// y = F()
-       {{"y"}, "F", {}, {}}},
-      {{"ret", "y:ret:0"}});
-
-  Init({f, g});
-  FunctionLibraryRuntime::Handle handle;
-  TF_CHECK_OK(Instantiate(flr0_, "G", {}, &handle));
-
-  // Test that the `run_all_kernels_inline` flag is inherited by the kernel
-  // running inside the called function.
-  for (bool inline_option : {false, true}) {
-    FunctionLibraryRuntime::Options opts;
-    opts.run_all_kernels_inline = inline_option;
-    Tensor result;
-    TF_ASSERT_OK(Run(flr0_, handle, opts, {}, {&result}));
-    EXPECT_EQ(result.scalar<bool>()(), inline_option);
-  }
-}
-
-TEST_F(FunctionLibraryRuntimeTest, FullTypeForInt32) {
-  auto T = DT_INT32;
-  FunctionDef int32_func = FDH::Define(
-      // Name
-      "DoubleInt32",
-      // Args
-      {"x: int32"},
-      // Return values
-      {"z: int32"},
-      // Attrs
-      {},
-      // Nodes
-      {// z = Add<T>(x, x)
-       {{"z"}, "Add", {"x", "x"}, {{"T", T}}}});
-  Init({int32_func});
-
-  auto x = test::AsTensor<int32>({1, 2, 3, 4});
-  auto y = test::AsTensor<float>({1.0, 2.0, 3.0, 4.0});
-  Tensor z;
-
-  FunctionLibraryRuntime::Handle handle;
-  TF_CHECK_OK(Instantiate(flr0_, "DoubleInt32", {}, &handle));
-
-  const FunctionBody* fb = flr0_->GetFunctionBody(handle);
-  for (const Node* node : fb->arg_nodes) {
-    if (node->name() == "x") {
-      ASSERT_TRUE(node->def().has_experimental_type());
-      FullTypeDef ft = node->def().experimental_type();
-      EXPECT_EQ(ft.type_id(), TFT_PRODUCT);
-      ASSERT_EQ(ft.args_size(), 1);
-      EXPECT_EQ(ft.args(0).type_id(), TFT_SHAPE_TENSOR);
-      ASSERT_EQ(ft.args(0).args_size(), 1);
-      EXPECT_EQ(ft.args(0).args(0).type_id(), TFT_INT32);
-    }
-  }
-}
-
-class UserIntraOpThreadPoolOp : public OpKernel {
- public:
-  using OpKernel::OpKernel;
-
-  class DummyThreadPool : public thread::ThreadPoolInterface {
-   public:
-    void Schedule(std::function<void()> fn) override { fn(); }
-    int NumThreads() const override { return 1; }
-    int CurrentThreadId() const override { return -1; }
-  };
-
-  static DummyThreadPool& dummy_thread_pool() {
-    static DummyThreadPool& thread_pool = *new DummyThreadPool();
-    return thread_pool;
-  }
-
-  void Compute(OpKernelContext* ctx) override {
-    Tensor* result;
-    OP_REQUIRES_OK(ctx, ctx->allocate_output(0, {}, &result));
-    result->scalar<bool>()() =
-        ctx->device()
-            ->tensorflow_cpu_worker_threads()
-            ->workers->AsEigenThreadPool() == &dummy_thread_pool();
-  }
-};
-
-REGISTER_OP("UserIntraOpThreadPool").Output("result: bool").SetIsStateful();
-REGISTER_KERNEL_BUILDER(Name("UserIntraOpThreadPool").Device(DEVICE_CPU),
-                        UserIntraOpThreadPoolOp);
-
-TEST_F(FunctionLibraryRuntimeTest, RunUserIntraOpThreadPool) {
-  // Create a function "F" that includes an AreAllKernelsInline op, and a
-  // function "G" that calls "F".
-  auto f = FDH::Create(
-      // Name
-      "F",
-      // Args
-      {},
-      // Return values
-      {"ret: bool"},
-      // Attrs
-      {},
-      // Nodes
-      {// y = UserIntraOpThreadPool()
-       {{"y"}, "UserIntraOpThreadPool", {}, {}}},
-      {{"ret", "y:result:0"}});
-
-  Init({f});
-  FunctionLibraryRuntime::Handle handle;
-  TF_CHECK_OK(Instantiate(flr0_, "F", {}, &handle));
-
-  FunctionLibraryRuntime::Options opts;
-  opts.user_intra_op_threadpool = &UserIntraOpThreadPoolOp::dummy_thread_pool();
-
-  Tensor result;
-  TF_ASSERT_OK(Run(flr0_, handle, opts, {}, {&result}));
-  EXPECT_TRUE(result.scalar<bool>()());
+  opts.rendezvous->Unref();
 }
 
 namespace {
@@ -2374,7 +2119,7 @@ TEST(OptimizationTest, RemoveListArrayConverter) {
   }
 }
 
-TEST(OptimizationTest, RemoveListArrayConverter_WithControlDeps) {
+TEST(OptimizationTest, RemoveListArrayConverter_WithContolDeps) {
   auto func = FDH::Create(
       // Name
       "Test",

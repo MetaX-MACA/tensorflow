@@ -18,7 +18,6 @@ limitations under the License.
 #include <functional>
 #include <memory>
 
-#include "tensorflow/compiler/tf2xla/frontend_attributes_util.h"
 #include "tensorflow/compiler/tf2xla/shape_util.h"
 #include "tensorflow/compiler/tf2xla/sharding_util.h"
 #include "tensorflow/compiler/tf2xla/xla_context.h"
@@ -83,52 +82,21 @@ Allocator* XlaCompilationDevice::GetAllocator(AllocatorAttributes attr) {
   return allocator_.get();
 }
 
-// Attaches location from the node stack trace to metadata. As a heuristic,
-// picks the last frame which does not contain the "tensorflow/python" substring
-// (making exception for frames containing "test" to allow for testing the
-// feature).
-static void AttachLocationToMetadata(xla::OpMetadata& metadata,
-                                     OpKernel* op_kernel, XlaContext& context) {
-  if (const AbstractStackTrace* stack_trace =
-          context.StackTraceForNodeName(op_kernel->def().name())) {
-    if (std::optional<StackFrame> frame = stack_trace->LastUserFrame()) {
-      metadata.set_source_file(frame->file_name);
-      metadata.set_source_line(frame->line_number);
-    }
-  }
-}
-
 void XlaCompilationDevice::Compute(OpKernel* op_kernel,
                                    OpKernelContext* context) {
   VLOG(4) << "XlaCompilationDevice::Compute "
           << FormatNodeDefForError(op_kernel->def());
-  XlaContext& xla_context = XlaContext::Get(context);
-  auto* b = xla_context.builder();
+  auto* b = XlaContext::Get(context).builder();
   xla::OpMetadata metadata;
   metadata.set_op_type(op_kernel->type_string());
   metadata.set_op_name(op_kernel->name());
-  AttachLocationToMetadata(metadata, op_kernel, xla_context);
   b->SetOpMetadata(metadata);
 
-  auto sharding_parse_result =
-      ParseShardingFromDevice(op_kernel->def(), std::numeric_limits<int>::max(),
-                              /*add_metadata=*/false);
+  auto sharding_parse_result = ParseShardingFromDevice(
+      op_kernel->def(), std::numeric_limits<int>::max());
   OP_REQUIRES_OK(context, sharding_parse_result.status());
-  std::optional<xla::OpSharding> op_sharding = sharding_parse_result.value();
-
-  auto frontend_attributes_result =
-      GetFrontendAttributesFromAttrSlice(AttrSlice(op_kernel->def()));
-  OP_REQUIRES_OK(context, frontend_attributes_result.status());
-  std::optional<xla::FrontendAttributes> attributes =
-      frontend_attributes_result.value();
-
-  xla::FrontendAttributes merged_attributes = b->frontend_attributes();
-  if (attributes.has_value()) {
-    merged_attributes.mutable_map()->insert(attributes.value().map().begin(),
-                                            attributes.value().map().end());
-  }
-  xla::XlaScopedFrontendAttributesAssignment assign_frontend_attributes(
-      b, std::move(merged_attributes));
+  absl::optional<xla::OpSharding> op_sharding =
+      sharding_parse_result.ValueOrDie();
 
   // If no sharding metadata is found, XLA is free to use whatever device it
   // wants. In practice this usually has the effect of placing things on device
@@ -140,7 +108,7 @@ void XlaCompilationDevice::Compute(OpKernel* op_kernel,
   VLOG(4) << "Done";
 }
 
-Status XlaCompilationDevice::Sync() { return OkStatus(); }
+Status XlaCompilationDevice::Sync() { return Status::OK(); }
 
 Status XlaCompilationDevice::MakeTensorFromProto(
     const TensorProto& tensor_proto, const AllocatorAttributes alloc_attrs,

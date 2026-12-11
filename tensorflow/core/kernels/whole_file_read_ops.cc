@@ -34,14 +34,14 @@ limitations under the License.
 
 namespace tensorflow {
 
-template <typename T>
-static Status ReadEntireFile(Env* env, const string& filename, T* contents) {
+static Status ReadEntireFile(Env* env, const string& filename,
+                             string* contents) {
   std::unique_ptr<RandomAccessFile> file;
   TF_RETURN_IF_ERROR(env->NewRandomAccessFile(filename, &file));
   io::RandomAccessInputStream input_stream(file.get());
   io::BufferedInputStream in(&input_stream, 1 << 20);
   TF_RETURN_IF_ERROR(in.ReadAll(contents));
-  return OkStatus();
+  return Status::OK();
 }
 
 class WholeFileReader : public ReaderBase {
@@ -50,32 +50,32 @@ class WholeFileReader : public ReaderBase {
       : ReaderBase(strings::StrCat("WholeFileReader '", node_name, "'")),
         env_(env) {}
 
-  Status ReadLocked(tstring* key, tstring* value, bool* produced,
+  Status ReadLocked(string* key, string* value, bool* produced,
                     bool* at_end) override {
     *key = current_work();
     TF_RETURN_IF_ERROR(ReadEntireFile(env_, *key, value));
     *produced = true;
     *at_end = true;
-    return OkStatus();
+    return Status::OK();
   }
 
   // Stores state in a ReaderBaseState proto, since WholeFileReader has
   // no additional state beyond ReaderBase.
-  Status SerializeStateLocked(tstring* state) override {
+  Status SerializeStateLocked(string* state) override {
     ReaderBaseState base_state;
     SaveBaseState(&base_state);
-    SerializeToTString(base_state, state);
-    return OkStatus();
+    base_state.SerializeToString(state);
+    return Status::OK();
   }
 
-  Status RestoreStateLocked(const tstring& state) override {
+  Status RestoreStateLocked(const string& state) override {
     ReaderBaseState base_state;
     if (!ParseProtoUnlimited(&base_state, state)) {
       return errors::InvalidArgument("Could not parse state for ", name(), ": ",
                                      absl::CEscape(state));
     }
     TF_RETURN_IF_ERROR(RestoreBaseState(base_state));
-    return OkStatus();
+    return Status::OK();
   }
 
  private:
@@ -112,8 +112,8 @@ class ReadFileOp : public OpKernel {
     OP_REQUIRES_OK(context, context->allocate_output("contents",
                                                      TensorShape({}), &output));
     OP_REQUIRES_OK(context,
-                   ReadEntireFile(context->env(), input->scalar<tstring>()(),
-                                  &output->scalar<tstring>()()));
+                   ReadEntireFile(context->env(), input->scalar<string>()(),
+                                  &output->scalar<string>()()));
   }
 };
 

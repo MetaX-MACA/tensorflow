@@ -14,6 +14,10 @@
 # ==============================================================================
 """Test for the tf.test.benchmark."""
 
+from __future__ import absolute_import
+from __future__ import division
+from __future__ import print_function
+
 import os
 from google.protobuf import json_format
 from tensorflow.core.util import test_log_pb2
@@ -23,7 +27,7 @@ from tensorflow.python.platform import test
 class BenchmarkTest(test.TestCase, benchmark.TensorFlowBenchmark):
 
   def testReportBenchmark(self):
-    output_dir = self.get_temp_dir() + os.path.sep
+    output_dir = '/tmp/'
     os.environ['TEST_REPORT_FILE_PREFIX'] = output_dir
     proto_file_path = os.path.join(output_dir,
                                    'BenchmarkTest.testReportBenchmark')
@@ -76,3 +80,4 @@ class BenchmarkTest(test.TestCase, benchmark.TensorFlowBenchmark):
 
 if __name__ == '__main__':
   test.main()
+

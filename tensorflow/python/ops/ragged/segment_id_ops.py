@@ -14,6 +14,10 @@
 # ==============================================================================
 """Ops for converting between row_splits and segment_ids."""
 
+from __future__ import absolute_import
+from __future__ import division
+from __future__ import print_function
+
 from tensorflow.python.framework import dtypes
 from tensorflow.python.framework import ops
 from tensorflow.python.framework import tensor_shape
@@ -21,22 +25,22 @@ from tensorflow.python.framework import tensor_util
 from tensorflow.python.ops import array_ops
 from tensorflow.python.ops import math_ops
 from tensorflow.python.ops.ragged import ragged_util
-from tensorflow.python.util import dispatch
 from tensorflow.python.util.tf_export import tf_export
 
 
 # For background on "segments" and "segment ids", see:
 # https://www.tensorflow.org/api_docs/python/tf/math#Segmentation
 @tf_export("ragged.row_splits_to_segment_ids")
-@dispatch.add_dispatch_support
 def row_splits_to_segment_ids(splits, name=None, out_type=None):
   """Generates the segmentation corresponding to a RaggedTensor `row_splits`.
 
   Returns an integer vector `segment_ids`, where `segment_ids[i] == j` if
   `splits[j] <= i < splits[j+1]`.  Example:
 
-  >>> print(tf.ragged.row_splits_to_segment_ids([0, 3, 3, 5, 6, 9]))
-   tf.Tensor([0 0 0 2 2 3 4 4 4], shape=(9,), dtype=int64)
+  ```python
+  >>> ragged.row_splits_to_segment_ids([0, 3, 3, 5, 6, 9]).eval()
+  [ 0 0 0 2 2 3 4 4 4 ]
+  ```
 
   Args:
     splits: A sorted 1-D integer Tensor.  `splits[0]` must be zero.
@@ -72,7 +76,6 @@ def row_splits_to_segment_ids(splits, name=None, out_type=None):
 # For background on "segments" and "segment ids", see:
 # https://www.tensorflow.org/api_docs/python/tf/math#Segmentation
 @tf_export("ragged.segment_ids_to_row_splits")
-@dispatch.add_dispatch_support
 def segment_ids_to_row_splits(segment_ids, num_segments=None,
                               out_type=None, name=None):
   """Generates the RaggedTensor `row_splits` corresponding to a segmentation.
@@ -80,8 +83,10 @@ def segment_ids_to_row_splits(segment_ids, num_segments=None,
   Returns an integer vector `splits`, where `splits[0] = 0` and
   `splits[i] = splits[i-1] + count(segment_ids==i)`.  Example:
 
-  >>> print(tf.ragged.segment_ids_to_row_splits([0, 0, 0, 2, 2, 3, 4, 4, 4]))
-  tf.Tensor([0 3 3 5 6 9], shape=(6,), dtype=int64)
+  ```python
+  >>> ragged.segment_ids_to_row_splits([0, 0, 0, 2, 2, 3, 4, 4, 4]).eval()
+  [ 0 3 3 5 6 9 ]
+  ```
 
   Args:
     segment_ids: A 1-D integer Tensor.
@@ -94,8 +99,6 @@ def segment_ids_to_row_splits(segment_ids, num_segments=None,
   Returns:
     A sorted 1-D integer Tensor, with `shape=[num_segments + 1]`.
   """
-  # Local import bincount_ops to avoid import-cycle.
-  from tensorflow.python.ops import bincount_ops  # pylint: disable=g-import-not-at-top
   if out_type is None:
     if isinstance(segment_ids, ops.Tensor):
       out_type = segment_ids.dtype
@@ -117,7 +120,7 @@ def segment_ids_to_row_splits(segment_ids, num_segments=None,
                                                        dtype=dtypes.int32)
       num_segments.shape.assert_has_rank(0)
 
-    row_lengths = bincount_ops.bincount(
+    row_lengths = math_ops.bincount(
         segment_ids,
         minlength=num_segments,
         maxlength=num_segments,

@@ -44,19 +44,19 @@ class TextLineReader : public ReaderBase {
       if (errors::IsOutOfRange(status)) {
         // We ignore an end of file error when skipping header lines.
         // We will end up skipping this file.
-        return OkStatus();
+        return Status::OK();
       }
       TF_RETURN_IF_ERROR(status);
     }
-    return OkStatus();
+    return Status::OK();
   }
 
   Status OnWorkFinishedLocked() override {
     input_buffer_.reset(nullptr);
-    return OkStatus();
+    return Status::OK();
   }
 
-  Status ReadLocked(tstring* key, tstring* value, bool* produced,
+  Status ReadLocked(string* key, string* value, bool* produced,
                     bool* at_end) override {
     Status status = input_buffer_->ReadLine(value);
     ++line_number_;
@@ -67,7 +67,7 @@ class TextLineReader : public ReaderBase {
     }
     if (errors::IsOutOfRange(status)) {  // End of file, advance to the next.
       *at_end = true;
-      return OkStatus();
+      return Status::OK();
     } else {  // Some other reading error
       return status;
     }
@@ -87,7 +87,7 @@ class TextLineReader : public ReaderBase {
   enum { kBufferSize = 256 << 10 /* 256 kB */ };
   const int skip_header_lines_;
   Env* const env_;
-  int64_t line_number_;
+  int64 line_number_;
   std::unique_ptr<RandomAccessFile> file_;  // must outlive input_buffer_
   std::unique_ptr<io::InputBuffer> input_buffer_;
 };

@@ -13,59 +13,57 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 #include "tensorflow/compiler/xla/service/cpu/runtime_conv2d_mkl.h"
-
 #include <iostream>
-
-#include "absl/base/dynamic_annotations.h"
 #include "tensorflow/compiler/xla/executable_run_options.h"
+#include "tensorflow/core/platform/dynamic_annotations.h"
+#include "tensorflow/core/platform/types.h"
 
-#ifdef ENABLE_MKL
+using tensorflow::int64;
+
+#ifdef INTEL_MKL
 #include <omp.h>
-
-#include "dnnl.hpp"
+#include "mkldnn.hpp"
 #include "tensorflow/compiler/xla/service/cpu/runtime_conv2d.h"
 
 namespace {
 
-// Downcast an int64_t to int and check if value is in range.
-int ToInt(int64_t input) {
+// Downcast an int64 to int and check if value is in range.
+int ToInt(int64 input) {
   int output = static_cast<int>(input);
-  if (static_cast<int64_t>(output) != input) {
-    std::cerr << "Error occurred in downcasting int64_t to int32_t: Value "
-              << input << " is out-of-range for type int32_t. \n";
+  if (static_cast<int64>(output) != input) {
+    std::cerr << "Error occurred in downcasting int64 to int32: Value " << input
+              << " is out-of-range for type int32. \n";
     exit(1);
   }
   return output;
 }
 
-using dnnl::convolution_direct;
-using dnnl::convolution_forward;
-using dnnl::engine;
-using dnnl::memory;
-using dnnl::padding_kind;
-using dnnl::primitive;
-using dnnl::prop_kind;
-using dnnl::reorder;
-using dnnl::stream;
+using mkldnn::convolution_direct;
+using mkldnn::convolution_forward;
+using mkldnn::engine;
+using mkldnn::memory;
+using mkldnn::padding_kind;
+using mkldnn::primitive;
+using mkldnn::prop_kind;
+using mkldnn::reorder;
+using mkldnn::stream;
 
 template <typename EigenDevice, typename ScalarType>
 void MKLConvImpl(const EigenDevice& device, ScalarType* out, ScalarType* lhs,
-                 ScalarType* rhs, int64_t input_batch, int64_t input_rows,
-                 int64_t input_cols, int64_t input_channels,
-                 int64_t kernel_rows, int64_t kernel_cols,
-                 int64_t kernel_channels, int64_t kernel_filters,
-                 int64_t output_rows, int64_t output_cols, int64_t row_stride,
-                 int64_t col_stride, int64_t padding_top,
-                 int64_t padding_bottom, int64_t padding_left,
-                 int64_t padding_right, int64_t lhs_row_dilation,
-                 int64_t lhs_col_dilation, int64_t rhs_row_dilation,
-                 int64_t rhs_col_dilation) {
+                 ScalarType* rhs, int64 input_batch, int64 input_rows,
+                 int64 input_cols, int64 input_channels, int64 kernel_rows,
+                 int64 kernel_cols, int64 kernel_channels, int64 kernel_filters,
+                 int64 output_rows, int64 output_cols, int64 row_stride,
+                 int64 col_stride, int64 padding_top, int64 padding_bottom,
+                 int64 padding_left, int64 padding_right,
+                 int64 lhs_row_dilation, int64 lhs_col_dilation,
+                 int64 rhs_row_dilation, int64 rhs_col_dilation) {
   auto cpu_engine = engine(engine::cpu, 0);
 
   // Create a vector primitive to hold the network.
   std::vector<primitive> net;
 
-  // Since memory::dims takes int for each dimension, we downcast the int64_t
+  // Since memory::dims takes int for each dimension, we downcast the int64
   // values to int using the ToInt function defined above.
   memory::dims conv1_src_dim = {ToInt(input_batch), ToInt(input_channels),
                                 ToInt(input_rows), ToInt(input_cols)};
@@ -146,21 +144,20 @@ void MKLConvImpl(const EigenDevice& device, ScalarType* out, ScalarType* lhs,
   if (need_output_conversion) {
     net.push_back(reorder(conv1_dst_memory, user_dst_memory));
   }
-  stream(stream::kind::eager_nostore).submit(net).wait();
+  stream(stream::kind::eager).submit(net).wait();
 }
 }  // namespace
-#endif  // ENABLE_MKL
+#endif  // INTEL_MKL
 
-ABSL_ATTRIBUTE_NO_SANITIZE_MEMORY void __xla_cpu_runtime_MKLConv2DF32(
+TF_ATTRIBUTE_NO_SANITIZE_MEMORY void __xla_cpu_runtime_MKLConvF32(
     const void* run_options_ptr, float* out, float* lhs, float* rhs,
-    int64_t input_batch, int64_t input_rows, int64_t input_cols,
-    int64_t input_channels, int64_t kernel_rows, int64_t kernel_cols,
-    int64_t kernel_channels, int64_t kernel_filters, int64_t output_rows,
-    int64_t output_cols, int64_t row_stride, int64_t col_stride,
-    int64_t padding_top, int64_t padding_bottom, int64_t padding_left,
-    int64_t padding_right, int64_t lhs_row_dilation, int64_t lhs_col_dilation,
-    int64_t rhs_row_dilation, int64_t rhs_col_dilation) {
-#ifdef ENABLE_MKL
+    int64 input_batch, int64 input_rows, int64 input_cols, int64 input_channels,
+    int64 kernel_rows, int64 kernel_cols, int64 kernel_channels,
+    int64 kernel_filters, int64 output_rows, int64 output_cols,
+    int64 row_stride, int64 col_stride, int64 padding_top, int64 padding_bottom,
+    int64 padding_left, int64 padding_right, int64 lhs_row_dilation,
+    int64 lhs_col_dilation, int64 rhs_row_dilation, int64 rhs_col_dilation) {
+#ifdef INTEL_MKL
   // Since MKL_DNN cannot handle transposed convolution, this is handled by
   // Eigen.
   if (lhs_row_dilation > 1 || lhs_col_dilation > 1) {
@@ -180,7 +177,7 @@ ABSL_ATTRIBUTE_NO_SANITIZE_MEMORY void __xla_cpu_runtime_MKLConv2DF32(
   }
 #else
   std::cerr << "Attempt to call MKL Conv2D runtime library without defining "
-               "ENABLE_MKL. Add --config=mkl to build with MKL.";
+               "INTEL_MKL. Add --config=mkl to build with MKL.";
   exit(1);
-#endif  // ENABLE_MKL
+#endif  // INTEL_MKL
 }

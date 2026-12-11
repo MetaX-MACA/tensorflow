@@ -41,7 +41,7 @@ Status BackEdgeHelper::Remove(Graph* graph) {
   for (const BackEdge& be : back_edges_) {
     graph_->RemoveEdge(be.edge);
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 const std::vector<BackEdgeHelper::BackEdge>& BackEdgeHelper::RemovedEdges()
@@ -60,7 +60,7 @@ Status BackEdgeHelper::Replace() {
   for (const BackEdge& be : back_edges_) {
     graph_->AddEdge(be.src, be.src_output, be.dst, be.dst_input);
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 }  // namespace tensorflow

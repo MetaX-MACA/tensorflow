@@ -15,8 +15,6 @@ limitations under the License.
 #include "tensorflow/lite/tools/evaluation/stages/topk_accuracy_eval_stage.h"
 
 #include <stdint.h>
-
-#include <algorithm>
 #include <numeric>
 
 #include "tensorflow/core/platform/logging.h"
@@ -29,8 +27,8 @@ namespace {
 std::vector<int> GetTopKIndices(const std::vector<float>& values, int k) {
   std::vector<int> indices(values.size());
   std::iota(indices.begin(), indices.end(), 0);
-  std::stable_sort(indices.begin(), indices.end(),
-                   [&values](int a, int b) { return values[a] > values[b]; });
+  std::sort(indices.begin(), indices.end(),
+            [&values](int a, int b) { return values[a] > values[b]; });
   indices.resize(k);
   return indices;
 }
@@ -106,7 +104,12 @@ TfLiteStatus TopkAccuracyEvalStage::Run() {
   }
 
   std::vector<int> top_k = GetTopKIndices(probabilities, params.k());
-  UpdateCounts(top_k);
+  int ground_truth_index = GroundTruthIndex(*ground_truth_label_);
+  if (ground_truth_index < 0) {
+    LOG(ERROR) << "Invalid ground truth label";
+    return kTfLiteError;
+  }
+  UpdateCounts(top_k, ground_truth_index);
   return kTfLiteOk;
 }
 
@@ -123,9 +126,10 @@ EvaluationStageMetrics TopkAccuracyEvalStage::LatestMetrics() {
   return metrics;
 }
 
-void TopkAccuracyEvalStage::UpdateCounts(const std::vector<int>& topk_indices) {
+void TopkAccuracyEvalStage::UpdateCounts(const std::vector<int>& topk_indices,
+                                         int ground_truth_index) {
   for (size_t i = 0; i < topk_indices.size(); ++i) {
-    if (*ground_truth_label_ == ground_truth_labels_[topk_indices[i]]) {
+    if (ground_truth_index == topk_indices[i]) {
       for (size_t j = i; j < topk_indices.size(); j++) {
         accuracy_counts_[j] += 1;
       }
@@ -133,6 +137,16 @@ void TopkAccuracyEvalStage::UpdateCounts(const std::vector<int>& topk_indices) {
     }
   }
   num_runs_++;
+}
+
+int TopkAccuracyEvalStage::GroundTruthIndex(const std::string& label) const {
+  auto index = std::find(ground_truth_labels_.cbegin(),
+                         ground_truth_labels_.cend(), label);
+  if (index == ground_truth_labels_.end()) {
+    LOG(ERROR) << "Invalid label: " << label;
+    return -1;
+  }
+  return std::distance(ground_truth_labels_.cbegin(), index);
 }
 
 }  // namespace evaluation

@@ -31,10 +31,8 @@ android {
 }
 
 repositories {
-    mavenCentral()
-    maven {  // Only for snapshot artifacts
-        name 'ossrh-snapshot'
-        url 'https://oss.sonatype.org/content/repositories/snapshots'
+    maven {
+        url 'https://google.bintray.com/tensorflow'
     }
 }
 
@@ -42,11 +40,7 @@ allprojects {
     repositories {
         // Uncomment if you want to use a local repo.
         // mavenLocal()
-        mavenCentral()
-        maven {  // Only for snapshot artifacts
-            name 'ossrh-snapshot'
-            url 'http://oss.sonatype.org/content/repositories/snapshots'
-        }
+        jcenter()
     }
 }
 
@@ -59,8 +53,8 @@ dependencies {
     implementation 'com.android.support:support-v13:25.2.0'
 
     // Build off of nightly TensorFlow Lite
-    implementation 'org.tensorflow:tensorflow-lite:0.0.0-nightly-SNAPSHOT'
-    implementation 'org.tensorflow:tensorflow-lite-gpu:0.0.0-nightly-SNAPSHOT'
+    implementation 'org.tensorflow:tensorflow-lite:0.0.0-nightly'
+    implementation 'org.tensorflow:tensorflow-lite-gpu:0.0.0-nightly'
     // Use local TensorFlow library
     // implementation 'org.tensorflow:tensorflow-lite-local:0.0.0'
 }

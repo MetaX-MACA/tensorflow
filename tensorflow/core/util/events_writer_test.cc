@@ -35,7 +35,7 @@ namespace {
 // shorthand
 Env* env() { return Env::Default(); }
 
-void WriteSimpleValue(EventsWriter* writer, double wall_time, int64_t step,
+void WriteSimpleValue(EventsWriter* writer, double wall_time, int64 step,
                       const string& tag, float simple_value) {
   Event event;
   event.set_wall_time(wall_time);
@@ -53,7 +53,7 @@ void WriteFile(EventsWriter* writer) {
 
 static bool ReadEventProto(io::RecordReader* reader, uint64* offset,
                            Event* proto) {
-  tstring record;
+  string record;
   Status s = reader->ReadRecord(offset, &record);
   if (!s.ok()) {
     return false;
@@ -80,9 +80,6 @@ void VerifyFile(const string& filename) {
   EXPECT_EQ(actual.file_version(),
             strings::StrCat(EventsWriter::kVersionPrefix,
                             EventsWriter::kCurrentVersion));
-  // Should have the current source metadata.
-  EXPECT_EQ(actual.source_metadata().writer(),
-            EventsWriter::kWriterSourceMetadata);
 
   Event expected;
   CHECK(ReadEventProto(reader, &offset, &actual));
@@ -145,7 +142,9 @@ TEST(EventWriter, FailFlush) {
   WriteFile(&writer);
   TF_EXPECT_OK(env()->FileExists(filename));
   TF_ASSERT_OK(env()->DeleteFile(filename));
-  EXPECT_TRUE(writer.Flush().ok());
+  EXPECT_EQ(errors::Code::NOT_FOUND, env()->FileExists(filename).code());
+  EXPECT_FALSE(writer.Flush().ok());
+  EXPECT_EQ(errors::Code::NOT_FOUND, env()->FileExists(filename).code());
 }
 
 TEST(EventWriter, FailClose) {
@@ -155,7 +154,9 @@ TEST(EventWriter, FailClose) {
   WriteFile(&writer);
   TF_EXPECT_OK(env()->FileExists(filename));
   TF_ASSERT_OK(env()->DeleteFile(filename));
-  EXPECT_TRUE(writer.Close().ok());
+  EXPECT_EQ(errors::Code::NOT_FOUND, env()->FileExists(filename).code());
+  EXPECT_FALSE(writer.Close().ok());
+  EXPECT_EQ(errors::Code::NOT_FOUND, env()->FileExists(filename).code());
 }
 
 TEST(EventWriter, InitWriteClose) {

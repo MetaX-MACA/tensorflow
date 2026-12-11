@@ -14,8 +14,7 @@ limitations under the License.
 ==============================================================================*/
 
 include "mlir/IR/OpBase.td"
-include "mlir/IR/PatternBase.td"
-include "mlir/Dialect/Func/IR/FuncOps.td"
+include "tensorflow/compiler/mlir/lite/ir/tfl_ops.td"
 include "tensorflow/compiler/mlir/tensorflow/ir/tf_ops.td"
 
 //===----------------------------------------------------------------------===//
@@ -24,11 +23,14 @@ include "tensorflow/compiler/mlir/tensorflow/ir/tf_ops.td"
 // into regular tensors. We also assume that each element in the `TensorList` has
 // a same constant shape.
 //===----------------------------------------------------------------------===//
-def ConvertTensorListFromTensor : Pat<
+def ConvertTFTensorListFromTensor : Pat<
   (TF_TensorListFromTensorOp $tensor, $element_shape),
   (replaceWithValue $tensor)>;
 
-// This pattern is in PrepareTF pass and added here temporary
-// TODO(karimnosseir): Move away from here after looking in ordering
-// the passes.
-def : Pat<(TF_StopGradientOp $arg), (TF_IdentityOp $arg)>;
+def ConvertTFTensorListStack : Pat<
+  (TF_TensorListStackOp $input, $element_shape, $num_elements),
+  (replaceWithValue $input)>;
+
+def ConvertTFTensorListGetItem : Pat<
+  (TF_TensorListGetItemOp $input, $index, $element_shape),
+  (TF_GatherOp $input, $index, (NativeCodeCall<"$_builder.getBoolAttr(true)">))>;

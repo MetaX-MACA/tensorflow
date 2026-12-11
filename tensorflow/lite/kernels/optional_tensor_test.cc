@@ -14,14 +14,16 @@ limitations under the License.
 ==============================================================================*/
 // Unit test for TFLite LSTM op.
 
-#include <initializer_list>
+#include <iomanip>
+#include <memory>
 #include <vector>
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
-#include "flatbuffers/flatbuffers.h"  // from @flatbuffers
+#include "tensorflow/lite/interpreter.h"
+#include "tensorflow/lite/kernels/register.h"
 #include "tensorflow/lite/kernels/test_util.h"
-#include "tensorflow/lite/schema/schema_generated.h"
-#include "tensorflow/lite/testing/util.h"
+#include "tensorflow/lite/model.h"
 
 namespace tflite {
 namespace {
@@ -78,7 +80,7 @@ class LSTMOpModel : public SingleOpModel {
       input_gate_bias_ = AddInput(TensorType_FLOAT32);
     }
     forget_gate_bias_ = AddInput(TensorType_FLOAT32);
-    cell_gate_bias_ = AddInput(TensorType_FLOAT32);
+    cell_bias_ = AddInput(TensorType_FLOAT32);
     output_gate_bias_ = AddInput(TensorType_FLOAT32);
 
     if (use_projection_weights) {
@@ -94,10 +96,10 @@ class LSTMOpModel : public SingleOpModel {
     }
 
     // Adding the 2 input state tensors.
-    input_activation_state_ = AddVariableInput(
-        TensorData{TensorType_FLOAT32, {n_output_ * n_batch_}});
+    input_activation_state_ =
+        AddInput(TensorData{TensorType_FLOAT32, {n_output_ * n_batch_}}, true);
     input_cell_state_ =
-        AddVariableInput(TensorData{TensorType_FLOAT32, {n_cell_ * n_batch_}});
+        AddInput(TensorData{TensorType_FLOAT32, {n_cell_ * n_batch_}}, true);
 
     output_ = AddOutput(TensorType_FLOAT32);
 
@@ -161,7 +163,7 @@ class LSTMOpModel : public SingleOpModel {
   }
 
   void SetCellBias(std::initializer_list<float> f) {
-    PopulateTensor(cell_gate_bias_, f);
+    PopulateTensor(cell_bias_, f);
   }
 
   void SetOutputGateBias(std::initializer_list<float> f) {
@@ -209,7 +211,7 @@ class LSTMOpModel : public SingleOpModel {
 
   int input_gate_bias_;
   int forget_gate_bias_;
-  int cell_gate_bias_;
+  int cell_bias_;
   int output_gate_bias_;
 
   int projection_weights_;
@@ -256,7 +258,7 @@ TEST(LSTMOpTest, BlackBoxTestWithCifgWithPeepholeNoProjectionNoClipping) {
 
                        {0},       // input_gate_bias tensor
                        {n_cell},  // forget_gate_bias tensor
-                       {n_cell},  // cell_gate_bias tensor
+                       {n_cell},  // cell_bias tensor
                        {n_cell},  // output_gate_bias tensor
 
                        {0, 0},  // projection_weight tensor
@@ -308,3 +310,9 @@ TEST(LSTMOpTest, BlackBoxTestWithCifgWithPeepholeNoProjectionNoClipping) {
 
 }  // namespace
 }  // namespace tflite
+
+int main(int argc, char** argv) {
+  ::tflite::LogToStderr();
+  ::testing::InitGoogleTest(&argc, argv);
+  return RUN_ALL_TESTS();
+}

@@ -17,7 +17,6 @@ limitations under the License.
 #define TENSORFLOW_CORE_KERNELS_TENSOR_ARRAY_H_
 
 #include <limits.h>
-
 #include <vector>
 
 #include "tensorflow/core/framework/op_kernel.h"
@@ -47,7 +46,7 @@ Status AddToTensor(OpKernelContext* ctx, Tensor* sum, const Tensor* current,
   return errors::InvalidArgument(
       "tensor_array::AddToTensor type not supported: ",
       DataTypeString(DataTypeToEnum<T>::value));
-}
+};
 
 #define TENSOR_ARRAY_WRITE_OR_ADD(Device, T)                         \
   template <>                                                        \
@@ -62,7 +61,8 @@ TF_CALL_NUMBER_TYPES(TENSOR_ARRAY_WRITE_OR_ADD_CPU)
 
 #define TENSOR_ARRAY_WRITE_OR_ADD_GPU(T) TENSOR_ARRAY_WRITE_OR_ADD(GPUDevice, T)
 TF_CALL_GPU_NUMBER_TYPES(TENSOR_ARRAY_WRITE_OR_ADD_GPU);
-TF_CALL_COMPLEX_TYPES(TENSOR_ARRAY_WRITE_OR_ADD_GPU);
+TF_CALL_complex64(TENSOR_ARRAY_WRITE_OR_ADD_GPU);
+TF_CALL_complex128(TENSOR_ARRAY_WRITE_OR_ADD_GPU);
 #undef TENSOR_ARRAY_WRITE_OR_ADD_GPU
 
 #endif  // GOOGLE_CUDA || TENSORFLOW_USE_ROCM
@@ -74,7 +74,7 @@ Status TensorSetZero(OpKernelContext* ctx, Tensor* value) {
   return errors::InvalidArgument(
       "tensor_array::TensorSetZero type not supported: ",
       DataTypeString(DataTypeToEnum<T>::value));
-}
+};
 
 #define TENSOR_ARRAY_SET_ZERO(Device, T) \
   template <>                            \
@@ -89,7 +89,8 @@ TF_CALL_bool(TENSOR_ARRAY_SET_ZERO_CPU);
 
 #define TENSOR_ARRAY_SET_ZERO_GPU(T) TENSOR_ARRAY_SET_ZERO(GPUDevice, T)
 TF_CALL_GPU_NUMBER_TYPES(TENSOR_ARRAY_SET_ZERO_GPU);
-TF_CALL_COMPLEX_TYPES(TENSOR_ARRAY_SET_ZERO_GPU);
+TF_CALL_complex64(TENSOR_ARRAY_SET_ZERO_GPU);
+TF_CALL_complex128(TENSOR_ARRAY_SET_ZERO_GPU);
 #undef TENSOR_ARRAY_SET_ZERO_GPU
 
 #endif  // GOOGLE_CUDA || TENSORFLOW_USE_ROCM
@@ -98,8 +99,8 @@ TF_CALL_COMPLEX_TYPES(TENSOR_ARRAY_SET_ZERO_GPU);
 
 }  // namespace tensor_array
 
-// The TensorArray object keeps an array of Tensors.  It allows reading from the
-// array and writing to the array.
+// The TensorArray object keeps an array of PersistentTensors.  It
+// allows reading from the array and writing to the array.
 //
 // Important properties:
 //   * Usually, writing to a particular index in the TensorArray is allowed at
@@ -107,9 +108,9 @@ TF_CALL_COMPLEX_TYPES(TENSOR_ARRAY_SET_ZERO_GPU);
 //     multiple_writes_aggregate allow multiple writes to the same
 //     index.  In this case, the writes are summed.
 //   * Multiple reads are supported.
-//   * Deep copies of Tensors are rarely made.  The only time they are made is
-//     when WriteOrAggregate is called at least twice on the same index with the
-//     flag multiple_writes_aggregate = True.
+//   * Deep copies of PersistentTensors are rarely made.  The only
+//     time they are made is when WriteOrAggregate is called at least twice
+//     on the same index with the flag multiple_writes_aggregate = True.
 //   * Reading and Writing to the array is protected by a mutex.
 //     All operations on a TensorArray are thread-safe.
 //   * A TensorArray may be preemptively closed, which releases all
@@ -130,16 +131,16 @@ TF_CALL_COMPLEX_TYPES(TENSOR_ARRAY_SET_ZERO_GPU);
 //
 class TensorArray : public ResourceBase {
  public:
-  static std::atomic<int64_t> tensor_array_counter;
+  static std::atomic<int64> tensor_array_counter;
 
   // Construct a TensorArray for holding Tensors of type 'dtype' with
   // 'N' elements.  While the underlying storage is a std::vector and
   // can hold more than MAX_INT entries, in practice we do not expect
   // users to construct this many Tensors for storage in a TensorArray.
   TensorArray(const string& key, const DataType& dtype, const Tensor& handle,
-              int32_t N, const PartialTensorShape& element_shape,
+              int32 N, const PartialTensorShape& element_shape,
               bool identical_element_shapes, bool dynamic_size,
-              bool multiple_writes_aggregate, bool is_grad, int32_t marked_size,
+              bool multiple_writes_aggregate, bool is_grad, int32 marked_size,
               bool clear_after_read)
       : key_(key),
         dtype_(dtype),
@@ -155,7 +156,7 @@ class TensorArray : public ResourceBase {
         identical_element_shapes_(identical_element_shapes),
         tensors_(N) {}
 
-  // Write Tensor 'value' to index 'index'.
+  // Write PersistentTensor 'value' to index 'index'.
   //
   // Preconditions:
   //  * The TensorArray is not closed
@@ -177,7 +178,7 @@ class TensorArray : public ResourceBase {
   //    raise an InvalidArgument error.
   //  * If multiple_writes_aggregate is true, subsequent writes to 'index':
   //    - The underlying Tensors in 'value' and from the first write
-  //      are released and a local Tensor is created.
+  //      are released and a local PersistentTensor is created.
   //    - Index 'index' is also marked as local_copy.
   //    - The gradients_disallowed flag is set true (GradientsAllowed()
   //      will now return false).
@@ -185,8 +186,8 @@ class TensorArray : public ResourceBase {
   // Note, value is passed as a pointer because we its underlying
   // Tensor's shape is accessed.  Otherwise it is not modified.
   template <typename Device, typename T>
-  Status WriteOrAggregate(OpKernelContext* ctx, const int32_t index,
-                          const Tensor* value) {
+  Status WriteOrAggregate(OpKernelContext* ctx, const int32 index,
+                          PersistentTensor* value) {
     mutex_lock l(mu_);
     return LockedWriteOrAggregate<Device, T>(ctx, index, value);
   }
@@ -194,18 +195,18 @@ class TensorArray : public ResourceBase {
   template <typename Device, typename T>
   Status WriteOrAggregateMany(OpKernelContext* ctx,
                               const std::vector<int32>& indices,
-                              std::vector<Tensor>* values) {
+                              std::vector<PersistentTensor>* values) {
     mutex_lock l(mu_);
-    int32_t i = 0;
-    for (const int32_t ix : indices) {
+    int32 i = 0;
+    for (const int32 ix : indices) {
       Status s = LockedWriteOrAggregate<Device, T>(ctx, ix, &(*values)[i]);
       ++i;
       TF_RETURN_IF_ERROR(s);
     }
-    return OkStatus();
+    return Status::OK();
   }
 
-  // Read from index 'index' into Tensor 'value'.
+  // Read from index 'index' into PersistentTensor 'value'.
   //
   // Preconditions:
   //  * The TensorArray is not closed
@@ -221,24 +222,25 @@ class TensorArray : public ResourceBase {
   //    the returned '*value'.
   //  * The index is marked as read (it cannot be rewritten to).
   template <typename Device, typename T>
-  Status Read(OpKernelContext* ctx, const int32_t index, Tensor* value) {
+  Status Read(OpKernelContext* ctx, const int32 index,
+              PersistentTensor* value) {
     mutex_lock l(mu_);
     return LockedRead<Device, T>(ctx, index, value);
   }
 
   template <typename Device, typename T>
   Status ReadMany(OpKernelContext* ctx, const std::vector<int32>& indices,
-                  std::vector<Tensor>* values) {
+                  std::vector<PersistentTensor>* values) {
     mutex_lock l(mu_);
     values->clear();
     values->resize(indices.size());
-    int32_t i = 0;
-    for (const int32_t ix : indices) {
+    int32 i = 0;
+    for (const int32 ix : indices) {
       Status s = LockedRead<Device, T>(ctx, ix, &(*values)[i]);
       ++i;
       if (!s.ok()) return s;
     }
-    return OkStatus();
+    return Status::OK();
   }
 
   DataType ElemType() const { return dtype_; }
@@ -256,7 +258,7 @@ class TensorArray : public ResourceBase {
       return s;
     }
     element_shape_ = new_element_shape_;
-    return OkStatus();
+    return Status::OK();
   }
 
   string DebugString() const override {
@@ -275,17 +277,17 @@ class TensorArray : public ResourceBase {
     mutex_lock l(mu_);
     TF_RETURN_IF_ERROR(LockedReturnIfClosed());
     *size = tensors_.size();
-    return OkStatus();
+    return Status::OK();
   }
 
   // Record the size of the TensorArray after an unpack or split.
-  Status SetMarkedSize(int32_t size) {
+  Status SetMarkedSize(int32 size) {
     mutex_lock l(mu_);
     TF_RETURN_IF_ERROR(LockedReturnIfClosed());
     if (!is_grad_) {
       marked_size_ = size;
     }
-    return OkStatus();
+    return Status::OK();
   }
 
   // Return the marked size of the TensorArray.
@@ -293,7 +295,7 @@ class TensorArray : public ResourceBase {
     mutex_lock l(mu_);
     TF_RETURN_IF_ERROR(LockedReturnIfClosed());
     *size = marked_size_;
-    return OkStatus();
+    return Status::OK();
   }
 
   // Return the size that should be used by pack or concat op.
@@ -301,7 +303,7 @@ class TensorArray : public ResourceBase {
     mutex_lock l(mu_);
     TF_RETURN_IF_ERROR(LockedReturnIfClosed());
     *size = is_grad_ ? marked_size_ : tensors_.size();
-    return OkStatus();
+    return Status::OK();
   }
 
   // Once a TensorArray is being used for gradient calculations, it
@@ -345,29 +347,28 @@ class TensorArray : public ResourceBase {
   Tensor* handle() { return &handle_; }
 
   ResourceHandle resource_handle(OpKernelContext* ctx) {
-    return ctx->step_container()->MakeResourceHandle<TensorArray>(
-        key_, *ctx->device());
+    return MakePerStepResourceHandle<TensorArray>(ctx, key_);
   }
 
  private:
-  Status LockedWrite(OpKernelContext* ctx, const int32_t index, Tensor* value)
-      TF_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+  Status LockedWrite(OpKernelContext* ctx, const int32 index,
+                     PersistentTensor* value) EXCLUSIVE_LOCKS_REQUIRED(mu_);
 
   template <typename Device, typename T>
-  Status LockedWriteOrAggregate(OpKernelContext* ctx, const int32_t index,
-                                const Tensor* value)
-      TF_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+  Status LockedWriteOrAggregate(OpKernelContext* ctx, const int32 index,
+                                PersistentTensor* value)
+      EXCLUSIVE_LOCKS_REQUIRED(mu_);
 
   template <typename Device, typename T>
-  Status LockedRead(OpKernelContext* ctx, const int32_t index, Tensor* value)
-      TF_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+  Status LockedRead(OpKernelContext* ctx, const int32 index,
+                    PersistentTensor* value) EXCLUSIVE_LOCKS_REQUIRED(mu_);
 
-  Status LockedReturnIfClosed() const TF_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+  Status LockedReturnIfClosed() const EXCLUSIVE_LOCKS_REQUIRED(mu_) {
     if (closed_) {
       return errors::InvalidArgument("TensorArray ", handle_.vec<tstring>()(1),
                                      " has already been closed.");
     }
-    return OkStatus();
+    return Status::OK();
   }
 
   const string key_;
@@ -378,7 +379,7 @@ class TensorArray : public ResourceBase {
   mutable mutex mu_;
 
   // Marks that the tensor_array_ has been cleared.
-  bool closed_ TF_GUARDED_BY(mu_);
+  bool closed_ GUARDED_BY(mu_);
 
   // Writes are allowed to grow the array.
   bool dynamic_size_;
@@ -389,9 +390,10 @@ class TensorArray : public ResourceBase {
 
   // If multiple Writes were attempted (e.g. via attribute
   // multiple_writes_aggregate), then gradients are disallowed.
-  bool gradients_disallowed_ TF_GUARDED_BY(mu_);
+  bool gradients_disallowed_ GUARDED_BY(mu_);
 
-  // After a read at an index, clear away its Tensor to release memory.
+  // After a read at an index, clear away its PersistentTensor to
+  // release memory.
   const bool clear_after_read_;
 
   // True iff this is a gradient tensor array.
@@ -403,7 +405,7 @@ class TensorArray : public ResourceBase {
 
   // The shape of each element in the TensorArray, may be partially known or not
   // known at all.
-  PartialTensorShape element_shape_ TF_GUARDED_BY(mu_);
+  PartialTensorShape element_shape_ GUARDED_BY(mu_);
 
   // Whether all elements in the TensorArray have identical shapes.
   // This allows certain behaviors, like dynamically checking for
@@ -412,13 +414,13 @@ class TensorArray : public ResourceBase {
   // was not fully defined.
   const bool identical_element_shapes_;
 
-  // TensorAndState is used to keep track of the Tensors stored in the
-  // TensorArray, along with their shapes, and a boolean that determines whether
-  // they have already been read or not.
+  // TensorAndState is used to keep track of the PersistentTensors
+  // stored in the TensorArray, along with their shapes, and a boolean
+  // that determines whether they have already been read or not.
   struct TensorAndState {
     TensorAndState()
         : written(false), read(false), cleared(false), local_copy(false) {}
-    Tensor tensor;
+    PersistentTensor tensor;
     TensorShape shape;
     bool written;  // True if a Tensor has been written to the index.
     bool read;  // True if a Tensor has been written to and read from the index.
@@ -433,14 +435,14 @@ class TensorArray : public ResourceBase {
     // used.  All future writes will aggregate to the existing local Tensor.
     bool local_copy;
   };
-  // The list of underlying Tensors and states.
-  std::vector<TensorAndState> tensors_ TF_GUARDED_BY(mu_);
+  // The list of underlying PersistentTensors and states.
+  std::vector<TensorAndState> tensors_ GUARDED_BY(mu_);
 };
 
 template <typename Device, typename T>
 Status TensorArray::LockedWriteOrAggregate(OpKernelContext* ctx,
-                                           const int32_t index,
-                                           const Tensor* value) {
+                                           const int32 index,
+                                           PersistentTensor* value) {
   TF_RETURN_IF_ERROR(LockedReturnIfClosed());
   size_t index_size = static_cast<size_t>(index);
   if (index < 0 || (!dynamic_size_ && index_size >= tensors_.size())) {
@@ -459,23 +461,24 @@ Status TensorArray::LockedWriteOrAggregate(OpKernelContext* ctx,
   }
   TensorAndState& t = tensors_[index];
 
-  if (value->dtype() != dtype_) {
+  Tensor* value_t = value->AccessTensor(ctx);
+  if (value_t->dtype() != dtype_) {
     return errors::InvalidArgument(
         "TensorArray ", handle_.vec<tstring>()(1),
         ": Could not write to TensorArray index ", index,
-        " because the value dtype is ", DataTypeString(value->dtype()),
+        " because the value dtype is ", DataTypeString(value_t->dtype()),
         " but TensorArray dtype is ", DataTypeString(dtype_), ".");
   }
-  if (!element_shape_.IsCompatibleWith(value->shape())) {
+  if (!element_shape_.IsCompatibleWith(value_t->shape())) {
     return errors::InvalidArgument(
         "TensorArray ", handle_.vec<tstring>()(1),
         ": Could not write to TensorArray index ", index,
-        " because the value shape is ", value->shape().DebugString(),
+        " because the value shape is ", value_t->shape().DebugString(),
         " which is incompatible with the TensorArray's inferred element "
         "shape: ",
         element_shape_.DebugString(), " (consider setting infer_shape=False).");
   } else if (identical_element_shapes_ && !element_shape_.IsFullyDefined()) {
-    element_shape_ = PartialTensorShape(value->shape().dim_sizes());
+    element_shape_ = PartialTensorShape(value_t->shape().dim_sizes());
   }
 
   if (t.read) {
@@ -494,13 +497,13 @@ Status TensorArray::LockedWriteOrAggregate(OpKernelContext* ctx,
   if (t.written) {
     DCHECK(multiple_writes_aggregate_);
 
-    // Check that value shape matches t.shape
-    if (value->shape() != t.shape) {
+    // Check that value_t shape matches t.shape
+    if (value_t->shape() != t.shape) {
       return errors::InvalidArgument(
           "TensorArray ", handle_.vec<tstring>()(1),
           ": Could not aggregate to TensorArray index ", index,
           " because the existing shape is ", t.shape.DebugString(),
-          " but the new input shape is ", value->shape().DebugString(), ".");
+          " but the new input shape is ", value_t->shape().DebugString(), ".");
     }
 
     if (!t.tensor.IsInitialized() || t.tensor.NumElements() == 0) {
@@ -508,21 +511,22 @@ Status TensorArray::LockedWriteOrAggregate(OpKernelContext* ctx,
       // was just a shape, which just means zeros.  So all we must do in this
       // case is copy the reference over and return early.
       t.tensor = *value;
-      return OkStatus();
+      return Status::OK();
     }
 
-    Tensor* existing_t = &t.tensor;
+    Tensor* existing_t = t.tensor.AccessTensor(ctx);
 
     if (t.local_copy) {
       Status s = tensor_array::AddToTensor<Device, T>(ctx, existing_t,
-                                                      existing_t, value);
+                                                      existing_t, value_t);
       TF_RETURN_IF_ERROR(s);
     } else {
-      Tensor local_tensor;
-      TF_RETURN_IF_ERROR(
-          ctx->allocate_temp(dtype_, existing_t->shape(), &local_tensor));
-      Status s = tensor_array::AddToTensor<Device, T>(ctx, &local_tensor,
-                                                      existing_t, value);
+      PersistentTensor local_tensor;
+      Tensor* local_tensor_t;
+      TF_RETURN_IF_ERROR(ctx->allocate_persistent(
+          dtype_, existing_t->shape(), &local_tensor, &local_tensor_t));
+      Status s = tensor_array::AddToTensor<Device, T>(ctx, local_tensor_t,
+                                                      existing_t, value_t);
       TF_RETURN_IF_ERROR(s);
       t.tensor = local_tensor;
       t.local_copy = true;
@@ -533,15 +537,15 @@ Status TensorArray::LockedWriteOrAggregate(OpKernelContext* ctx,
     gradients_disallowed_ = true;
   } else {
     t.tensor = *value;
-    t.shape = value->shape();
+    t.shape = value_t->shape();
     t.written = true;
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 template <typename Device, typename T>
-Status TensorArray::LockedRead(OpKernelContext* ctx, const int32_t index,
-                               Tensor* value) {
+Status TensorArray::LockedRead(OpKernelContext* ctx, const int32 index,
+                               PersistentTensor* value) {
   TF_RETURN_IF_ERROR(LockedReturnIfClosed());
   if ((index < 0) ||
       (!is_grad_ && (static_cast<size_t>(index) >= tensors_.size()))) {
@@ -604,9 +608,11 @@ Status TensorArray::LockedRead(OpKernelContext* ctx, const int32_t index,
   if (!t.tensor.IsInitialized() || t.tensor.NumElements() == 0) {
     // We stored just a shape, but no value.  This means create and
     // return zeros of the appropriate shape.
-    TF_RETURN_IF_ERROR(ctx->allocate_temp(dtype_, t.shape, &t.tensor));
+    Tensor* tensor_t;
+    TF_RETURN_IF_ERROR(
+        ctx->allocate_persistent(dtype_, t.shape, &t.tensor, &tensor_t));
     if (t.shape.num_elements() > 0) {
-      Status s = tensor_array::TensorSetZero<Device, T>(ctx, &t.tensor);
+      Status s = tensor_array::TensorSetZero<Device, T>(ctx, tensor_t);
       if (!s.ok()) return s;
     }
   }
@@ -615,11 +621,11 @@ Status TensorArray::LockedRead(OpKernelContext* ctx, const int32_t index,
   *value = t.tensor;
 
   if (clear_after_read_) {
-    t.tensor = Tensor();
+    t.tensor = PersistentTensor();
     t.cleared = true;
   }
   t.read = true;
-  return OkStatus();
+  return Status::OK();
 }
 
 }  // namespace tensorflow

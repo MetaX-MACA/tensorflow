@@ -14,7 +14,6 @@ limitations under the License.
 ==============================================================================*/
 
 #include "tensorflow/compiler/xla/service/indexed_array_analysis.h"
-
 #include "absl/strings/ascii.h"
 #include "tensorflow/compiler/xla/tests/hlo_test_base.h"
 #include "tensorflow/compiler/xla/tests/test_utils.h"
@@ -23,24 +22,24 @@ namespace xla {
 namespace {
 class IndexedArrayAnalysisTest : public HloTestBase {
  protected:
-  void AssertArrayForRootExpressionIs(const std::string& hlo_text,
-                                      const std::string& root_expression) {
+  void AssertArrayForRootExpressionIs(const string& hlo_text,
+                                      const string& root_expression) {
     AssertArrayForRootExpressionIsImpl(hlo_text, root_expression,
                                        /*print_constants=*/false);
   }
 
   void AssertArrayWithConstantsForRootExpressionIs(
-      const std::string& hlo_text, const std::string& root_expression) {
+      const string& hlo_text, const string& root_expression) {
     AssertArrayForRootExpressionIsImpl(hlo_text, root_expression,
                                        /*print_constants=*/true);
   }
 
  private:
-  // Replaces sequences of whitespace with a single space.  This makes the
+  // Replaces seqences of whitespace with a single space.  This makes the
   // strings being matched against "whitespace insensitive" which lets us indent
   // them for readability.
-  std::string CanonicalizeWhitespace(const std::string& text) {
-    std::string result;
+  string CanonicalizeWhitespace(const string& text) {
+    string result;
 
     for (char c : text) {
       if (!absl::ascii_isspace(c)) {
@@ -57,8 +56,8 @@ class IndexedArrayAnalysisTest : public HloTestBase {
     return result;
   }
 
-  void AssertArrayForRootExpressionIsImpl(const std::string& hlo_text,
-                                          const std::string& root_expression,
+  void AssertArrayForRootExpressionIsImpl(const string& hlo_text,
+                                          const string& root_expression,
                                           bool print_constants) {
     IndexedArrayAnalysis indexed_tensor_analysis;
     TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m,
@@ -67,7 +66,7 @@ class IndexedArrayAnalysisTest : public HloTestBase {
     TF_ASSERT_OK_AND_ASSIGN(IndexedArrayAnalysis::Array* const array_result,
                             indexed_tensor_analysis.GetArrayFor(
                                 m->entry_computation()->root_instruction()));
-    std::string string_result = CanonicalizeWhitespace(
+    string string_result = CanonicalizeWhitespace(
         indexed_tensor_analysis.ToString(array_result, print_constants));
     LOG(INFO) << string_result;
     ASSERT_EQ(string_result, CanonicalizeWhitespace(root_expression));
@@ -75,7 +74,7 @@ class IndexedArrayAnalysisTest : public HloTestBase {
 };
 
 TEST_F(IndexedArrayAnalysisTest, SimpleOneToOneGather) {
-  std::string hlo_text = R"(
+  string hlo_text = R"(
 HloModule SimpleGather
 
 ENTRY main {
@@ -95,7 +94,7 @@ ENTRY main {
 }
 
 TEST_F(IndexedArrayAnalysisTest, SimpleOneToOneConstantGather) {
-  std::string hlo_text = R"(
+  string hlo_text = R"(
 HloModule SimpleGather
 
 ENTRY main {
@@ -115,7 +114,7 @@ ENTRY main {
 }
 
 TEST_F(IndexedArrayAnalysisTest, GatherIsNotScalarIndexed0) {
-  std::string hlo_text = R"(
+  string hlo_text = R"(
 HloModule SimpleGather
 
 ENTRY main {
@@ -134,7 +133,7 @@ ENTRY main {
 }
 
 TEST_F(IndexedArrayAnalysisTest, GatherIsNotScalarIndexed1) {
-  std::string hlo_text = R"(
+  string hlo_text = R"(
 HloModule SimpleGather
 
 ENTRY main {
@@ -153,7 +152,7 @@ ENTRY main {
 }
 
 TEST_F(IndexedArrayAnalysisTest, GatherIsNotScalarIndexed2) {
-  std::string hlo_text = R"(
+  string hlo_text = R"(
 HloModule SimpleGather
 
 ENTRY main {
@@ -172,7 +171,7 @@ ENTRY main {
 }
 
 TEST_F(IndexedArrayAnalysisTest, GatherIsNotScalarIndexed3) {
-  std::string hlo_text = R"(
+  string hlo_text = R"(
 HloModule SimpleGather
 
 ENTRY main {
@@ -191,7 +190,7 @@ ENTRY main {
 }
 
 TEST_F(IndexedArrayAnalysisTest, GatherOfGather_OneToOne) {
-  std::string hlo_text = R"(
+  string hlo_text = R"(
 HloModule SimpleGather
 
 ENTRY main {
@@ -220,7 +219,7 @@ ENTRY main {
 }
 
 TEST_F(IndexedArrayAnalysisTest, GatherOfGather_ManyToOneWithOneToOne) {
-  std::string hlo_text = R"(
+  string hlo_text = R"(
 HloModule SimpleGather
 
 ENTRY main {
@@ -248,7 +247,7 @@ ENTRY main {
 }
 
 TEST_F(IndexedArrayAnalysisTest, GatherOfGather_OneToOneWithManyToOne) {
-  std::string hlo_text = R"(
+  string hlo_text = R"(
 HloModule SimpleGather
 
 ENTRY main {
@@ -276,7 +275,7 @@ ENTRY main {
 }
 
 TEST_F(IndexedArrayAnalysisTest, GatherOfGather_ManyToOneWithManyToOne) {
-  std::string hlo_text = R"(
+  string hlo_text = R"(
 HloModule SimpleGather
 
 ENTRY main {
@@ -305,7 +304,7 @@ ENTRY main {
 }
 
 TEST_F(IndexedArrayAnalysisTest, ReshapeOfGather0) {
-  std::string hlo_text = R"(
+  string hlo_text = R"(
 HloModule ReshapeOfGather
 
 ENTRY main {
@@ -326,7 +325,7 @@ ENTRY main {
 }
 
 TEST_F(IndexedArrayAnalysisTest, ReshapeOfGather1) {
-  std::string hlo_text = R"(
+  string hlo_text = R"(
 HloModule ReshapeOfGather
 
 ENTRY main {
@@ -348,7 +347,7 @@ ENTRY main {
 }
 
 TEST_F(IndexedArrayAnalysisTest, ReshapeOfGather2) {
-  std::string hlo_text = R"(
+  string hlo_text = R"(
 HloModule ReshapeOfGather
 
 ENTRY main {
@@ -373,7 +372,7 @@ ENTRY main {
 }
 
 TEST_F(IndexedArrayAnalysisTest, ReshapeOfGather3) {
-  std::string hlo_text = R"(
+  string hlo_text = R"(
 HloModule ReshapeOfGather
 
 ENTRY main {
@@ -401,7 +400,7 @@ ENTRY main {
 }
 
 TEST_F(IndexedArrayAnalysisTest, ReshapeOfGather4) {
-  std::string hlo_text = R"(
+  string hlo_text = R"(
 HloModule ReshapeOfGather
 
 ENTRY main {
@@ -434,7 +433,7 @@ ENTRY main {
 }
 
 TEST_F(IndexedArrayAnalysisTest, ReshapeOfGather5) {
-  std::string hlo_text = R"(
+  string hlo_text = R"(
 HloModule ReshapeOfGather
 
 ENTRY main {
@@ -461,7 +460,7 @@ ENTRY main {
 }
 
 TEST_F(IndexedArrayAnalysisTest, ReshapeOfGather6) {
-  std::string hlo_text = R"(
+  string hlo_text = R"(
 HloModule ReshapeOfGather
 
 ENTRY main {
@@ -492,7 +491,7 @@ ENTRY main {
 }
 
 TEST_F(IndexedArrayAnalysisTest, ReshapeOfGather7) {
-  std::string hlo_text = R"(
+  string hlo_text = R"(
 HloModule ReshapeOfGather
 
 ENTRY main {
@@ -523,7 +522,7 @@ ENTRY main {
 }
 
 TEST_F(IndexedArrayAnalysisTest, ReshapeOfGatherNoFold0) {
-  std::string hlo_text = R"(
+  string hlo_text = R"(
 HloModule ReshapeOfGather
 
 ENTRY main {
@@ -552,7 +551,7 @@ ENTRY main {
 }
 
 TEST_F(IndexedArrayAnalysisTest, ReshapeOfGatherNoFold1) {
-  std::string hlo_text = R"(
+  string hlo_text = R"(
 HloModule ReshapeOfGather
 
 ENTRY main {
@@ -584,7 +583,7 @@ ENTRY main {
 }
 
 TEST_F(IndexedArrayAnalysisTest, ReshapeOfGatherNoFold2) {
-  std::string hlo_text = R"(
+  string hlo_text = R"(
 HloModule ReshapeOfGather
 
 ENTRY main {
@@ -616,7 +615,7 @@ ENTRY main {
 }
 
 TEST_F(IndexedArrayAnalysisTest, UnaryOpOfGather) {
-  std::string hlo_text = R"(
+  string hlo_text = R"(
 HloModule UnaryOpOfGather
 
 ENTRY main {
@@ -632,16 +631,16 @@ ENTRY main {
 }
 )";
 
-  AssertArrayWithConstantsForRootExpressionIs(hlo_text, R"(
+  AssertArrayWithConstantsForRootExpressionIs(hlo_text, 1 + R"(
 (scalar-indexed-const (constant f32[3,4] f32[3,4] {
-  { 0.761594176, 0.964027584, 0.995054781, 0.999329329 },
-  { 0.761594176, 0.995054781, 0.964027584, 0.999329329 },
-  { 0.999329329, 0.995054781, 0.964027584, 0.761594176 }
+  { 0.761594, 0.964028, 0.995055, 0.999329 },
+  { 0.761594, 0.995055, 0.964028, 0.999329 },
+  { 0.999329, 0.995055, 0.964028, 0.761594 }
 }) %indices 0->[0]))");
 }
 
 TEST_F(IndexedArrayAnalysisTest, AddBroadcastedScalarWithGather) {
-  std::string hlo_text = R"(
+  string hlo_text = R"(
 HloModule AddBroadcastedScalarWithGather
 
 ENTRY main {
@@ -659,7 +658,7 @@ ENTRY main {
 }
 )";
 
-  AssertArrayWithConstantsForRootExpressionIs(hlo_text, R"(
+  AssertArrayWithConstantsForRootExpressionIs(hlo_text, 1 + R"(
 (scalar-indexed-const (constant s32[3,4] s32[3,4] {
   { 6, 7, 8, 9 },
   { 6, 8, 7, 9 },
@@ -669,7 +668,7 @@ ENTRY main {
 
 TEST_F(IndexedArrayAnalysisTest,
        SubtractBroadcastedScalarWithGather_GatherIsLhs) {
-  std::string hlo_text = R"(
+  string hlo_text = R"(
 HloModule SubtractBroadcastedScalarWithGather
 
 ENTRY main {
@@ -687,7 +686,7 @@ ENTRY main {
 }
 )";
 
-  AssertArrayWithConstantsForRootExpressionIs(hlo_text, R"(
+  AssertArrayWithConstantsForRootExpressionIs(hlo_text, 1 + R"(
 (scalar-indexed-const (constant s32[3,4] s32[3,4] {
   { -4, -3, -2, -1 },
   { -4, -2, -3, -1 },
@@ -697,7 +696,7 @@ ENTRY main {
 
 TEST_F(IndexedArrayAnalysisTest,
        SubtractBroadcastedScalarWithGather_GatherIsRhs) {
-  std::string hlo_text = R"(
+  string hlo_text = R"(
 HloModule SubtractBroadcastedScalarWithGather
 
 ENTRY main {
@@ -715,7 +714,7 @@ ENTRY main {
 }
 )";
 
-  AssertArrayWithConstantsForRootExpressionIs(hlo_text, R"(
+  AssertArrayWithConstantsForRootExpressionIs(hlo_text, 1 + R"(
 (scalar-indexed-const (constant s32[3,4] s32[3,4] {
   { 4, 3, 2, 1 },
   { 4, 2, 3, 1 },
@@ -724,7 +723,7 @@ ENTRY main {
 }
 
 TEST_F(IndexedArrayAnalysisTest, AddBroadcastedVectorWithGather) {
-  std::string hlo_text = R"(
+  string hlo_text = R"(
 HloModule AddBroadcastedVectorWithGather
 
 ENTRY main {
@@ -742,7 +741,7 @@ ENTRY main {
 }
 )";
 
-  AssertArrayWithConstantsForRootExpressionIs(hlo_text, R"(
+  AssertArrayWithConstantsForRootExpressionIs(hlo_text, 1 + R"(
 (scalar-indexed-const (constant s32[3,4] s32[3,4] {
   { 11, 13, 15, 17 },
   { 11, 14, 14, 17 },
@@ -751,7 +750,7 @@ ENTRY main {
 }
 
 TEST_F(IndexedArrayAnalysisTest, AddBroadcastedVectorWithGather_Negative) {
-  std::string hlo_text = R"(
+  string hlo_text = R"(
 HloModule AddBroadcastedVectorWithGather
 
 ENTRY main {
@@ -773,7 +772,7 @@ ENTRY main {
 }
 
 TEST_F(IndexedArrayAnalysisTest, RegularUnaryOp) {
-  std::string hlo_text = R"(
+  string hlo_text = R"(
 HloModule RegularUnaryOp
 
 ENTRY main {
@@ -786,7 +785,7 @@ ENTRY main {
 }
 
 TEST_F(IndexedArrayAnalysisTest, RegularBinaryOp) {
-  std::string hlo_text = R"(
+  string hlo_text = R"(
 HloModule RegularUnaryOp
 
 ENTRY main {
@@ -800,7 +799,7 @@ ENTRY main {
 }
 
 TEST_F(IndexedArrayAnalysisTest, DotOpBasic_0) {
-  std::string hlo_text = R"(
+  string hlo_text = R"(
 HloModule DotOp
 
 ENTRY main {
@@ -827,7 +826,7 @@ ENTRY main {
 }
 
 TEST_F(IndexedArrayAnalysisTest, DotOpBasic_1) {
-  std::string hlo_text = R"(
+  string hlo_text = R"(
 HloModule DotOp
 
 ENTRY main {
@@ -855,7 +854,7 @@ ENTRY main {
 }
 
 TEST_F(IndexedArrayAnalysisTest, DotOpBasic_2) {
-  std::string hlo_text = R"(
+  string hlo_text = R"(
 HloModule DotOp
 
 ENTRY main {
@@ -884,7 +883,7 @@ ENTRY main {
 }
 
 TEST_F(IndexedArrayAnalysisTest, DotOpBasic_3) {
-  std::string hlo_text = R"(
+  string hlo_text = R"(
 HloModule DotOp
 
 ENTRY main {
@@ -913,7 +912,7 @@ ENTRY main {
 }
 
 TEST_F(IndexedArrayAnalysisTest, DotOpWithBatch) {
-  std::string hlo_text = R"(
+  string hlo_text = R"(
 HloModule DotOp
 
 ENTRY main {
@@ -944,7 +943,7 @@ ENTRY main {
 }
 
 TEST_F(IndexedArrayAnalysisTest, DotOpNegative) {
-  std::string hlo_text = R"(
+  string hlo_text = R"(
 HloModule DotOp
 
 ENTRY main {

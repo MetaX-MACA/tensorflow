@@ -16,6 +16,22 @@ limitations under the License.
 #ifndef TENSORFLOW_CORE_PLATFORM_JPEG_H_
 #define TENSORFLOW_CORE_PLATFORM_JPEG_H_
 
-#include "tensorflow/tsl/platform/jpeg.h"
+#include "tensorflow/core/platform/platform.h"
+
+#if defined(PLATFORM_GOOGLE) && !defined(IS_MOBILE_PLATFORM)
+#include "tensorflow/core/platform/google/build_config/jpeg.h"
+#elif defined(PLATFORM_POSIX) || defined(PLATFORM_WINDOWS) || \
+    defined(PLATFORM_POSIX_ANDROID) || defined(IS_MOBILE_PLATFORM)
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/types.h>
+extern "C" {
+#include "jerror.h"
+#include "jpeglib.h"
+}
+#else
+#error Define the appropriate PLATFORM_<foo> macro for this platform
+#endif
 
 #endif  // TENSORFLOW_CORE_PLATFORM_JPEG_H_

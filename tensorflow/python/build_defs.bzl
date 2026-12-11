@@ -1,3 +1,5 @@
+# -*- Python -*-
+
 load("//tensorflow:tensorflow.bzl", "tf_gen_op_wrapper_py")
 
 # Intended only for use within this directory.
@@ -14,14 +16,17 @@ def tf_gen_op_wrapper_private_py(
         name,
         out = None,
         deps = [],
-        require_shape_functions = False,
+        require_shape_functions = True,
         visibility = []):
     if not name.endswith("_gen"):
         fail("name must end in _gen")
+    if not visibility:
+        visibility = ["//visibility:private"]
+    bare_op_name = name[:-4]  # Strip off the _gen
     tf_gen_op_wrapper_py(
-        name = name[:-4],  # Strip off _gen
+        name = bare_op_name,
         out = out,
-        visibility = visibility or ["//visibility:private"],
+        visibility = visibility,
         deps = deps,
         require_shape_functions = require_shape_functions,
         generated_target_name = name,

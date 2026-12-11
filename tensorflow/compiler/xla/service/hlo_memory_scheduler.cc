@@ -24,25 +24,24 @@ limitations under the License.
 
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
-#include "tensorflow/compiler/xla/hlo/ir/dfs_hlo_visitor_with_default.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_computation.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_opcode.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_schedule.h"
+#include "tensorflow/compiler/xla/service/dfs_hlo_visitor_with_default.h"
 #include "tensorflow/compiler/xla/service/heap_simulator.h"
+#include "tensorflow/compiler/xla/service/hlo_computation.h"
+#include "tensorflow/compiler/xla/service/hlo_schedule.h"
 #include "tensorflow/compiler/xla/service/tuple_points_to_analysis.h"
 #include "tensorflow/compiler/xla/shape_util.h"
 #include "tensorflow/compiler/xla/status_macros.h"
 #include "tensorflow/compiler/xla/statusor.h"
 #include "tensorflow/compiler/xla/types.h"
 #include "tensorflow/compiler/xla/util.h"
-#include "tensorflow/tsl/lib/gtl/map_util.h"
-#include "tensorflow/tsl/platform/errors.h"
-#include "tensorflow/tsl/platform/logging.h"
+#include "tensorflow/core/lib/core/errors.h"
+#include "tensorflow/core/lib/gtl/map_util.h"
+#include "tensorflow/core/platform/logging.h"
 
 namespace xla {
 namespace {
 
-using ::tsl::strings::HumanReadableNumBytes;
+using ::tensorflow::strings::HumanReadableNumBytes;
 
 // Class implementing a list scheduler of HLO instructions which produces a
 // sequence which minimizes memory usage by preferring to schedule the node that
@@ -69,7 +68,7 @@ using ::tsl::strings::HumanReadableNumBytes;
 //   A D E F B C G
 // , which has a maximum memory usage of 6 (B is alive while F is executing).
 //
-// An optimal way to schedule the previous graph is:
+// An optimal way to shedule the previous graph is:
 //   A B C D E F G
 // , which has a maximum memory usage of 5 (when F is executing).
 //
@@ -81,7 +80,7 @@ class ListScheduler {
       HloComputation* computation,
       const TuplePointsToAnalysis& points_to_analysis,
       const BufferValue::SizeFunction& size_function,
-      const absl::flat_hash_map<const HloComputation*, int64_t>&
+      const absl::flat_hash_map<const HloComputation*, int64>&
           memory_by_computation) {
     ListScheduler scheduler(computation, points_to_analysis, size_function,
                             memory_by_computation);
@@ -101,12 +100,12 @@ class ListScheduler {
   // of users. This is represented as a std::pair containing these two values
   // (first element is the bytes freed). std::pair provides the necessary
   // comparison operators.
-  using Priority = std::pair<int64_t, int64_t>;
+  using Priority = std::pair<int64, int64>;
 
   ListScheduler(HloComputation* computation,
                 const TuplePointsToAnalysis& points_to_analysis,
                 const BufferValue::SizeFunction& size_function,
-                const absl::flat_hash_map<const HloComputation*, int64_t>&
+                const absl::flat_hash_map<const HloComputation*, int64>&
                     memory_by_computation)
       : computation_(computation),
         points_to_analysis_(points_to_analysis),
@@ -166,13 +165,13 @@ class ListScheduler {
     HloInstruction* instruction;
 
     // The total size of all buffers defined by this instruction.
-    int64_t bytes_defined;
+    int64 bytes_defined;
 
     // For each buffer B used by this instruction, we keep a pair (B, U), where
     // U is the number of uses of B that have not yet been scheduled. This pair
     // is a pointer into the unscheduled_use_count_ map, so it gets updated for
     // free when we update counts in the map.
-    std::vector<const std::pair<const LogicalBuffer* const, int64_t>*>
+    std::vector<const std::pair<const LogicalBuffer* const, int64>*>
         used_buffer_unscheduled_use_counts;
   };
 
@@ -210,21 +209,9 @@ class ListScheduler {
   // by the instruction. This is not entirely accurate, but it is more accurate
   // than not taking subcomputations into account at all. In the future, we may
   // improve accounting for subcomputation memory (b/65409243).
-  int64_t BytesFreedIfScheduled(const ReadyListEntry& entry) {
+  int64 BytesFreedIfScheduled(const ReadyListEntry& entry) {
     auto instruction = entry.instruction;
-    auto opcode = instruction->opcode();
-
-    // Scheduling the outfeed early and the infeed late gives more time to the
-    // communicating processor to do its work.
-    if (opcode == HloOpcode::kOutfeed &&
-        !instruction->outfeed_config().empty()) {
-      return INT_MAX;
-    }
-    if (opcode == HloOpcode::kInfeed && !instruction->infeed_config().empty()) {
-      return INT_MIN;
-    }
-
-    int64_t freed_bytes = 0;
+    int64 freed_bytes = 0;
     for (const auto& kv : entry.used_buffer_unscheduled_use_counts) {
       auto buffer = kv->first;
       auto use_count = kv->second;
@@ -234,17 +221,18 @@ class ListScheduler {
     }
     // We only count the memory usage of the largest subcomputation, instead of
     // adding them all, because subcomputations won't execute in parallel.
-    int64_t max_subcomputation_bytes = 0;
+    int64 max_subcomputation_bytes = 0;
     for (const auto* c : instruction->called_computations()) {
       auto it = memory_by_computation_.find(c);
       if (it != memory_by_computation_.end()) {
-        int64_t subcomputation_bytes = it->second;
+        int64 subcomputation_bytes = it->second;
         if (subcomputation_bytes > max_subcomputation_bytes) {
           max_subcomputation_bytes = subcomputation_bytes;
         }
       }
     }
-    int64_t bytes_defined;
+    int64 bytes_defined;
+    auto opcode = instruction->opcode();
     if (max_subcomputation_bytes > 0 &&
         (opcode == HloOpcode::kWhile || opcode == HloOpcode::kCall ||
          opcode == HloOpcode::kConditional)) {
@@ -263,8 +251,8 @@ class ListScheduler {
     // in unfused hlos, they can still live in machine registers without
     // excessive spilling.
     if (ShapeUtil::IsEffectiveScalar(entry.instruction->shape())) {
-      return {std::numeric_limits<int64_t>::max(),
-              std::numeric_limits<int64_t>::max()};
+      return {std::numeric_limits<int64>::max(),
+              std::numeric_limits<int64>::max()};
     }
     return {BytesFreedIfScheduled(entry), entry.instruction->user_count()};
   }
@@ -274,7 +262,7 @@ class ListScheduler {
 
     // Populate the ready list with instructions which have no operands or
     // control predecessors.
-    absl::flat_hash_map<const HloInstruction*, int64_t> unscheduled_pred_count;
+    absl::flat_hash_map<const HloInstruction*, int64> unscheduled_pred_count;
     for (auto* instruction : computation_->instructions()) {
       // TODO(b/34466113): Replace this and above with successors() or
       // predecessors() when these methods are added to HloInstruction.
@@ -323,7 +311,7 @@ class ListScheduler {
       bool adjust_ready_queue = false;
       // Update the unscheduled uses of the logical buffers.
       for (const LogicalBuffer* buffer : buffer_uses_.at(best)) {
-        int64_t& count = unscheduled_use_count_[buffer];
+        int64& count = unscheduled_use_count_[buffer];
         CHECK_GT(count, 0);
         --count;
         if (count == 1) {
@@ -333,7 +321,7 @@ class ListScheduler {
 
       // Add new instructions to ready list.
       auto update_pred_count = [&](HloInstruction* inst) {
-        int64_t pred_count = --unscheduled_pred_count.at(inst);
+        int64 pred_count = --unscheduled_pred_count.at(inst);
         CHECK_GE(pred_count, 0);
         if (pred_count == 0) {
           add_to_ready_queue(inst);
@@ -385,7 +373,7 @@ class ListScheduler {
   // Computations are analyzed in post-order. When scheduling an instruction
   // that includes subcomputations, such as a while loop, we use this map to
   // look up the memory needed by subcomputations.
-  const absl::flat_hash_map<const HloComputation*, int64_t>&
+  const absl::flat_hash_map<const HloComputation*, int64>&
       memory_by_computation_;
 
   // A map containing the LogicalBuffers that each instruction uses.
@@ -394,16 +382,16 @@ class ListScheduler {
 
   // A map containing the count of unscheduled HLOs which using a particular
   // LogicalBuffer.
-  absl::flat_hash_map<const LogicalBuffer*, int64_t> unscheduled_use_count_;
+  absl::flat_hash_map<const LogicalBuffer*, int64> unscheduled_use_count_;
 
   // Set of instructions which have been scheduled.
   absl::flat_hash_set<const HloInstruction*> scheduled_instructions_;
 };
 
-int64_t SumLogicalBufferSizes(
+int64 SumLogicalBufferSizes(
     const TuplePointsToAnalysis::BufferDefinitionVector& buffers,
     const BufferValue::SizeFunction& size_function) {
-  int64_t size = 0;
+  int64 size = 0;
   for (const LogicalBuffer* buffer : buffers) {
     size += size_function(*buffer);
   }
@@ -416,19 +404,18 @@ StatusOr<HloInstructionSequence> ScheduleComputationHelper(
     const HloAliasAnalysis& alias_analysis,
     const BufferValue::SizeFunction& size_function,
     const MemorySchedulerAlgorithm& algorithm,
-    const absl::flat_hash_map<const HloComputation*, int64_t>&
+    const absl::flat_hash_map<const HloComputation*, int64>&
         memory_by_computation,
-    const MemorySchedulerPostprocessor& postprocessor, int64_t* peak_memory) {
+    int64* peak_memory) {
   VLOG(2) << "Computation: " << computation->name();
 
   if (algorithm) {
     return algorithm(computation, points_to_analysis, alias_analysis,
-                     size_function, memory_by_computation, postprocessor,
-                     peak_memory);
+                     size_function, memory_by_computation, peak_memory);
   }
   return DefaultMemoryScheduler(computation, points_to_analysis, alias_analysis,
                                 size_function, memory_by_computation,
-                                postprocessor, peak_memory);
+                                peak_memory);
 }
 
 }  // namespace
@@ -438,24 +425,18 @@ StatusOr<HloInstructionSequence> DFSMemoryScheduler(
     const TuplePointsToAnalysis& points_to_analysis,
     const HloAliasAnalysis& alias_analysis,
     const BufferValue::SizeFunction& size_function,
-    const absl::flat_hash_map<const HloComputation*, int64_t>&
+    const absl::flat_hash_map<const HloComputation*, int64>&
         memory_by_computation,
-    const MemorySchedulerPostprocessor& postprocessor, int64_t* peak_memory) {
+    int64* peak_memory) {
   // These variables are a hack to prevent overflows.
-  int64_t cumulative_total_size = 0;
-  int64_t total_hlos = computation->instruction_count();
-  struct Stats {
-    // Transitively includes the count of all nodes that lead to it.
-    int64_t extra_users = 0;
-    // Transitively includes the sizes of all nodes that lead to it.
-    int64_t total_sizes = 0;
-  };
-  absl::flat_hash_map<const HloInstruction*, Stats> stats_map;
-  stats_map.reserve(computation->instruction_count());
-
+  int64 cumulative_total_size = 0;
+  int64 total_hlos = computation->parent()->instruction_count();
+  absl::flat_hash_map<const HloInstruction*, int64> extra_users;
+  absl::flat_hash_map<const HloInstruction*, int64> total_sizes;
   for (const HloInstruction* hlo : computation->MakeInstructionPostOrder()) {
-    auto& stats = stats_map[hlo];
     if (ListScheduler::IgnoreInstruction(*hlo)) {
+      extra_users[hlo] = 0;
+      total_sizes[hlo] = 0;
       continue;
     }
     // This ordering is based on DFS post-order, with a heuristic to decide
@@ -463,19 +444,18 @@ StatusOr<HloInstructionSequence> DFSMemoryScheduler(
     // which is simply users-1 for each instruction.  By subtracting 1, we're
     // saying that instructions with no users or a single user don't count;
     // instructions with lots of fan-out will be visited earlier.
-    stats.extra_users = hlo->users().empty() ? 0 : hlo->users().size() - 1;
-    int64_t logical_buffer_size = SumLogicalBufferSizes(
+    extra_users[hlo] = hlo->users().empty() ? 0 : hlo->users().size() - 1;
+    int64 logical_buffer_size = SumLogicalBufferSizes(
         points_to_analysis.GetBuffersDefinedByInstruction(hlo), size_function);
-    stats.total_sizes = logical_buffer_size;
+    total_sizes[hlo] = logical_buffer_size;
     cumulative_total_size += logical_buffer_size;
     absl::flat_hash_set<const HloInstruction*> unique_operands(
         hlo->operands().begin(), hlo->operands().end());
     for (const HloInstruction* operand : unique_operands) {
-      auto& operand_stats = stats_map.at(operand);
-      stats.extra_users += operand_stats.extra_users;
-      stats.total_sizes += operand_stats.total_sizes;
+      extra_users[hlo] += extra_users[operand];
+      total_sizes[hlo] += total_sizes[operand];
     }
-    // stats.total_sizes transitively includes the sizes of all nodes that
+    // total_sizes[hlo] transitively includes the sizes of all nodes that
     // lead to it. But computation is a DAG, so we are double-counting nodes,
     // which can lead to overflows for large programs.
     // cumulative_total_size caps the size to prevent overflows.
@@ -484,10 +464,11 @@ StatusOr<HloInstructionSequence> DFSMemoryScheduler(
     // NOTE(dimvar): this is quite ugly and should be changed. It's unclear
     // why we care about transitive sizes; when scheduling a node, its input
     // and output buffers should be all that matters, not its "history".
-    stats.total_sizes = std::min(stats.total_sizes, cumulative_total_size);
-    stats.extra_users = std::min(stats.extra_users, total_hlos);
+    total_sizes[hlo] = std::min(total_sizes[hlo], cumulative_total_size);
+    extra_users[hlo] = std::min(extra_users[hlo], total_hlos);
   }
-  CHECK_EQ(stats_map.size(), computation->instruction_count());
+  CHECK_EQ(extra_users.size(), computation->instruction_count());
+  CHECK_EQ(total_sizes.size(), computation->instruction_count());
 
   // Construct a total order based on DFS post-order, visiting operands in
   // decreasing cumulative extra user order, and next by cumulative size, with a
@@ -495,24 +476,20 @@ StatusOr<HloInstructionSequence> DFSMemoryScheduler(
   HloInstructionSequence sequence;
   FunctionVisitor visitor([&sequence](HloInstruction* hlo) {
     sequence.push_back(hlo);
-    return OkStatus();
+    return Status::OK();
   });
   visitor.ReserveVisitStates(computation->instruction_count());
   TF_RETURN_IF_ERROR(computation->AcceptWithOperandOrder(
-      &visitor, [&stats_map](const HloInstruction* a, const HloInstruction* b) {
-        auto& stats_a = stats_map.at(a);
-        auto& stats_b = stats_map.at(b);
-        if (stats_a.extra_users != stats_b.extra_users) {
-          return stats_a.extra_users > stats_b.extra_users;
+      &visitor, [&extra_users, &total_sizes](const HloInstruction* a,
+                                             const HloInstruction* b) {
+        if (extra_users[a] != extra_users[b]) {
+          return extra_users[a] > extra_users[b];
         }
-        if (stats_a.total_sizes != stats_b.total_sizes) {
-          return stats_a.total_sizes > stats_b.total_sizes;
+        if (total_sizes[a] != total_sizes[b]) {
+          return total_sizes[a] > total_sizes[b];
         }
         return a->name() < b->name();
       }));
-  if (postprocessor) {
-    sequence = postprocessor(sequence);
-  }
   CHECK_EQ(sequence.size(), computation->instruction_count());
   if (peak_memory) {
     TF_ASSIGN_OR_RETURN(
@@ -524,26 +501,21 @@ StatusOr<HloInstructionSequence> DFSMemoryScheduler(
 }  // namespace xla
 
 ModuleSchedulerAlgorithm ComputationSchedulerToModuleScheduler(
-    const MemorySchedulerAlgorithm& computation_scheduler,
-    const MemorySchedulerPostprocessor& postprocessor) {
-  return [computation_scheduler, postprocessor](
-             const HloModule* module,
-             const TuplePointsToAnalysis& points_to_analysis,
+    const MemorySchedulerAlgorithm& computation_scheduler) {
+  return [computation_scheduler](
+             HloModule* module, const TuplePointsToAnalysis& points_to_analysis,
              const HloAliasAnalysis& alias_analysis,
              const LogicalBuffer::SizeFunction& size_func,
-             const absl::flat_hash_set<absl::string_view>& execution_threads,
-             int64_t* peak_memory) -> StatusOr<HloSchedule> {
+             int64* peak_memory) -> StatusOr<HloSchedule> {
     HloSchedule schedule(module);
-    absl::flat_hash_map<const HloComputation*, int64_t> memory_by_computation;
-    for (auto* computation :
-         module->MakeComputationPostOrder(execution_threads)) {
+    absl::flat_hash_map<const HloComputation*, int64> memory_by_computation;
+    for (auto* computation : module->MakeComputationPostOrder()) {
       if (!computation->IsFusionComputation()) {
         TF_ASSIGN_OR_RETURN(
             HloInstructionSequence computation_sequence,
             ScheduleComputationHelper(
                 computation, points_to_analysis, alias_analysis, size_func,
-                computation_scheduler, memory_by_computation, postprocessor,
-                /*peak_memory=*/nullptr));
+                computation_scheduler, memory_by_computation, nullptr));
         schedule.set_sequence(computation, std::move(computation_sequence));
       }
     }
@@ -560,15 +532,12 @@ StatusOr<HloInstructionSequence> ListMemoryScheduler(
     const TuplePointsToAnalysis& points_to_analysis,
     const HloAliasAnalysis& alias_analysis,
     const BufferValue::SizeFunction& size_function,
-    const absl::flat_hash_map<const HloComputation*, int64_t>&
+    const absl::flat_hash_map<const HloComputation*, int64>&
         memory_by_computation,
-    const MemorySchedulerPostprocessor& postprocessor, int64_t* peak_memory) {
+    int64* peak_memory) {
   TF_ASSIGN_OR_RETURN(HloInstructionSequence sequence,
                       ListScheduler::Run(computation, points_to_analysis,
                                          size_function, memory_by_computation));
-  if (postprocessor) {
-    sequence = postprocessor(sequence);
-  }
   if (peak_memory) {
     TF_ASSIGN_OR_RETURN(
         *peak_memory, HeapSimulator::MinimumMemoryForComputation(
@@ -583,13 +552,10 @@ StatusOr<HloInstructionSequence> PostOrderMemoryScheduler(
     const TuplePointsToAnalysis& points_to_analysis,
     const HloAliasAnalysis& alias_analysis,
     const BufferValue::SizeFunction& size_function,
-    const absl::flat_hash_map<const HloComputation*, int64_t>&
+    const absl::flat_hash_map<const HloComputation*, int64>&
         memory_by_computation,
-    const MemorySchedulerPostprocessor& postprocessor, int64_t* peak_memory) {
+    int64* peak_memory) {
   HloInstructionSequence sequence(computation->MakeInstructionPostOrder());
-  if (postprocessor) {
-    sequence = postprocessor(sequence);
-  }
   if (peak_memory) {
     TF_ASSIGN_OR_RETURN(
         *peak_memory, HeapSimulator::MinimumMemoryForComputation(
@@ -604,9 +570,9 @@ StatusOr<HloInstructionSequence> DefaultMemoryScheduler(
     const TuplePointsToAnalysis& points_to_analysis,
     const HloAliasAnalysis& alias_analysis,
     const BufferValue::SizeFunction& size_function,
-    const absl::flat_hash_map<const HloComputation*, int64_t>&
+    const absl::flat_hash_map<const HloComputation*, int64>&
         memory_by_computation,
-    const MemorySchedulerPostprocessor& postprocessor, int64_t* peak_memory) {
+    int64* peak_memory) {
   // We try a few schedulers and choose whichever returns a lower min-memory,
   // not accounting for fragmentation.
   // - List is a scheduler that uses greedy heuristics.
@@ -615,28 +581,26 @@ StatusOr<HloInstructionSequence> DefaultMemoryScheduler(
   // - Postorder does not use any heuristics.
   // List wins for most of our benchmarks; postorder-based schedulers win for
   // some RNNs.
-  int64_t list_memory;
+  int64 list_memory;
   TF_ASSIGN_OR_RETURN(
       HloInstructionSequence list_sequence,
       ListMemoryScheduler(computation, points_to_analysis, alias_analysis,
-                          size_function, memory_by_computation, postprocessor,
-                          &list_memory));
+                          size_function, memory_by_computation, &list_memory));
   VLOG(2) << "Min-memory list sequence: " << HumanReadableNumBytes(list_memory);
 
-  int64_t dfs_memory;
+  int64 dfs_memory;
   TF_ASSIGN_OR_RETURN(
       HloInstructionSequence dfs_sequence,
       DFSMemoryScheduler(computation, points_to_analysis, alias_analysis,
-                         size_function, memory_by_computation, postprocessor,
-                         &dfs_memory));
+                         size_function, memory_by_computation, &dfs_memory));
   VLOG(2) << "Min-memory dfs sequence: " << HumanReadableNumBytes(dfs_memory);
 
-  int64_t post_order_memory;
+  int64 post_order_memory;
   TF_ASSIGN_OR_RETURN(
       HloInstructionSequence post_order_sequence,
       PostOrderMemoryScheduler(computation, points_to_analysis, alias_analysis,
                                size_function, memory_by_computation,
-                               postprocessor, &post_order_memory));
+                               &post_order_memory));
   VLOG(2) << "Min-memory post order sequence: "
           << HumanReadableNumBytes(post_order_memory);
 
@@ -661,11 +625,9 @@ StatusOr<HloInstructionSequence> DefaultMemoryScheduler(
 }
 
 StatusOr<HloSchedule> DefaultModuleScheduler(
-    const HloModule* module, const TuplePointsToAnalysis& points_to_analysis,
+    HloModule* module, const TuplePointsToAnalysis& points_to_analysis,
     const HloAliasAnalysis& alias_analysis,
-    const BufferValue::SizeFunction& size_function,
-    const absl::flat_hash_set<absl::string_view>& execution_threads,
-    int64_t* peak_memory) {
+    const BufferValue::SizeFunction& size_function, int64* peak_memory) {
   // We try a few schedulers and choose whichever returns a lower min-memory,
   // not accounting for fragmentation.
   // - List is a scheduler that uses greedy heuristics.
@@ -674,29 +636,28 @@ StatusOr<HloSchedule> DefaultModuleScheduler(
   // - Postorder does not use any heuristics.
   // List wins for most of our benchmarks; postorder-based schedulers win for
   // some RNNs.
-  int64_t list_memory;
+  int64 list_memory;
   TF_ASSIGN_OR_RETURN(
       HloSchedule list_sequence,
-      ComputationSchedulerToModuleScheduler(ListMemoryScheduler, {})(
+      ComputationSchedulerToModuleScheduler(ListMemoryScheduler)(
           module, points_to_analysis, alias_analysis, size_function,
-          execution_threads, &list_memory));
+          &list_memory));
 
   VLOG(2) << "Min-memory list sequence: " << HumanReadableNumBytes(list_memory);
 
-  int64_t dfs_memory;
-  TF_ASSIGN_OR_RETURN(
-      HloSchedule dfs_sequence,
-      ComputationSchedulerToModuleScheduler(DFSMemoryScheduler, {})(
-          module, points_to_analysis, alias_analysis, size_function,
-          execution_threads, &dfs_memory));
+  int64 dfs_memory;
+  TF_ASSIGN_OR_RETURN(HloSchedule dfs_sequence,
+                      ComputationSchedulerToModuleScheduler(DFSMemoryScheduler)(
+                          module, points_to_analysis, alias_analysis,
+                          size_function, &dfs_memory));
   VLOG(2) << "Min-memory dfs sequence: " << HumanReadableNumBytes(dfs_memory);
 
-  int64_t post_order_memory;
+  int64 post_order_memory;
   TF_ASSIGN_OR_RETURN(
       HloSchedule post_order_sequence,
-      ComputationSchedulerToModuleScheduler(PostOrderMemoryScheduler, {})(
+      ComputationSchedulerToModuleScheduler(PostOrderMemoryScheduler)(
           module, points_to_analysis, alias_analysis, size_function,
-          execution_threads, &post_order_memory));
+          &post_order_memory));
   VLOG(2) << "Min-memory post order sequence: "
           << HumanReadableNumBytes(post_order_memory);
 
@@ -721,10 +682,8 @@ StatusOr<HloSchedule> DefaultModuleScheduler(
 }
 
 StatusOr<HloSchedule> ScheduleModule(
-    const HloModule* module, const BufferValue::SizeFunction& size_function,
-    const ModuleSchedulerAlgorithm& algorithm,
-    const absl::flat_hash_set<absl::string_view>& execution_threads,
-    int64_t* peak_memory) {
+    HloModule* module, const BufferValue::SizeFunction& size_function,
+    const ModuleSchedulerAlgorithm& algorithm, int64* peak_memory) {
   TF_ASSIGN_OR_RETURN(std::unique_ptr<TuplePointsToAnalysis> points_to_analysis,
                       TuplePointsToAnalysis::Run(module));
   TF_ASSIGN_OR_RETURN(std::unique_ptr<HloAliasAnalysis> alias_analysis,
@@ -733,7 +692,7 @@ StatusOr<HloSchedule> ScheduleModule(
   TF_ASSIGN_OR_RETURN(HloSchedule schedule,
                       (algorithm ? algorithm : DefaultModuleScheduler)(
                           module, *points_to_analysis, *alias_analysis,
-                          size_function, execution_threads, peak_memory));
+                          size_function, peak_memory));
 
   TF_RETURN_IF_ERROR(schedule.Verify());
 
@@ -741,18 +700,17 @@ StatusOr<HloSchedule> ScheduleModule(
 }
 
 StatusOr<HloInstructionSequence> ScheduleComputation(
-    HloComputation* computation, const BufferValue::SizeFunction& size_function,
-    const MemorySchedulerPostprocessor& postprocessor) {
+    HloComputation* computation,
+    const BufferValue::SizeFunction& size_function) {
   CHECK(!computation->IsFusionComputation());
   TF_ASSIGN_OR_RETURN(std::unique_ptr<TuplePointsToAnalysis> points_to_analysis,
                       TuplePointsToAnalysis::Run(computation->parent()));
   TF_ASSIGN_OR_RETURN(std::unique_ptr<HloAliasAnalysis> alias_analysis,
                       HloAliasAnalysis::Run(computation->parent()));
-  absl::flat_hash_map<const HloComputation*, int64_t> empty_map;
-  return ScheduleComputationHelper(
-      computation, *points_to_analysis, *alias_analysis, size_function,
-      /*algorithm=*/nullptr, empty_map, postprocessor,
-      /*peak_memory=*/nullptr);
+  absl::flat_hash_map<const HloComputation*, int64> empty_map;
+  return ScheduleComputationHelper(computation, *points_to_analysis,
+                                   *alias_analysis, size_function, nullptr,
+                                   empty_map, nullptr);
 }
 
 HloMemoryScheduler::HloMemoryScheduler(
@@ -760,29 +718,23 @@ HloMemoryScheduler::HloMemoryScheduler(
     const ModuleSchedulerAlgorithm& algorithm)
     : size_function_(size_function), algorithm_(algorithm) {}
 
-StatusOr<bool> HloMemoryScheduler::Run(
-    HloModule* module,
-    const absl::flat_hash_set<absl::string_view>& execution_threads) {
-  TF_ASSIGN_OR_RETURN(
-      HloSchedule schedule,
-      ScheduleModule(module, size_function_, algorithm_, execution_threads));
+StatusOr<bool> HloMemoryScheduler::Run(HloModule* module) {
+  TF_ASSIGN_OR_RETURN(HloSchedule schedule,
+                      ScheduleModule(module, size_function_, algorithm_));
   TF_RETURN_IF_ERROR(module->set_schedule(std::move(schedule)));
   return true;
 }
 
-StatusOr<bool> HloTrivialScheduler::Run(
-    HloModule* module,
-    const absl::flat_hash_set<absl::string_view>& execution_threads) {
+StatusOr<bool> HloTrivialScheduler::Run(HloModule* module) {
   HloSchedule schedule(module);
-  for (HloComputation* computation :
-       module->MakeComputationPostOrder(execution_threads)) {
+  for (HloComputation* computation : module->MakeComputationPostOrder()) {
     if (!computation->IsFusionComputation()) {
       HloInstructionSequence& computation_sequence =
           schedule.GetOrCreateSequence(computation);
       FunctionVisitor visitor(
           [&computation_sequence](HloInstruction* instruction) {
             computation_sequence.push_back(instruction);
-            return OkStatus();
+            return Status::OK();
           });
       visitor.ReserveVisitStates(computation->instruction_count());
       TF_RETURN_IF_ERROR(computation->Accept(&visitor));
@@ -792,9 +744,7 @@ StatusOr<bool> HloTrivialScheduler::Run(
   return true;
 }
 
-StatusOr<bool> HloDescheduler::Run(
-    HloModule* module,
-    const absl::flat_hash_set<absl::string_view>& execution_threads) {
+StatusOr<bool> HloDescheduler::Run(HloModule* module) {
   bool changed = module->has_schedule();
   module->clear_schedule();
   return changed;

@@ -27,23 +27,12 @@ Status HostTensorToBorrowingLiteral(const Tensor& host_tensor,
   xla::Shape xla_shape;
   TF_RETURN_IF_ERROR(TensorShapeToXLAShape(host_tensor.dtype(),
                                            host_tensor.shape(), &xla_shape));
-  return HostTensorToBorrowingLiteral(xla_shape, host_tensor, literal);
-}
-
-Status HostTensorToBorrowingLiteral(const xla::Shape& xla_shape,
-                                    const Tensor& host_tensor,
-                                    xla::BorrowingLiteral* literal) {
-  const auto& tshape = host_tensor.shape();
-  TF_RET_CHECK(tshape.IsFullyDefined() &&
-               tshape.dims() == xla_shape.dimensions_size() &&
-               tshape.dim_sizes() == xla_shape.dimensions())
-      << "Provided xla::Shape must have the same dims as the Tensor shape.";
   *literal = xla::BorrowingLiteral(
       static_cast<const char*>(DMAHelper::base(&host_tensor)), xla_shape);
-  return OkStatus();
+  return Status::OK();
 }
 
-StatusOr<xla::Literal> HostTensorToLiteral(const Tensor& host_tensor) {
+xla::StatusOr<xla::Literal> HostTensorToLiteral(const Tensor& host_tensor) {
   xla::BorrowingLiteral literal;
   TF_RETURN_IF_ERROR(HostTensorToBorrowingLiteral(host_tensor, &literal));
   return literal.Clone();
@@ -63,7 +52,7 @@ Status HostTensorToMutableBorrowingLiteral(
   *literal = xla::MutableBorrowingLiteral(
       static_cast<const char*>(DMAHelper::base(host_tensor)), xla_shape);
 
-  return OkStatus();
+  return Status::OK();
 }
 
 Status HostTensorsToBorrowingLiteralTuple(absl::Span<const Tensor> host_tensors,
@@ -72,7 +61,7 @@ Status HostTensorsToBorrowingLiteralTuple(absl::Span<const Tensor> host_tensors,
   buf_ptrs.reserve(host_tensors.size());
   std::vector<xla::Shape> tensor_shapes(host_tensors.size());
 
-  for (int i = 0, end = host_tensors.size(); i < end; i++) {
+  for (int i = 0; i < host_tensors.size(); i++) {
     // Validate runtime shapes and fail if it doesn't match the contract.
     const Tensor* tensor = &host_tensors[i];
     buf_ptrs.emplace_back(static_cast<const char*>(DMAHelper::base(tensor)));
@@ -83,7 +72,7 @@ Status HostTensorsToBorrowingLiteralTuple(absl::Span<const Tensor> host_tensors,
   *literal = xla::BorrowingLiteral(
       buf_ptrs, xla::ShapeUtil::MakeTupleShape(tensor_shapes));
 
-  return OkStatus();
+  return Status::OK();
 }
 
 Status CopyLiteralToHostTensor(const xla::LiteralSlice& literal,
@@ -106,7 +95,7 @@ Status CopyLiteralToHostTensor(const xla::LiteralSlice& literal,
     void* dst_ptr = DMAHelper::base(host_tensor);
     memcpy(dst_ptr, src_ptr, total_bytes);
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 Status LiteralToHostTensor(const xla::LiteralSlice& literal,

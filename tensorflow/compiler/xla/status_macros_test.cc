@@ -15,42 +15,39 @@ limitations under the License.
 
 #include "tensorflow/compiler/xla/status_macros.h"
 
-#include <functional>
-#include <utility>
-
 #include "tensorflow/compiler/xla/statusor.h"
 #include "tensorflow/compiler/xla/test.h"
 #include "tensorflow/compiler/xla/test_helpers.h"
-#include "tensorflow/tsl/platform/errors.h"
+#include "tensorflow/core/lib/core/errors.h"
 
 namespace xla {
 
 Status RetCheckFail() {
   TF_RET_CHECK(2 > 3);
-  return OkStatus();
+  return Status::OK();
 }
 
 Status RetCheckFailWithExtraMessage() {
   TF_RET_CHECK(2 > 3) << "extra message";
-  return OkStatus();
+  return Status::OK();
 }
 
 Status RetCheckSuccess() {
   TF_RET_CHECK(3 > 2);
-  return OkStatus();
+  return Status::OK();
 }
 
 TEST(StatusMacros, RetCheckFailing) {
   Status status = RetCheckFail();
-  EXPECT_EQ(status.code(), tsl::error::INTERNAL);
-  EXPECT_THAT(status.message(),
+  EXPECT_EQ(status.code(), tensorflow::error::INTERNAL);
+  EXPECT_THAT(status.error_message(),
               ::testing::ContainsRegex("RET_CHECK failure.*2 > 3"));
 }
 
 TEST(StatusMacros, RetCheckFailingWithExtraMessage) {
   Status status = RetCheckFailWithExtraMessage();
-  EXPECT_EQ(status.code(), tsl::error::INTERNAL);
-  EXPECT_THAT(status.message(),
+  EXPECT_EQ(status.code(), tensorflow::error::INTERNAL);
+  EXPECT_THAT(status.error_message(),
               ::testing::ContainsRegex("RET_CHECK.*2 > 3 extra message"));
 }
 
@@ -62,7 +59,7 @@ TEST(StatusMacros, RetCheckSucceeding) {
 StatusOr<int> CreateIntSuccessfully() { return 42; }
 
 StatusOr<int> CreateIntUnsuccessfully() {
-  return tsl::errors::Internal("foobar");
+  return tensorflow::errors::Internal("foobar");
 }
 
 TEST(StatusMacros, AssignOrAssertOnOK) {
@@ -70,9 +67,9 @@ TEST(StatusMacros, AssignOrAssertOnOK) {
   EXPECT_EQ(42, result);
 }
 
-Status ReturnStatusOK() { return OkStatus(); }
+Status ReturnStatusOK() { return Status::OK(); }
 
-Status ReturnStatusError() { return (tsl::errors::Internal("foobar")); }
+Status ReturnStatusError() { return (tensorflow::errors::Internal("foobar")); }
 
 using StatusReturningFunction = std::function<Status()>;
 
@@ -84,20 +81,20 @@ StatusOr<int> CallStatusReturningFunction(const StatusReturningFunction& func) {
 TEST(StatusMacros, ReturnIfErrorOnOK) {
   StatusOr<int> rc = CallStatusReturningFunction(ReturnStatusOK);
   EXPECT_IS_OK(rc);
-  EXPECT_EQ(42, std::move(rc).value());
+  EXPECT_EQ(42, rc.ConsumeValueOrDie());
 }
 
 TEST(StatusMacros, ReturnIfErrorOnError) {
   StatusOr<int> rc = CallStatusReturningFunction(ReturnStatusError);
   EXPECT_FALSE(rc.ok());
-  EXPECT_EQ(rc.status().code(), tsl::error::INTERNAL);
+  EXPECT_EQ(rc.status().code(), tensorflow::error::INTERNAL);
 }
 
-TEST(StatusMacros, AssignOrReturnSuccessfully) {
+TEST(StatusMacros, AssignOrReturnSuccessufully) {
   Status status = []() {
     TF_ASSIGN_OR_RETURN(int value, CreateIntSuccessfully());
     EXPECT_EQ(value, 42);
-    return OkStatus();
+    return Status::OK();
   }();
   EXPECT_IS_OK(status);
 }
@@ -106,10 +103,10 @@ TEST(StatusMacros, AssignOrReturnUnsuccessfully) {
   Status status = []() {
     TF_ASSIGN_OR_RETURN(int value, CreateIntUnsuccessfully());
     (void)value;
-    return OkStatus();
+    return Status::OK();
   }();
   EXPECT_FALSE(status.ok());
-  EXPECT_EQ(status.code(), tsl::error::INTERNAL);
+  EXPECT_EQ(status.code(), tensorflow::error::INTERNAL);
 }
 
 }  // namespace xla

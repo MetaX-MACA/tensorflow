@@ -16,45 +16,31 @@ limitations under the License.
 #ifndef TENSORFLOW_COMPILER_XLA_SERVICE_HEAP_SIMULATOR_H_
 #define TENSORFLOW_COMPILER_XLA_SERVICE_HEAP_SIMULATOR_H_
 
-#include <algorithm>
-#include <cstdint>
-#include <functional>
-#include <iostream>
 #include <memory>
 #include <set>
-#include <string>
 #include <utility>
 #include <vector>
 
-// TODO(b/210891274): Use btree_map after build issue in Windows is resolved.
-#if defined(__GNUC__) || defined(__clang__)
-#include "absl/container/btree_map.h"
-#endif
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
-#include "absl/functional/any_invocable.h"
-#include "absl/types/span.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_computation.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_instruction.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_schedule.h"
-#include "tensorflow/compiler/xla/hlo/utils/hlo_live_range.h"
 #include "tensorflow/compiler/xla/service/buffer_value.h"
 #include "tensorflow/compiler/xla/service/buffer_value_containers.h"
 #include "tensorflow/compiler/xla/service/hlo.pb.h"
 #include "tensorflow/compiler/xla/service/hlo_alias_analysis.h"
 #include "tensorflow/compiler/xla/service/hlo_buffer.h"
+#include "tensorflow/compiler/xla/service/hlo_computation.h"
 #include "tensorflow/compiler/xla/service/hlo_dataflow_analysis.h"
+#include "tensorflow/compiler/xla/service/hlo_instruction.h"
+#include "tensorflow/compiler/xla/service/hlo_live_range.h"
 #include "tensorflow/compiler/xla/service/hlo_ordering.h"
-#include "tensorflow/compiler/xla/service/memory_space_assignment_repacking.h"
+#include "tensorflow/compiler/xla/service/hlo_schedule.h"
 #include "tensorflow/compiler/xla/service/tuple_points_to_analysis.h"
 #include "tensorflow/compiler/xla/statusor.h"
 
 namespace xla {
 
 // Forward declare classes defined below.
-template <typename BufferType>
 class HeapAlgorithm;
-template <typename BufferType>
 class NoFragmentationStatsHeap;
 
 // HeapSimulator assigns buffer offsets by running a simulation of a regular
@@ -67,54 +53,22 @@ class HeapSimulator {
   // Chunk represents a contiguous piece of memory.  Each BufferValue will be
   // associated with a chunk in the assignment result.
   struct Chunk {
-    static Chunk FromOffsetEnd(int64_t offset, int64_t end);
-    static Chunk FromOffsetSize(int64_t offset, int64_t size);
-    Chunk() : Chunk(-1, 0) {}
+    int64 offset;
+    int64 size;
 
-    std::string ToString() const;
-
-    int64_t offset;
-    int64_t size;
-
-    int64_t chunk_end() const { return offset + size; }
-
-    bool OverlapsWith(Chunk other_chunk) const;
-
-    bool operator==(const Chunk& other) const {
-      return offset == other.offset && size == other.size;
-    }
-
-   private:
-    Chunk(int64_t offset, int64_t size) : offset(offset), size(size) {}
-
-    friend std::ostream& operator<<(std::ostream& stream, const Chunk& chunk);
+    int64 chunk_end() const { return offset + size; }
   };
 
-  template <typename BufferType>
-  struct HeapResult {
-    // Returns the updated heap size if `chunk` is added to the heap.
-    int64_t UpdatedHeapSize(const Chunk& chunk) const {
-      return std::max(heap_size, chunk.chunk_end());
-    }
-
+  // Result represents the result of the heap simulation.
+  struct Result {
     // The assignment of buffers to chunks.
-    absl::flat_hash_map<const BufferType*, Chunk> chunk_map;
+    absl::flat_hash_map<const HloValue*, Chunk> chunk_map;
 
     // The total size in bytes of the heap, containing all assigned chunks.
-    int64_t heap_size = 0;
-  };
-  // Result represents the result of the heap simulation.
-  template <typename BufferType>
-  struct Result {
-    // Heap results.
-    std::vector<HeapResult<BufferType>> heap_results;
-
-    // The total size in bytes of the heaps.
-    // heap_size == sum([hr.heap_size for hr in heap_results]).
-    int64_t heap_size = 0;
+    int64 heap_size = 0;
 
     // The total size in bytes of heap fragmentation.
-    int64_t fragmentation_size = 0;
+    int64 fragmentation_size = 0;
 
     // A trace of heap simulation events.
     HeapSimulatorTrace debug_trace;
@@ -140,20 +94,20 @@ class HeapSimulator {
   // Returns the minimum memory required to compute an HLO module where all
   // computations have been scheduled (represented by the given
   // schedule), assuming no fragmentation.
-  static StatusOr<int64_t> MinimumMemoryForModule(
+  static StatusOr<int64> MinimumMemoryForModule(
       const HloSchedule& schedule,
       const LogicalBuffer::SizeFunction& size_function);
 
   // Returns the minimum memory required to compute the given computation,
   // assuming no fragmentation.
-  static StatusOr<int64_t> MinimumMemoryForComputation(
+  static StatusOr<int64> MinimumMemoryForComputation(
       const HloComputation& computation, const HloInstructionSequence& sequence,
       const HloAliasAnalysis& alias_analysis,
       const LogicalBuffer::SizeFunction& size_function,
-      const absl::flat_hash_map<const HloComputation*, int64_t>*
+      const absl::flat_hash_map<const HloComputation*, int64>*
           memory_by_computation = nullptr);
 
-  static StatusOr<int64_t> MinimumMemoryForComputation(
+  static StatusOr<int64> MinimumMemoryForComputation(
       const HloComputation& computation, const HloInstructionSequence& sequence,
       const HloAliasAnalysis& alias_analysis,
       const LogicalBuffer::SizeFunction& size_function,
@@ -168,31 +122,31 @@ class HeapSimulator {
   // to running on a per-computation basis, since we can re-use buffer space for
   // called sub-computations.
   //
-  static StatusOr<Result<HloValue>> Run(
-      std::unique_ptr<HeapAlgorithm<HloValue>> algorithm,
-      const HloModule& module, const HloSchedule& schedule,
-      const HloAliasAnalysis& alias_analysis,
-      const BufferValue::SizeFunction& size_fn,
-      const Options& options = Options());
+  static StatusOr<Result> Run(std::unique_ptr<HeapAlgorithm> algorithm,
+                              const HloModule& module,
+                              const HloSchedule& schedule,
+                              const HloAliasAnalysis& alias_analysis,
+                              const BufferValue::SizeFunction& size_fn,
+                              const Options& options = Options());
 
   // Same as above, but runs on a single computation. The 'instruction_sequence'
   // must contain a topologically-consistent total ordering of all instructions
   // in the computation. The result is invalid if instructions are not run in
   // exactly this sequence.
-  static StatusOr<Result<HloValue>> Run(
-      std::unique_ptr<HeapAlgorithm<HloValue>> algorithm,
+  static StatusOr<Result> Run(
+      std::unique_ptr<HeapAlgorithm> algorithm,
       const HloComputation& computation,
       const HloInstructionSequence& instruction_sequence,
       const HloAliasAnalysis& alias_analysis,
       const BufferValue::SizeFunction& size_fn,
       const Options& options = Options(),
-      const absl::flat_hash_map<const HloComputation*, int64_t>*
+      const absl::flat_hash_map<const HloComputation*, int64>*
           memory_by_computation = nullptr);
 
   // Same as above, but runs on with a schedule that covers all nested
   // computations.
-  static StatusOr<Result<HloValue>> Run(
-      std::unique_ptr<HeapAlgorithm<HloValue>> algorithm,
+  static StatusOr<Result> Run(
+      std::unique_ptr<HeapAlgorithm> algorithm,
       const HloComputation& computation,
       const HloInstructionSequence& instruction_sequence,
       const HloAliasAnalysis& alias_analysis,
@@ -203,10 +157,10 @@ class HeapSimulator {
   // If 'schedule' is non-null, it is used to find kCall and kWhile
   // sub-computations, and the heap simulation for those sub-computations will
   // be run recursively. I.e. the simulation is run over the whole module.
-  HeapSimulator(std::unique_ptr<HeapAlgorithm<HloValue>> algorithm,
+  HeapSimulator(std::unique_ptr<HeapAlgorithm> algorithm,
                 const BufferValue::SizeFunction& size_fn,
                 const Options& options, const HloSchedule* schedule = nullptr,
-                const absl::flat_hash_map<const HloComputation*, int64_t>*
+                const absl::flat_hash_map<const HloComputation*, int64>*
                     memory_by_computation = nullptr);
   ~HeapSimulator();
 
@@ -227,7 +181,7 @@ class HeapSimulator {
   //  Two buffers belong to the same shared group.
   //  Eight of the buffer has no shared group assigned.
   bool InSameSharedGroup(const HloValue* left, const HloValue* right);
-  Result<HloValue> Finish();
+  Result Finish();
 
   void FillDebugTrace(HeapSimulatorTrace::Event::Kind kind,
                       const HloValue* buffer, const HloInstruction* instruction,
@@ -236,9 +190,8 @@ class HeapSimulator {
   // Counterintuitive: the algorithm_ itself can be a NoFragmentationStatsHeap,
   // in which case we are calculating the same allocs/frees twice in the
   // simulation.
-  const std::unique_ptr<NoFragmentationStatsHeap<HloValue>>
-      no_fragmentation_stats_;
-  const std::unique_ptr<HeapAlgorithm<HloValue>> algorithm_;
+  const std::unique_ptr<NoFragmentationStatsHeap> no_fragmentation_stats_;
+  const std::unique_ptr<HeapAlgorithm> algorithm_;
   const BufferValue::SizeFunction size_fn_;
   const Options options_;
   // schedule_ is set by buffer assignment, and memory_by_computation_ is
@@ -246,7 +199,7 @@ class HeapSimulator {
   // handle subcomputations. It would be good to unify the handling of
   // subcomputations, but it's not clear how.
   const HloSchedule* schedule_;
-  const absl::flat_hash_map<const HloComputation*, int64_t>*
+  const absl::flat_hash_map<const HloComputation*, int64>*
       memory_by_computation_;
 
   // Hold some sets for error-checking the sequence of Alloc and Free calls.
@@ -261,17 +214,15 @@ class HeapSimulator {
 // offsets to buffers.  A sequence of Alloc / Free calls will be made, with the
 // same semantics as a regular memory heap.  Finish will be called at the end to
 // collect the simulation results.
-template <typename BufferType>
 class HeapAlgorithm {
  public:
   using Chunk = HeapSimulator::Chunk;
-  using Result = HeapSimulator::Result<BufferType>;
-  using HeapResult = HeapSimulator::HeapResult<BufferType>;
+  using Result = HeapSimulator::Result;
 
   virtual ~HeapAlgorithm() = default;
 
   // Alloc allocates a buffer of 'size' bytes.
-  virtual void Alloc(const BufferType* buffer, int64_t size) = 0;
+  virtual void Alloc(const HloValue* buffer, int64 size) = 0;
 
   // Takes memory usage of subcomputations into account when calculating the
   // memory usage of a computation. Currently, we don't handle buffer aliasing
@@ -285,12 +236,12 @@ class HeapAlgorithm {
   virtual void AccountForSubcomputationMemory(
       const HloInstruction* instruction,
       // The total number of bytes allocated by instruction.
-      int64_t alloc_size_by_instruction,
-      const absl::flat_hash_map<const HloComputation*, int64_t>&
+      int64 alloc_size_by_instruction,
+      const absl::flat_hash_map<const HloComputation*, int64>&
           memory_by_computation) {}
 
   // Free de-allocates a previously allocated buffer.
-  virtual void Free(const BufferType* buffer, int64_t size) = 0;
+  virtual void Free(const HloValue* buffer, int64 size) = 0;
 
   // Indicates that a buffer has to be collocated with another buffer. In
   // addition to Alloc and Free, the heap simulator exposes a concept of buffer
@@ -298,83 +249,55 @@ class HeapAlgorithm {
   // the buffer, it associates the buffer with a previously allocated (or
   // shared) buffer.  Each group of mutually-shared buffers points to a single
   // SharedGroup instance, which is a shared control block.
-  virtual void ShareWith(const BufferType* buffer, const BufferType* share_with,
-                         int64_t size) {
+  virtual void ShareWith(const HloValue* buffer, const HloValue* share_with,
+                         int64 size) {
     Alloc(buffer, size);
   }
 
-  // Finish collects the buffer offset assignment results.  Finish may only be
-  // called once, after all Alloc and Free calls.
+  // Finish collects the buffer offset assignment results.  Free may only be
+  // called once, after the Alloc and Free calls.
   virtual Result Finish() = 0;
+
+  // Heap algorithms can optionally make use of the instruction/computation
+  // schedule. These data structures are guaranteed to be valid while Finish()
+  // is being called.
+  virtual void SetSchedules(
+      const HloInstructionSequence* flattened_instruction_sequence,
+      const absl::flat_hash_map<const HloInstruction*, int64>*
+          instruction_schedule) {
+    flattened_instruction_sequence_ = flattened_instruction_sequence;
+    instruction_schedule_ = instruction_schedule;
+  }
+
+ protected:
+  const HloInstructionSequence* flattened_instruction_sequence_;
+  const absl::flat_hash_map<const HloInstruction*, int64>*
+      instruction_schedule_;
 };
 
 // NoFragmentationStatsHeap computes the heap size assuming no fragmentation;
 // this is the absolute minimum size for a given instruction sequence.  The
 // result.chunk_map returned in Finish is always empty, since we only collect
 // stats, and don't actually compute chunk assignments.
-template <typename BufferType>
-class NoFragmentationStatsHeap : public HeapAlgorithm<BufferType> {
+class NoFragmentationStatsHeap : public HeapAlgorithm {
  public:
-  using Result = HeapSimulator::Result<BufferType>;
-
   NoFragmentationStatsHeap() = default;
   ~NoFragmentationStatsHeap() override = default;
 
-  void Alloc(const BufferType* buffer, int64_t size) override;
+  void Alloc(const HloValue* buffer, int64 size) override;
 
   void AccountForSubcomputationMemory(
-      const HloInstruction* instruction, int64_t alloc_size_by_instruction,
-      const absl::flat_hash_map<const HloComputation*, int64_t>&
+      const HloInstruction* instruction, int64 alloc_size_by_instruction,
+      const absl::flat_hash_map<const HloComputation*, int64>&
           memory_by_computation) override;
 
-  void Free(const BufferType* buffer, int64_t size) override;
+  void Free(const HloValue* buffer, int64 size) override;
 
   Result Finish() override;
 
  private:
-  int64_t current_heap_size_ = 0;
-  int64_t max_heap_size_ = 0;
-};
-
-// Node in BufferIntervalTree that stores the alloc and free times of a buffer,
-// and the chunk assigned to it.
-struct BufferIntervalTreeNode {
-  // Alloc time.
-  int64_t start;
-  // Free time.
-  int64_t end;
-  // Maximum free time of all nodes in the subtree where this node is the root.
-  int64_t subtree_end;
-  // Allocated chunk for the buffer.
-  HeapSimulator::Chunk chunk;
-  // Left child.
-  BufferIntervalTreeNode* left;
-  // Right child.
-  BufferIntervalTreeNode* right;
-  // parent
-  BufferIntervalTreeNode* parent;
-};
-
-// An interval tree that can query buffers overlapping in time.
-class BufferIntervalTree {
- public:
-  using Chunk = HeapSimulator::Chunk;
-  // Adds a buffer to the interval tree, with the time interval and allocated
-  // chunk specified.
-  void Add(int64_t start, int64_t end, const Chunk& chunk);
-
-  // Remove the interval from the tree. Returns true if the chunk is removed.
-  bool Remove(int64_t start, int64_t end, const Chunk& chunk);
-
-  // Returns vector of allocated chunks that overlap with the given time
-  // interval.
-  std::vector<Chunk> ChunksOverlappingInTime(int64_t start, int64_t end) const;
-
-  BufferIntervalTreeNode* GetRoot() { return root_; }
-
- private:
-  BufferIntervalTreeNode* root_ = nullptr;
-  std::list<BufferIntervalTreeNode> node_storage_;
+  int64 current_heap_size_ = 0;
+  int64 max_heap_size_ = 0;
 };
 
 // GlobalDecreasingSizeBestFitHeap collects the live intervals of all buffers,
@@ -382,432 +305,145 @@ class BufferIntervalTree {
 // alloc/free time. It internally tracks the allocated buffers and their live
 // intervals; when allocating a buffer, it finds the best-fit free chunk during
 // its live interval.
-template <typename BufferType>
-class GlobalDecreasingSizeBestFitHeap : public HeapAlgorithm<BufferType> {
+class GlobalDecreasingSizeBestFitHeap : public HeapAlgorithm {
  public:
-  using HeapResult = HeapSimulator::HeapResult<BufferType>;
-  using Result = HeapSimulator::Result<BufferType>;
-  using Chunk = HeapSimulator::Chunk;
-
-  // A mapping from a free chunk offset to the end of that chunk (exclusive).
-#if defined(__GNUC__) || defined(__clang__)
-  using FreeChunks = absl::btree_map<int64_t, int64_t, std::greater<int64_t>>;
-#else
-  using FreeChunks = std::map<int64_t, int64_t, std::greater<int64_t>>;
-#endif
-
   enum Type {
     kSpatial = 0,
     kTemporal,
   };
 
-  // BufferInterval stores a buffer's size and time interval.
-  struct BufferInterval {
-    // Convenience method for use with debugging and logging.
-    std::string ToString() const;
-
-    const BufferType* buffer = nullptr;
-    int64_t size = -1;
-    // Alloc time of the buffer.
-    int64_t start = -1;
-    // Free time of the buffer.
-    int64_t end = -1;
-
-    // Colocation buffers that need to be collocated with this one.
-    absl::InlinedVector<const BufferType*, 2> colocations;
-
-    // True if this buffer needs an allocation. False if it is collocated with
-    // other buffer.
-    bool need_allocation = false;
-  };
-
-  // Comparison function that is used to store buffer intervals.
-  using BufferIntervalCompare =
-      std::function<bool(const BufferInterval&, const BufferInterval&)>;
-
-  // A BufferInterval that we intend to allocate in slices. If
-  // sorted_slices.empty(), the allocation is not sliced. Sometimes we refer to
-  // such allocations as having a single slice.
-  //
-  // For example, instead of allocating A in space and time as illustrated on
-  // the left, we may wish to allocate A0 and A1 overlapping in time, contiguous
-  // in memory, (as illustrated on the right). Doing so allows us to free up
-  // allocation space between [s,i], but we only have the full allocation for A
-  // from [i,e].
-  //
-  //   ^
-  // s | +-----------+                 s |       +-----+
-  // p | |           |                 p |       |  A1 |
-  // a | |     A     |                 a | +-----+-----+
-  // c | |           |                 c | |     A0    |
-  // e | +-----------+                 e | +-----------+
-  //   --|-----------|------->           --|-----|-----|------->
-  //     s           e   time              s     i     e   time
-  //
-  // The allocation slices of a SlicedBufferInterval have the following
-  // properties:
-  // slice 0:
-  //   * size = full_buffer_interval.size - sum_over_j(sorted_slices[j].size)
-  //   * lifetime = [full_buffer_interval.start, full_buffer_interval.end)
-  // slice i (for i > 0):
-  //   * size = sorted_slices[i - 1].size
-  //   * lifetime = [sorted_slices[i - 1].start, full_buffer_interval.end)
-  //
-  // The only requirement on the spatial ordering of the slices is that they
-  // form a contiguous spatial block of memory, once all slices have been
-  // allocated.
-  struct SlicedBufferInterval {
-    // Represents a slice of full_buffer_interval that lives from start to
-    // full_buffer_interval.end.
-    struct IntervalSlice {
-      int64_t size;
-      int64_t allocation_start_time;
-    };
-
-    explicit SlicedBufferInterval(const BufferInterval& buffer_interval)
-        : full_buffer_interval(buffer_interval) {}
-    SlicedBufferInterval() = delete;
-
-    // Convenience method for use with debugging and logging.
-    std::string ToString() const;
-
-    const BufferInterval& full_buffer_interval;
-
-    // Describes allocations slices, after slice 0.
-    //
-    // sorted_slices is expected to be sorted according to
-    // sorted_slices[i].start < sorted_slices[i+1].start.
-    std::vector<IntervalSlice> sorted_slices;
-  };
-
-  // A class for finding locations to allocate a sliced allocation. A sliced
-  // allocation is an allocation of a buffer, in which slices of the buffer are
-  // allocated at different times, called slice times. Slice time is a logical
-  // time. For example, a requestor may ask for 15 Mib, allocated 5 MiB at a
-  // time, at 3 slices times t0, t1, and t2.
-  //
-  // The primary data structure inside this class is free_chunks_. free_chunks_
-  // is a sorted map of the chunks of memory that are free at the latest
-  // requested slice time. For each memory offset within each of those chunks,
-  // we track the earliest slice time t, such that the memory offset is
-  // continuously free during [t, latest requested slice time].
-  //
-  // For example, the following depiction of free_chunks_ indicates that
-  // at slice time t2, we have 2 free chunks, [5,15) and [20, 25). At slice time
-  // t1, the free chunk [5,15) is still free at [6,8) and [10,12). At slice time
-  // t0, the free chunk [5,15) is still free at [7,8). The free chunk [20, 25)
-  // is also free at slice times t0 and t1. (In the depicition, `x` indicates
-  // used space and ` ` indicates free space.)
-  //
-  //    ^
-  // t2 |xxxxx          xxxxx     xxxxxx
-  // t1 |xxxxxx  xx  xxxxxxxx     xxxxxx
-  // t0 |xxxxxxx xxxxxxxxxxxx     xxxxxx
-  //    +!----|----!----|----!----|----!>
-  //          space
-  class SlicedAllocationFinder {
-   public:
-    // The chunk at index i is the chunk that should be allocated at slice time
-    // i.
-    using ChunksSortedBySliceTime = std::vector<Chunk>;
-
-    // A structure representing a piece of a free chunk that is continuously
-    // free in [piece.earliest_free_slice_time, LatestSliceTime()].
-    struct FreeChunkPiece {
-      std::string ToString() const;
-
-      int64_t earliest_free_slice_time;
-      Chunk dimensions;
-    };
-
-    // A sorted map (indexed by starting offset) describing how far back in
-    // slice time different pieces of a FreeChunkRoot are free.
-#if defined(__GNUC__) || defined(__clang__)
-    using FreeChunkPieces =
-        absl::btree_map<int64_t, FreeChunkPiece, std::greater<int64_t>>;
-#else
-    using FreeChunkPieces =
-        std::map<int64_t, FreeChunkPiece, std::greater<int64_t>>;
-#endif
-
-    // A free chunk that has been split into FreeChunkPieces.
-    struct FreeChunkRoot {
-      FreeChunkRoot(const Chunk& free_chunk, int64_t free_chunk_slice_time);
-
-      std::string ToString() const;
-
-      // Update pieces in accordance with the knowledge that free_chunk is
-      // free at free_chunk_slice_time.
-      //
-      // REQUIRES:
-      // - We must process all updates at free_chunk_slice_time x before
-      //   processing those at free time x-1.
-      void Update(const Chunk& free_chunk, int64_t free_chunk_slice_time);
-
-      Chunk chunk;
-      FreeChunkPieces pieces;
-    };
-
-    // A sorted map (indexed by starting offset) of FreeChunkRoots.
-#if defined(__GNUC__) || defined(__clang__)
-    using FreeChunkRoots =
-        absl::btree_map<int64_t, FreeChunkRoot, std::greater<int64_t>>;
-#else
-    using FreeChunkRoots =
-        std::map<int64_t, FreeChunkRoot, std::greater<int64_t>>;
-#endif
-
-    // Arguments:
-    // - free_chunks_per_slice_time[i]: Describes free chunks at slice time i.
-    // - sorted_slice_sizes: A sliced allocation request. In space, the i+1th
-    //   slice immediately follows the ith slice.
-    // - max_colocation_size: The max size of any buffer that will be colocated
-    //   with the fully allocated sliced allocation.
-    // - preferred_offset: The preferred starting offset for the fully allocated
-    //   sliced allocation.
-    // - is_allocation_offset_allowed_fn: Indicates if a the entire sliced
-    //   allocation is allowed to be allocated staring at a given offset.
-    //
-    // REQUIRES:
-    // - sorted_slice_sizes.size() == free_chunks_per_slice_time.size()
-    // - any slice can be allocated at any slice time
-    // - alignment >= 1
-    //
-    // In the future, if we want to restrict certain slices to be fetched at
-    // certain slice times (e.g., because certain slices don't represent enough
-    // real time to allocate a larger slice), we can take a lambda to indicate
-    // what is permitted.
-    SlicedAllocationFinder(
-        absl::Span<const FreeChunks> free_chunks_per_slice_time,
-        std::vector<int64_t> sorted_slice_sizes, int64_t max_colocation_size,
-        int64_t preferred_offset, int64_t alignment);
-
-    std::string FreeChunksToAsciiArt() const;
-    std::string ToString() const;
-
-    // Finds a set of chunks in which to allocate the sliced allocation request.
-    // Returns a vector of chunks in which the ith element is the chunk that
-    // should be allocated at slice time i. If no such chunks can be found, an
-    // empty vector is returned.
-    //
-    // The returned vector will always be 1 larger than the initial request,
-    // with a chunk to represent any additional allocation needed for
-    // max_colocation_size_. This extra chunk will always come at the end of
-    // the returned vector and will be present even if its size is 0.
-    ChunksSortedBySliceTime Find() const;
-
-   private:
-    // The earliest slice time for the specified sliced allocation request.
-    int64_t EarliestSliceTime() const { return 0; }
-
-    // The latest slice time for the specified sliced allocation request.
-    int64_t LatestSliceTime() const { return sorted_slice_sizes_.size() - 1; }
-
-    // Returns ok if the given permutation of slice times results in an
-    // allocation of free space in root, at the specified offset. Otherwise,
-    // returns the reason such an allocation would not fit.
-    //
-    // permutation_of_slice_times[i] is the slice time that the ith slice
-    // (spatially) should be allocated. Such a slice has size
-    // sorted_slice_sizes_[i] and would be allocated at offset +
-    // sum(sorted_slice_sizes[j], for j in [0, i-1]).
-    Status DoesPermutationFit(
-        const std::vector<int64_t>& permutation_of_slice_times,
-        const FreeChunkRoot& root, int64_t offset) const;
-
-    // Only DoesSlicedPermutationFit() should call this method directly. Other
-    // callers should call DoesSlicedPermutationFit(), which contains some
-    // wrapper VLOGGING.
-    Status DoesPermutationFitImpl(
-        const std::vector<int64_t>& permutation_of_slice_times,
-        const FreeChunkRoot& root, int64_t offset) const;
-
-    // Same as Find() except only checks root to see if it can hold the sliced
-    // allocation request. If only_try_preferred_offset is true, only tries the
-    // preferred_offset_, when trying to find a fit for the sliced allocation
-    // request.
-    ChunksSortedBySliceTime FindInRoot(const FreeChunkRoot& root,
-                                       bool only_try_preferred_offset) const;
-
-    // Given a permutation of slice times (see DoesSlicedPermutationFit()),
-    // return a vector of chunks, in which the ith chunk should be allocated at
-    // slice time i, with size sorted_slice_sizes_[i] and at offset +
-    // sum(sorted_slice_sizes[j], for j in [0, i-1]).
-    //
-    // PermutationToChunks() does the additional job of adding a Chunk to the
-    // end of the result to account for an additional colocation space that
-    // need to be allocated. This Chunk is added, even if it is of size 0.
-    ChunksSortedBySliceTime PermutationToChunks(
-        const std::vector<int64_t>& permutation_of_slice_times,
-        int64_t offset) const;
-
-    std::vector<int64_t> sorted_slice_sizes_;
-    int64_t slice_size_sum_;
-    int64_t max_colocation_size_;
-    int64_t preferred_offset_;
-    int64_t alignment_;
-    FreeChunkRoots free_chunks_;
-  };
-
-  explicit GlobalDecreasingSizeBestFitHeap(int64_t alignment,
-                                           Type type = kSpatial);
+  explicit GlobalDecreasingSizeBestFitHeap(int64 alignment,
+                                           Type type = kSpatial)
+      : alignment_(alignment), type_(type) {}
   ~GlobalDecreasingSizeBestFitHeap() override {}
 
-  void Alloc(const BufferType* buffer, int64_t size) override;
-  void Free(const BufferType* buffer, int64_t size) override;
+  void Alloc(const HloValue* buffer, int64 size) override;
+  void Free(const HloValue* buffer, int64 size) override;
 
-  void ShareWith(const BufferType* buffer, const BufferType* share_with,
-                 int64_t size) override;
+  void ShareWith(const HloValue* buffer, const HloValue* share_with,
+                 int64 size) override;
 
   Result Finish() override;
 
-  // Return a BufferIntervalCompare function that sort by spatial size. We don't
-  // look at co-locates as they should have the same size.
-  static BufferIntervalCompare GetSpatialBufferIntervalCompare();
-
  protected:
-  // Returns the buffer intervals sorted according to buffer_interval_compare_.
-  std::vector<BufferInterval> GetSortedBufferIntervals() const;
+  // BufferInterval stores a buffer's size and time interval.
+  struct BufferInterval {
+    const HloValue* buffer;
+    int64 size;
+    // Alloc time of the buffer.
+    int64 start;
+    // Free time of the buffer.
+    int64 end;
 
-  // Compute free chunks as all memory - chunks that are allocated at some time
-  // during the lifetime of buffer_interval or during the lifetime of buffers
-  // that are colocated with buffer_interval.
-  //
-  // Imagine that we've already allocated three chunks : a, b and c.  And now
-  // we want to allocate d. Since e is colocated with d, we have to allocate
-  // chunks for them together at the same address. To do this, we first gather
-  // all chunks that overlap with d and e on the time dimension, in this case
-  // the overlapped chunks are a and b (c doesn't overlap with either of d and
-  // e), then find create a new chunk that doesn't overlap with a and b on the
-  // space dimension.
-  //
-  // space
-  //   ^
-  //   |+--d---+      +---e---+
-  //   |
-  //   |+---+  +---------------+  +-------+
-  //   ||   |  |               |  |       |
-  //   ||   |  |               |  |       |
-  //   |+-a-+  +-------b-------+  +---c---+
-  //   ----------------------------------------> time
-  //
-  // MakeFreeChunks imposes the following additional constraints on its output:
-  // - The chunks in the result will start on alignment_ boundaries.
-  // - A free chunk will not be returned if it does not have enough space to fit
-  //   max_colocation_size.
-  FreeChunks MakeFreeChunks(const BufferInterval& buffer_interval,
-                            int64_t max_colocation_size) const;
+    // Colocation buffers that need to be collocated with this one.
+    std::vector<const HloValue*> colocations;
+
+    // True if this buffer needs an allocation. False if it is collocated with
+    // other buffer.
+    bool need_allocation;
+  };
+
+  // Node in BufferIntervalTree that stores the alloc and free times of a
+  // buffer, and the chunk assigned to it.
+  struct BufferIntervalTreeNode {
+    // Alloc time.
+    int64 start;
+    // Free time.
+    int64 end;
+    // Maximum free time of all nodes in the subtree where this node is the
+    // root.
+    int64 subtree_end;
+    // Allocated chunk for the buffer.
+    HeapSimulator::Chunk chunk;
+    // Left child.
+    BufferIntervalTreeNode* left;
+    // Right child.
+    BufferIntervalTreeNode* right;
+  };
+
+  // An interval tree that can query buffers overlapping in time.
+  class BufferIntervalTree {
+   public:
+    // Adds a buffer to the interval tree, with the time interval and allocated
+    // chunk specified.
+    void Add(int64 start, int64 end, const Chunk& chunk);
+
+    // Returns vector of allocated chunks that overlap with the given time
+    // interval.
+    std::vector<Chunk> ChunksOverlappingInTime(int64 start, int64 end) const;
+
+   private:
+    std::list<BufferIntervalTreeNode> node_storage_;
+  };
+
+  // The candidate contains a chunk and the resultant heap size if this
+  // chunk is to be committed.
+  struct ChunkCandidate {
+    Chunk chunk;
+    int64 heap_size;
+  };
+
+  // Returns the buffer intervals sorted according to type_.
+  std::vector<BufferInterval> GetSortedBufferIntervals() const;
 
   // These two methods below are exposed to other heap algorithms that inherit
   // from this class. The Finish() method tries to find a candidate chunk for
   // each BufferInterval, after calling GetSortedBufferIntervals. If a
   // non-negative preferred_offset is provided, FindChunkCandidate attempts
-  // finding a chunk at this offset. The Finish() method can then call
-  // CommitChunk to associate the chunk with the BufferInterval, if the final
-  // heap size is within the limits.
-  Chunk FindChunkCandidate(const BufferInterval& buffer_interval,
-                           int64_t preferred_offset = -1) const;
-  // FindChunkCandidates is the same as FindChunkCandidate, except it finds
-  // spatially contiguous chunks candidates for a sliced buffer interval.
-  // Returned chunk i will correspond to slice i, as described in
-  // SlicedBufferInterval::sorted_slices.
-  std::vector<Chunk> FindChunkCandidates(
-      const SlicedBufferInterval& sliced_buffer_interval,
-      int64_t preferred_offset = -1) const;
-  void CommitChunk(const BufferInterval& buffer_interval, Chunk chunk);
-
+  // finding a chunk at this offset. The ChunkCandidate returns the chunk and
+  // the final heap size if it chunk is to be committed. The Finish() method can
+  // then call CommitChunk to associate the chunk with the BufferInterval, if
+  // the final heap size is within the limits.
+  ChunkCandidate FindChunkCandidate(const BufferInterval& buffer_interval,
+                                    int64 preferred_offset = -1) const;
+  void CommitChunk(const BufferInterval& buffer_interval,
+                   ChunkCandidate chunk_candidate);
   // Adds the buffer and the chunk to the result chunk map.
-  virtual void AddToChunkMap(const BufferType* buffer, Chunk chunk);
+  virtual void AddToChunkMap(const HloValue* buffer, Chunk chunk);
 
-  // Return a BufferIntervalCompare function that sorts by live ranges.  A live
-  // range is defined by the range between the start of the first buffer and the
-  // end of the last co-located buffer.  There could be "holes" in the live
-  // ranges of each co-located buffers, but in this heuristics we think they are
-  // contiguous.
-  virtual BufferIntervalCompare GetTemporalBufferIntervalCompare() const;
-
-  absl::flat_hash_map<const BufferType*, BufferInterval> buffer_intervals_;
-  HeapResult result_;
-  BufferIntervalCompare buffer_interval_compare_;
-  BufferIntervalTree interval_tree_;
+  absl::flat_hash_map<const HloValue*, BufferInterval> buffer_intervals_;
+  Result result_;
 
  private:
-  int64_t alignment_;
+  int64 alignment_;
+  Type type_;
 
   // The current time represented as an integer. It increments by 1 at each
   // Alloc or Free call.
-  int64_t current_time_ = 0;
+  int64 current_time_ = 0;
 
- protected:
+  BufferIntervalTree interval_tree_;
+
   // Returns all transitive colocated buffers of this buffer interval. I.e., If
   // a buffer A is colocated with B and B is colocated with C, this function
   // returns all three of them.
-  absl::flat_hash_set<const BufferType*> GetTransitiveColocations(
+  absl::flat_hash_set<const HloValue*> GetTransitiveColocations(
       const BufferInterval& interval) const;
-};
-
-// This class implements an algorithm that will produce multiple heaps, where
-// each heap size is constrained by a given limit. Note that the constraint is
-// soft, meaning that a valid heap result is generated even if there are some
-// buffer sizes larger than the given constraint size.
-//
-// Pseudocode:
-//   while( `buffers` is not empty ) {
-//     create a new heap `h`
-//     for (each buffer `buf` in `buffers` in the size-decreasing order) {
-//       if (buf.size() is larger than the heap size limit &&
-//           `h` is empty) {
-//         h.place(buf)
-//         buffers.remove(buf)
-//       } else if (placing `buf` into `h` does not violate size
-//           constraint) {
-//         h.place(buf)
-//         buffers.remove(buf)
-//       }
-//     }
-//   }
-class ConstrainedGlobalDecreasingSizeBestFitHeap
-    : public GlobalDecreasingSizeBestFitHeap<HloValue> {
- public:
-  explicit ConstrainedGlobalDecreasingSizeBestFitHeap(
-      uint64_t size_limit_per_heap, int64_t alignment, Type type = kSpatial)
-      : GlobalDecreasingSizeBestFitHeap<HloValue>(alignment, type),
-        size_limit_per_heap_(size_limit_per_heap) {}
-  ~ConstrainedGlobalDecreasingSizeBestFitHeap() override {}
-
-  Result Finish() override;
-
- private:
-  uint64_t size_limit_per_heap_;
 };
 
 // A heap algorithm that chooses the best results from other algorithms added to
 // it.
-template <typename BufferType>
-class ChooseBestHeapAlgorithm : public HeapAlgorithm<BufferType> {
+class ChooseBestHeapAlgorithm : public HeapAlgorithm {
  public:
-  using Result = HeapSimulator::Result<BufferType>;
-
   ChooseBestHeapAlgorithm(
-      std::unique_ptr<std::vector<std::unique_ptr<HeapAlgorithm<BufferType>>>>
-          algorithms)
+      std::unique_ptr<std::vector<std::unique_ptr<HeapAlgorithm>>> algorithms)
       : algorithms_(std::move(*algorithms)) {}
   ~ChooseBestHeapAlgorithm() override {}
 
-  void Alloc(const BufferType* buffer, int64_t size) override {
+  void Alloc(const HloValue* buffer, int64 size) override {
     for (auto& algorithm : algorithms_) {
       algorithm->Alloc(buffer, size);
     }
   }
 
-  void ShareWith(const BufferType* buffer, const BufferType* share_with,
-                 int64_t size) override {
+  void ShareWith(const HloValue* buffer, const HloValue* share_with,
+                 int64 size) override {
     for (auto& algorithm : algorithms_) {
       algorithm->ShareWith(buffer, share_with, size);
     }
   }
 
-  void Free(const BufferType* buffer, int64_t size) override {
+  void Free(const HloValue* buffer, int64 size) override {
     for (auto& algorithm : algorithms_) {
       algorithm->Free(buffer, size);
     }
@@ -816,13 +452,8 @@ class ChooseBestHeapAlgorithm : public HeapAlgorithm<BufferType> {
   Result Finish() override;
 
  private:
-  std::vector<std::unique_ptr<HeapAlgorithm<BufferType>>> algorithms_;
+  std::vector<std::unique_ptr<HeapAlgorithm>> algorithms_;
 };
-
-extern template class GlobalDecreasingSizeBestFitHeap<HloValue>;
-extern template class GlobalDecreasingSizeBestFitHeap<
-    MemorySpaceAssignmentRepacker::AllocationBlock>;
-extern template class ChooseBestHeapAlgorithm<HloValue>;
 
 }  // namespace xla
 

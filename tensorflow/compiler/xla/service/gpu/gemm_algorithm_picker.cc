@@ -15,557 +15,321 @@ limitations under the License.
 
 #include "tensorflow/compiler/xla/service/gpu/gemm_algorithm_picker.h"
 
-#include <algorithm>
-#include <functional>
-#include <limits>
-#include <optional>
-#include <string>
-#include <string_view>
-#include <tuple>
-#include <utility>
-#include <variant>
-#include <vector>
-
-#include "tensorflow/compiler/xla/hlo/ir/hlo_computation.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_instruction.h"
 #include "tensorflow/compiler/xla/service/gpu/backend_configs.pb.h"
-#include "tensorflow/compiler/xla/service/gpu/gpu_asm_opts_util.h"
-#include "tensorflow/compiler/xla/service/gpu/gpu_serializable_autotuner.h"
-#include "tensorflow/compiler/xla/service/gpu/matmul_utils.h"
-#include "tensorflow/compiler/xla/service/gpu/stream_executor_util.h"
-#include "tensorflow/compiler/xla/stream_executor/blas.h"
-#include "tensorflow/compiler/xla/stream_executor/device_description.h"
-#include "tensorflow/compiler/xla/stream_executor/device_memory.h"
-#include "tensorflow/compiler/xla/stream_executor/device_memory_allocator.h"
-#include "tensorflow/compiler/xla/util.h"
-#include "tensorflow/tsl/platform/errors.h"
-#include "tensorflow/tsl/platform/logger.h"
-#include "tensorflow/tsl/platform/statusor.h"
-#include "tensorflow/tsl/protobuf/autotuning.pb.h"
-#include "tensorflow/tsl/util/proto/proto_utils.h"
-
-#if (defined(GOOGLE_CUDA) && GOOGLE_CUDA)
 #include "tensorflow/compiler/xla/service/gpu/buffer_comparator.h"
-#include "tensorflow/compiler/xla/stream_executor/cuda/cuda_blas_lt.h"
-#include "tensorflow/compiler/xla/stream_executor/gpu/redzone_allocator.h"
-#endif
+#include "tensorflow/compiler/xla/service/gpu/gemm_thunk.h"
+#include "tensorflow/compiler/xla/service/gpu/ir_emission_utils.h"
+#include "tensorflow/compiler/xla/service/gpu/stream_executor_util.h"
+#include "tensorflow/compiler/xla/service/hlo_computation.h"
+#include "tensorflow/compiler/xla/service/hlo_instruction.h"
+#include "tensorflow/compiler/xla/service/hlo_instructions.h"
+#include "tensorflow/compiler/xla/service/hlo_opcode.h"
+#include "tensorflow/compiler/xla/util.h"
+#include "tensorflow/core/lib/core/errors.h"
+#include "tensorflow/core/platform/logger.h"
+#include "tensorflow/core/protobuf/autotuning.pb.h"
+#include "tensorflow/core/util/proto/proto_utils.h"
+#include "tensorflow/stream_executor/blas.h"
+#include "tensorflow/stream_executor/cuda/redzone_allocator.h"
+#include "tensorflow/stream_executor/device_memory.h"
+#include "tensorflow/stream_executor/device_memory_allocator.h"
 
 namespace xla {
 namespace gpu {
 
 using tensorflow::AutotuneResult;
 
-#if (defined(GOOGLE_CUDA) && GOOGLE_CUDA)
-se::RedzoneAllocator CreateRedzoneAllocator(
-    se::Stream* stream, se::DeviceMemoryAllocator* allocator,
-    const DebugOptions& debug_options, const AutotuneConfig& config) {
-  int64_t redzone_size = config.should_check_correctness()
-                             ? se::RedzoneAllocator::kDefaultRedzoneSize
-                             : 0;
+using GemmCacheKey =
+    std::tuple<se::StreamExecutor*, Shape, Shape, Shape, std::string>;
 
-  return se::RedzoneAllocator(
-      stream, allocator, PtxOptsFromDebugOptions(debug_options),
-      /*memory_limit=*/std::numeric_limits<int64_t>::max(),
-      /*redzone_size=*/redzone_size);
-}
-#endif
+static tensorflow::mutex autotune_cache_mu(tensorflow::LINKER_INITIALIZED);
+static auto& autotune_cache GUARDED_BY(autotune_cache_mu) =
+    *new absl::flat_hash_map<GemmCacheKey,
+                             absl::optional<se::blas::AlgorithmType>>();
+static int64 cache_hits GUARDED_BY(autotune_cache_mu) = 0;
+static int64 cache_misses GUARDED_BY(autotune_cache_mu) = 0;
 
-// Returns the index (into `algorithms`) of the fastest algorithm.
-template <typename AlgoT>
-StatusOr<std::optional<size_t>> GetBestAlgorithm(
-    se::Stream* stream, se::RedzoneAllocator& allocator,
-    std::optional<std::string_view> gemm_str,
-    const AutotuneConfig& autotune_config, se::DeviceMemoryBase lhs_buffer,
+// Experimentally tries to pick the best algorithm for the given gemm.
+//
+// This may fail under perfectly normal circumstances.  In particular, it will
+// fail if the program was built with < CUDA 8 or if we're using a gpu older
+// than sm_50 -- in both cases, cublas doesn't support gemm-with-algorithm at
+// all.
+static StatusOr<absl::optional<se::blas::AlgorithmType>> DoUncachedGemmAutotune(
+    const HloInstruction* gemm, se::DeviceMemoryBase lhs_buffer,
     se::DeviceMemoryBase rhs_buffer, se::DeviceMemoryBase output_buffer,
-    absl::Span<const AlgoT> algorithms, const Shape& output_shape,
-    const HloModuleConfig& hlo_module_config, double beta,
-    const std::function<StatusOr<se::blas::ProfileResult>(const AlgoT&)>&
-        run_benchmark) {
+    se::DeviceMemoryBase reference_result_buffer, se::Stream* stream,
+    const se::cuda::RedzoneAllocator& allocator,
+    const BufferComparator& comparator, bool crash_on_checking_failure) {
   if (!stream->parent()->SynchronizeAllActivity()) {
     return InternalError("Failed to synchronize GPU for autotuning.");
   }
 
-  se::DeviceMemoryBase reference_buffer;
-  if (autotune_config.should_check_correctness()) {
-    TF_ASSIGN_OR_RETURN(
-        reference_buffer,
-        allocator.AllocateBytes(ShapeUtil::ByteSizeOf(output_shape)));
-  }
+  GemmBackendConfig backend_config =
+      gemm->backend_config<GemmBackendConfig>().ValueOrDie();
 
-  BufferComparator comparator(output_shape, hlo_module_config);
+  VLOG(3) << "Starting autotune of GemmThunk " << gemm->ToString();
 
-  std::vector<AutotuneResult> results;
-  std::optional<int64_t> reference_algorithm;
+  std::vector<se::blas::AlgorithmType> algorithms;
+  CHECK(stream->parent()->GetBlasGemmAlgorithms(&algorithms));
 
-  for (const AlgoT& algorithm : algorithms) {
+  absl::optional<se::blas::AlgorithmType> first_algorithm;
+  std::vector<AutotuneResult> profile_results;
+
+  for (se::blas::AlgorithmType algorithm : algorithms) {
     // Make sure the output buffer always has the same value if we use
     // the bias parameter.
-    if (autotune_config.should_reinit_output_buffer() && beta != 0) {
-      int64_t rng_state = 0;
-      InitializeBuffer(stream, output_shape.element_type(), &rng_state,
-                       output_buffer);
+    if (backend_config.beta() != 0) {
+      int64 rng_state = 0;
+      InitializeFloatBuffer(stream, gemm->shape().element_type(), &rng_state,
+                            output_buffer);
     }
+    se::blas::ProfileResult profile_result;
 
-    TF_ASSIGN_OR_RETURN(se::blas::ProfileResult profile_result,
-                        run_benchmark(algorithm));
+    // We expect GemmWithAlgorithm to fail sometimes -- in fact, it will fail
+    // for all algorithms if we're targeting < sm_50.  But because we pass a
+    // non-null ProfileResult, DoGemmWithAlgorithm should always return true,
+    // and the actual success-ness is returned in ProfileResult::is_valid.
+    CHECK(RunGemm(gemm, backend_config, lhs_buffer, rhs_buffer, output_buffer,
+                  stream,
+                  /*implements_whole_instruction=*/true,
+                  /*profiler=*/nullptr,
+                  /*profile_result=*/&profile_result, algorithm)
+              .ok());
 
-    results.emplace_back();
-    AutotuneResult& result = results.back();
-    result.mutable_gemm()->set_algorithm(profile_result.algorithm());
-
-    if (!profile_result.is_valid()) {  // Unsupported algorithm.
-      result.mutable_failure()->set_kind(AutotuneResult::DISQUALIFIED);
+    if (!profile_result.is_valid()) {
+      // Unsupported algorithm.
       continue;
     }
 
-    VLOG(2) << "gemm algorithm " << profile_result.algorithm() << " took "
-            << profile_result.elapsed_time_in_ms() << "ms";
+    profile_results.emplace_back();
+    AutotuneResult& result = profile_results.back();
+    result.mutable_gemm()->set_algorithm(algorithm);
 
-    *result.mutable_run_time() = tsl::proto_utils::ToDurationProto(
+    VLOG(2) << "cublas gemm algorithm " << algorithm << " took "
+            << profile_result.elapsed_time_in_ms() << "ms" << std::endl;
+
+    *result.mutable_run_time() = tensorflow::proto_utils::ToDurationProto(
         absl::Milliseconds(profile_result.elapsed_time_in_ms()));
 
-    if (!autotune_config.should_check_correctness()) {
-      continue;
-    }
-
     TF_ASSIGN_OR_RETURN(
-        se::RedzoneAllocator::RedzoneCheckStatus rz_check_status,
+        se::cuda::RedzoneAllocator::RedzoneCheckStatus rz_check_status,
         allocator.CheckRedzones());
-
     if (!rz_check_status.ok()) {
       result.mutable_failure()->set_kind(AutotuneResult::REDZONE_MODIFIED);
       *result.mutable_failure()->mutable_msg() =
           rz_check_status.RedzoneFailureMsg();
-      LOG(ERROR) << "Detected out-of-bounds write in gemm buffer";
-      CHECK(!autotune_config.should_crash_on_check_failure);
+      LOG(ERROR) << "Detected cuBLAS out-of-bounds write in gemm buffer";
+      CHECK(!crash_on_checking_failure);
       continue;
     }
 
-    if (!reference_algorithm) {
-      stream->ThenMemcpy(&reference_buffer, output_buffer,
+    if (!first_algorithm) {
+      // First run: set the reference result buffer.
+      CHECK(reference_result_buffer.size() == output_buffer.size());
+      stream->ThenMemcpy(&reference_result_buffer, output_buffer,
                          output_buffer.size());
-      reference_algorithm = profile_result.algorithm();
+      first_algorithm.emplace(algorithm);
     } else {
       // Perform the comparison.
-      TF_ASSIGN_OR_RETURN(
-          bool outputs_match,
-          comparator.CompareEqual(stream, output_buffer, reference_buffer));
-      if (!outputs_match) {
+      TF_ASSIGN_OR_RETURN(bool compare_result,
+                          comparator.CompareEqual(stream, output_buffer,
+                                                  reference_result_buffer));
+      if (!compare_result) {
         LOG(ERROR) << "Results mismatch between different GEMM algorithms. "
-                   << "This is likely a bug/unexpected loss of precision.";
-        CHECK(!autotune_config.should_crash_on_check_failure);
+                   << "This is likely a bug/unexpected loss of precision "
+                   << "in cuBLAS.";
+        CHECK(!crash_on_checking_failure);
 
         result.mutable_failure()->set_kind(AutotuneResult::WRONG_RESULT);
         result.mutable_failure()->mutable_reference_gemm()->set_algorithm(
-            *reference_algorithm);
+            *first_algorithm);
       }
     }
   }
 
-  if (!autotune_config.should_crash_on_check_failure) {
-    tensorflow::AutotuningLog log;
-    for (const AutotuneResult& result : results) {
-      *log.add_results() = result;
-    }
-    tsl::Logger::GetSingleton()->LogProto(log);
+  tensorflow::AutotuningLog log;
+  for (const AutotuneResult& profile : profile_results) {
+    *log.add_results() = profile;
+  }
+  if (!crash_on_checking_failure) {
+    tensorflow::Logger::GetSingleton()->LogProto(log);
   }
 
-  StatusOr<AutotuneResult> best =
-      PickBestResult(results, gemm_str, hlo_module_config);
-  if (best.ok()) {
-    for (size_t i = 0; i < results.size(); ++i) {
-      if (best->gemm().algorithm() == results[i].gemm().algorithm()) {
-        return {i};
-      }
-    }
-    return InternalError("unknown best algorithm");
+  // Choose fastest correct GEMM, but allow for incorrect results (since the
+  // reference result is chosen arbitrary).
+  auto has_failure = [](const AutotuneResult& r) {
+    return r.has_failure() &&
+           r.failure().kind() != AutotuneResult::WRONG_RESULT;
+  };
+
+  auto result_comparison_key = [&has_failure](const AutotuneResult& r) {
+    return std::make_tuple(
+        has_failure(r),
+        tensorflow::proto_utils::FromDurationProto(r.run_time()));
+  };
+  const auto& best_result = absl::c_min_element(
+      profile_results,
+      [&](const AutotuneResult& lhs, const AutotuneResult& rhs) {
+        return result_comparison_key(lhs) < result_comparison_key(rhs);
+      });
+
+  if (best_result != profile_results.end() && !has_failure(*best_result)) {
+    return {best_result->gemm().algorithm()};
   }
 
-  LOG(WARNING) << "Failed to find best cuBLAS algorithm, GEMM performance "
-                  "might be suboptimal: "
-               << best.status();
-  return {std::nullopt};
+  VLOG(1) << "Unable to autotune cuBLAS gemm on stream " << stream
+          << " none of the " << algorithms.size() << " ran successfully";
+  return {absl::nullopt};
 }
 
-StatusOr<std::optional<size_t>> GetBestBlasAlgorithm(
-    se::Stream* stream, se::RedzoneAllocator& allocator,
-    std::optional<std::string_view> gemm_str,
-    const AutotuneConfig& autotune_config, se::DeviceMemoryBase lhs_buffer,
+static StatusOr<absl::optional<se::blas::AlgorithmType>> DoGemmAutotune(
+    const HloInstruction* instr, const HloInstruction* lhs,
+    const HloInstruction* rhs, se::DeviceMemoryBase lhs_buffer,
     se::DeviceMemoryBase rhs_buffer, se::DeviceMemoryBase output_buffer,
-    absl::Span<const se::blas::AlgorithmType> algorithms,
-    const Shape& output_shape, const HloModuleConfig& hlo_module_config,
-    double beta,
-    const std::function<StatusOr<se::blas::ProfileResult>(
-        const se::blas::AlgorithmType&)>& run_benchmark) {
-  TF_ASSIGN_OR_RETURN(
-      std::optional<size_t> result,
-      GetBestAlgorithm<se::blas::AlgorithmType>(
-          stream, allocator, gemm_str, autotune_config, lhs_buffer, rhs_buffer,
-          output_buffer, algorithms, output_shape, hlo_module_config, beta,
-          run_benchmark));
+    se::DeviceMemoryBase reference_result_buffer, se::Stream* stream,
+    bool crash_on_checking_failure, const se::cuda::RedzoneAllocator& allocator,
+    const BufferComparator& comparator) {
+  // Don't run autotuning concurrently on the same GPU.
+  tensorflow::mutex_lock gpu_lock = LockGpu(stream->parent());
+
+  GemmBackendConfig gemm_config =
+      instr->backend_config<GemmBackendConfig>().ValueOrDie();
+
+  GemmCacheKey key =
+      std::make_tuple(stream->parent(), lhs->shape(), rhs->shape(),
+                      instr->shape(), gemm_config.SerializeAsString());
+
+  tensorflow::mutex_lock cache_lock(autotune_cache_mu);
+  auto it = autotune_cache.find(key);
+  int64 autotuning_requests = cache_hits + cache_misses;
+  if (autotuning_requests && autotuning_requests % 10 == 0) {
+    VLOG(2) << "Autotuning cache hits/(hits + misses): " << cache_hits << "/"
+            << autotuning_requests;
+  }
+
+  if (it != autotune_cache.end()) {
+    cache_hits++;
+    VLOG(4) << "Autotuning cache hit, using algorithm: "
+            << (it->second.has_value() ? absl::StrCat(it->second.value())
+                                       : "<generic>");
+    return it->second;
+  }
+  cache_misses++;
+  VLOG(4) << "Autotuning cache miss";
+
+  int64 batch_size = gemm_config.batch_size();
+  absl::optional<se::blas::AlgorithmType> result;
+  if (batch_size != 1) {
+    // TODO(b/112111608): Implement auto tune for batched gemm.
+    VLOG(2) << "Batch size is non-singular, using generic algorithm";
+    result = absl::nullopt;
+  } else {
+    TF_ASSIGN_OR_RETURN(
+        result,
+        DoUncachedGemmAutotune(instr, lhs_buffer, rhs_buffer, output_buffer,
+                               reference_result_buffer, stream, allocator,
+                               comparator, crash_on_checking_failure));
+  }
+
+  CHECK(autotune_cache.emplace(key, result).second);
   return result;
 }
 
-namespace {
-
-StatusOr<se::cuda::BlasLt::Epilogue> AsBlasLtEpilogue(
-    GemmBackendConfig_Epilogue epilogue) {
-  switch (epilogue) {
-    case GemmBackendConfig::DEFAULT:
-      return se::cuda::BlasLt::Epilogue::kDefault;
-    case GemmBackendConfig::RELU:
-      return se::cuda::BlasLt::Epilogue::kReLU;
-    case GemmBackendConfig::GELU:
-      return se::cuda::BlasLt::Epilogue::kGELU;
-    case GemmBackendConfig::GELU_AUX:
-      return se::cuda::BlasLt::Epilogue::kGELUWithAux;
-    case GemmBackendConfig::BIAS:
-      return se::cuda::BlasLt::Epilogue::kBias;
-    case GemmBackendConfig::BIAS_RELU:
-      return se::cuda::BlasLt::Epilogue::kBiasThenReLU;
-    case GemmBackendConfig::BIAS_GELU:
-      return se::cuda::BlasLt::Epilogue::kBiasThenGELU;
-    case GemmBackendConfig::BIAS_GELU_AUX:
-      return se::cuda::BlasLt::Epilogue::kBiasThenGELUWithAux;
-    default:
-      return InternalError("Unsupported Epilogue.");
-  }
-}
-
-StatusOr<se::DeviceMemoryBase> CreateBuffer(se::RedzoneAllocator& allocator,
-                                            const Shape& shape,
-                                            const AutotuneConfig& config,
-                                            int64_t& rng_state) {
-  TF_ASSIGN_OR_RETURN(se::DeviceMemoryBase buffer,
-                      allocator.AllocateBytes(ShapeUtil::ByteSizeOf(shape)));
-  if (config.should_init_buffers()) {
-    InitializeBuffer(allocator.stream(), shape.element_type(), &rng_state,
-                     buffer);
-  }
-  return buffer;
-}
-
-StatusOr<se::DeviceMemoryBase> CreateBuffer(se::RedzoneAllocator& allocator,
-                                            const HloInstruction& op,
-                                            const AutotuneConfig& config,
-                                            int64_t& rng_state) {
-  return CreateBuffer(allocator, op.shape(), config, rng_state);
-}
-
-static absl::Mutex autotune_cache_mu(absl::kConstInit);
-static auto& autotune_cache ABSL_GUARDED_BY(autotune_cache_mu) =
-    *new absl::flat_hash_map<AutotuneCacheKey,
-                             std::optional<se::blas::AlgorithmType>>();
-static int64_t autotune_cache_hits ABSL_GUARDED_BY(autotune_cache_mu) = 0;
-static int64_t autotune_cache_misses ABSL_GUARDED_BY(autotune_cache_mu) = 0;
-
-#if (defined(GOOGLE_CUDA) && GOOGLE_CUDA)
-
-StatusOr<std::optional<se::blas::AlgorithmType>> DoGemmAutotune(
-    const HloInstruction* gemm, const GemmBackendConfig& gemm_config,
-    se::DeviceMemoryAllocator* allocator, se::Stream* stream) {
-  VLOG(3) << "Starting autotune of GemmThunk " << gemm->ToString();
-
-  auto key = AutotuneCacheKeyFromInstruction(
-      gemm, stream->parent()->GetDeviceDescription().model_str());
-
-  {
-    absl::MutexLock lock(&autotune_cache_mu);
-    auto it = autotune_cache.find(key);
-    int64_t requests = autotune_cache_hits + autotune_cache_misses;
-    if (requests && requests % 10 == 0) {
-      VLOG(2) << "Autotuning cache hits/(hits + misses): "
-              << autotune_cache_hits << "/" << requests;
-    }
-
-    if (it != autotune_cache.end()) {
-      autotune_cache_hits++;
-      VLOG(4) << "Autotuning cache hit, using algorithm: "
-              << (it->second.has_value() ? absl::StrCat(*(it->second))
-                                         : "<generic>");
-      return it->second;
-    }
-    VLOG(4) << "Autotuning cache miss";
-    autotune_cache_misses++;
-  }
-
-  const DebugOptions& debug_options =
-      gemm->GetModule()->config().debug_options();
-  AutotuneConfig autotune_config = GetConfig(debug_options);
-
-  TF_ASSIGN_OR_RETURN(GemmConfig config, GemmConfig::For(gemm));
-  // Don't run autotuning concurrently on the same GPU.
-  absl::MutexLock gpu_lock(&GetGpuMutex(stream->parent()));
-
-  se::RedzoneAllocator buffer_allocator =
-      CreateRedzoneAllocator(stream, allocator, debug_options, autotune_config);
-
-  int64_t rng_state = 0;
-  TF_ASSIGN_OR_RETURN(se::DeviceMemoryBase lhs_buffer,
-                      CreateBuffer(buffer_allocator, *gemm->operand(0),
-                                   autotune_config, rng_state));
-  TF_ASSIGN_OR_RETURN(se::DeviceMemoryBase rhs_buffer,
-                      CreateBuffer(buffer_allocator, *gemm->operand(1),
-                                   autotune_config, rng_state));
-
-  const Shape& output_shape =
-      gemm->shape().IsTuple() ? gemm->shape().tuple_shapes(0) : gemm->shape();
-
-  TF_ASSIGN_OR_RETURN(
-      se::DeviceMemoryBase output_buffer,
-      CreateBuffer(buffer_allocator, output_shape, autotune_config, rng_state));
-
-  HloModuleConfig& hlo_module_config = gemm->GetModule()->config();
-  std::optional<se::blas::AlgorithmType> best_algorithm;
-  if (IsCublasLtMatmul(*gemm)) {
-    bool has_matrix_bias = config.beta != 0.;
-
-    TF_ASSIGN_OR_RETURN(bool has_vector_bias, cublas_lt::EpilogueAddsVectorBias(
-                                                  gemm_config.epilogue()));
-
-    TF_ASSIGN_OR_RETURN(
-        bool has_aux_output,
-        cublas_lt::EpilogueHasAuxiliaryOutput(gemm_config.epilogue()));
-
-    TF_ASSIGN_OR_RETURN(auto epilogue,
-                        AsBlasLtEpilogue(gemm_config.epilogue()));
-
-    se::DeviceMemoryBase bias_buffer;
-    if (has_vector_bias) {
-      TF_ASSIGN_OR_RETURN(bias_buffer,
-                          CreateBuffer(buffer_allocator,
-                                       *gemm->operand(has_matrix_bias ? 3 : 2),
-                                       autotune_config, rng_state));
-    }
-    se::DeviceMemoryBase a_scale_buffer, b_scale_buffer, c_scale_buffer,
-        d_scale_buffer, d_amax_buffer;
-
-    se::DeviceMemoryBase aux_buffer;
-    if (has_aux_output) {
-      TF_ASSIGN_OR_RETURN(
-          aux_buffer,
-          CreateBuffer(buffer_allocator, gemm->shape().tuple_shapes(1),
-                       autotune_config, rng_state));
-    }
-
-    TF_ASSIGN_OR_RETURN(auto plan,
-                        cublas_lt::MatmulPlan::From(config, epilogue));
-    TF_ASSIGN_OR_RETURN(
-        std::vector<se::cuda::BlasLt::MatmulAlgorithm> algorithms,
-        plan.GetAlgorithms(stream));
-
-    TF_ASSIGN_OR_RETURN(
-        std::optional<size_t> best_algorithm_idx,
-        GetBestAlgorithm<se::cuda::BlasLt::MatmulAlgorithm>(
-            stream, buffer_allocator, gemm->ToString(), autotune_config,
-            lhs_buffer, rhs_buffer, output_buffer, algorithms, output_shape,
-            hlo_module_config, gemm_config.beta(),
-            [&](const se::cuda::BlasLt::MatmulAlgorithm& algorithm)
-                -> StatusOr<se::blas::ProfileResult> {
-              se::OwningScratchAllocator<> scratch_allocator(
-                  stream->parent()->device_ordinal(), allocator);
-              se::blas::ProfileResult profile_result;
-              TF_RETURN_IF_ERROR(plan.ExecuteOnStream(
-                  stream, lhs_buffer, rhs_buffer, output_buffer, output_buffer,
-                  bias_buffer, aux_buffer, a_scale_buffer, b_scale_buffer,
-                  c_scale_buffer, d_scale_buffer, d_amax_buffer, algorithm,
-                  scratch_allocator, &profile_result));
-              return std::move(profile_result);
-            }));
-
-    TF_RET_CHECK(best_algorithm_idx) << "failed to auto-tune cublas_lt matmul";
-    best_algorithm = *best_algorithm_idx;
-  } else {
-    std::vector<se::blas::AlgorithmType> algorithms;
-    TF_RET_CHECK(stream->parent()->GetBlasGemmAlgorithms(stream, &algorithms));
-
-    TF_ASSIGN_OR_RETURN(std::optional<size_t> best_algorithm_idx,
-                        GetBestBlasAlgorithm(
-                            stream, buffer_allocator, gemm->ToString(),
-                            autotune_config, lhs_buffer, rhs_buffer,
-                            output_buffer, algorithms, output_shape,
-                            hlo_module_config, gemm_config.beta(),
-                            [&](const se::blas::AlgorithmType& algorithm)
-                                -> StatusOr<se::blas::ProfileResult> {
-                              se::blas::ProfileResult profile_result;
-                              // We expect GemmWithAlgorithm to fail sometimes
-                              // -- in fact, it will fail for all algorithms if
-                              // we're targeting < sm_50.  But because we pass a
-                              // non-null ProfileResult, DoGemmWithAlgorithm
-                              // should always return true, and the actual
-                              // success-ness is returned in
-                              // ProfileResult::is_valid.
-                              TF_RETURN_IF_ERROR(RunGemm(
-                                  config, lhs_buffer, rhs_buffer, output_buffer,
-                                  stream, algorithm, &profile_result));
-                              return std::move(profile_result);
-                            }));
-
-    if (best_algorithm_idx) best_algorithm = algorithms[*best_algorithm_idx];
-  }
-
-  // Insert our result into the cache.  After we released the lock on
-  // autotune_cache_mu, another autotuning job may have run for this same key on
-  // another GPU on the machine.  If so, use its result.
-  absl::MutexLock lock(&autotune_cache_mu);
-  auto [it, inserted] = autotune_cache.emplace(key, best_algorithm);
-  return it->second;
-}
-
-StatusOr<bool> RunOnInstruction(HloInstruction* instr, DeviceConfig config) {
-  se::StreamExecutor* executor = config.stream_exec;
-  se::DeviceMemoryAllocator* allocator = config.allocator;
+static StatusOr<bool> RunOnInstruction(HloInstruction* instr,
+                                       se::StreamExecutor* executor,
+                                       se::DeviceMemoryAllocator* allocator) {
   if (allocator == nullptr) {
     allocator = executor->GetAllocator();
   }
-  TF_ASSIGN_OR_RETURN(se::Stream* const stream,
-                      allocator->GetStream(executor->device_ordinal()));
+  absl::optional<se::Stream> stream_opt;
+  se::Stream* stream = [&]() {
+    if (allocator->GetStream()) {
+      return allocator->GetStream();
+    }
+    stream_opt.emplace(executor);
+    stream_opt->Init();
+    return &stream_opt.value();
+  }();
+
+  const HloModuleConfig& hlo_module_config = instr->GetModule()->config();
+  se::cuda::RedzoneAllocator input_output_allocator(
+      stream, allocator, PtxOptsFromConfig(hlo_module_config));
+
+  BufferComparator comparator(instr->shape(), hlo_module_config);
+
+  int64 rng_state = 0;
+  auto get_initialized_buffer =
+      [&](const HloInstruction* op) -> StatusOr<se::DeviceMemoryBase> {
+    TF_ASSIGN_OR_RETURN(se::DeviceMemoryBase buffer,
+                        input_output_allocator.AllocateBytes(
+                            ShapeUtil::ByteSizeOf(op->shape())));
+    InitializeFloatBuffer(stream, op->shape().element_type(), &rng_state,
+                          buffer);
+    return buffer;
+  };
 
   GemmBackendConfig gemm_config =
-      instr->backend_config<GemmBackendConfig>().value();
+      instr->backend_config<GemmBackendConfig>().ValueOrDie();
+  const HloInstruction* lhs = instr->operand(0);
+  const HloInstruction* rhs = instr->operand(1);
 
-  TF_ASSIGN_OR_RETURN(std::optional<se::blas::AlgorithmType> gemm_algorithm,
-                      DoGemmAutotune(instr, gemm_config, allocator, stream));
+  TF_ASSIGN_OR_RETURN(se::DeviceMemoryBase lhs_buffer,
+                      get_initialized_buffer(lhs));
+  TF_ASSIGN_OR_RETURN(se::DeviceMemoryBase rhs_buffer,
+                      get_initialized_buffer(rhs));
+  TF_ASSIGN_OR_RETURN(se::DeviceMemoryBase output_buffer,
+                      get_initialized_buffer(instr));
+  TF_ASSIGN_OR_RETURN(se::DeviceMemoryBase reference_result_buffer,
+                      get_initialized_buffer(instr));
+
+  const DebugOptions& debug_options =
+      instr->GetModule()->config().debug_options();
+
+  const bool crash_on_checking_failure =
+      debug_options.xla_gpu_crash_on_verification_failures();
+
+  TF_ASSIGN_OR_RETURN(
+      absl::optional<se::blas::AlgorithmType> gemm_algorithm,
+      DoGemmAutotune(instr, lhs, rhs, lhs_buffer, rhs_buffer, output_buffer,
+                     reference_result_buffer, stream, crash_on_checking_failure,
+                     input_output_allocator, comparator));
 
   // We update instruction->backend_config(); if no algorithms are supported,
   // a different API is used, which does not require specifying an algorithm.
   GemmBackendConfig updated_config = gemm_config;
-
-  // We only set the 'algorithm' field on non-Ampere architectures, as for
-  // Ampere it's ignored in any case.
-  if (gemm_algorithm &&
-      !executor->GetDeviceDescription().cuda_compute_capability().IsAtLeast(
-          se::CudaComputeCapability::AMPERE)) {
-    VLOG(4) << "GEMM autotuning picked algorithm " << *gemm_algorithm << " for "
-            << instr->name();
+  if (gemm_algorithm) {
     updated_config.set_selected_algorithm(*gemm_algorithm);
   }
   TF_RETURN_IF_ERROR(instr->set_backend_config(updated_config));
   return updated_config.SerializeAsString() != gemm_config.SerializeAsString();
 }
 
-#endif
-
-// Do Gemm Autotune without stream executor. Use results from autotune cache
-// only.
-StatusOr<bool> RunOnInstruction(HloInstruction* gemm, DevicelessConfig config) {
-  VLOG(3) << "Loading the autotune result of GemmThunk " << gemm->ToString();
-
-  auto key = AutotuneCacheKeyFromInstruction(gemm, config.model_str);
-
-  // Load selected algorithm from the autotune cache.
-  std::optional<se::blas::AlgorithmType> algorithm;
-  {
-    absl::MutexLock lock(&autotune_cache_mu);
-    if (auto it = autotune_cache.find(key); it != autotune_cache.end()) {
-      VLOG(4) << "AOT autotuning cache hit, using algorithm: "
-              << (it->second.has_value() ? absl::StrCat(*(it->second))
-                                         : "<generic>");
-      algorithm = it->second;
-    }
-    VLOG(4) << "AOT autotuning cache miss";
-  }
-
-  se::CudaComputeCapability capability = config.cuda_compute_capability;
-  GemmBackendConfig gemm_config =
-      gemm->backend_config<GemmBackendConfig>().value();
-  GemmBackendConfig updated_config = gemm_config;
-
-  // We only set the 'algorithm' field on non-Ampere architectures, as for
-  // Ampere it's ignored in any case.
-  if (!capability.IsAtLeast(se::CudaComputeCapability::AMPERE)) {
-    if (algorithm) {
-      updated_config.set_selected_algorithm(*algorithm);
-    } else {
-      updated_config.set_selected_algorithm(se::blas::kRuntimeAutotuning);
-    }
-  }
-  TF_RETURN_IF_ERROR(gemm->set_backend_config(updated_config));
-  return updated_config.SerializeAsString() != gemm_config.SerializeAsString();
-}
-
-StatusOr<bool> RunOnComputation(HloComputation* computation,
-                                AutotuningConfig config) {
+static StatusOr<bool> RunOnComputation(HloComputation* computation,
+                                       se::StreamExecutor* se,
+                                       se::DeviceMemoryAllocator* allocator) {
   bool changed = false;
   for (HloInstruction* instr : computation->instructions()) {
     if (IsCublasGemm(*instr)) {
-      bool result;
-      if (auto device_config = std::get_if<DeviceConfig>(&config)) {
-#if (defined(GOOGLE_CUDA) && GOOGLE_CUDA)
-        TF_ASSIGN_OR_RETURN(result, RunOnInstruction(instr, *device_config));
-#else
-        LOG(FATAL) << "GPU-enabled build is required to run autotuning";
-#endif
-      } else {
-        TF_ASSIGN_OR_RETURN(
-            result,
-            RunOnInstruction(instr, std::get<DevicelessConfig>(config)));
-      }
+      TF_ASSIGN_OR_RETURN(bool result, RunOnInstruction(instr, se, allocator));
       changed |= result;
     }
   }
   return changed;
 }
 
-}  // namespace
+StatusOr<bool> GemmAlgorithmPicker::Run(HloModule* module) {
+  XLA_SCOPED_LOGGING_TIMER("GemmAlgorithmPicker");
 
-void GemmAlgorithmPicker::ClearAutotuneResults() {
-  absl::MutexLock lock(&autotune_cache_mu);
-  autotune_cache.clear();
-}
-
-Status GemmAlgorithmPicker::WriteAutotuneResults(AutotuneResults* results) {
-  absl::MutexLock lock(&autotune_cache_mu);
-
-  for (const auto& [k, result] : autotune_cache) {
-    // For now, we don't cache "failed to autotune" results, because we don't
-    // have a good way to represent them in the proto.
-    if (!result.has_value()) continue;
-
-    const auto& [model_str, hlo] = k;
-    auto& entry = *results->add_dots();
-    entry.set_device(model_str);
-    entry.set_hlo(hlo);
-    entry.mutable_result()->mutable_gemm()->set_algorithm(*result);
-  }
-
-  // Sort the results so they're deterministic.
-  std::sort(results->mutable_dots()->pointer_begin(),
-            results->mutable_dots()->pointer_end(),
-            [](const auto* a, const auto* b) {
-              return std::make_pair(absl::string_view(a->device()),
-                                    absl::string_view(a->hlo())) <
-                     std::make_pair(absl::string_view(b->device()),
-                                    absl::string_view(b->hlo()));
-            });
-  return OkStatus();
-}
-
-Status GemmAlgorithmPicker::LoadAutotuneResults(
-    const AutotuneResults& results) {
-  absl::MutexLock lock(&autotune_cache_mu);
-  for (const auto& result : results.dots()) {
-    autotune_cache[std::make_tuple(result.device(), result.hlo())] =
-        result.result().gemm().algorithm();
-  }
-  return OkStatus();
-}
-
-StatusOr<bool> GemmAlgorithmPicker::Run(
-    HloModule* module,
-    const absl::flat_hash_set<absl::string_view>& execution_threads) {
-  XLA_SCOPED_LOGGING_TIMER(
-      absl::StrCat("GemmAlgorithmPicker for ", module->name()));
-
-  if (module->config().debug_options().xla_gpu_autotune_level() == 0) {
+  if (module->config().debug_options().xla_gpu_disable_autotune()) {
     VLOG(2) << "GEMM auto-tuning disabled, GemmAlgorithmPicker returning early";
     return false;
   }
 
   bool changed = false;
-  for (HloComputation* computation :
-       module->MakeNonfusionComputations(execution_threads)) {
-    TF_ASSIGN_OR_RETURN(bool result, RunOnComputation(computation, config_));
+  for (HloComputation* computation : module->MakeNonfusionComputations()) {
+    TF_ASSIGN_OR_RETURN(
+        bool result, RunOnComputation(computation, stream_exec_, allocator_));
     changed |= result;
   }
   return changed;

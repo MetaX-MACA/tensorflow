@@ -18,7 +18,7 @@ limitations under the License.
 #include "tensorflow/compiler/xla/layout_util.h"
 #include "tensorflow/compiler/xla/shape_util.h"
 #include "tensorflow/compiler/xla/util.h"
-#include "tensorflow/tsl/platform/logging.h"
+#include "tensorflow/core/platform/logging.h"
 
 namespace xla {
 
@@ -29,7 +29,7 @@ Status ShapeLayout::CopyLayoutFromShape(const Shape& other_shape) {
                            ShapeUtil::HumanString(shape()));
   }
   shape_ = other_shape;
-  return OkStatus();
+  return Status::OK();
 }
 
 Status ShapeLayout::AssignLayoutToShape(Shape* to_shape) const {
@@ -39,7 +39,7 @@ Status ShapeLayout::AssignLayoutToShape(Shape* to_shape) const {
                            ShapeUtil::HumanString(shape()));
   }
   *to_shape = shape_;
-  return OkStatus();
+  return Status::OK();
 }
 
 void ShapeLayout::SetToDefaultLayout() {
@@ -47,32 +47,8 @@ void ShapeLayout::SetToDefaultLayout() {
 }
 
 bool ShapeLayout::MatchesLayoutInShape(const Shape& shape,
-                                       bool minor_to_major_only,
-                                       bool ignore_fully_empty_tiling) const {
-  auto equal = Shape::Equal().IgnoreDynamicDimension();
-  if (ignore_fully_empty_tiling) {
-    bool fully_empty_tiling = true;
-    auto check_tiling = [&fully_empty_tiling](const Shape& subshape,
-                                              const xla::ShapeIndex& index) {
-      if (!fully_empty_tiling) {
-        return;
-      }
-      if (subshape.IsArray() && !subshape.layout().tiles().empty()) {
-        fully_empty_tiling = false;
-      }
-    };
-    ShapeUtil::ForEachSubshape(shape, check_tiling);
-    if (fully_empty_tiling) {
-      equal.MinorToMajorOnlyInLayout();
-    } else {
-      fully_empty_tiling = true;
-      // Check the other shape.
-      ShapeUtil::ForEachSubshape(shape_, check_tiling);
-      if (fully_empty_tiling) {
-        equal.MinorToMajorOnlyInLayout();
-      }
-    }
-  }
+                                       bool minor_to_major_only) const {
+  auto equal = Shape::Equal();
   if (minor_to_major_only) {
     equal.MinorToMajorOnlyInLayout();
   }
@@ -80,8 +56,8 @@ bool ShapeLayout::MatchesLayoutInShape(const Shape& shape,
 }
 
 const Layout& ShapeLayout::layout() const {
-  DCHECK(LayoutIsSet());
-  DCHECK(!shape_.IsTuple());
+  CHECK(LayoutIsSet());
+  CHECK(!shape_.IsTuple());
   return shape_.layout();
 }
 
@@ -90,25 +66,26 @@ void ShapeLayout::Clear() { LayoutUtil::ClearLayout(&shape_); }
 bool ShapeLayout::LayoutIsSet() const { return LayoutUtil::HasLayout(shape_); }
 
 void ShapeLayout::ResetLayout(const Layout& layout) {
-  DCHECK(!shape_.IsTuple());
-  DCHECK(!shape_.IsOpaque());
+  CHECK(!shape_.IsTuple());
+  CHECK(!shape_.IsOpaque());
   *shape_.mutable_layout() = layout;
-  TF_DCHECK_OK(ShapeUtil::ValidateShape(shape_));
+  TF_CHECK_OK(ShapeUtil::ValidateShape(shape_));
 }
 
 void ShapeLayout::ResetLayout(const Layout& layout,
                               ShapeIndexView shape_index) {
+  CHECK(shape_.IsTuple());
   *ShapeUtil::GetMutableSubshape(&shape_, shape_index)->mutable_layout() =
       layout;
-  TF_DCHECK_OK(ShapeUtil::ValidateShape(shape_));
+  TF_CHECK_OK(ShapeUtil::ValidateShape(shape_));
 }
 
 bool ShapeLayout::operator==(const ShapeLayout& other) const {
-  return Shape::Equal().IgnoreDynamicDimension()(shape_, other.shape_);
+  return ShapeUtil::Equal(shape_, other.shape_);
 }
 
 bool ShapeLayout::operator!=(const ShapeLayout& other) const {
-  return !Shape::Equal().IgnoreDynamicDimension()(shape_, other.shape_);
+  return !ShapeUtil::Equal(shape_, other.shape_);
 }
 
 }  // namespace xla

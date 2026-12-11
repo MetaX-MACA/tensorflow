@@ -14,6 +14,10 @@
 # ==============================================================================
 """Test cases for eager execution using XLA."""
 
+from __future__ import absolute_import
+from __future__ import division
+from __future__ import print_function
+
 import numpy as np
 
 from tensorflow.compiler.tests import xla_test
@@ -21,15 +25,14 @@ from tensorflow.core.protobuf import config_pb2
 from tensorflow.python.eager import backprop
 from tensorflow.python.eager import context
 from tensorflow.python.eager import def_function
+from tensorflow.python.eager import function
 from tensorflow.python.framework import constant_op
 from tensorflow.python.framework import dtypes
-from tensorflow.python.framework import indexed_slices
 from tensorflow.python.framework import ops
 from tensorflow.python.layers import convolutional
 from tensorflow.python.layers import pooling
 from tensorflow.python.ops import array_ops
-from tensorflow.python.ops import array_ops_stack  # pylint: disable=g-direct-tensorflow-import
-from tensorflow.python.ops import cond
+from tensorflow.python.ops import control_flow_ops
 from tensorflow.python.ops import embedding_ops
 from tensorflow.python.ops import functional_ops
 from tensorflow.python.ops import gen_random_ops
@@ -37,7 +40,6 @@ from tensorflow.python.ops import init_ops
 from tensorflow.python.ops import math_ops
 from tensorflow.python.ops import nn_ops
 from tensorflow.python.ops import resource_variable_ops
-from tensorflow.python.ops import while_loop
 from tensorflow.python.platform import googletest
 from tensorflow.python.training import adam
 
@@ -69,7 +71,7 @@ class EagerTest(xla_test.XLATestCase):
   def testExecuteListOutputLen0(self):
     with self.test_scope():
       empty = constant_op.constant([], dtype=dtypes.float32)
-      result = array_ops_stack.unstack(empty, 0)
+      result = array_ops.unstack(empty, 0)
       self.assertTrue(isinstance(result, list))
       self.assertEqual(0, len(result))
 
@@ -280,7 +282,7 @@ class EagerTest(xla_test.XLATestCase):
         embedding = embedding_ops.embedding_lookup(embedding_matrix, [1])
         y = math_ops.reduce_sum(embedding)
       dy_dx = tape.gradient(y, embedding_matrix)
-      self.assertIsInstance(dy_dx, indexed_slices.IndexedSlices)
+      self.assertIsInstance(dy_dx, ops.IndexedSlices)
       optimizer = adam.AdamOptimizer(0.1)
       # The gradient application operations will run on CPU because optimizer
       # updates are always collocated with the variable.
@@ -300,7 +302,7 @@ class EagerFunctionTest(xla_test.XLATestCase):
 
   def testBasic(self):
     with self.test_scope():
-      matmul = def_function.function(math_ops.matmul)
+      matmul = function.defun(math_ops.matmul)
       t = constant_op.constant([[1.0, 2.0], [3.0, 4.0]])
       sq = matmul(t, t, transpose_a=True)
       self.assertAllEqual(sq.numpy().reshape(-1), [10, 14, 14, 20])
@@ -309,7 +311,7 @@ class EagerFunctionTest(xla_test.XLATestCase):
     if 'GPU' in self.device:
       # TODO(b/32333178)
       self.skipTest('Current implementation of RandomStandardNormal kernel '
-                    'is very slow on GPU, and has been denylisted.')
+                    'is very slow on GPU, and has been blacklisted.')
     with self.test_scope():
       data_format = 'channels_last'
       conv = convolutional.Conv2D(
@@ -322,7 +324,7 @@ class EagerFunctionTest(xla_test.XLATestCase):
       def model(x):
         x = conv(x)
         return pool(x)
-      model = def_function.function(model)
+      model = function.defun(model)
 
       x = array_ops.ones([1, 4, 4, 1])
       y = model(x)
@@ -332,7 +334,7 @@ class EagerFunctionTest(xla_test.XLATestCase):
     with self.test_scope():
       v = resource_variable_ops.ResourceVariable(1.0)
 
-      @def_function.function
+      @function.defun
       def f():
         return v.read_value()
 
@@ -344,12 +346,12 @@ class EagerFunctionTest(xla_test.XLATestCase):
       v = resource_variable_ops.ResourceVariable(1.0)
       w = resource_variable_ops.ResourceVariable(0.0)
 
-      @def_function.function(experimental_attributes={'_noinline': True})
+      @function.defun_with_attributes(attributes={'_noinline': True})
       def g(x):
         w.assign(w.read_value() + x)
         return v.read_value() + x * w.read_value()
 
-      @def_function.function(experimental_attributes={'_noinline': True})
+      @function.defun_with_attributes(attributes={'_noinline': True})
       def f():
         return g(1.0) + g(2.0) + g(3.0) + g(4.0) + g(5.0)
 
@@ -361,11 +363,11 @@ class EagerFunctionTest(xla_test.XLATestCase):
     with self.test_scope():
       v = resource_variable_ops.ResourceVariable(10.0)
 
-      @def_function.function(experimental_attributes={'_noinline': True})
+      @function.defun_with_attributes(attributes={'_noinline': True})
       def g():
         return v.read_value()
 
-      @def_function.function(experimental_attributes={'_noinline': True})
+      @function.defun_with_attributes(attributes={'_noinline': True})
       def f():
         return g() + g() + g() + g() + g()
 
@@ -375,11 +377,11 @@ class EagerFunctionTest(xla_test.XLATestCase):
     with self.test_scope():
       v = resource_variable_ops.ResourceVariable(0.0)
 
-      @def_function.function(experimental_attributes={'_noinline': True})
+      @function.defun_with_attributes(attributes={'_noinline': True})
       def g(x):
         v.assign(x)
 
-      @def_function.function(experimental_attributes={'_noinline': True})
+      @function.defun_with_attributes(attributes={'_noinline': True})
       def f():
         g(1.0)
         g(2.0)
@@ -398,7 +400,7 @@ class EagerFunctionTest(xla_test.XLATestCase):
         v.assign_add(1.0)
         return v
 
-      f = def_function.function(f)
+      f = function.defun(f)
 
       var = f(v)
       self.assertEqual(2.0, var.numpy())
@@ -410,7 +412,7 @@ class EagerFunctionTest(xla_test.XLATestCase):
       def f(v):
         return v.handle
 
-      f = def_function.function(f)
+      f = function.defun(f)
       handle = f(v)
       self.assertAllEqual(v.numpy(),
                           resource_variable_ops.read_variable_op(
@@ -424,7 +426,7 @@ class EagerFunctionTest(xla_test.XLATestCase):
       def f(v):
         return v.handle, 3.0 * v, v2.handle, v + v2
 
-      f = def_function.function(f)
+      f = function.defun(f)
       v1_handle, v1_times_3, v2_handle, variable_sum = f(v1)
       self.assertAllEqual(v1.numpy(),
                           resource_variable_ops.read_variable_op(
@@ -458,7 +460,7 @@ class EagerFunctionTest(xla_test.XLATestCase):
         d = r2 * v2
         return a, b, c, d
 
-      foo = def_function.function(foo)
+      foo = function.defun(foo)
 
       c1 = [0, 0]
       c2 = array_ops.ones([2], dtype=dtypes.int32)
@@ -480,7 +482,7 @@ class EagerFunctionTest(xla_test.XLATestCase):
     with self.test_scope():
       v0 = resource_variable_ops.ResourceVariable(5.0)
 
-      @def_function.function
+      @function.defun
       def f(x):
         x = v0 * v0 * x
         return x
@@ -497,7 +499,7 @@ class EagerFunctionTest(xla_test.XLATestCase):
     with self.test_scope():
       v0 = resource_variable_ops.ResourceVariable(5.0)
 
-      @def_function.function
+      @function.defun
       def f():
         x = constant_op.constant(1.0)
         with backprop.GradientTape() as tape:
@@ -511,7 +513,7 @@ class EagerFunctionTest(xla_test.XLATestCase):
   def testSliceInDefun(self):
     with self.test_scope():
 
-      @def_function.function
+      @function.defun
       def f(x, y):
         return x[0::2, y:, ...]
 
@@ -529,11 +531,11 @@ class EagerFunctionTest(xla_test.XLATestCase):
   def testNestedDefun(self):
     with self.test_scope():
 
-      @def_function.function
+      @function.defun
       def times_two(x):
         return 2. * x
 
-      @def_function.function
+      @function.defun
       def two_x_plus_1(x):
         return times_two(x) + 1.
 
@@ -545,12 +547,12 @@ class EagerFunctionTest(xla_test.XLATestCase):
     with self.test_scope():
       v0 = resource_variable_ops.ResourceVariable(5.0)
 
-      @def_function.function
+      @function.defun
       def g(x):
         x = v0 * x
         return x
 
-      @def_function.function
+      @function.defun
       def f(x):
         x = g(v0 * x)
         return x
@@ -564,12 +566,12 @@ class EagerFunctionTest(xla_test.XLATestCase):
     with self.test_scope():
       v0 = resource_variable_ops.ResourceVariable(5.0)
 
-      @def_function.function
+      @function.defun
       def g(x):
         x = v0 * x
         return x
 
-      @def_function.function
+      @function.defun
       def f(x):
         x = g(v0 * x)
         return x
@@ -587,12 +589,12 @@ class EagerFunctionTest(xla_test.XLATestCase):
       v0 = resource_variable_ops.ResourceVariable(5.0)
       v1 = resource_variable_ops.ResourceVariable(3.0)
 
-      @def_function.function
+      @function.defun
       def g(x):
         x = v1 * x
         return x
 
-      @def_function.function
+      @function.defun
       def f(x):
         x = g(v0 * x)
         return x
@@ -613,7 +615,7 @@ class EagerFunctionTest(xla_test.XLATestCase):
       def f(start):
         c = lambda x: math_ops.less(x, 13.0)
         b = lambda x: math_ops.add(x, 1.0)
-        return while_loop.while_loop(c, b, [start])
+        return control_flow_ops.while_loop(c, b, [start])
 
       y = f(constant_op.constant(3.0))
     self.assertEqual(13.0, y.numpy())
@@ -636,7 +638,7 @@ class EagerFunctionTest(xla_test.XLATestCase):
       def f(pred, value):
         fn1 = lambda: math_ops.add(value, 1.0)
         fn2 = lambda: math_ops.subtract(value, 1.0)
-        return cond.cond(pred, fn1, fn2)
+        return control_flow_ops.cond(pred, fn1, fn2)
 
       plus_one = f(constant_op.constant(True), constant_op.constant(10.0))
       minus_one = f(constant_op.constant(False), constant_op.constant(10.0))
@@ -673,7 +675,7 @@ class EagerFunctionTest(xla_test.XLATestCase):
       self.assertAllEqual([2., 4., 12., 48., 240., 1440.], self.evaluate(r))
 
   def testFeedDeviceMemoryToOpExpectingHostMemory(self):
-    @def_function.function
+    @function.defun
     def f(dims, value):
       return array_ops.fill(dims, value)
 
@@ -691,9 +693,9 @@ class EagerFunctionTest(xla_test.XLATestCase):
         return x, y
 
       wholly_compiled_f = def_function.function(f)
-      op_by_op_f = def_function.function(f, jit_compile=False)
+      op_by_op_f = def_function.function(f, experimental_compile=False)
 
-      x = array_ops.identity([0.0, 2.0], name='data')
+      x = constant_op.constant([0.0, 2.0], name='data')
 
       # When function is wholly compiled, all outputs will be on the
       # device on which it is run.
@@ -702,8 +704,8 @@ class EagerFunctionTest(xla_test.XLATestCase):
       self.assertAllEqual([0.0, 4.0], r_y)
       if context.executing_eagerly():
         # backing_device is only available for eager tensors.
-        self.assertRegex(r_x.backing_device, self.device)
-        self.assertRegex(r_y.backing_device, self.device)
+        self.assertRegexpMatches(r_x.backing_device, self.device)
+        self.assertRegexpMatches(r_y.backing_device, self.device)
 
       # When function is executed op-by-op, requested devices will be
       # respected.
@@ -712,8 +714,8 @@ class EagerFunctionTest(xla_test.XLATestCase):
       self.assertAllEqual([0.0, 4.0], r_y)
       if context.executing_eagerly():
         # backing_device is only available for eager tensors.
-        self.assertRegex(r_x.backing_device, self.device)
-        self.assertRegex(r_y.backing_device, 'device:CPU:0')
+        self.assertRegexpMatches(r_x.backing_device, self.device)
+        self.assertRegexpMatches(r_y.backing_device, 'device:CPU:0')
 
 
 class ExcessivePaddingTest(xla_test.XLATestCase):
@@ -747,7 +749,7 @@ class ExcessivePaddingTest(xla_test.XLATestCase):
   def testAsFunctionInput(self):
     with self.test_scope():
 
-      @def_function.function
+      @function.defun
       def f(x):
         return math_ops.reduce_sum(x, axis=2)
 
@@ -758,7 +760,7 @@ class ExcessivePaddingTest(xla_test.XLATestCase):
   def testAsFunctionOutput(self):
     with self.test_scope():
 
-      @def_function.function
+      @function.defun
       def f(x):
         return x * constant_op.constant(100 * [[[10.0, 2.0]]])
 

@@ -30,7 +30,7 @@ typedef Eigen::GpuDevice GPUDevice;
 
 template <typename T>
 __global__ void DiagGpuKernel(const int num_threads, const int64 size,
-                              const T* __restrict__ in, T* __restrict__ out) {
+                              const T* in, T* out) {
   GPU_1D_KERNEL_LOOP(index, num_threads) {
     // Fill the diagonal elements or set to zero in other place.
     if (index % (1 + size) == 0) {
@@ -47,7 +47,7 @@ struct DiagFunctor<GPUDevice, T> {
                                         const int64 size, const T* in, T* out) {
     // Empty tensor couldn't launch the kernel.
     if (size == 0) {
-      return OkStatus();
+      return Status::OK();
     }
 
     // GpuLaunchConfig uses an int for virtual_thread_count,
@@ -66,7 +66,7 @@ struct DiagFunctor<GPUDevice, T> {
         DiagGpuKernel<T>, diag_config.block_count, diag_config.thread_per_block,
         0, device.stream(), diag_config.virtual_thread_count, size, in, out));
 
-    return OkStatus();
+    return Status::OK();
   }
 };
 
@@ -76,12 +76,10 @@ template struct DiagFunctor<GPUDevice, int32>;
 template struct DiagFunctor<GPUDevice, int64>;
 template struct DiagFunctor<GPUDevice, complex64>;
 template struct DiagFunctor<GPUDevice, complex128>;
-template struct DiagFunctor<GPUDevice, Eigen::half>;
 
 template <typename T>
 __global__ void DiagPartGpuKernel(const int num_threads, const int64 size,
-                                  const T* __restrict__ in,
-                                  T* __restrict__ out) {
+                                  const T* in, T* out) {
   GPU_1D_KERNEL_LOOP(index, num_threads) {
     out[index] = in[(1 + size) * index];
   }
@@ -93,7 +91,7 @@ struct DiagPartFunctor<GPUDevice, T> {
                                         const int64 size, const T* in, T* out) {
     // Empty tensor couldn't launch the kernel.
     if (size == 0) {
-      return OkStatus();
+      return Status::OK();
     }
     const GPUDevice& device = context->eigen_device<GPUDevice>();
 
@@ -104,7 +102,7 @@ struct DiagPartFunctor<GPUDevice, T> {
                         diag_config.thread_per_block, 0, device.stream(),
                         diag_config.virtual_thread_count, size, in, out));
 
-    return OkStatus();
+    return Status::OK();
   }
 };
 
@@ -114,7 +112,6 @@ template struct DiagPartFunctor<GPUDevice, int32>;
 template struct DiagPartFunctor<GPUDevice, int64>;
 template struct DiagPartFunctor<GPUDevice, complex64>;
 template struct DiagPartFunctor<GPUDevice, complex128>;
-template struct DiagPartFunctor<GPUDevice, Eigen::half>;
 
 }  // end namespace functor
 }  // end namespace tensorflow

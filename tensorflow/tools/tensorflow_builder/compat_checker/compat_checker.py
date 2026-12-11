@@ -15,13 +15,23 @@
 # ==============================================================================
 """Checks if a set of configuration(s) is version and dependency compatible."""
 
-import configparser
+from __future__ import absolute_import
+from __future__ import division
+from __future__ import print_function
+
 import re
 import sys
 
-
+import six
 from tensorflow.python.platform import tf_logging as logging
 from tensorflow.python.util import tf_inspect
+
+# pylint: disable=g-import-not-at-top
+if six.PY2:
+  import ConfigParser
+else:
+  import configparser as ConfigParser
+# pylint: enable=g-import-not-at-top
 
 PATH_TO_DIR = "tensorflow/tools/tensorflow_builder/compat_checker"
 
@@ -110,8 +120,8 @@ def _get_func_name():
   return tf_inspect.stack()[1][3]
 
 
-class ConfigCompatChecker:
-  """Class that checks configuration versions and dependency compatibilities.
+class ConfigCompatChecker(object):
+  """Class that checks configuration versions and depencency compatibilities.
 
   `ConfigCompatChecker` checks a given set of configurations and their versions
   against supported versions and dependency rules defined in `.ini` config file.
@@ -174,7 +184,7 @@ class ConfigCompatChecker:
       """Prints a requirement and its components.
 
       Returns:
-        String that has concatenated information about a requirement.
+        String that has concantenated information about a requirement.
       """
       info = {
           "section": self._section,
@@ -194,7 +204,7 @@ class ConfigCompatChecker:
       req_str += "Range: {range}\n"
       req_str += "Exclude: {exclude}\n"
       req_str += "Include: {include}\n"
-      req_str += "Initialized: {init}\n\n"
+      req_str += "Initilalized: {init}\n\n"
 
       return req_str.format(**info)
 
@@ -208,7 +218,7 @@ class ConfigCompatChecker:
         [1] String that includes `range` indicating range syntax for defining
             a requirement.
               e.g. `range(1.0, 2.0) include(3.0) exclude(1.5)`
-        [2] List that includes individual supported versions or items.
+        [2] List that includes inidividual supported versions or items.
               e.g. [`1.0`, `3.0`, `7.1`]
 
       For a list type requirement, it directly stores the list to
@@ -370,11 +380,11 @@ class ConfigCompatChecker:
     curr_status = True
 
     # Initialize config parser for parsing version requirements file.
-    parser = configparser.ConfigParser()
+    parser = ConfigParser.ConfigParser()
     parser.read(self.req_file)
 
     if not parser.sections():
-      err_msg = "[Error] Empty config file. "
+      err_msg = "[Error] Empty confie file. "
       err_msg += "(file = %s, " % str(self.req_file)
       err_msg += "parser sectons = %s)" % str(parser.sections())
       self.error_msg.append(err_msg)
@@ -421,7 +431,7 @@ class ConfigCompatChecker:
             self.warning_msg.append(warn_msg)
 
           # Last dependency item may only or not have `]` depending
-          # on the indentation style in the config (.ini) file.
+          # on the identation style in the config (.ini) file.
           # If it has `[`, then either skip or remove from string.
           if spec_split[-1] == "]":
             spec_split = spec_split[:-1]
@@ -782,9 +792,9 @@ class ConfigCompatChecker:
       Boolean that is a status of the compatibility check result.
     """
     # Check if all `Required` configs are found in user configs.
-    usr_keys = list(self.usr_config.keys())
+    usr_keys = self.usr_config.keys()
 
-    for k in self.usr_config.keys():
+    for k in six.iterkeys(self.usr_config):
       if k not in usr_keys:
         err_msg = "[Error] Required config not found in user config."
         err_msg += "(required = %s, " % str(k)
@@ -796,13 +806,13 @@ class ConfigCompatChecker:
 
     # Parse each user config and validate its compatibility.
     overall_status = True
-    for config_name, spec in self.usr_config.items():
+    for config_name, spec in six.iteritems(self.usr_config):
       temp_status = True
       # Check under which section the user config is defined.
-      in_required = config_name in list(self.required.keys())
-      in_optional = config_name in list(self.optional.keys())
-      in_unsupported = config_name in list(self.unsupported.keys())
-      in_dependency = config_name in list(self.dependency.keys())
+      in_required = config_name in self.required.keys()
+      in_optional = config_name in self.optional.keys()
+      in_unsupported = config_name in self.unsupported.keys()
+      in_dependency = config_name in self.dependency.keys()
 
       # Add to warning if user config is not specified in the config file.
       if not (in_required or in_optional or in_unsupported or in_dependency):

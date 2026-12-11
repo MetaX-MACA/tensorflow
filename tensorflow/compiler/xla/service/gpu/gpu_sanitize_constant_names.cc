@@ -15,32 +15,34 @@ limitations under the License.
 
 #include "tensorflow/compiler/xla/service/gpu/gpu_sanitize_constant_names.h"
 
-#include <string>
+#include <memory>
+#include <set>
+#include <vector>
 
-#include "tensorflow/compiler/xla/hlo/ir/hlo_instruction.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_opcode.h"
+#include "tensorflow/compiler/xla/service/hlo_instruction.h"
+#include "tensorflow/compiler/xla/service/hlo_opcode.h"
 #include "tensorflow/compiler/xla/service/llvm_ir/buffer_assignment_util.h"
-#include "tensorflow/tsl/platform/logging.h"
-#include "tensorflow/tsl/platform/status.h"
+#include "tensorflow/core/lib/core/status.h"
+#include "tensorflow/core/platform/logging.h"
 
 namespace xla {
 
 namespace gpu {
 
-StatusOr<bool> GpuSanitizeConstantNames::Run(
-    HloModule* module,
-    const absl::flat_hash_set<absl::string_view>& execution_threads) {
+StatusOr<bool> GpuSanitizeConstantNames::Run(HloModule* module) {
   bool changed = false;
 
   NameUniquer instr_name_uniquer(/*separator=*/"_");
   // Collect the names used for the non-constant HLO instructions.+
-  for (HloComputation* computation : module->computations(execution_threads)) {
+  for (HloComputation* computation : module->computations()) {
     for (HloInstruction* instr : computation->instructions()) {
       if (instr->opcode() == HloOpcode::kConstant) {
         continue;
       }
 
+      const string& old_name = instr->name();
       instr->UniquifyName(&instr_name_uniquer);
+      CHECK_EQ(old_name, instr->name());
     }
   }
 
@@ -49,12 +51,12 @@ StatusOr<bool> GpuSanitizeConstantNames::Run(
   // change the names of non-constant instructions, that is, if a constant HLO
   // conflicts with a non-constant HLO, we change the name of the constant HLO
   // even though the non-constant HLO comes after in the HLO module.
-  for (HloComputation* computation : module->computations(execution_threads)) {
+  for (HloComputation* computation : module->computations()) {
     for (HloInstruction* instr : computation->instructions()) {
       if (instr->opcode() != HloOpcode::kConstant) {
         continue;
       }
-      std::string sanitized_name = llvm_ir::SanitizeConstantName(*instr);
+      string sanitized_name = llvm_ir::SanitizeConstantName(*instr);
       instr->SetAndSanitizeName(sanitized_name);
       instr->UniquifyName(&instr_name_uniquer);
       changed = true;

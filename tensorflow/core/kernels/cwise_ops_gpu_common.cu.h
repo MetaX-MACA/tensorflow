@@ -20,15 +20,15 @@ limitations under the License.
 #ifndef TENSORFLOW_CORE_KERNELS_CWISE_OPS_GPU_COMMON_CU_H_
 #define TENSORFLOW_CORE_KERNELS_CWISE_OPS_GPU_COMMON_CU_H_
 
-#define _USE_MATH_DEFINES
-#include <cmath>
+#define EIGEN_USE_GPU
+
 #include <complex>
 
-#define EIGEN_USE_GPU
 #include "tensorflow/core/framework/tensor_types.h"
 #include "tensorflow/core/kernels/cwise_ops.h"
-#include "tensorflow/core/platform/logging.h"
 #include "tensorflow/core/platform/types.h"
+
+#include "tensorflow/core/platform/logging.h"
 namespace tensorflow {
 namespace functor {
 
@@ -41,11 +41,7 @@ template <typename Functor>
 struct UnaryFunctor<GPUDevice, Functor> {
   void operator()(const GPUDevice& d, typename Functor::tout_type out,
                   typename Functor::tin_type in) {
-    MaybeWith32BitIndexing<GPUDevice>(
-        [&](auto out32, auto in32) {
-          out32.device(d) = in32.unaryExpr(typename Functor::func());
-        },
-        out, in);
+    To32Bit(out).device(d) = To32Bit(in).unaryExpr(typename Functor::func());
   }
 };
 
@@ -55,11 +51,8 @@ struct BinaryFunctor<GPUDevice, Functor, NDIMS, has_errors> {
   void operator()(const GPUDevice& d, typename Functor::tout_type out,
                   typename Functor::tin_type in0,
                   typename Functor::tin_type in1, bool* error) {
-    MaybeWith32BitIndexing<GPUDevice>(
-        [&](auto out32, auto in0_32, auto in1_32) {
-          out32.device(d) = in0_32.binaryExpr(in1_32, typename Functor::func());
-        },
-        out, in0, in1);
+    To32Bit(out).device(d) =
+        To32Bit(in0).binaryExpr(in1, typename Functor::func());
   }
 
   void Left(const GPUDevice& d, typename Functor::tout_type out,
@@ -69,11 +62,7 @@ struct BinaryFunctor<GPUDevice, Functor, NDIMS, has_errors> {
     typedef typename Functor::in_type Tin;
     typedef typename Functor::func Binary;
     typedef typename Eigen::internal::scalar_left<Tout, Tin, Binary> Unary;
-    MaybeWith32BitIndexing<GPUDevice>(
-        [&](auto out32, auto in32) {
-          out32.device(d) = in32.unaryExpr(Unary(scalar.data()));
-        },
-        out, in);
+    To32Bit(out).device(d) = To32Bit(in).unaryExpr(Unary(scalar.data()));
   }
 
   void Right(const GPUDevice& d, typename Functor::tout_type out,
@@ -83,11 +72,7 @@ struct BinaryFunctor<GPUDevice, Functor, NDIMS, has_errors> {
     typedef typename Functor::in_type Tin;
     typedef typename Functor::func Binary;
     typedef typename Eigen::internal::scalar_right<Tout, Tin, Binary> Unary;
-    MaybeWith32BitIndexing<GPUDevice>(
-        [&](auto out32, auto in32) {
-          out32.device(d) = in32.unaryExpr(Unary(scalar.data()));
-        },
-        out, in);
+    To32Bit(out).device(d) = To32Bit(in).unaryExpr(Unary(scalar.data()));
   }
 
   void BCast(const GPUDevice& d,
@@ -104,30 +89,18 @@ struct BinaryFunctor<GPUDevice, Functor, NDIMS, has_errors> {
       const bool bcast0_all_one = AllOne<NDIMS>(bcast0);
       const bool bcast1_all_one = AllOne<NDIMS>(bcast1);
       if (bcast0_all_one && !bcast1_all_one) {
-        MaybeWith32BitIndexing<GPUDevice>(
-            [&](auto out32, auto in0_32, auto in1_32) {
-              out32.device(d) =
-                  in0_32.binaryExpr(in1_32.broadcast(bcast1), func);
-            },
-            out, in0, in1);
+        To32Bit(out).device(d) =
+            To32Bit(in0).binaryExpr(To32Bit(in1).broadcast(bcast1), func);
         return;
       }
       if (!bcast0_all_one && bcast1_all_one) {
-        MaybeWith32BitIndexing<GPUDevice>(
-            [&](auto out32, auto in0_32, auto in1_32) {
-              out32.device(d) =
-                  in0_32.broadcast(bcast0).binaryExpr(in1_32, func);
-            },
-            out, in0, in1);
+        To32Bit(out).device(d) =
+            To32Bit(in0).broadcast(bcast0).binaryExpr(To32Bit(in1), func);
         return;
       }
     }
-    MaybeWith32BitIndexing<GPUDevice>(
-        [&](auto out32, auto in0_32, auto in1_32) {
-          out32.device(d) = in0_32.broadcast(bcast0).binaryExpr(
-              in1_32.broadcast(bcast1), func);
-        },
-        out, in0, in1);
+    To32Bit(out).device(d) = To32Bit(in0).broadcast(bcast0).binaryExpr(
+        To32Bit(in1).broadcast(bcast1), func);
   }
 };
 

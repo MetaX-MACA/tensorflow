@@ -14,7 +14,9 @@
 # ==============================================================================
 """Model script to test TF-TensorRT integration."""
 
-import unittest
+from __future__ import absolute_import
+from __future__ import division
+from __future__ import print_function
 
 import numpy as np
 
@@ -27,30 +29,7 @@ from tensorflow.python.ops import nn
 from tensorflow.python.platform import test
 
 
-class BatchMatMultTestBase(trt_test.TfTrtIntegrationTestBase):
-  """Base class for BatchMatMult tests."""
-
-  # Shape inference of BatchMatMultV2 doesn't work. Use static batch size.
-  def BuildParams(self, graph_fn, dtype, input_shapes, output_shapes):
-    return self.BuildParamsWithMask(
-        graph_fn=graph_fn,
-        dtype=dtype,
-        input_shapes=input_shapes,
-        output_shapes=output_shapes,
-        input_mask=[[True] * len(s) for s in input_shapes],
-        output_mask=[[True] * len(s) for s in output_shapes],
-        extra_inputs=[],
-        extra_outputs=[])
-
-  @classmethod
-  def setUpClass(cls):
-    if cls is BatchMatMultTestBase:
-      raise unittest.SkipTest(
-          "BatchMatMultTestBase defines base class for other test.")
-    super(BatchMatMultTestBase, cls).setUpClass()
-
-
-class BatchMatMulTwoTensorTest(BatchMatMultTestBase):
+class BatchMatMulTwoTensorTest(trt_test.TfTrtIntegrationTestBase):
   """Testing conversion of BatchMatMul where both inputs are tensors."""
 
   def GraphFn(self, inp, inp1):
@@ -65,14 +44,11 @@ class BatchMatMulTwoTensorTest(BatchMatMultTestBase):
 
   def ExpectedEnginesToBuild(self, run_params):
     """Return the expected engines to build."""
-    return {"TRTEngineOp_000": ["matmul", "relu"]}
+    return {"TRTEngineOp_0": ["matmul", "relu"]}
 
 
-class BatchMatMulWeightBroadcastTest(BatchMatMultTestBase):
+class BatchMatMulWeightBroadcastTest(trt_test.TfTrtIntegrationTestBase):
   """Testing BatchMatMulV2: one operand is weight and both have same rank."""
-
-  def ShouldAllowTF32Computation(self):
-    return False
 
   def GraphFn(self, inp):
     dtype = inp.dtype
@@ -87,14 +63,11 @@ class BatchMatMulWeightBroadcastTest(BatchMatMultTestBase):
 
   def ExpectedEnginesToBuild(self, run_params):
     """Return the expected engines to build."""
-    return {"TRTEngineOp_000": ["matmul", "kernel"]}
+    return {"TRTEngineOp_0": ["matmul", "kernel"]}
 
 
-class BatchMatMulWeightBroadcastDims2Test(BatchMatMultTestBase):
+class BatchMatMulWeightBroadcastDims2Test(trt_test.TfTrtIntegrationTestBase):
   """Testing BatchMatMulV2: weight operand must be broadcasted."""
-
-  def ShouldAllowTF32Computation(self):
-    return False
 
   def GraphFn(self, inp):
     dtype = inp.dtype
@@ -108,7 +81,7 @@ class BatchMatMulWeightBroadcastDims2Test(BatchMatMultTestBase):
 
   def ExpectedEnginesToBuild(self, run_params):
     """Return the expected engines to build."""
-    return {"TRTEngineOp_000": ["matmul", "kernel"]}
+    return {"TRTEngineOp_0": ["matmul", "kernel"]}
 
 
 if __name__ == "__main__":

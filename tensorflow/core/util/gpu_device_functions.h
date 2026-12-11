@@ -24,8 +24,6 @@ limitations under the License.
  * Wraps the warp-cooperative intrinsics introduced in CUDA 9 to provide
  * backwards compatibility, see go/volta-porting for details.
  * Provides atomic operations on types that aren't natively supported.
- * Defines a number of macros and types providing a shared interface
- * to either CUDA or ROCm APIs, depending on the build.
  */
 
 #if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
@@ -35,64 +33,14 @@ limitations under the License.
 
 #include "third_party/eigen3/unsupported/Eigen/CXX11/Tensor"
 #if GOOGLE_CUDA
+#include "third_party/gpus/cuda/include/cuComplex.h"
 #include "third_party/gpus/cuda/include/cuda.h"
-#include <cuComplex.h>
-#else
-#include "rocm/include/hip/hip_complex.h"
 #endif
-
 #include "tensorflow/core/platform/types.h"
 #include "tensorflow/core/util/gpu_cuda_alias.h"
 
-#if GOOGLE_CUDA
-using gpuStream_t = cudaStream_t;
-using gpuEvent_t = cudaEvent_t;
-#define gpuEventRecord cudaEventRecord
-#define gpuEventSynchronize cudaEventSynchronize
-#define gpuEventDestroy cudaEventDestroy
-#define gpuEventCreate cudaEventCreate
-#define gpuEventCreateWithFlags cudaEventCreateWithFlags
-#define gpuEventDisableTiming cudaEventDisableTiming
-#define gpuDeviceSynchronize cudaDeviceSynchronize
-#define gpuFree cudaFree
-#elif TENSORFLOW_USE_ROCM
-using gpuStream_t = hipStream_t;
-using gpuEvent_t = hipEvent_t;
-using cudaError = int;
-using cudaError_t = int;
-#define cudaSuccess 0
-#define cudaGetLastError hipGetLastError
-#define gpuEventRecord hipEventRecord
-#define gpuEventDestroy hipEventDestroy
-#define gpuEventSynchronize hipEventSynchronize
-#define gpuEventCreate hipEventCreate
-#define gpuEventCreateWithFlags hipEventCreateWithFlags
-#define gpuEventDisableTiming hipEventDisableTiming
-#define gpuDeviceSynchronize hipDeviceSynchronize
-#define gpuFree hipFree
-static std::string cudaGetErrorString(int err) { return std::to_string(err); }
-#endif
-
-#define TF_RETURN_IF_CUDA_ERROR(result)                   \
-  do {                                                    \
-    cudaError_t error(result);                            \
-    if (!SE_PREDICT_TRUE(error == cudaSuccess)) {         \
-      return errors::Internal("Cuda call failed with ",   \
-                              cudaGetErrorString(error)); \
-    }                                                     \
-  } while (0)
-
-#define TF_OP_REQUIRES_CUDA_SUCCESS(context, result)                   \
-  do {                                                                 \
-    cudaError_t error(result);                                         \
-    if (!SE_PREDICT_TRUE(error == cudaSuccess)) {                      \
-      context->SetStatus(errors::Internal("Cuda call failed with",     \
-                                          cudaGetErrorString(error))); \
-      return;                                                          \
-    }                                                                  \
-  } while (0)
-
 namespace tensorflow {
+
 // According to HIP developer guide at
 // https://github.com/ROCm-Developer-Tools/HIP/blob/master/docs/markdown/hip_kernel_language.md#assert
 // assert is not supported by HIP. While we are waiting for assert support in
@@ -161,9 +109,8 @@ using CudaGridRange = GpuGridRange<T...>;
 // Usage: for(int i : GpuGridRangeX(count)) { visit(i); }
 template <typename T>
 __device__ detail::GpuGridRange<T> GpuGridRangeX(T count) {
-  return detail::GpuGridRange<T>(
-      /*begin=*/blockIdx.x * blockDim.x + threadIdx.x,
-      /*delta=*/gridDim.x * blockDim.x, /*end=*/count);
+  return detail::GpuGridRange<T>(blockIdx.x * blockDim.x + threadIdx.x,
+                                 gridDim.x * blockDim.x, count);
 }
 CREATE_CUDA_DEVICE_FUNCTION_ALIAS(GpuGridRangeX, CudaGridRangeX);
 
@@ -171,9 +118,8 @@ CREATE_CUDA_DEVICE_FUNCTION_ALIAS(GpuGridRangeX, CudaGridRangeX);
 // Usage: for(int i : GpuGridRangeY(count)) { visit(i); }
 template <typename T>
 __device__ detail::GpuGridRange<T> GpuGridRangeY(T count) {
-  return detail::GpuGridRange<T>(
-      /*begin=*/blockIdx.y * blockDim.y + threadIdx.y,
-      /*delta=*/gridDim.y * blockDim.y, /*end=*/count);
+  return detail::GpuGridRange<T>(blockIdx.y * blockDim.y + threadIdx.y,
+                                 gridDim.y * blockDim.y, count);
 }
 CREATE_CUDA_DEVICE_FUNCTION_ALIAS(GpuGridRangeY, CudaGridRangeY);
 
@@ -181,9 +127,8 @@ CREATE_CUDA_DEVICE_FUNCTION_ALIAS(GpuGridRangeY, CudaGridRangeY);
 // Usage: for(int i : GpuGridRangeZ(count)) { visit(i); }
 template <typename T>
 __device__ detail::GpuGridRange<T> GpuGridRangeZ(T count) {
-  return detail::GpuGridRange<T>(
-      /*begin=*/blockIdx.z * blockDim.z + threadIdx.z,
-      /*delta=*/gridDim.z * blockDim.z, /*end=*/count);
+  return detail::GpuGridRange<T>(blockIdx.z * blockDim.z + threadIdx.z,
+                                 gridDim.z * blockDim.z, count);
 }
 CREATE_CUDA_DEVICE_FUNCTION_ALIAS(GpuGridRangeZ, CudaGridRangeZ);
 
@@ -191,18 +136,17 @@ CREATE_CUDA_DEVICE_FUNCTION_ALIAS(GpuGridRangeZ, CudaGridRangeZ);
 __device__ const uint64_t kCudaWarpAll = 0xffffffffffffffff;
 // ROCM TODO add ROCM implementation
 // Mask for all 64 threads in a wavefront.
-__device__ const int64_t kGpuWarpAll = 0xffffffffffffffff;
+__device__ const uint64_t kGpuWarpAll = 0xffffffffffffffff;
 
 // Returns the warp lane ID of the calling thread
 __device__ inline unsigned GpuLaneId() {
   unsigned int lane_id;
 #if GOOGLE_CUDA
+#if __clang__
   return ::__lane_id();
-//#if __clang__
-//  return __nvvm_read_ptx_sreg_laneid();
-//#else   // __clang__
-//  asm("mov.u32 %0, %%laneid;" : "=r"(lane_id));
-//#endif  // __clang__
+#else   // __clang__
+  lane_id = ::__lane_id();
+#endif  // __clang__
 #elif TENSORFLOW_USE_ROCM
   lane_id = __lane_id();
 #endif
@@ -225,11 +169,15 @@ namespace detail {
 __device__ inline bool GpuValidateShuffleSyncMask(unsigned mask,
                                                   unsigned src_lane) {
   unsigned src_dst_mask = 1u << GpuLaneId() | 1u << src_lane;
-#if GOOGLE_CUDA
+#if CUDA_VERSION >= 9000
   unsigned src_lane_mask = __shfl_sync(mask, mask, src_lane);
-#else  // TENSORFLOW_USE_ROCM
+#else
+#if GOOGLE_CUDA
+  unsigned src_lane_mask = __shfl(mask, src_lane);
+#elif TENSORFLOW_USE_ROCM
   unsigned src_lane_mask =
       __shfl(static_cast<int>(mask), static_cast<int>(src_lane));
+#endif
 #endif
   return (src_dst_mask & ~mask) == 0 && src_lane_mask == mask;
 }
@@ -292,7 +240,7 @@ CREATE_CUDA_DEVICE_FUNCTION_ALIAS(GpuShuffleXorGetSrcLane,
 // Wrapper for __syncwarp. No-op for CUDA 8 and earlier.
 __device__ inline void GpuSyncWarp(unsigned mask = kCudaWarpAll) {
   assert(mask & 1u << GpuLaneId());
-#if GOOGLE_CUDA
+#if CUDA_VERSION >= 9000
   __syncwarp(mask);
 #endif
 }
@@ -302,9 +250,9 @@ CREATE_CUDA_DEVICE_FUNCTION_ALIAS(GpuSyncWarp, CudaSyncWarp);
 // convergence, see comment above for details.
 __device__ inline unsigned GpuBallotSync(unsigned mask, int pred) {
   assert(mask & 1u << GpuLaneId());
-#if GOOGLE_CUDA
+#if CUDA_VERSION >= 9000
   return __ballot_sync(mask, pred);
-#else  // TENSORFLOW_USE_ROCM
+#else
   return __ballot(pred) & mask;  // Apply mask to match __ballot_sync's spec.
 #endif
 }
@@ -314,9 +262,9 @@ CREATE_CUDA_DEVICE_FUNCTION_ALIAS(GpuBallotSync, CudaBallotSync);
 // convergence, see comment above for details.
 __device__ inline int GpuAnySync(unsigned mask, int pred) {
   assert(mask & 1u << GpuLaneId());
-#if GOOGLE_CUDA
+#if CUDA_VERSION >= 9000
   return __any_sync(mask, pred);
-#else  // TENSORFLOW_USE_ROCM
+#else
   return __any(pred);
 #endif
 }
@@ -326,9 +274,9 @@ CREATE_CUDA_DEVICE_FUNCTION_ALIAS(GpuAnySync, CudaAnySync);
 // convergence, see comment above for details.
 __device__ inline int GpuAllSync(unsigned mask, int pred) {
   assert(mask & 1u << GpuLaneId());
-#if GOOGLE_CUDA
+#if CUDA_VERSION >= 9000
   return __all_sync(mask, pred);
-#else  // TENSORFLOW_USE_ROCM
+#else
   return __all(pred);
 #endif
 }
@@ -342,9 +290,9 @@ __device__ T GpuShuffleSync(uint64_t mask, T value, int src_lane,
   assert(!(width & width - 1));
   assert(detail::GpuValidateShuffleSyncMask(
       mask, detail::GpuShuffleGetSrcLane(src_lane, width)));
-#if GOOGLE_CUDA
+#if CUDA_VERSION >= 9000
   return __shfl_sync(mask, value, src_lane, width);
-#else  // TENSORFLOW_USE_ROCM
+#else
   return __shfl(value, src_lane, width);
 #endif
 }
@@ -381,9 +329,9 @@ __device__ inline T GpuShuffleUpSync(uint64_t mask, T value, unsigned delta,
   assert(!(width & width - 1));
   assert(detail::GpuValidateShuffleSyncMask(
       mask, detail::GpuShuffleUpGetSrcLane(delta, width)));
-#if GOOGLE_CUDA
+#if CUDA_VERSION >= 9000
   return __shfl_up_sync(mask, value, delta, width);
-#else  // TENSORFLOW_USE_ROCM
+#else
   return __shfl_up(value, delta, width);
 #endif
 }
@@ -421,9 +369,9 @@ __device__ inline T GpuShuffleDownSync(uint64_t mask, T value, unsigned delta,
   assert(!(width & width - 1));
   assert(detail::GpuValidateShuffleSyncMask(
       mask, detail::GpuShuffleDownGetSrcLane(delta, width)));
-#if GOOGLE_CUDA
+#if CUDA_VERSION >= 9000
   return __shfl_down_sync(mask, value, delta, width);
-#else  // TENSORFLOW_USE_ROCM
+#else
   return __shfl_down(value, delta, width);
 #endif
 }
@@ -462,7 +410,11 @@ __device__ T GpuShuffleXorSync(uint64_t mask, T value, int lane_mask,
   assert(detail::GpuValidateShuffleSyncMask(
       mask, detail::GpuShuffleXorGetSrcLane(lane_mask, width)));
 #if GOOGLE_CUDA
+#if CUDA_VERSION >= 9000
   return __shfl_xor_sync(mask, value, lane_mask, width);
+#else
+  return __shfl_xor(value, lane_mask, width);
+#endif
 #elif TENSORFLOW_USE_ROCM
   // ROCM TODO: check if HIP should be changed to cope with more types
   return __shfl_xor(static_cast<int>(value), lane_mask, width);
@@ -548,7 +500,7 @@ CREATE_CUDA_DEVICE_FUNCTION_ALIAS(GpuLdg, CudaLdg);
 // Note: this function does not synchronize, and therefore the memory range is
 // not guaranteed to be zero until the next kernel launch.
 template <typename T>
-__global__ void SetZero(const int count, T* __restrict__ ptr) {
+__global__ void SetZero(const int count, T* ptr) {
   // Check that the grid is one dimensional and index doesn't overflow.
   assert(blockDim.y == 1);
   assert(blockDim.z == 1);
@@ -558,114 +510,17 @@ __global__ void SetZero(const int count, T* __restrict__ ptr) {
   }
 }
 
-template <typename T>
-__global__ void SetZero_f4(const int count, T* __restrict__ ptr) {
-  int size_times = sizeof(float4) / sizeof(T);
-  int count_v = (count + size_times - 1) / size_times;
-  // Check that the grid is one dimensional and index doesn't overflow.
-  assert(blockDim.y == 1);
-  assert(blockDim.z == 1);
-  assert(blockDim.x * gridDim.x / blockDim.x == gridDim.x);
-  for (int i : GpuGridRangeX(count_v)) {
-    int idx = i * size_times;
-    if (idx + size_times > count){
-      for (int j = idx; j < count; j ++ ){
-        ptr[j] = T(0);
-      }
-    }
-    else{
-      float4 zeroVar = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-      float4* ptr_f4 = ((float4*)ptr) + i;
-      *ptr_f4 = zeroVar;
-    }
-  }
-}
-
-template <typename T>
-__global__ void SetZero_int64(const int count, T* __restrict__ ptr) {
-  int size_times = sizeof(int64_t) / sizeof(T);
-  int count_v = (count + size_times - 1) / size_times;
-  // Check that the grid is one dimensional and index doesn't overflow.
-  assert(blockDim.y == 1);
-  assert(blockDim.z == 1);
-  assert(blockDim.x * gridDim.x / blockDim.x == gridDim.x);
-  for (int i : GpuGridRangeX(count_v)) {
-    int idx = i * size_times;
-    if (idx + size_times > count){
-      for (int j = idx; j < count; j ++ ){
-        ptr[j] = T(0);
-      }
-    }
-    else{
-      int64_t zeroVar = int64_t(0);
-      int64_t *ptr_int64 = ((int64_t*)ptr) + i;
-      *ptr_int64 = zeroVar;
-    }
-  }
-}
-
 // Helper to set all tensor entries to a specific value.
-template <typename T, typename Tvalue = T>
-__global__ void SetToValue(const int count, T* __restrict__ ptr, Tvalue value) {
+template <typename T>
+__global__ void SetToValue(const int count, T* ptr, T value) {
   // Check that the grid is one dimensional and index doesn't overflow.
   assert(blockDim.y == 1);
   assert(blockDim.z == 1);
   assert(blockDim.x * gridDim.x / blockDim.x == gridDim.x);
   for (int i : GpuGridRangeX(count)) {
-    ptr[i] = static_cast<T>(value);
+    ptr[i] = value;
   }
 }
-
-template <typename T, typename Tvalue = T>
-__global__ void SetToValue_f4(const int count, T* __restrict__ ptr, Tvalue value) {
-  // Check that the grid is one dimensional and index doesn't overflow.
-  int size_times = sizeof(float4) / sizeof(T);
-  int count_f4 = (count + size_times - 1) / size_times;
-  assert(blockDim.y == 1);
-  assert(blockDim.z == 1);
-  assert(blockDim.x * gridDim.x / blockDim.x == gridDim.x);
-  float4 tmpVar;
-  T* tmpVar_ptr = (T*)&tmpVar;
-  for (int j = 0; j < size_times; j ++ ){
-    tmpVar_ptr[j] = static_cast<T>(value);
-  }
-  for (int i : GpuGridRangeX(count_f4)) {
-    int idx = i * size_times;  // 真正的idx
-    if (idx + size_times > count){
-      for (int j = idx; j < count; j ++ ){
-        ptr[j] = static_cast<T>(value);
-      }
-    }
-    else{
-      float4* ptr_f4 = ((float4*)ptr) + i;
-      *ptr_f4 = tmpVar;
-    }
-  }
-}
-
-template <typename T>
-__global__ void SetToValueZero_f4(const int count, T* __restrict__ ptr) {
-  int size_times = sizeof(float4) / sizeof(T);
-  int count_v = (count + size_times - 1) / size_times;
-  // Check that the grid is one dimensional and index doesn't overflow.
-  assert(blockDim.y == 1);
-  assert(blockDim.z == 1);
-  assert(blockDim.x * gridDim.x / blockDim.x == gridDim.x);
-  for (int i : GpuGridRangeX(count_v)) {
-    int idx = i * size_times;
-    if (idx + size_times > count){
-      for (int j = idx; j < count; j ++ ){
-        ptr[j] = T(0);
-      }
-    }
-    else{
-      float4 zeroVar = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-      float4* ptr_f4 = ((float4*)ptr) + i;
-      *ptr_f4 = zeroVar;
-    }
-  }
-}
-
 
 namespace detail {
 // Helper function for atomic accumulation implemented as CAS.
@@ -697,7 +552,7 @@ __device__ double GpuAtomicCasHelper(double* ptr, F accumulate) {
   // HIP has a bug in the implementation of __longlong_as_double
   // So workaround it by using reinterpret_cast<double*>.
   uint64_t result =
-      GpuAtomicCasHelper(reinterpret_cast<unsigned long long*>(ptr),
+      GpuAtomicCasHelper(reinterpret_cast<tensorflow::uint64*>(ptr),
                          [accumulate](tensorflow::uint64 a) {
                            return __double_as_longlong(
                                accumulate(*(reinterpret_cast<double*>(&a))));
@@ -705,7 +560,7 @@ __device__ double GpuAtomicCasHelper(double* ptr, F accumulate) {
   return *(reinterpret_cast<double*>(&result));
 #else
   return __longlong_as_double(GpuAtomicCasHelper(
-      reinterpret_cast<unsigned long long*>(ptr),
+      reinterpret_cast<tensorflow::uint64*>(ptr),
       [accumulate](tensorflow::uint64 a) {
         return __double_as_longlong(accumulate(__longlong_as_double(a)));
       }));
@@ -729,6 +584,7 @@ __device__ Eigen::half GpuAtomicCasHelper(Eigen::half* ptr, F accumulate) {
 #if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__)
   static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "Not little endian");
 #endif
+  namespace half_impl = Eigen::half_impl;
   intptr_t intptr = reinterpret_cast<intptr_t>(ptr);
   assert(!(intptr & 0x1));  // should be 2-aligned.
   if (intptr & 0x2) {
@@ -736,83 +592,25 @@ __device__ Eigen::half GpuAtomicCasHelper(Eigen::half* ptr, F accumulate) {
     uint32* address = reinterpret_cast<uint32*>(intptr - 2);
     uint32 result = GpuAtomicCasHelper(address, [accumulate](uint32 arg) {
       unsigned short high = static_cast<unsigned short>(arg >> 16);
-      Eigen::half acc = accumulate(Eigen::numext::bit_cast<Eigen::half>(high));
-      return (static_cast<uint32>(Eigen::numext::bit_cast<uint16>(acc)) << 16) |
-             (arg & 0xffff);
+      Eigen::half acc = accumulate(half_impl::raw_uint16_to_half(high));
+      return (static_cast<uint32>(acc.x) << 16) | (arg & 0xffff);
     });
-    return Eigen::numext::bit_cast<Eigen::half>(
-        static_cast<uint16>(result >> 16));
+    return half_impl::raw_uint16_to_half(static_cast<uint16>(result >> 16));
   } else {
     // The half is in the first part of the uint32 (lower 16 bits).
     uint32* address = reinterpret_cast<uint32*>(intptr);
     uint32 result = GpuAtomicCasHelper(address, [accumulate](uint32 arg) {
       unsigned short low = static_cast<unsigned short>(arg & 0xffff);
-      Eigen::half acc = accumulate(Eigen::numext::bit_cast<Eigen::half>(low));
-      return (arg & 0xffff0000) |
-             static_cast<uint32>(Eigen::numext::bit_cast<uint16>(acc));
+      Eigen::half acc = accumulate(half_impl::raw_uint16_to_half(low));
+      return (arg & 0xffff0000) | static_cast<uint32>(acc.x);
     });
-    return Eigen::numext::bit_cast<Eigen::half>(
-        static_cast<uint16>(result & 0xffff));
+    return half_impl::raw_uint16_to_half(static_cast<uint16>(result & 0xffff));
   }
-}
-
-template <typename F>
-__device__ Eigen::bfloat16 GpuAtomicCasHelper(Eigen::bfloat16* ptr,
-                                              F accumulate) {
-  Eigen::half ret = detail::GpuAtomicCasHelper(
-      reinterpret_cast<Eigen::half*>(ptr), [accumulate](Eigen::half a) {
-        Eigen::bfloat16 acc =
-            accumulate(Eigen::numext::bit_cast<Eigen::bfloat16>(a));
-        return Eigen::numext::bit_cast<Eigen::half>(acc);
-      });
-  return Eigen::numext::bit_cast<Eigen::bfloat16>(ret);
-}
-
-template <typename F>
-__device__ long long GpuAtomicCasHelper(long long* ptr, F accumulate) {
-  return static_cast<long long>(
-      GpuAtomicCasHelper(reinterpret_cast<unsigned long long*>(ptr),
-                         [accumulate](unsigned long long a) {
-                           return static_cast<unsigned long long>(
-                               accumulate(static_cast<long long>(a)));
-                         }));
 }
 
 template <typename From, typename To>
 using ToTypeIfConvertible =
     typename std::enable_if<std::is_convertible<From, To>::value, To>::type;
-
-template <typename T>
-struct CudaSupportedTypeImpl {
-  using type = T;
-};
-
-template <>
-struct CudaSupportedTypeImpl<long long> {
-  using type = unsigned long long;
-};
-
-template <>
-struct CudaSupportedTypeImpl<unsigned long> {
-  using type =
-      typename std::conditional<sizeof(unsigned long) == sizeof(unsigned int),
-                                unsigned int, unsigned long long>::type;
-};
-
-template <>
-struct CudaSupportedTypeImpl<long> {
-  // This cast should be safe since module-2 addition should work fine. However,
-  // signed overflow is not handled correctly since it's undefined behavior.
-  using type = typename CudaSupportedTypeImpl<unsigned long>::type;
-};
-
-template <typename T>
-using CudaSupportedType = typename CudaSupportedTypeImpl<T>::type;
-
-template <typename T>
-__device__ CudaSupportedType<T>* ToCudaSupportedPtr(T* ptr) {
-  return reinterpret_cast<CudaSupportedType<T>*>(ptr);
-}
 
 }  // namespace detail
 
@@ -821,19 +619,13 @@ __device__ CudaSupportedType<T>* ToCudaSupportedPtr(T* ptr) {
 
 template <typename T, typename U>
 __device__ detail::ToTypeIfConvertible<U, T> GpuAtomicAdd(T* ptr, U value) {
-  return atomicAdd(detail::ToCudaSupportedPtr(ptr), value);
+  return atomicAdd(ptr, value);
 }
 
 __device__ inline Eigen::half GpuAtomicAdd(Eigen::half* ptr,
                                            Eigen::half value) {
   return detail::GpuAtomicCasHelper(
       ptr, [value](Eigen::half a) { return a + value; });
-}
-
-__device__ inline Eigen::bfloat16 GpuAtomicAdd(Eigen::bfloat16* ptr,
-                                               Eigen::bfloat16 value) {
-  return detail::GpuAtomicCasHelper(
-      ptr, [value](Eigen::bfloat16 a) { return a + value; });
 }
 
 #if (__CUDA_ARCH__ < 600) || TENSORFLOW_USE_ROCM
@@ -850,7 +642,8 @@ __device__ inline double GpuAtomicAdd(double* ptr, double value) {
 // components individually. The operation as a whole is not atomic, but we can
 // safely treat the components independently for the purpose of accumulating.
 
-#if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
+// ROCM TODO support GpuAtomicAdd for std::complex<>
+#if GOOGLE_CUDA
 __device__ inline std::complex<float> GpuAtomicAdd(std::complex<float>* ptr,
                                                    std::complex<float> value) {
   auto ptr_scalar = reinterpret_cast<float*>(ptr);
@@ -882,13 +675,9 @@ __device__ inline double GpuAtomicSub(double* ptr, double value) {
   return GpuAtomicAdd(ptr, -value);
 }
 
-__device__ inline int64_t GpuAtomicSub(int64_t* ptr, int64_t value) {
-  return GpuAtomicAdd(ptr, -value);
-}
-
 __device__ inline tensorflow::uint64 GpuAtomicSub(tensorflow::uint64* ptr,
                                                   tensorflow::uint64 value) {
-  return GpuAtomicAdd(ptr, -static_cast<int64_t>(value));
+  return GpuAtomicAdd(ptr, -value);
 }
 
 __device__ inline Eigen::half GpuAtomicSub(Eigen::half* ptr,
@@ -896,19 +685,12 @@ __device__ inline Eigen::half GpuAtomicSub(Eigen::half* ptr,
   return detail::GpuAtomicCasHelper(
       ptr, [value](Eigen::half a) { return a - value; });
 }
-
-__device__ inline Eigen::bfloat16 GpuAtomicSub(Eigen::bfloat16* ptr,
-                                               Eigen::bfloat16 value) {
-  return detail::GpuAtomicCasHelper(
-      ptr, [value](Eigen::bfloat16 a) { return a - value; });
-}
-
 CREATE_CUDA_DEVICE_FUNCTION_ALIAS(GpuAtomicSub, CudaAtomicSub);
 
 // GpuAtomicMax
 template <typename T, typename U>
 __device__ detail::ToTypeIfConvertible<U, T> GpuAtomicMax(T* ptr, U value) {
-  return atomicMax(detail::ToCudaSupportedPtr(ptr), value);
+  return atomicMax(ptr, value);
 }
 
 #if TENSORFLOW_USE_ROCM
@@ -953,27 +735,14 @@ __device__ inline double GpuAtomicMax(double* ptr, double value) {
 __device__ inline Eigen::half GpuAtomicMax(Eigen::half* ptr,
                                            Eigen::half value) {
   return detail::GpuAtomicCasHelper(
-      ptr, [value](Eigen::half a) { return max(a, value); });
+      ptr, [value](Eigen::half a) { return max(a, value); });  
 }
 
-__device__ inline Eigen::bfloat16 GpuAtomicMax(Eigen::bfloat16* ptr,
-                                               Eigen::bfloat16 value) {
-  return detail::GpuAtomicCasHelper(
-      ptr, [value](Eigen::bfloat16 a) { return max(a, value); });
-}
-
-#if TENSORFLOW_USE_ROCM || (__CUDA_ARCH__ < 320)
+#if __CUDA_ARCH__ < 320
 __device__ inline tensorflow::uint64 GpuAtomicMax(tensorflow::uint64* ptr,
                                                   tensorflow::uint64 value) {
   return detail::GpuAtomicCasHelper(
-      detail::ToCudaSupportedPtr(ptr),
-      [value](tensorflow::uint64 a) { return max(a, value); });
-}
-
-__device__ inline int64_t GpuAtomicMax(int64_t* ptr, int64_t value) {
-  return detail::GpuAtomicCasHelper(
-      detail::ToCudaSupportedPtr(ptr),
-      [value](int64_t a) { return max(a, value); });
+      ptr, [value](tensorflow::uint64 a) { return max(a, value); });
 }
 #endif
 CREATE_CUDA_DEVICE_FUNCTION_ALIAS(GpuAtomicMax, CudaAtomicMax);
@@ -981,7 +750,7 @@ CREATE_CUDA_DEVICE_FUNCTION_ALIAS(GpuAtomicMax, CudaAtomicMax);
 // GpuAtomicMin
 template <typename T, typename U>
 __device__ detail::ToTypeIfConvertible<U, T> GpuAtomicMin(T* ptr, U value) {
-  return atomicMin(detail::ToCudaSupportedPtr(ptr), value);
+  return atomicMin(ptr, value);
 }
 
 #if TENSORFLOW_USE_ROCM
@@ -1029,24 +798,11 @@ __device__ inline Eigen::half GpuAtomicMin(Eigen::half* ptr,
       ptr, [value](Eigen::half a) { return min(a, value); });
 }
 
-__device__ inline Eigen::bfloat16 GpuAtomicMin(Eigen::bfloat16* ptr,
-                                               Eigen::bfloat16 value) {
-  return detail::GpuAtomicCasHelper(
-      ptr, [value](Eigen::bfloat16 a) { return min(a, value); });
-}
-
-#if TENSORFLOW_USE_ROCM || (__CUDA_ARCH__ < 320)
+#if __CUDA_ARCH__ < 320
 __device__ inline tensorflow::uint64 GpuAtomicMin(tensorflow::uint64* ptr,
                                                   tensorflow::uint64 value) {
   return detail::GpuAtomicCasHelper(
-      detail::ToCudaSupportedPtr(ptr),
-      [value](tensorflow::uint64 a) { return min(a, value); });
-}
-
-__device__ inline int64_t GpuAtomicMin(int64_t* ptr, int64_t value) {
-  return detail::GpuAtomicCasHelper(
-      detail::ToCudaSupportedPtr(ptr),
-      [value](int64_t a) { return min(a, value); });
+      ptr, [value](tensorflow::uint64 a) { return min(a, value); });
 }
 #endif
 CREATE_CUDA_DEVICE_FUNCTION_ALIAS(GpuAtomicMin, CudaAtomicMin);
@@ -1064,11 +820,6 @@ __device__ detail::ToTypeIfConvertible<U, T> GpuAtomicDiv(T* ptr, U value) {
   return detail::GpuAtomicCasHelper(ptr, [value](T a) { return a / value; });
 }
 CREATE_CUDA_DEVICE_FUNCTION_ALIAS(GpuAtomicDiv, CudaAtomicDiv);
-
-// Import all specialized std::complex device operators in namespace tensorflow.
-#if GOOGLE_CUDA && defined(EIGEN_USING_STD_COMPLEX_OPERATORS)
-EIGEN_USING_STD_COMPLEX_OPERATORS
-#endif  // GOOGLE_CUDA
 
 // Operator overloads for complex numbers.
 #if GOOGLE_CUDA
@@ -1128,33 +879,6 @@ __device__ inline std::complex<double> operator/(
   return std::complex<double>(result.x, result.y);
 }
 #endif  // GOOGLE_CUDA
-
-namespace functor {
-// Import all specialized std::complex device operators in namespace functor.
-#if GOOGLE_CUDA && defined(EIGEN_USING_STD_COMPLEX_OPERATORS)
-EIGEN_USING_STD_COMPLEX_OPERATORS
-#endif  // GOOGLE_CUDA
-
-// ROCm hcc(clang) has severe difficulties dealing with std::complex directly
-// due to a header issue. This template assists in casting std::complex into the
-// corresponding internal ROCm types.
-template <class T>
-struct MapComplexToHipComplex {
-  typedef T TM;
-};
-
-#if TENSORFLOW_USE_ROCM
-template <>
-struct MapComplexToHipComplex<std::complex<float> > {
-  typedef hipFloatComplex TM;
-};
-
-template <>
-struct MapComplexToHipComplex<std::complex<double> > {
-  typedef hipDoubleComplex TM;
-};
-#endif
-};  // namespace functor
 
 }  // namespace tensorflow
 

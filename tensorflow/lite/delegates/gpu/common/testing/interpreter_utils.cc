@@ -16,54 +16,47 @@ limitations under the License.
 #include "tensorflow/lite/delegates/gpu/common/testing/interpreter_utils.h"
 
 #include <cstring>
-#include <memory>
-#include <string>
 #include <vector>
 
 #include "absl/memory/memory.h"
+#include "tensorflow/lite/context.h"
 #include "tensorflow/lite/core/api/op_resolver.h"
-#include "tensorflow/lite/core/kernels/register.h"
-#include "tensorflow/lite/core/model.h"
 #include "tensorflow/lite/delegates/gpu/common/status.h"
 #include "tensorflow/lite/delegates/gpu/common/tensor.h"
 #include "tensorflow/lite/interpreter.h"
-#include "tensorflow/lite/string_type.h"
+#include "tensorflow/lite/kernels/register.h"
 
 namespace tflite {
 namespace gpu {
 namespace testing {
 
-absl::Status InterpreterInvokeWithOpResolver(
-    const ::tflite::Model* model, TfLiteDelegate* delegate,
-    const OpResolver& op_resolver, const std::vector<TensorFloat32>& inputs,
-    std::vector<TensorFloat32>* outputs) {
-  auto interpreter = std::make_unique<Interpreter>();
+Status InterpreterInvokeWithOpResolver(const ::tflite::Model* model,
+                                       TfLiteDelegate* delegate,
+                                       const OpResolver& op_resolver,
+                                       const std::vector<TensorFloat32>& inputs,
+                                       std::vector<TensorFloat32>* outputs) {
+  auto interpreter = absl::make_unique<Interpreter>();
   if (InterpreterBuilder(model, op_resolver)(&interpreter) != kTfLiteOk) {
-    return absl::InternalError("Unable to create TfLite InterpreterBuilder");
+    return InternalError("Unable to create TfLite InterpreterBuilder");
   }
   if (delegate && interpreter->ModifyGraphWithDelegate(delegate) != kTfLiteOk) {
-    return absl::InternalError(
-        "Unable to modify TfLite graph with the delegate");
+    return InternalError("Unable to modify TfLite graph with the delegate");
   }
   interpreter->SetNumThreads(1);
   if (interpreter->AllocateTensors() != kTfLiteOk) {
-    return absl::InternalError("Unable to allocate TfLite tensors");
+    return InternalError("Unable to allocate TfLite tensors");
   }
   for (int i = 0; i < inputs.size(); ++i) {
-    DCHECK_EQ(interpreter->tensor(interpreter->inputs()[i])->type,
-              kTfLiteFloat32);
     float* tflite_data =
         interpreter->typed_tensor<float>(interpreter->inputs()[i]);
-    DCHECK_EQ(inputs[i].data.size() * sizeof(float),
-              interpreter->tensor(interpreter->inputs()[i])->bytes);
     std::memcpy(tflite_data, inputs[i].data.data(),
                 inputs[i].data.size() * sizeof(float));
   }
   if (interpreter->Invoke() != kTfLiteOk) {
-    return absl::InternalError("Unable to invoke TfLite interpreter");
+    return InternalError("Unable to invoke TfLite interpreter");
   }
   if (!outputs || !outputs->empty()) {
-    return absl::InternalError("Invalid outputs pointer");
+    return InternalError("Invalid outputs pointer");
   }
   outputs->reserve(interpreter->outputs().size());
   for (auto t : interpreter->outputs()) {
@@ -72,7 +65,7 @@ absl::Status InterpreterInvokeWithOpResolver(
     bhwc.id = t;
     // TODO(impjdi) Relax this condition to arbitrary batch size.
     if (out_tensor->dims->data[0] != 1) {
-      return absl::InternalError("Batch dimension is expected to be 1");
+      return InternalError("Batch dimension is expected to be 1");
     }
     bhwc.shape.b = out_tensor->dims->data[0];
     switch (out_tensor->dims->size) {
@@ -92,21 +85,20 @@ absl::Status InterpreterInvokeWithOpResolver(
         bhwc.shape.c = out_tensor->dims->data[3];
         break;
       default:
-        return absl::InternalError("Unsupported dimensions size " +
-                                   std::to_string(out_tensor->dims->size));
+        return InternalError("Unsupported dimensions size " +
+                             std::to_string(out_tensor->dims->size));
     }
     bhwc.data = std::vector<float>(
         out_tensor->data.f,
         out_tensor->data.f + out_tensor->bytes / sizeof(float));
     outputs->push_back(bhwc);
   }
-  return absl::OkStatus();
+  return OkStatus();
 }
 
-absl::Status InterpreterInvoke(const ::tflite::Model* model,
-                               TfLiteDelegate* delegate,
-                               const std::vector<TensorFloat32>& inputs,
-                               std::vector<TensorFloat32>* outputs) {
+Status InterpreterInvoke(const ::tflite::Model* model, TfLiteDelegate* delegate,
+                         const std::vector<TensorFloat32>& inputs,
+                         std::vector<TensorFloat32>* outputs) {
   ops::builtin::BuiltinOpResolver builtin_op_resolver;
   return InterpreterInvokeWithOpResolver(model, delegate, builtin_op_resolver,
                                          inputs, outputs);

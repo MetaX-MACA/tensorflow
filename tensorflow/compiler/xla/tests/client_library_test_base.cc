@@ -17,8 +17,8 @@ limitations under the License.
 
 #include <memory>
 #include <string>
-#include <utility>
 
+#include "absl/memory/memory.h"
 #include "absl/strings/str_cat.h"
 #include "tensorflow/compiler/xla/client/client_library.h"
 #include "tensorflow/compiler/xla/client/local_client.h"
@@ -30,7 +30,8 @@ limitations under the License.
 #include "tensorflow/compiler/xla/status_macros.h"
 #include "tensorflow/compiler/xla/statusor.h"
 #include "tensorflow/compiler/xla/test_helpers.h"
-#include "tensorflow/tsl/platform/logging.h"
+#include "tensorflow/core/platform/logging.h"
+#include "tensorflow/core/platform/types.h"
 
 namespace xla {
 namespace {
@@ -39,20 +40,20 @@ namespace {
 constexpr char kInterpreter[] = "interpreter";
 
 // Wrapper function that creates a nicer error message (than a bare
-// value()) if the platform we intend to test is not available.
+// ValueOrDie()) if the platform we intend to test is not available.
 LocalClient* GetOrCreateLocalClientOrDie(
     const LocalClientOptions& client_options) {
   StatusOr<LocalClient*> result =
       ClientLibrary::GetOrCreateLocalClient(client_options);
   TF_CHECK_OK(result.status()) << " could not create local client for testing";
-  return result.value();
+  return result.ValueOrDie();
 }
 
 // Helper functions to get the reference platform.
 se::Platform* GetReferencePlatform() {
   auto result = PlatformUtil::GetPlatform(kInterpreter);
   TF_CHECK_OK(result.status()) << "could not get interpreter platform";
-  return result.value();
+  return result.ValueOrDie();
 }
 
 }  // namespace
@@ -97,7 +98,7 @@ ClientLibraryTestBase::ClientLibraryTestBase(se::Platform* platform)
       ->set_xla_hlo_evaluator_use_fast_path(true);
 }
 
-std::string ClientLibraryTestBase::TestName() const {
+string ClientLibraryTestBase::TestName() const {
   return ::testing::UnitTest::GetInstance()->current_test_info()->name();
 }
 
@@ -141,25 +142,25 @@ StatusOr<Literal> ClientLibraryTestBase::ExecuteAndTransferReference(
                                          &execution_options);
 }
 
-std::string ClientLibraryTestBase::ExecuteToString(
+string ClientLibraryTestBase::ExecuteToString(
     XlaBuilder* builder, absl::Span<GlobalData* const> arguments) {
   auto computation_status = builder->Build();
   if (!computation_status.ok()) {
     return computation_status.status().ToString();
   }
-  auto computation = std::move(computation_status).value();
+  auto computation = computation_status.ConsumeValueOrDie();
 
   auto result =
       client_->ExecuteAndTransfer(computation, arguments, &execution_options_);
   if (!result.ok()) {
     return result.status().ToString();
   } else {
-    return result.value().ToString();
+    return result.ValueOrDie().ToString();
   }
 }
 
 void ClientLibraryTestBase::ComputeAndCompareR1(
-    XlaBuilder* builder, const tsl::core::Bitmap& expected,
+    XlaBuilder* builder, const tensorflow::core::Bitmap& expected,
     absl::Span<GlobalData* const> arguments) {
   Literal expected_literal = LiteralUtil::CreateR1(expected);
   ClientLibraryTestBase::ComputeAndCompareLiteral(builder, expected_literal,
@@ -185,41 +186,40 @@ Status ClientLibraryTestBase::ComputeAndCompareLiteralWithAllOutputLayouts(
     const xla::XlaComputation& computation, const Literal& expected,
     absl::Span<GlobalData* const> arguments,
     const std::function<void(const Literal& actual,
-                             const std::string& error_message)>&
-        verify_output) {
+                             const string& error_message)>& verify_output) {
   // Try with no layout requirement.
   TF_ASSIGN_OR_RETURN(auto actual, ExecuteAndTransfer(computation, arguments));
   verify_output(actual, "");
 
   // Try with all output layouts.
-  std::vector<int64_t> minor_to_major(expected.shape().rank());
+  std::vector<int64> minor_to_major(expected.shape().rank());
   std::iota(minor_to_major.begin(), minor_to_major.end(), 0);
   do {
-    auto layout = ShapeUtil::MakeShapeWithDenseLayout(
-        expected.shape().element_type(), expected.shape().dimensions(),
-        minor_to_major);
+    auto layout = ShapeUtil::MakeShapeWithLayout(
+        expected.shape().element_type(),
+        AsInt64Slice(expected.shape().dimensions()), minor_to_major);
     TF_ASSIGN_OR_RETURN(auto actual,
                         ExecuteAndTransfer(computation, arguments, &layout));
     verify_output(actual,
                   absl::StrCat("Test with output layout: ",
                                ShapeUtil::HumanStringWithLayout(layout)));
   } while (std::next_permutation(minor_to_major.begin(), minor_to_major.end()));
-  return OkStatus();
+  return Status::OK();
 }
 
 Status ClientLibraryTestBase::ComputeAndCompareLiteralWithAllInputLayouts(
     const xla::XlaComputation& computation, const Literal& /*expected*/,
     absl::Span<GlobalData* const> arguments,
     const std::function<void(const Literal& actual,
-                             const std::string& error_message)>& verify_output,
+                             const string& error_message)>& verify_output,
     const Shape* output_with_layout) {
   std::vector<GlobalData*> arguments_with_layout;
-  std::vector<std::string> layout_strings;
+  std::vector<string> layout_strings;
   // This is a recursive function. It's an std::function instead of a lambda
   // because it needs to capture itself. The index is the index of the argument
   // to try all layouts for.
-  std::function<Status(int64_t)> choose;
-  choose = [&, this](int64_t index) -> Status {
+  std::function<Status(int64)> choose;
+  choose = [&, this](int64 index) -> Status {
     if (index < arguments.size()) {
       // Try out all layouts for the operand.
       TF_ASSIGN_OR_RETURN(auto literal,
@@ -232,10 +232,10 @@ Status ClientLibraryTestBase::ComputeAndCompareLiteralWithAllInputLayouts(
         TF_RETURN_IF_ERROR(choose(index + 1));
         arguments_with_layout.pop_back();
         layout_strings.pop_back();
-        return OkStatus();
+        return Status::OK();
       }
 
-      std::vector<int64_t> minor_to_major(literal.shape().rank());
+      std::vector<int64> minor_to_major(literal.shape().rank());
       std::iota(minor_to_major.begin(), minor_to_major.end(), 0);
       do {
         auto literal_relayout =
@@ -250,7 +250,7 @@ Status ClientLibraryTestBase::ComputeAndCompareLiteralWithAllInputLayouts(
         layout_strings.pop_back();
       } while (
           std::next_permutation(minor_to_major.begin(), minor_to_major.end()));
-      return OkStatus();
+      return Status::OK();
     }
 
     // Every argument has an assigned layout.
@@ -259,12 +259,12 @@ Status ClientLibraryTestBase::ComputeAndCompareLiteralWithAllInputLayouts(
         ExecuteAndTransfer(computation,
                            absl::Span<GlobalData* const>(arguments_with_layout),
                            output_with_layout));
-    std::string error_message = "Test with input layouts: ";
+    string error_message = "Test with input layouts: ";
     for (const auto& str : layout_strings) {
       absl::StrAppend(&error_message, str, " ");
     }
     verify_output(actual, error_message);
-    return OkStatus();
+    return Status::OK();
   };
 
   return choose(0);
@@ -337,8 +337,7 @@ Status ClientLibraryTestBase::ComputeAndCompareLiteralWithStatus(
       shape_with_layout = &layout_shape;
     }
   }
-  auto expect_equal = [&](const Literal& actual,
-                          const std::string& error_message) {
+  auto expect_equal = [&](const Literal& actual, const string& error_message) {
     EXPECT_TRUE(LiteralTestUtil::Equal(*expected_ptr, actual)) << error_message;
   };
   if (execution_options_.debug_options().xla_test_all_output_layouts()) {
@@ -352,7 +351,7 @@ Status ClientLibraryTestBase::ComputeAndCompareLiteralWithStatus(
   TF_ASSIGN_OR_RETURN(auto actual, ExecuteAndTransfer(computation, arguments,
                                                       shape_with_layout));
   EXPECT_TRUE(LiteralTestUtil::Equal(*expected_ptr, actual));
-  return OkStatus();
+  return Status::OK();
 }
 
 Status ClientLibraryTestBase::ComputeAndCompareLiteralWithStatus(
@@ -395,8 +394,7 @@ Status ClientLibraryTestBase::ComputeAndCompareLiteralWithStatus(
       shape_with_layout = &layout_shape;
     }
   }
-  auto expect_near = [&](const Literal& actual,
-                         const std::string& error_message) {
+  auto expect_near = [&](const Literal& actual, const string& error_message) {
     EXPECT_TRUE(LiteralTestUtil::Near(*expected_ptr, actual, error))
         << error_message;
   };
@@ -411,7 +409,7 @@ Status ClientLibraryTestBase::ComputeAndCompareLiteralWithStatus(
   TF_ASSIGN_OR_RETURN(auto actual, ExecuteAndTransfer(computation, arguments,
                                                       shape_with_layout));
   EXPECT_TRUE(LiteralTestUtil::Near(*expected_ptr, actual, error));
-  return OkStatus();
+  return Status::OK();
 }
 
 void ClientLibraryTestBase::ComputeAndCompareR1U8(
@@ -422,7 +420,7 @@ void ClientLibraryTestBase::ComputeAndCompareR1U8(
   if (!actual_status.ok()) {
     return;
   }
-  auto actual = std::move(actual_status).value();
+  auto actual = actual_status.ConsumeValueOrDie();
 
   // Turn the expected value into a literal.
   Literal expected_literal = LiteralUtil::CreateR1U8(expected);
@@ -441,7 +439,7 @@ void ClientLibraryTestBase::ComputeAndCompareTuple(
   if (!actual_status.ok()) {
     return;
   }
-  auto actual = std::move(actual_status).value();
+  auto actual = actual_status.ConsumeValueOrDie();
   EXPECT_TRUE(LiteralTestUtil::Equal(expected, actual));
 }
 
@@ -453,7 +451,7 @@ void ClientLibraryTestBase::ComputeAndCompareTuple(
   if (!actual_status.ok()) {
     return;
   }
-  auto actual = std::move(actual_status).value();
+  auto actual = actual_status.ConsumeValueOrDie();
   EXPECT_TRUE(LiteralTestUtil::Near(expected, actual, error));
 }
 
@@ -465,7 +463,7 @@ void ClientLibraryTestBase::ComputeAndCompare(
     return;
   }
   Literal reference, result;
-  std::tie(reference, result) = std::move(status_or_data).value();
+  std::tie(reference, result) = status_or_data.ConsumeValueOrDie();
   EXPECT_TRUE(LiteralTestUtil::Equal(reference, result));
 }
 
@@ -477,7 +475,7 @@ void ClientLibraryTestBase::ComputeAndCompare(
     return;
   }
   Literal reference, result;
-  std::tie(reference, result) = std::move(status_or_data).value();
+  std::tie(reference, result) = status_or_data.ConsumeValueOrDie();
   EXPECT_TRUE(LiteralTestUtil::Near(reference, result, error));
 }
 
@@ -537,7 +535,7 @@ XlaComputation ClientLibraryTestBase::CreateScalarRelu() {
   Max(z_value, zero);
   auto computation_status = builder.Build();
   TF_CHECK_OK(computation_status.status());
-  return std::move(computation_status).value();
+  return computation_status.ConsumeValueOrDie();
 }
 
 XlaComputation ClientLibraryTestBase::CreateScalarMax() {
@@ -548,7 +546,7 @@ XlaComputation ClientLibraryTestBase::CreateScalarMax() {
   Max(x, y);
   auto computation_status = builder.Build();
   TF_CHECK_OK(computation_status.status());
-  return std::move(computation_status).value();
+  return computation_status.ConsumeValueOrDie();
 }
 
 XlaComputation ClientLibraryTestBase::CreateScalarReluSensitivity() {
@@ -564,14 +562,14 @@ XlaComputation ClientLibraryTestBase::CreateScalarReluSensitivity() {
 
   auto computation_status = builder.Build();
   TF_CHECK_OK(computation_status.status());
-  return std::move(computation_status).value();
+  return computation_status.ConsumeValueOrDie();
 }
 
 std::unique_ptr<Array2D<float>> ClientLibraryTestBase::CreatePatternedMatrix(
     int rows, int cols, float offset) {
-  auto array = std::make_unique<Array2D<float>>(rows, cols);
-  for (int64_t row = 0; row < rows; ++row) {
-    for (int64_t col = 0; col < cols; ++col) {
+  auto array = absl::make_unique<Array2D<float>>(rows, cols);
+  for (int64 row = 0; row < rows; ++row) {
+    for (int64 col = 0; col < cols; ++col) {
       (*array)(row, col) = col + (row * 1000.0f) + offset;
     }
   }
@@ -584,9 +582,9 @@ ClientLibraryTestBase::CreatePatternedMatrixWithZeroPadding(int rows, int cols,
                                                             int cols_padded) {
   CHECK_GE(rows_padded, rows);
   CHECK_GE(cols_padded, cols);
-  auto array = std::make_unique<Array2D<float>>(rows_padded, cols_padded, 0.0);
-  for (int64_t row = 0; row < rows; ++row) {
-    for (int64_t col = 0; col < cols; ++col) {
+  auto array = absl::make_unique<Array2D<float>>(rows_padded, cols_padded, 0.0);
+  for (int64 row = 0; row < rows; ++row) {
+    for (int64 col = 0; col < cols; ++col) {
       (*array)(row, col) = col + (row * 1000.0f);
     }
   }
@@ -607,10 +605,12 @@ XlaOp ClientLibraryTestBase::CreateConstantFromLiteral(const Literal& literal,
                                       : LiteralSlice(literal));
 }
 
-StatusOr<std::unique_ptr<GlobalData>>
-ClientLibraryTestBase::CreateParameterAndTransferLiteral(
-    int64_t parameter_number, const Literal& literal, const std::string& name,
-    XlaBuilder* builder, XlaOp* data_handle) {
+std::unique_ptr<GlobalData>
+ClientLibraryTestBase::CreateParameterAndTransferLiteral(int64 parameter_number,
+                                                         const Literal& literal,
+                                                         const string& name,
+                                                         XlaBuilder* builder,
+                                                         XlaOp* data_handle) {
   return CreateParameterAndTransferLiteral(parameter_number, literal, name,
                                            nullptr, builder, data_handle);
 }
@@ -637,14 +637,15 @@ Literal ClientLibraryTestBase::MaybeConvertLiteralToBfloat16(
   return literal.Clone();
 }
 
-StatusOr<std::unique_ptr<GlobalData>>
+std::unique_ptr<GlobalData>
 ClientLibraryTestBase::CreateParameterAndTransferLiteral(
-    int64_t parameter_number, const Literal& literal, const std::string& name,
+    int64 parameter_number, const Literal& literal, const string& name,
     const DeviceHandle* device_handle, XlaBuilder* builder,
     XlaOp* data_handle) {
   Literal param_literal = MaybeConvertLiteralToBfloat16(literal);
-  TF_ASSIGN_OR_RETURN(auto data,
-                      client_->TransferToServer(param_literal, device_handle));
+  std::unique_ptr<GlobalData> data =
+      client_->TransferToServer(param_literal, device_handle)
+          .ConsumeValueOrDie();
   *data_handle =
       Parameter(builder, parameter_number, param_literal.shape(), name);
   return data;

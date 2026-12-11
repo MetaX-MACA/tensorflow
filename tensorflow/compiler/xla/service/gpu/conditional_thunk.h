@@ -20,20 +20,15 @@ limitations under the License.
 #include <vector>
 
 #include "absl/types/span.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_instruction.h"
 #include "tensorflow/compiler/xla/service/gpu/buffer_allocations.h"
+#include "tensorflow/compiler/xla/service/gpu/hlo_execution_profiler.h"
 #include "tensorflow/compiler/xla/service/gpu/sequential_thunk.h"
 #include "tensorflow/compiler/xla/service/gpu/thunk.h"
-#include "tensorflow/compiler/xla/stream_executor/stream_executor.h"
+#include "tensorflow/compiler/xla/service/hlo_instruction.h"
+#include "tensorflow/core/platform/stream_executor_no_cuda.h"
 
 namespace xla {
 namespace gpu {
-
-struct ConditionalThunkConfig {
-  bool branch_index_is_bool;
-  int64_t branch_count;
-  std::vector<std::unique_ptr<SequentialThunk>> branch_thunks;
-};
 
 // ConditionalThunk implements the conditional instruction on GPU by reading the
 // predicate of the conditional and executing the true or the false computation
@@ -47,8 +42,11 @@ struct ConditionalThunkConfig {
 // false computation share the same allocation.
 class ConditionalThunk : public Thunk {
  public:
-  ConditionalThunk(ThunkInfo thunk_info, ConditionalThunkConfig config,
-                   const BufferAllocation::Slice& branch_index_buffer_index);
+  ConditionalThunk(
+      const BufferAllocation::Slice& branch_index_buffer_index,
+      absl::Span<const BufferAllocation::Slice> branch_operand_buffer_indexes,
+      std::vector<ThunkSequence> branch_thunk_sequences,
+      const HloInstruction* hlo);
 
   ConditionalThunk(const ConditionalThunk&) = delete;
   ConditionalThunk& operator=(const ConditionalThunk&) = delete;
@@ -57,13 +55,11 @@ class ConditionalThunk : public Thunk {
                     se::StreamExecutor* executor) override;
   Status ExecuteOnStream(const ExecuteParams& params) override;
 
-  absl::Span<const std::unique_ptr<SequentialThunk>> branch_thunks() {
-    return config_.branch_thunks;
-  }
-
  private:
-  const ConditionalThunkConfig config_;
+  const bool branch_index_is_bool_;
   BufferAllocation::Slice branch_index_buffer_index_;
+  std::vector<BufferAllocation::Slice> branch_operand_buffer_indexes_;
+  std::vector<std::unique_ptr<SequentialThunk>> branch_thunks_;
 };
 
 }  // namespace gpu

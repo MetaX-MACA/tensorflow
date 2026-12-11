@@ -18,8 +18,6 @@ limitations under the License.
 #if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
 
 #define EIGEN_USE_GPU
-#define SHARED_SIZE 1024
-#include "tensorflow/core/kernels/bias_op_gpu.h"
 
 #include <algorithm>
 
@@ -28,6 +26,7 @@ limitations under the License.
 #include "tensorflow/core/framework/tensor_shape.h"
 #include "tensorflow/core/framework/tensor_types.h"
 #include "tensorflow/core/kernels/bias_op.h"
+#include "tensorflow/core/kernels/bias_op_gpu.h"
 #include "tensorflow/core/kernels/reduction_gpu_kernels.cu.h"
 #include "tensorflow/core/kernels/reduction_ops_common.h"
 #include "tensorflow/core/platform/types.h"
@@ -51,140 +50,20 @@ struct AccumulatorType<Eigen::half> {
   typedef float type;
 };
 
-template <>
-struct AccumulatorType<Eigen::bfloat16> {
-  typedef float type;
-};
-
 // Definition of the GPU implementations declared in bias_op.cc.
 
 template <typename T>
-__global__ void BiasNHWCKernel(int32 nthreads, const T* __restrict__ input,
-                               const T* __restrict__ bias,
-                               T* __restrict__ output, int32 bias_size) {
+__global__ void BiasNHWCKernel(int32 nthreads, const T* input, const T* bias,
+                               T* output, int32 bias_size) {
   GPU_1D_KERNEL_LOOP(index, nthreads) {
     int32 bias_offset = index % bias_size;
     output[index] = ldg(input + index) + ldg(bias + bias_offset);
   }
 }
 
-
 template <typename T>
-__global__ void BiasNHWCKernel_shared(int32 nthreads, const T* __restrict__ input,
-                               const T* __restrict__ bias,
-                               T* __restrict__ output, int32 bias_size) {
-  // SHARED_SIZE >= bias_size * sizeof(T)
-  const int size_times = sizeof(int64_t) / sizeof(T);
-  __shared__ __align__(alignof(T)) char shared_mem_raw[SHARED_SIZE];
-  T* bias_shared = reinterpret_cast<T*>(shared_mem_raw);
-  int64_t* bias_shared_int64 = (int64_t*)bias_shared;
-  int64_t* bias_int64 = (int64_t*)bias;
-  const int bias_size_int64 = (bias_size + size_times - 1) / size_times;
-  
-  for (int i = threadIdx.x; i < bias_size_int64; i += blockDim.x){
-    bias_shared_int64[i] = bias_int64[i];
-  }
-  // for (int i = threadIdx.x; i < bias_size; i += blockDim.x){
-  //   bias_shared[i] = bias[i];
-  // }
-  __syncthreads();
-
-  GPU_1D_KERNEL_LOOP(index, nthreads) {  // 处理index号数据, 一共nthreads
-    int32 bias_offset = index % bias_size;  // 获取bias的位置
-    output[index] = ldg(input + index) + bias_shared[bias_offset];
-  }
-}
-template <typename T>
-__global__ void __launch_bounds__(512) BiasNHWCKernel_mc(
-    size_t num_elems,
-    const T* __restrict__ input,
-    const T* __restrict__ bias,
-    T* __restrict__ output,
-    size_t bias_size) {
-
-    const size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= num_elems) return;
-
-    const size_t bias_idx = __builtin_mxc_rcpf(bias_size) ? idx % bias_size : 0;
-    output[idx] = input[idx] + bias[bias_idx];
-}
-
-template <typename T>
-__global__ void BiasNHWCKernel_shared_f4(int32 nthreads, const T* __restrict__ input,
-                               const T* __restrict__ bias,
-                               T* __restrict__ output, int32 bias_size) {
-  
-  __shared__ __align__(alignof(T)) char shared_mem_raw[SHARED_SIZE];
-  T* bias_shared = reinterpret_cast<T*>(shared_mem_raw);
-  for (int i = threadIdx.x; i < bias_size; i += blockDim.x){
-    bias_shared[i] = bias[i];
-  }
-  __syncthreads();
-  // int size_times = sizeof(float4) / sizeof(T);
-  // int32 nthreads_f4 = (nthreads + size_times - 1) / size_times;
-  // int bias_size_f4 = (bias_size + size_times - 1) / size_times;
-  // float4* bias_shared_f4 = (float4*)bias_shared;
-
-  GPU_1D_KERNEL_LOOP(index, nthreads) {  // 处理index号数据, 一共nthreads
-    // float4 input_f4 = *((float4*)input + index);
-    // float4 bias_f4 = bias_shared_f4[index % bias_size_f4];
-    // T* input_f4_ptr = (T*)&input_f4;
-    // T* bias_f4_ptr = (T*)&bias_f4;
-
-    // for (int i = 0; i < size_times; i ++ ) {
-    //   int32 idx = index * size_times + i;
-    //   if (idx >= nthreads) break;
-    //   int32 bias_offset = idx % bias_size;
-    //   input_f4_ptr[i] += bias_f4_ptr[i];
-    // }
-    // *((float4*)output + index) = input_f4; 
-    int32 bias_offset = index % bias_size;  // 获取bias的位置
-    output[index] = ldg(input + index) + bias_shared[bias_offset];
-  }
-}
-
-template <typename T>
-__global__ void BiasNHWCKernel_shared_int64(int32 nthreads, const T* __restrict__ input,
-                               const T* __restrict__ bias,
-                               T* __restrict__ output, int32 bias_size) {
-  
-  const int size_times = sizeof(int64_t) / sizeof(T);
-  __shared__ __align__(alignof(T)) char shared_mem_raw[SHARED_SIZE];
-  T* bias_shared = reinterpret_cast<T*>(shared_mem_raw);
-  int64_t* bias_shared_int64 = (int64_t*)bias_shared;
-  int64_t* bias_int64 = (int64_t*)bias;
-  const int bias_size_int64 = (bias_size + size_times - 1) / size_times;
-  
-  for (int i = threadIdx.x; i < bias_size_int64; i += blockDim.x){
-    bias_shared_int64[i] = bias_int64[i];
-  }
-  __syncthreads();
-
-  int32 nthreads_int64 = (nthreads + size_times - 1) / size_times;
-
-  GPU_1D_KERNEL_LOOP(index, nthreads_int64) {  // 处理index号数据, 一共nthreads
-    int64_t input_int64 = *((int64_t*)input + index);
-    int64_t bias_int64 = bias_shared_int64[index % bias_size_int64];
-    T* input_int64_ptr = (T*)&input_int64;
-    T* bias_int64_ptr = (T*)&bias_int64;
-
-    for (int i = 0; i < size_times; i ++ ) {
-      int32 idx = index * size_times + i;
-      if (idx >= nthreads) break;
-      int32 bias_offset = idx % bias_size;
-      input_int64_ptr[i] += bias_int64_ptr[i];
-    }
-    *((int64_t*)output + index) = input_int64; 
-  }
-}
-
-
-
-template <typename T>
-__global__ void BiasNCHWKernel(int32 nthreads, const T* __restrict__ input,
-                               const T* __restrict__ bias,
-                               T* __restrict__ output, int32 bias_size,
-                               int32 image_size) {
+__global__ void BiasNCHWKernel(int32 nthreads, const T* input, const T* bias,
+                               T* output, int32 bias_size, int32 image_size) {
   GPU_1D_KERNEL_LOOP(index, nthreads) {
     int32 index2 = index / image_size;
     int32 bias_offset = index2 % bias_size;
@@ -194,38 +73,6 @@ __global__ void BiasNCHWKernel(int32 nthreads, const T* __restrict__ input,
 
 // Add "bias" to "input", broadcasting it on all dimensions but the bias
 // dimension.
-
-
-
-//原始实现
-// template <typename T>
-// void BiasGPU<T>::compute(const GPUDevice& d, const T* input, const T* bias,
-//                          T* output, int32 batch, int32 height, int32 width,
-//                          int depth, int32 channel, TensorFormat data_format) {
-//   const int32 bias_size = channel;
-//   const int32 image_size = height * width * depth;
-//   const int32 total_count = batch * bias_size * image_size;
-//   if (total_count == 0) {
-//     return;
-//   }
-//   if (data_format == FORMAT_NHWC) {
-//     GpuLaunchConfig config =
-//         GetGpuLaunchConfig(total_count, d, BiasNHWCKernel<T>, 0, 0);
-//     TF_CHECK_OK(GpuLaunchKernel(BiasNHWCKernel<T>, config.block_count,
-//                                 config.thread_per_block, 0, d.stream(),
-//                                 config.virtual_thread_count, input, bias,
-//                                 output, bias_size));
-//   } else {
-//     GpuLaunchConfig config =
-//         GetGpuLaunchConfig(total_count, d, BiasNCHWKernel<T>, 0, 0);
-//     TF_CHECK_OK(GpuLaunchKernel(BiasNCHWKernel<T>, config.block_count,
-//                                 config.thread_per_block, 0, d.stream(),
-//                                 config.virtual_thread_count, input, bias,
-//                                 output, bias_size, image_size));
-//   }
-// }
-
-//原始实现
 template <typename T>
 void BiasGPU<T>::compute(const GPUDevice& d, const T* input, const T* bias,
                          T* output, int32 batch, int32 height, int32 width,
@@ -238,23 +85,10 @@ void BiasGPU<T>::compute(const GPUDevice& d, const T* input, const T* bias,
   }
   GpuLaunchConfig config = GetGpuLaunchConfig(total_count, d);
   if (data_format == FORMAT_NHWC) {
-    if (SHARED_SIZE >= bias_size * sizeof(T)){
-      TF_CHECK_OK(GpuLaunchKernel(BiasNHWCKernel_shared_f4<T>, config.block_count,
+    TF_CHECK_OK(GpuLaunchKernel(BiasNHWCKernel<T>, config.block_count,
                                 config.thread_per_block, 0, d.stream(),
                                 config.virtual_thread_count, input, bias,
                                 output, bias_size));
-	          /*TF_CHECK_OK(GpuLaunchKernel(BiasNHWCKernel_mc<T>, config.block_count,
-                                config.thread_per_block, 0, d.stream(),
-                                config.virtual_thread_count, input, bias,
-                                output, bias_size));*/
-
-    }
-    else {
-      TF_CHECK_OK(GpuLaunchKernel(BiasNHWCKernel<T>, config.block_count,
-                                config.thread_per_block, 0, d.stream(),
-                                config.virtual_thread_count, input, bias,
-                                output, bias_size));
-    }
   } else {
     TF_CHECK_OK(GpuLaunchKernel(BiasNCHWKernel<T>, config.block_count,
                                 config.thread_per_block, 0, d.stream(),
@@ -262,12 +96,11 @@ void BiasGPU<T>::compute(const GPUDevice& d, const T* input, const T* bias,
                                 output, bias_size, image_size));
   }
 }
+
 // A naive implementation that is functional on all cases.
 template <typename T>
-__global__ void BiasGradNHWC_Naive(int32 nthreads,
-                                   const T* __restrict__ output_backprop,
-                                   T* __restrict__ bias_backprop,
-                                   int32 bias_size) {
+__global__ void BiasGradNHWC_Naive(int32 nthreads, const T* output_backprop,
+                                   T* bias_backprop, int32 bias_size) {
   GPU_1D_KERNEL_LOOP(index, nthreads) {
     int32 bias_offset = index % bias_size;
     GpuAtomicAdd(bias_backprop + bias_offset, ldg(output_backprop + index));
@@ -276,10 +109,9 @@ __global__ void BiasGradNHWC_Naive(int32 nthreads,
 
 // A naive implementation that is functional on all cases.
 template <typename T>
-__global__ void BiasGradNCHW_Naive(int32 nthreads,
-                                   const T* __restrict__ output_backprop,
-                                   T* __restrict__ bias_backprop,
-                                   int32 bias_size, int32 image_size) {
+__global__ void BiasGradNCHW_Naive(int32 nthreads, const T* output_backprop,
+                                   T* bias_backprop, int32 bias_size,
+                                   int32 image_size) {
   GPU_1D_KERNEL_LOOP(index, nthreads) {
     int32 index2 = index / image_size;
     int32 bias_offset = index2 % bias_size;
@@ -287,10 +119,11 @@ __global__ void BiasGradNCHW_Naive(int32 nthreads,
   }
 }
 
+
 template <typename T>
-__global__ void BiasGradNHWC_SharedAtomics(
-    int32 nthreads, const T* __restrict__ output_backprop,
-    T* __restrict__ bias_backprop, int32 bias_size) {
+__global__ void BiasGradNHWC_SharedAtomics(int32 nthreads,
+                                           const T* output_backprop,
+                                           T* bias_backprop, int32 bias_size) {
   typedef typename AccumulatorType<T>::type AccT;
   GPU_DYNAMIC_SHARED_MEM_DECL(8, char, s_buf);
   AccT* s_data = reinterpret_cast<AccT*>(s_buf);
@@ -312,9 +145,10 @@ __global__ void BiasGradNHWC_SharedAtomics(
 }
 
 template <typename T>
-__global__ void BiasGradNCHW_SharedAtomics(
-    const T* __restrict__ output_backprop, T* __restrict__ bias_backprop,
-    int32 batch, int32 bias_size, int32 image_size, int group_size) {
+__global__ void BiasGradNCHW_SharedAtomics(const T* output_backprop,
+                                           T* bias_backprop, int32 batch,
+                                           int32 bias_size, int32 image_size,
+                                           int group_size) {
   // Initialize the shared memory.
   typedef typename AccumulatorType<T>::type AccT;
   const int32 kSDataSize = 32;
@@ -348,18 +182,7 @@ __global__ void BiasGradNCHW_SharedAtomics(
   // Accumulate the results in the shared memory into the first element.
   // No syncthreads is needed since this is only in the same warp.
   int32 thread_index = threadIdx.x;
-#if GOOGLE_CUDA
-  if (thread_index < 32) {
-    AccT data = s_data[thread_index];
-    for (int32 delta = warpSize / 2; delta > 0; delta /= 2) {
-      // data += GpuShuffleXorSync(kCudaWarpAll, data, delta);
-      data += __shfl_xor_sync(0xffffffffffffffff, data, delta, 64);
-    }
-    if (thread_index == 0) {
-      GpuAtomicAdd(bias_backprop + bias_index, T(data));
-    }
-  }
-#elif TENSORFLOW_USE_ROCM
+
   if (thread_index < 16) s_data[thread_index] += s_data[thread_index + 16];
   if (thread_index < 8) s_data[thread_index] += s_data[thread_index + 8];
   if (thread_index < 4) s_data[thread_index] += s_data[thread_index + 4];
@@ -370,7 +193,7 @@ __global__ void BiasGradNCHW_SharedAtomics(
   if (thread_index == 0) {
     GpuAtomicAdd(bias_backprop + bias_index, T(s_data[0]));
   }
-#endif
+// #endif
 }
 
 template <typename T>
@@ -426,6 +249,7 @@ void BiasGradGPU<T>::compute(const GPUDevice& d, const T* output_backprop,
                                   bias_size, image_size));
     }
   }
+
 }
 
 template <typename T>
@@ -453,9 +277,6 @@ void BiasGradGPU<T>::DoColReduction(OpKernelContext* context, T* output,
   template struct BiasGradGPU<T>;
 
 TF_CALL_GPU_NUMBER_TYPES(DEFINE_GPU_SPECS);
-
-// No BiasGrad kernel for int32.
-template struct BiasGPU<int32>;
 
 }  // end namespace tensorflow
 

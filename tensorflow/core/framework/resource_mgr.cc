@@ -26,22 +26,27 @@ limitations under the License.
 #include "tensorflow/core/lib/strings/str_util.h"
 #include "tensorflow/core/lib/strings/stringprintf.h"
 #include "tensorflow/core/platform/demangle.h"
-#include "tensorflow/core/platform/stacktrace.h"
 
 namespace tensorflow {
 
+// Used to generate unique names for anonymous variables
+static std::atomic<int64> current_id_;
+
 ResourceHandle MakeResourceHandle(
-    const string& container, const string& name, const DeviceBase& device,
+    OpKernelContext* ctx, const string& container, const string& name,
     const TypeIndex& type_index,
-    const std::vector<DtypeAndPartialTensorShape>& dtypes_and_shapes,
-    const absl::optional<ManagedStackTrace>& definition_stack_trace) {
+    const std::vector<DtypeAndPartialTensorShape>& dtypes_and_shapes) {
   ResourceHandle result;
-  result.set_device(device.name());
-  result.set_container(container);
-  result.set_definition_stack_trace(definition_stack_trace);
+  result.set_device(ctx->device()->attributes().name());
+  string actual_container;
+  if (!container.empty()) {
+    actual_container = container;
+  } else {
+    actual_container = ctx->resource_manager()->default_container();
+  }
+  result.set_container(actual_container);
   if (name == ResourceHandle::ANONYMOUS_NAME) {
-    result.set_name(
-        strings::StrCat("_AnonymousVar", ResourceHandle::GenerateUniqueId()));
+    result.set_name(strings::StrCat("_AnonymousVar", current_id_.fetch_add(1)));
   } else {
     result.set_name(name);
   }
@@ -58,8 +63,8 @@ Status MakeResourceHandleToOutput(OpKernelContext* context, int output_index,
   TF_RETURN_IF_ERROR(
       context->allocate_output(output_index, TensorShape({}), &handle));
   handle->scalar<ResourceHandle>()() =
-      MakeResourceHandle(container, name, *context->device(), type_index);
-  return OkStatus();
+      MakeResourceHandle(context, container, name, type_index);
+  return Status::OK();
 }
 
 namespace internal {
@@ -70,7 +75,7 @@ Status ValidateDevice(OpKernelContext* ctx, const ResourceHandle& p) {
         "Trying to access resource ", p.name(), " located in device ",
         p.device(), " from device ", ctx->device()->attributes().name());
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 }  // end namespace internal
@@ -82,7 +87,7 @@ Status ResourceMgr::InsertDebugTypeName(uint64 hash_code,
     return errors::AlreadyExists("Duplicate hash code found for type ",
                                  type_name);
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 const char* ResourceMgr::DebugTypeName(uint64 hash_code) const {
@@ -92,40 +97,6 @@ const char* ResourceMgr::DebugTypeName(uint64 hash_code) const {
   } else {
     return type_name_iter->second.c_str();
   }
-}
-
-ResourceMgr::ResourceAndName::ResourceAndName() : name(nullptr) {}
-
-ResourceMgr::ResourceAndName::ResourceAndName(const string& name)
-    : name(absl::make_unique<string>(name)) {}
-
-core::RefCountPtr<ResourceBase> ResourceMgr::ResourceAndName::GetResource()
-    const {
-  if (absl::holds_alternative<core::RefCountPtr<ResourceBase>>(resource)) {
-    ResourceBase* ptr =
-        absl::get<core::RefCountPtr<ResourceBase>>(resource).get();
-    ptr->Ref();
-    return core::RefCountPtr<ResourceBase>(ptr);
-  } else if (absl::holds_alternative<core::WeakPtr<ResourceBase>>(resource)) {
-    return absl::get<core::WeakPtr<ResourceBase>>(resource).GetNewRef();
-  } else {
-    return nullptr;
-  }
-}
-
-ResourceMgr::ResourceAndName::ResourceAndName(
-    ResourceAndName&& other) noexcept {
-  name = std::move(other.name);
-  resource = std::move(other.resource);
-}
-
-ResourceMgr::ResourceAndName::~ResourceAndName() {}
-
-ResourceMgr::ResourceAndName& ResourceMgr::ResourceAndName::operator=(
-    ResourceAndName&& other) noexcept {
-  name = std::move(other.name);
-  resource = std::move(other.resource);
-  return *this;
 }
 
 ResourceMgr::ResourceMgr() : default_container_("localhost") {}
@@ -138,12 +109,15 @@ ResourceMgr::~ResourceMgr() { Clear(); }
 void ResourceMgr::Clear() {
   // We do the deallocation outside of the lock to avoid a potential deadlock
   // in case any of the destructors access the resource manager.
-  absl::flat_hash_map<string, Container*> tmp_containers;
+  std::unordered_map<string, Container*> tmp_containers;
   {
     mutex_lock l(mu_);
     tmp_containers = std::move(containers_);
   }
   for (const auto& p : tmp_containers) {
+    for (const auto& q : *p.second) {
+      q.second->Unref();
+    }
     delete p.second;
   }
   tmp_containers.clear();
@@ -163,9 +137,9 @@ string ResourceMgr::DebugString() const {
     for (const auto& q : *p.second) {
       const Key& key = q.first;
       const char* type = DebugTypeName(key.first);
-      const core::RefCountPtr<ResourceBase> resource = q.second.GetResource();
-      Line l{&container, port::Demangle(type), q.second.name.get(),
-             resource ? resource->DebugString() : "<nullptr>"};
+      const string& resource = key.second;
+      Line l{&container, port::Demangle(type), &resource,
+             q.second->DebugString()};
       lines.push_back(l);
     }
   }
@@ -180,122 +154,61 @@ string ResourceMgr::DebugString() const {
   return absl::StrJoin(text, "\n");
 }
 
-Status ResourceMgr::DoCreate(const string& container_name, TypeIndex type,
-                             const string& name, ResourceBase* resource,
-                             bool owns_resource) {
-  Container* container = [&]() TF_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
-    Container** ptr = &containers_[container_name];
-    if (*ptr == nullptr) {
-      *ptr = new Container;
-    }
-    return *ptr;
-  }();
-
-  // NOTE: Separating out the construction of the map key and value so that the
-  // key can contain a StringPiece that borrows from the string in the value.
-  ResourceAndName resource_and_name(name);
-
-  StringPiece borrowed_name(*resource_and_name.name);
-
-  if (owns_resource) {
-    resource_and_name.resource = core::RefCountPtr<ResourceBase>(resource);
-  } else {
-    auto cleanup_fn = [this, container, type, borrowed_name]() {
-      mutex_lock l(mu_);
-      auto iter = container->find({type.hash_code(), borrowed_name});
-      if (iter != container->end()) {
-        container->erase(iter);
-      }
-    };
-    resource_and_name.resource =
-        core::WeakPtr<ResourceBase>(resource, cleanup_fn);
+Status ResourceMgr::DoCreate(const string& container, TypeIndex type,
+                             const string& name, ResourceBase* resource) {
+  Container** b = &containers_[container];
+  if (*b == nullptr) {
+    *b = new Container;
   }
-
-  Container::value_type key_and_value(Key(type.hash_code(), borrowed_name),
-                                      std::move(resource_and_name));
-
-  auto st = container->insert(std::move(key_and_value));
-  if (st.second) {
+  if ((*b)->insert({{type.hash_code(), name}, resource}).second) {
     TF_RETURN_IF_ERROR(InsertDebugTypeName(type.hash_code(), type.name()));
-    return OkStatus();
+    return Status::OK();
   }
-  return errors::AlreadyExists("Resource ", container_name, "/", name, "/",
+  resource->Unref();
+  return errors::AlreadyExists("Resource ", container, "/", name, "/",
                                type.name());
-}
-
-Status ResourceMgr::Lookup(const ResourceHandle& handle,
-                           ResourceBase** resource) const {
-  tf_shared_lock l(mu_);
-  return DoLookup(handle.container(), handle.hash_code(),
-                  /*type_name=*/"ResourceBase", handle.name(), resource);
 }
 
 Status ResourceMgr::DoLookup(const string& container, TypeIndex type,
                              const string& name,
                              ResourceBase** resource) const {
-  return DoLookup(container, type.hash_code(), type.name(), name, resource);
-}
-
-Status ResourceMgr::DoLookup(const string& container, uint64 type_hash_code,
-                             const string& type_name,
-                             const string& resource_name,
-                             ResourceBase** resource) const {
   const Container* b = gtl::FindPtrOrNull(containers_, container);
   if (b == nullptr) {
     return errors::NotFound("Container ", container,
                             " does not exist. (Could not find resource: ",
-                            container, "/", resource_name, ")");
+                            container, "/", name, ")");
   }
-  auto iter = b->find({type_hash_code, resource_name});
-  if (iter == b->end()) {
-    return errors::NotFound("Resource ", container, "/", resource_name, "/",
-                            type_name, " does not exist.");
+  auto r = gtl::FindPtrOrNull(*b, {type.hash_code(), name});
+  if (r == nullptr) {
+    return errors::NotFound("Resource ", container, "/", name, "/", type.name(),
+                            " does not exist.");
   }
-  ResourceBase* ptr = iter->second.GetResource().release();
-  if (ptr == nullptr) {
-    return errors::NotFound("Resource ", container, "/", resource_name, "/",
-                            type_name, " has been destroyed.");
-  }
-  *resource = ptr;
-  return OkStatus();
-}
-
-Status ResourceMgr::PopResourceAndName(const string& container,
-                                       uint64 type_hash_code,
-                                       const string& resource_name,
-                                       const string& type_name,
-                                       ResourceAndName& resource_and_name) {
-  mutex_lock l(mu_);
-  Container* b = gtl::FindPtrOrNull(containers_, container);
-  if (b == nullptr) {
-    return errors::NotFound("Container ", container, " does not exist.");
-  }
-  auto iter = b->find({type_hash_code, resource_name});
-  if (iter == b->end()) {
-    return errors::NotFound("Resource ", container, "/", resource_name, "/",
-                            type_name, " does not exist.");
-  }
-  std::swap(resource_and_name, iter->second);
-  b->erase(iter);
-  return OkStatus();
+  *resource = const_cast<ResourceBase*>(r);
+  (*resource)->Ref();
+  return Status::OK();
 }
 
 Status ResourceMgr::DoDelete(const string& container, uint64 type_hash_code,
                              const string& resource_name,
                              const string& type_name) {
-  ResourceAndName resource_and_name;
-  TF_RETURN_IF_ERROR(PopResourceAndName(
-      container, type_hash_code, resource_name, type_name, resource_and_name));
-
-  if (absl::holds_alternative<core::WeakPtr<ResourceBase>>(
-          resource_and_name.resource)) {
-    return errors::Internal(
-        "Cannot delete an unowned Resource ", container, "/", resource_name,
-        "/", type_name, " from ResourceMgr. ",
-        "This indicates ref-counting ResourceHandle is exposed to weak "
-        "ResourceHandle code paths.");
+  ResourceBase* base = nullptr;
+  {
+    mutex_lock l(mu_);
+    Container* b = gtl::FindPtrOrNull(containers_, container);
+    if (b == nullptr) {
+      return errors::NotFound("Container ", container, " does not exist.");
+    }
+    auto iter = b->find({type_hash_code, resource_name});
+    if (iter == b->end()) {
+      return errors::NotFound("Resource ", container, "/", resource_name, "/",
+                              type_name, " does not exist.");
+    }
+    base = iter->second;
+    b->erase(iter);
   }
-  return OkStatus();
+  CHECK(base != nullptr);
+  base->Unref();
+  return Status::OK();
 }
 
 Status ResourceMgr::DoDelete(const string& container, TypeIndex type,
@@ -313,7 +226,7 @@ Status ResourceMgr::Cleanup(const string& container) {
     tf_shared_lock l(mu_);
     if (!gtl::FindOrNull(containers_, container)) {
       // Nothing to cleanup.
-      return OkStatus();
+      return Status::OK();
     }
   }
   Container* b = nullptr;
@@ -322,14 +235,17 @@ Status ResourceMgr::Cleanup(const string& container) {
     auto iter = containers_.find(container);
     if (iter == containers_.end()) {
       // Nothing to cleanup, it's OK (concurrent cleanup).
-      return OkStatus();
+      return Status::OK();
     }
     b = iter->second;
     containers_.erase(iter);
   }
   CHECK(b != nullptr);
+  for (const auto& p : *b) {
+    p.second->Unref();
+  }
   delete b;
-  return OkStatus();
+  return Status::OK();
 }
 
 static bool IsValidContainerName(StringPiece s) {
@@ -368,10 +284,10 @@ Status ContainerInfo::Init(ResourceMgr* rmgr, const NodeDef& ndef,
     name_ = ndef.name();
   } else {
     resource_is_private_to_kernel_ = true;
-    static std::atomic<int64_t> counter(0);
+    static std::atomic<int64> counter(0);
     name_ = strings::StrCat("_", counter.fetch_add(1), "_", ndef.name());
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 string ContainerInfo::DebugString() const {
@@ -380,7 +296,6 @@ string ContainerInfo::DebugString() const {
                          "]");
 }
 
-// TODO(b/228388547) users of this method should be migrated to the one below.
 const ResourceHandle& HandleFromInput(OpKernelContext* ctx, int input) {
   return ctx->input(input).flat<ResourceHandle>()(0);
 }
@@ -389,30 +304,22 @@ Status HandleFromInput(OpKernelContext* ctx, StringPiece input,
                        ResourceHandle* handle) {
   const Tensor* tensor;
   TF_RETURN_IF_ERROR(ctx->input(input, &tensor));
-  if (tensor->NumElements() == 0) {
-    return errors::InvalidArgument("Empty resouce handle");
-  }
   *handle = tensor->flat<ResourceHandle>()(0);
-  return OkStatus();
-}
-
-Status LookupResource(OpKernelContext* ctx, const ResourceHandle& p,
-                      ResourceBase** value) {
-  TF_RETURN_IF_ERROR(internal::ValidateDevice(ctx, p));
-  if (p.IsRefCounting()) {
-    TF_ASSIGN_OR_RETURN(*value, p.GetResource<ResourceBase>());
-    (*value)->Ref();
-    return OkStatus();
-  }
-  return ctx->resource_manager()->Lookup(p, value);
+  return Status::OK();
 }
 
 Status DeleteResource(OpKernelContext* ctx, const ResourceHandle& p) {
   TF_RETURN_IF_ERROR(internal::ValidateDevice(ctx, p));
-  if (p.IsRefCounting()) {
-    return OkStatus();
-  }
   return ctx->resource_manager()->Delete(p);
+}
+
+Status ResourceHandlesShape(shape_inference::InferenceContext* c) {
+  int n;
+  TF_RETURN_IF_ERROR(c->GetAttr("N", &n));
+  for (int i = 0; i < n; ++i) {
+    c->set_output(i, c->Scalar());
+  }
+  return Status::OK();
 }
 
 }  //  end namespace tensorflow

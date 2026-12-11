@@ -50,7 +50,7 @@ class AccumulatorSetGlobalStepOp
     }
 
     Status status =
-        accumulator->SetGlobalStep(new_global_step_tensor->scalar<int64_t>()());
+        accumulator->SetGlobalStep(new_global_step_tensor->scalar<int64>()());
     if (!status.ok()) ctx->CtxFailureWithWarning(status);
   }
 

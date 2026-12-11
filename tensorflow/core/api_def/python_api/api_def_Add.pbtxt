@@ -1,4 +1,9 @@
 op {
   graph_op_name: "Add"
-  visibility: HIDDEN
+  endpoint {
+    name: "math.add"
+  }
+  endpoint {
+    name: "add"
+  }
 }

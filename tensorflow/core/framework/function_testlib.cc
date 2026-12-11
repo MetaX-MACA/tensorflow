@@ -53,8 +53,7 @@ NodeDef NDef(StringPiece name, StringPiece op, gtl::ArraySlice<string> inputs,
   n.set_op(string(op));
   for (const auto& in : inputs) n.add_input(in);
   n.set_device(device);
-  for (const auto& na : attrs)
-    n.mutable_attr()->insert({na.first, na.second.proto});
+  for (auto na : attrs) n.mutable_attr()->insert({na.first, na.second.proto});
   return n;
 }
 
@@ -75,7 +74,7 @@ FunctionDef NonZero() {
 }
 
 FunctionDef IsZero() {
-  const Tensor kZero = test::AsScalar<int64_t>(0);
+  const Tensor kZero = test::AsScalar<int64>(0);
   return FDH::Define(
       // Name
       "IsZero",
@@ -93,18 +92,17 @@ FunctionDef IsZero() {
 }
 
 FunctionDef RandomUniform() {
-  const Tensor kZero = test::AsScalar<int64_t>(0);
+  const Tensor kZero = test::AsScalar<int64>(0);
 
   return FDH::Define(
       // Name
-      "RandomUniformFn",
+      "RandomUniform",
       // Args
       {"x: T"},
       // Return values
       {"random_uniform: int64"},
       // Attr def
       {"T:{float, double, int32, int64, string}"},
-      // NodeDef
       {{{"random_uniform/shape"},
         "Const",
         {},
@@ -113,13 +111,13 @@ FunctionDef RandomUniform() {
         "RandomUniform",
         {"random_uniform/shape"},
         {{"T", DT_INT32},
-         {"dtype", DT_FLOAT},
+         {"Tout", DT_FLOAT},
          {"seed", 87654321},
          {"seed2", 42}}}});
 }
 
 FunctionDef XTimesTwo() {
-  const Tensor kTwo = test::AsScalar<int64_t>(2);
+  const Tensor kTwo = test::AsScalar<int64>(2);
   return FDH::Define(
       // Name
       "XTimesTwo",
@@ -138,8 +136,8 @@ FunctionDef XTimesTwo() {
 }
 
 FunctionDef TwoDeviceMult() {
-  const Tensor kTwo = test::AsScalar<int64_t>(2);
-  const Tensor kThree = test::AsScalar<int64_t>(3);
+  const Tensor kTwo = test::AsScalar<int64>(2);
+  const Tensor kThree = test::AsScalar<int64>(3);
   return FDH::Create(
       // Name
       "TwoDeviceMult",
@@ -278,7 +276,7 @@ FunctionDef XAddY() {
 }
 
 FunctionDef XTimesTwoInt32() {
-  const Tensor kTwo = test::AsScalar<int64_t>(2);
+  const Tensor kTwo = test::AsScalar<int64>(2);
   return FDH::Define(
       // Name
       "XTimesTwoInt32",
@@ -315,24 +313,6 @@ FunctionDef XTimesFour() {
       {{"y", "y:y:0"}});
 }
 
-FunctionDef XTimesFourInt32() {
-  return FDH::Create(
-      // Name
-      "XTimesFourInt32",
-      // Args
-      {"x: int32"},
-      // Return values
-      {"y: int32"},
-      // Attr def
-      {},
-      // Nodes
-      {
-          {{"x2"}, "XTimesTwoInt32", {"x"}},
-          {{"y"}, "XTimesTwoInt32", {"x2:y:0"}},
-      },
-      {{"y", "y:y:0"}});
-}
-
 FunctionDef XTimes16() {
   return FDH::Create(
       // Name
@@ -365,7 +345,10 @@ FunctionDef WXPlusB() {
       {{{"mm"},
         "MatMul",
         {"w", "x"},
-        {{"T", "$T"}, {"transpose_a", false}, {"transpose_b", false}}},
+        {{"T", "$T"},
+         {"transpose_a", false},
+         {"transpose_b", false},
+         {"_kernel", "eigen"}}},
        {{"y"}, "Add", {"mm", "b"}, {{"T", "$T"}}}});
 }
 
@@ -452,22 +435,6 @@ FunctionDef ReadResourceVariable() {
       {{"y", "read:value:0"}});
 }
 
-FunctionDef ControlFlow() {
-  return FDH::Create(
-      // Name
-      "ControlFlow",
-      // Args
-      {"i: float"},
-      // Return values
-      {"o: float"},
-      // Attr def
-      {},
-      // Nodes
-      {{{"enter"}, "Enter", {"i"}, {{"T", DT_FLOAT}, {"frame_name", "while"}}}},
-      // Output mapping
-      {{"o", "enter:output"}});
-}
-
 FunctionDef InvalidControlFlow() {
   return FDH::Create(
       // Name
@@ -485,8 +452,8 @@ FunctionDef InvalidControlFlow() {
       {{"o", "add:z"}});
 }
 
-FunctionDef LessThanOrEqualToN(int64_t N) {
-  const Tensor kN = test::AsScalar<int64_t>(N);
+FunctionDef LessThanOrEqualToN(int64 N) {
+  const Tensor kN = test::AsScalar<int64>(N);
   return FDH::Define(
       // Name
       "LessThanOrEqualToN",
@@ -505,7 +472,7 @@ FunctionDef LessThanOrEqualToN(int64_t N) {
 }
 
 FunctionDef XPlusOneXTimesY() {
-  const Tensor kOne = test::AsScalar<int64_t>(1);
+  const Tensor kOne = test::AsScalar<int64>(1);
   return FDH::Define(
       // Name
       "XPlusOneXTimesY",
@@ -522,8 +489,8 @@ FunctionDef XPlusOneXTimesY() {
        {{"t"}, "Mul", {"x", "y"}, {{"T", "$T"}}}});
 }
 
-FunctionDef XYXLessThanOrEqualToN(int64_t N) {
-  const Tensor kN = test::AsScalar<int64_t>(N);
+FunctionDef XYXLessThanOrEqualToN(int64 N) {
+  const Tensor kN = test::AsScalar<int64>(N);
   return FDH::Define(
       // Name
       "XYXLessThanOrEqualToN",
@@ -602,68 +569,20 @@ FunctionDef RandomUniformLess() {
 
 FunctionDef MakeRangeDataset() {
   return FDH::Define(
-      /*name=*/"MakeRangeDataset",
-      /*arg_def=*/{"start: int64", "stop: int64", "step: int64"},
-      /*ret_def=*/{"y:variant"},
-      /*attr_def=*/
+      // Name
+      "MakeRangeDataset",
+      // Args
+      {"start: int64", "stop: int64", "step: int64"},
+      // Return values
+      {"y:variant"},
+      // Attr def
       {"output_types: list(type) >= 1", "output_shapes: list(shape) >= 1"},
-      /*node_def=*/
-      {{/*ret=*/{"y"},
-        /*op=*/"RangeDataset",
-        /*arg=*/{"start", "stop", "step"},
-        /*attr=*/
+      // Nodes
+      {{{"y"},
+        "RangeDataset",
+        {"start", "stop", "step"},
         {{"output_types", "$output_types"},
          {"output_shapes", "$output_shapes"}}}});
-}
-
-FunctionDef MakeBatchDataset() {
-  return FDH::Define(
-      /*name=*/"MakeBatchDataset",
-      /*arg_def=*/
-      {"input_dataset: variant", "batch_size: int64", "drop_remainder: bool"},
-      /*ret_def=*/{"y: variant"},
-      /*attr_def=*/
-      {"parallel_copy: bool = false", "output_types: list(type) >= 1",
-       "output_shapes: list(shape) >= 1"},
-      /*node_def=*/
-      {{/*ret=*/{"y"},
-        /*op=*/"BatchDatasetV2",
-        /*arg=*/{"input_dataset", "batch_size", "drop_remainder"},
-        /*attr=*/
-        {{"parallel_copy", "$parallel_copy"},
-         {"output_types", "$output_types"},
-         {"output_shapes", "$output_shapes"}}}});
-}
-
-FunctionDef MakeMapDataset(bool has_other_args) {
-  std::vector<string> args = {"input_dataset: variant"};
-  std::vector<string> inputs = {"input_dataset"};
-  if (has_other_args) {
-    args.emplace_back("other_arguments: Targuments");
-    inputs.emplace_back("other_arguments");
-  }
-
-  return FDH::Define(
-      /*name=*/"MakeMapDataset",
-      /*arg_def=*/args,
-      /*ret_def=*/
-      {"y: variant"},
-      /*attr_def=*/
-      {"f: func", "Targuments: list(type) >= 0",
-       "output_types: list(type) >= 1", "output_shapes: list(shape) >= 1",
-       "use_inter_op_parallelism: bool = true",
-       "preserve_cardinality: bool = false"},
-      /*node_def=*/
-      {{/*ret=*/{"y"},
-        /*op=*/"MapDataset",
-        /*arg=*/inputs,
-        /*attr=*/
-        {{"f", "$f"},
-         {"Targuments", "$Targuments"},
-         {"output_types", "$output_types"},
-         {"output_shapes", "$output_shapes"},
-         {"use_inter_op_parallelism", "$use_inter_op_parallelism"},
-         {"preserve_cardinality", "$preserve_cardinality"}}}});
 }
 
 FunctionDef MakeTakeDataset() {

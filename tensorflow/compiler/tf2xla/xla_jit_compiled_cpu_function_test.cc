@@ -25,8 +25,7 @@ limitations under the License.
 #include "tensorflow/compiler/xla/service/platform_util.h"
 #include "tensorflow/compiler/xla/shape_util.h"
 #include "tensorflow/compiler/xla/status_macros.h"
-#include "tensorflow/compiler/xla/stream_executor/multi_platform_manager.h"
-#include "tensorflow/compiler/xla/stream_executor/platform.h"
+#include "tensorflow/compiler/xla/statusor.h"
 #include "tensorflow/compiler/xla/test.h"
 #include "tensorflow/compiler/xla/xla_data.pb.h"
 #include "tensorflow/core/framework/attr_value.pb.h"
@@ -34,8 +33,9 @@ limitations under the License.
 #include "tensorflow/core/framework/graph.pb.h"
 #include "tensorflow/core/framework/node_def.pb.h"
 #include "tensorflow/core/lib/core/status_test_util.h"
-#include "tensorflow/core/platform/statusor.h"
 #include "tensorflow/core/platform/test.h"
+#include "tensorflow/stream_executor/multi_platform_manager.h"
+#include "tensorflow/stream_executor/platform.h"
 
 namespace tensorflow {
 namespace {
@@ -83,90 +83,6 @@ tf2xla::Config SumConfig() {
   return config;
 }
 
-GraphDef SumGraphVariable() {
-  constexpr char text_proto[] = R"pb(
-    node {
-      name: "x"
-      op: "VarHandleOp"
-      attr {
-        key: "dtype"
-        value { type: DT_INT32 }
-      }
-      attr {
-        key: "shared_name"
-        value { s: "myvar" }
-      }
-      attr {
-        key: "shape"
-        value { shape { dim { size: 1 } } }
-      }
-    }
-    node {
-      name: "read"
-      op: "ReadVariableOp"
-      input: "x"
-      attr {
-        key: "dtype"
-        value { type: DT_INT32 }
-      }
-    }
-    node {
-      name: "y"
-      op: "Placeholder"
-      attr {
-        key: "dtype"
-        value { type: DT_INT32 }
-      }
-    }
-    node {
-      name: "sum"
-      op: "Add"
-      input: "read"
-      input: "y"
-      attr {
-        key: "T"
-        value { type: DT_INT32 }
-      }
-    }
-    node {
-      name: "assign"
-      op: "AssignVariableOp"
-      input: "x"
-      input: "sum"
-      attr {
-        key: "dtype"
-        value { type: DT_INT32 }
-      }
-    }
-    # We use this identity op to make sure assign doesn't get pruned away.
-    node {
-      name: "out"
-      op: "Identity"
-      input: "y"
-      input: "^assign"
-      attr {
-        key: "T"
-        value { type: DT_INT32 }
-      }
-    })pb";
-  GraphDef graph;
-  CHECK(protobuf::TextFormat::ParseFromString(text_proto, &graph));
-  return graph;
-}
-
-tf2xla::Config SumConfigVariable() {
-  constexpr char text_proto[] = R"pb(feed { id { node_name: "y" } }
-                                     variable {
-                                       node_name: "myvar"
-                                       shape { dim { size: 1 } }
-                                       type: DT_INT32
-                                     }
-                                     fetch { id { node_name: "out" } })pb";
-  tf2xla::Config config;
-  CHECK(protobuf::TextFormat::ParseFromString(text_proto, &config));
-  return config;
-}
-
 TEST(XlaJitCompiledCpuFunction, Sum) {
   GraphDef graph_def = SumGraph();
   tf2xla::Config config = SumConfig();
@@ -210,9 +126,6 @@ TEST(XlaJitCompiledCpuFunction, Sum) {
   EXPECT_EQ(function.LookupResultIndex("x_name"), -1);
   EXPECT_EQ(function.LookupResultIndex("y_name"), -1);
 
-  EXPECT_EQ(0, function.num_variables());
-  EXPECT_EQ(function.LookupVariableIndex("x"), -1);
-
   // Check program shape.
   using xla::ShapeUtil;
   const xla::Shape s32 = ShapeUtil::MakeShape(xla::S32, {});
@@ -229,55 +142,18 @@ TEST(XlaJitCompiledCpuFunction, Sum) {
   EXPECT_TRUE(ShapeUtil::Compatible(result0, s32));
 }
 
-TEST(XlaJitCompiledCpuFunction, SumVariable) {
-  GraphDef graph_def = SumGraphVariable();
-  tf2xla::Config config = SumConfigVariable();
+// Test when a graph compilation terminates early, resources are properly
+// reclaimed.
+TEST(XlaJitCompiledCpuFunction, SumWithJunkAttr) {
+  GraphDef graph_def = SumGraph();
 
-  TF_ASSERT_OK_AND_ASSIGN(
-      std::unique_ptr<XlaJitCompiledCpuFunction> jit,
-      XlaJitCompiledCpuFunction::Compile(graph_def, config,
-                                         xla::ExecutableBuildOptions()));
-  XlaCompiledCpuFunction function(jit->StaticData());
+  (*graph_def.mutable_node(2)->mutable_attr())["junk"] =
+      TypeAttrValue(DT_INT32);
 
-  // Run the function and check results.
-  *static_cast<int32*>(function.arg_data(0)) = 10;
-  *static_cast<int32*>(function.arg_data(1)) = 32;
-  EXPECT_TRUE(function.Run());
-  EXPECT_EQ(function.error_msg(), "");
-  EXPECT_EQ(*static_cast<int32*>(function.result_data(0)), 10);
-  EXPECT_EQ(*static_cast<int32*>(function.result_data(1)), 42);
-
-  // Run the function again.
-  *static_cast<int32*>(function.arg_data(0)) = 100;
-  *static_cast<int32*>(function.arg_data(1)) = 320;
-  EXPECT_TRUE(function.Run());
-  EXPECT_EQ(function.error_msg(), "");
-  EXPECT_EQ(*static_cast<int32*>(function.result_data(0)), 100);
-  EXPECT_EQ(*static_cast<int32*>(function.result_data(1)), 420);
-
-  // Check name to index lookups.
-  EXPECT_TRUE(function.HasNameIndices());
-
-  EXPECT_EQ(2, function.num_args());
-
-  EXPECT_EQ(1, function.num_variables());
-  EXPECT_EQ(function.LookupVariableIndex("myvar"), 1);
-
-  // Check program shape.
-  using xla::ShapeUtil;
-  const xla::Shape s32 = ShapeUtil::MakeShape(xla::S32, {});
-  const xla::Shape s32_1 = ShapeUtil::MakeShape(xla::S32, {1});
-  ASSERT_TRUE(function.ProgramShape() != nullptr);
-  const xla::ProgramShape program_shape(*function.ProgramShape());
-  ASSERT_EQ(program_shape.parameters_size(), 2);
-  EXPECT_TRUE(ShapeUtil::Compatible(program_shape.parameters(0), s32));
-  EXPECT_TRUE(ShapeUtil::Compatible(program_shape.parameters(1), s32_1));
-
-  const xla::Shape& result = program_shape.result();
-  ASSERT_EQ(result.element_type(), xla::TUPLE);
-  ASSERT_EQ(ShapeUtil::TupleElementCount(result), 2);
-  const xla::Shape& result0 = ShapeUtil::GetTupleElementShape(result, 0);
-  EXPECT_TRUE(ShapeUtil::Compatible(result0, s32));
+  tf2xla::Config config = SumConfig();
+  EXPECT_FALSE(XlaJitCompiledCpuFunction::Compile(graph_def, config,
+                                                  xla::ExecutableBuildOptions())
+                   .ok());
 }
 
 TEST(XlaJitCompiledCpuFunction, CanCompileWithAdditionalPlatform) {
@@ -292,26 +168,27 @@ TEST(XlaJitCompiledCpuFunction, CanCompileWithAdditionalPlatform) {
 
     const string& Name() const override { return name_; }
 
-    tsl::StatusOr<std::unique_ptr<se::DeviceDescription>> DescriptionForDevice(
-        int ordinal) const override {
+    se::port::StatusOr<std::unique_ptr<se::DeviceDescription>>
+    DescriptionForDevice(int ordinal) const override {
       return std::unique_ptr<se::DeviceDescription>(nullptr);
     }
 
-    tsl::StatusOr<se::StreamExecutor*> ExecutorForDevice(int ordinal) override {
+    se::port::StatusOr<se::StreamExecutor*> ExecutorForDevice(
+        int ordinal) override {
       return nullptr;
     }
 
-    tsl::StatusOr<se::StreamExecutor*> ExecutorForDeviceWithPluginConfig(
+    se::port::StatusOr<se::StreamExecutor*> ExecutorForDeviceWithPluginConfig(
         int ordinal, const se::PluginConfig& config) override {
       return nullptr;
     }
 
-    tsl::StatusOr<se::StreamExecutor*> GetExecutor(
+    se::port::StatusOr<se::StreamExecutor*> GetExecutor(
         const se::StreamExecutorConfig& config) override {
       return nullptr;
     }
 
-    tsl::StatusOr<std::unique_ptr<se::StreamExecutor>> GetUncachedExecutor(
+    se::port::StatusOr<std::unique_ptr<se::StreamExecutor>> GetUncachedExecutor(
         const se::StreamExecutorConfig& config) override {
       return std::unique_ptr<se::StreamExecutor>(nullptr);
     }
@@ -326,12 +203,12 @@ TEST(XlaJitCompiledCpuFunction, CanCompileWithAdditionalPlatform) {
   };
 
   TF_EXPECT_OK(se::MultiPlatformManager::RegisterPlatform(
-      std::make_unique<FakePlatform>()));
+      absl::make_unique<FakePlatform>()));
   xla::Compiler::RegisterCompilerFactory(kFakePlatformId, []() {
     return std::unique_ptr<xla::Compiler>(nullptr);
   });
 
-  EXPECT_THAT(xla::PlatformUtil::GetDefaultPlatform().status().message(),
+  EXPECT_THAT(xla::PlatformUtil::GetDefaultPlatform().status().error_message(),
               HasSubstr("FakePlatform"));
 
   GraphDef graph_def = SumGraph();

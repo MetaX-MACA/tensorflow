@@ -15,17 +15,12 @@ limitations under the License.
 
 #include "tensorflow/compiler/xla/service/hlo_dataflow_analysis.h"
 
-#include <string>
-
-#include "tensorflow/compiler/xla/hlo/ir/hlo_computation.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_opcode.h"
-#include "tensorflow/compiler/xla/hlo/utils/hlo_matchers.h"
 #include "tensorflow/compiler/xla/literal.h"
-#include "tensorflow/compiler/xla/service/async_op_canonicalizer.h"
-#include "tensorflow/compiler/xla/service/flatten_call_graph.h"
+#include "tensorflow/compiler/xla/service/hlo_computation.h"
 #include "tensorflow/compiler/xla/service/hlo_creation_utils.h"
-#include "tensorflow/compiler/xla/service/hlo_dce.h"
 #include "tensorflow/compiler/xla/service/hlo_graph_dumper.h"
+#include "tensorflow/compiler/xla/service/hlo_matchers.h"
+#include "tensorflow/compiler/xla/service/hlo_opcode.h"
 #include "tensorflow/compiler/xla/service/hlo_ordering.h"
 #include "tensorflow/compiler/xla/service/instruction_fusion.h"
 #include "tensorflow/compiler/xla/shape_util.h"
@@ -34,15 +29,14 @@ limitations under the License.
 #include "tensorflow/compiler/xla/test_helpers.h"
 #include "tensorflow/compiler/xla/tests/hlo_test_base.h"
 #include "tensorflow/compiler/xla/xla_data.pb.h"
-#include "tensorflow/tsl/lib/core/status_test_util.h"
-#include "tensorflow/tsl/platform/logging.h"
-#include "tensorflow/tsl/platform/test.h"
+#include "tensorflow/core/lib/core/status_test_util.h"
+#include "tensorflow/core/platform/logging.h"
+#include "tensorflow/core/platform/test.h"
 
 namespace xla {
 namespace {
 
 using ::testing::ElementsAre;
-using ::testing::IsEmpty;
 using ::testing::UnorderedElementsAre;
 
 // Test is parameterized on a bool which is whether the dataflow analysis is
@@ -55,27 +49,23 @@ class HloDataflowAnalysisTest : public HloTestBase,
   // Run dataflow analysis on the member module. For convenience returns a
   // reference to the generated analysis stored in analysis_.
   const HloDataflowAnalysis& RunAnalysis(bool ssa_form,
-                                         bool bitcast_defines_value = false,
-                                         bool run_dce = true) {
-    AsyncOpCanonicalizer async_op_canonicalizer;
-    EXPECT_TRUE(async_op_canonicalizer.Run(module_.get()).ok());
-    if (run_dce) {
-      HloDCE dce;
-      EXPECT_TRUE(dce.Run(module_.get()).ok());
-    }
-    FlattenCallGraph flatten;
-    EXPECT_TRUE(flatten.Run(module_.get()).ok());
+                                         bool bitcast_defines_value = false) {
     analysis_ =
         HloDataflowAnalysis::Run(*module_, ssa_form, bitcast_defines_value)
-            .value();
+            .ConsumeValueOrDie();
     return *analysis_;
   }
 
   // Return a vector of the HloValues at the given program position.
-  const std::vector<const HloValue*>& HloValuesAt(
-      const HloInstruction* instruction, const ShapeIndex& index = {}) {
+  std::vector<HloValue> HloValuesAt(const HloInstruction* instruction,
+                                    const ShapeIndex& index = {}) {
     CHECK(analysis_ != nullptr);
-    return analysis_->GetValueSet(instruction, index).values();
+    std::vector<HloValue> values;
+    for (const HloValue* value :
+         analysis_->GetValueSet(instruction, index).values()) {
+      values.push_back(*value);
+    }
+    return values;
   }
 
   // Returns true if the top-level values for instructions 'a' and 'b' may
@@ -91,8 +81,7 @@ class HloDataflowAnalysisTest : public HloTestBase,
 
   std::unique_ptr<HloComputation> CreateR0F32UnaryOpComputation(
       HloOpcode opcode) {
-    HloComputation::Builder builder(
-        absl::StrCat(TestName(), ".", HloOpcodeString(opcode)));
+    HloComputation::Builder builder(TestName() + "." + HloOpcodeString(opcode));
     HloInstruction* param0 = builder.AddInstruction(
         HloInstruction::CreateParameter(0, scalar_shape_, "param0"));
     builder.AddInstruction(
@@ -140,11 +129,11 @@ TEST_P(HloDataflowAnalysisTest, BinaryOperation) {
               UnorderedElementsAre(HloPosition{add, {}}));
 
   // Verify the uses of the values.
-  EXPECT_THAT(analysis.GetValueDefinedAt(constant1).GetUses(),
+  EXPECT_THAT(analysis.GetValueDefinedAt(constant1).uses(),
               UnorderedElementsAre(HloUse{add, 0, {}}));
-  EXPECT_THAT(analysis.GetValueDefinedAt(constant2).GetUses(),
+  EXPECT_THAT(analysis.GetValueDefinedAt(constant2).uses(),
               UnorderedElementsAre(HloUse{add, 1, {}}));
-  EXPECT_TRUE(analysis.GetValueDefinedAt(add).GetUses().empty());
+  EXPECT_TRUE(analysis.GetValueDefinedAt(add).uses().empty());
 
   // Verify liveout values from the module.
   EXPECT_FALSE(analysis.GetValueDefinedAt(constant1).live_out_of_module());
@@ -199,11 +188,11 @@ TEST_P(HloDataflowAnalysisTest, TupleAndGtes) {
 
   // Verify uses. Of interest is that a GetTupleElement instruction is only a
   // use of the top-level value in the tuple operand.
-  EXPECT_THAT(analysis.GetValueDefinedAt(param0).GetUses(),
+  EXPECT_THAT(analysis.GetValueDefinedAt(param0).uses(),
               UnorderedElementsAre(HloUse{add, 0, {}}));
-  EXPECT_THAT(analysis.GetValueDefinedAt(param1).GetUses(),
+  EXPECT_THAT(analysis.GetValueDefinedAt(param1).uses(),
               UnorderedElementsAre(HloUse{add, 1, {}}));
-  EXPECT_THAT(analysis.GetValueDefinedAt(tuple, /*index=*/{}).GetUses(),
+  EXPECT_THAT(analysis.GetValueDefinedAt(tuple, /*index=*/{}).uses(),
               UnorderedElementsAre(HloUse{gte0, 0, {}}, HloUse{gte1, 0, {}}));
   EXPECT_TRUE(analysis.GetValueDefinedAt(add).live_out_of_module());
 }
@@ -241,14 +230,14 @@ TEST_P(HloDataflowAnalysisTest, NestedTuple) {
           HloPosition{gte_out, {}}));
   // Constant values should have only a single use, which is the root of the
   // computation.
-  EXPECT_THAT(analysis.GetValueDefinedAt(constant1, /*index=*/{}).GetUses(),
+  EXPECT_THAT(analysis.GetValueDefinedAt(constant1, /*index=*/{}).uses(),
               UnorderedElementsAre(HloUse{gte_out, 0, {0}}));
-  EXPECT_TRUE(analysis.GetValueDefinedAt(constant2).GetUses().empty());
+  EXPECT_TRUE(analysis.GetValueDefinedAt(constant2).uses().empty());
 
   // The top-level tuple values are used in GTE instructions.
-  EXPECT_THAT(analysis.GetValueDefinedAt(tuple, /*index=*/{}).GetUses(),
+  EXPECT_THAT(analysis.GetValueDefinedAt(tuple, /*index=*/{}).uses(),
               UnorderedElementsAre(HloUse{gte_out, 0, {}}));
-  EXPECT_THAT(analysis.GetValueDefinedAt(nested_tuple, /*index=*/{}).GetUses(),
+  EXPECT_THAT(analysis.GetValueDefinedAt(nested_tuple, /*index=*/{}).uses(),
               UnorderedElementsAre(HloUse{gte_tuple, 0, {}}));
 
   EXPECT_TRUE(analysis.GetValueDefinedAt(constant1).live_out_of_module());
@@ -302,10 +291,106 @@ TEST_P(HloDataflowAnalysisTest, SingleCall) {
             analysis.GetValueDefinedAt(constant2));
   EXPECT_EQ(analysis.GetUniqueValueAt(call), analysis.GetValueDefinedAt(add));
 
-  EXPECT_THAT(analysis.GetValueDefinedAt(constant1).GetUses(),
+  EXPECT_THAT(analysis.GetValueDefinedAt(constant1).uses(),
               UnorderedElementsAre(HloUse{call, 0, {}}, HloUse{add, 0, {}}));
-  EXPECT_THAT(analysis.GetValueDefinedAt(constant2).GetUses(),
+  EXPECT_THAT(analysis.GetValueDefinedAt(constant2).uses(),
               UnorderedElementsAre(HloUse{call, 1, {}}, HloUse{add, 1, {}}));
+
+  EXPECT_TRUE(analysis.GetValueDefinedAt(add).live_out_of_module());
+}
+
+TEST_P(HloDataflowAnalysisTest, ComputationCalledTwiceWithSameArguments) {
+  // Test a subcomputation which is called twice with identical values.
+  auto subbuilder = HloComputation::Builder("Subcomputation");
+  auto subparam0 = subbuilder.AddInstruction(
+      HloInstruction::CreateParameter(0, scalar_shape_, "param0"));
+  auto subparam1 = subbuilder.AddInstruction(
+      HloInstruction::CreateParameter(1, scalar_shape_, "param1"));
+  auto add = subbuilder.AddInstruction(HloInstruction::CreateBinary(
+      scalar_shape_, HloOpcode::kAdd, subparam0, subparam1));
+  HloComputation* called_computation =
+      module_->AddEmbeddedComputation(subbuilder.Build());
+
+  auto builder = HloComputation::Builder(TestName());
+  auto constant1 = builder.AddInstruction(
+      HloInstruction::CreateConstant(LiteralUtil::CreateR0<float>(1.0)));
+  auto constant2 = builder.AddInstruction(
+      HloInstruction::CreateConstant(LiteralUtil::CreateR0<float>(2.0)));
+  auto call1 = builder.AddInstruction(HloInstruction::CreateCall(
+      scalar_shape_, {constant1, constant2}, called_computation));
+  auto call2 = builder.AddInstruction(HloInstruction::CreateCall(
+      scalar_shape_, {constant1, constant2}, called_computation));
+  auto sub = builder.AddInstruction(HloInstruction::CreateBinary(
+      scalar_shape_, HloOpcode::kSubtract, call1, call2));
+  module_->AddEntryComputation(builder.Build());
+  SCOPED_TRACE(module_->ToString());
+
+  bool ssa_form = GetParam();
+  const HloDataflowAnalysis& analysis = RunAnalysis(ssa_form);
+
+  EXPECT_EQ(analysis.values().size(), 4);
+
+  // Definitions should be identical to the single callsite case.
+  EXPECT_TRUE(analysis.ValueIsDefinedAt(constant1));
+  EXPECT_TRUE(analysis.ValueIsDefinedAt(constant2));
+  EXPECT_FALSE(analysis.ValueIsDefinedAt(subparam0));
+  EXPECT_FALSE(analysis.ValueIsDefinedAt(subparam1));
+  EXPECT_TRUE(analysis.ValueIsDefinedAt(add));
+  EXPECT_FALSE(analysis.ValueIsDefinedAt(call1));
+  EXPECT_FALSE(analysis.ValueIsDefinedAt(call2));
+  EXPECT_TRUE(analysis.ValueIsDefinedAt(sub));
+
+  EXPECT_THAT(analysis.GetValueDefinedAt(constant1).uses(),
+              UnorderedElementsAre(HloUse{call1, 0, {}}, HloUse{call2, 0, {}},
+                                   HloUse{add, 0, {}}));
+  EXPECT_THAT(analysis.GetValueDefinedAt(constant2).uses(),
+              UnorderedElementsAre(HloUse{call1, 1, {}}, HloUse{call2, 1, {}},
+                                   HloUse{add, 1, {}}));
+  // The Add from the subcomputation is used as both operands of the Subtract.
+  EXPECT_THAT(analysis.GetValueDefinedAt(add).uses(),
+              UnorderedElementsAre(HloUse{sub, 0, {}}, HloUse{sub, 1, {}}));
+
+  EXPECT_FALSE(analysis.GetValueDefinedAt(add).live_out_of_module());
+  EXPECT_TRUE(analysis.GetValueDefinedAt(sub).live_out_of_module());
+}
+
+TEST_P(HloDataflowAnalysisTest, ComputationCalledTwiceWithDifferentArguments) {
+  // Test a subcomputation which is called twice with different argument values.
+  auto subbuilder = HloComputation::Builder("Subcomputation");
+  auto subparam0 = subbuilder.AddInstruction(
+      HloInstruction::CreateParameter(0, scalar_shape_, "param0"));
+  auto subparam1 = subbuilder.AddInstruction(
+      HloInstruction::CreateParameter(1, scalar_shape_, "param1"));
+  auto add = subbuilder.AddInstruction(HloInstruction::CreateBinary(
+      scalar_shape_, HloOpcode::kAdd, subparam0, subparam1));
+  HloComputation* called_computation =
+      module_->AddEmbeddedComputation(subbuilder.Build());
+
+  auto builder = HloComputation::Builder(TestName());
+  auto constant1 = builder.AddInstruction(
+      HloInstruction::CreateConstant(LiteralUtil::CreateR0<float>(1.0)));
+  auto constant2 = builder.AddInstruction(
+      HloInstruction::CreateConstant(LiteralUtil::CreateR0<float>(2.0)));
+  auto call1 = builder.AddInstruction(HloInstruction::CreateCall(
+      scalar_shape_, {constant1, constant2}, called_computation));
+  auto call2 = builder.AddInstruction(HloInstruction::CreateCall(
+      scalar_shape_, {call1, constant2}, called_computation));
+  module_->AddEntryComputation(builder.Build());
+  SCOPED_TRACE(module_->ToString());
+
+  bool ssa_form = GetParam();
+  const HloDataflowAnalysis& analysis = RunAnalysis(ssa_form);
+
+  EXPECT_FALSE(analysis.ValueIsDefinedAt(call1));
+  EXPECT_FALSE(analysis.ValueIsDefinedAt(call2));
+
+  EXPECT_FALSE(analysis.ValueIsDefinedAt(subparam0));
+
+  EXPECT_THAT(HloValuesAt(subparam0),
+              UnorderedElementsAre(analysis.GetValueDefinedAt(constant1),
+                                   analysis.GetValueDefinedAt(add)));
+  EXPECT_THAT(HloValuesAt(subparam1),
+              UnorderedElementsAre(analysis.GetValueDefinedAt(constant2)));
 
   EXPECT_TRUE(analysis.GetValueDefinedAt(add).live_out_of_module());
 }
@@ -366,11 +451,11 @@ TEST_P(HloDataflowAnalysisTest, NestedCalls) {
   // Verify that the uses of the constants are properly swizzled by parameter
   // permutation in nested_call.
   EXPECT_THAT(
-      analysis.GetValueDefinedAt(constant1).GetUses(),
+      analysis.GetValueDefinedAt(constant1).uses(),
       UnorderedElementsAre(HloUse{call, 0, {}}, HloUse{nested_call, 1, {}},
                            HloUse{add, 1, {}}));
   EXPECT_THAT(
-      analysis.GetValueDefinedAt(constant2).GetUses(),
+      analysis.GetValueDefinedAt(constant2).uses(),
       UnorderedElementsAre(HloUse{call, 1, {}}, HloUse{nested_call, 0, {}},
                            HloUse{add, 0, {}}));
 
@@ -453,7 +538,7 @@ TEST_P(HloDataflowAnalysisTest, SingleWhile) {
     EXPECT_TRUE(analysis.GetValueDefinedAt(cond_param, /*index=*/{1}).is_phi());
 
     EXPECT_THAT(
-        analysis.GetValueDefinedAt(constant1).GetUses(),
+        analysis.GetValueDefinedAt(constant1).uses(),
         UnorderedElementsAre(HloUse{add, 0, {}}, HloUse{body_root, 0, {}},
                              HloUse{xla_while, 0, {0}}));
 
@@ -552,100 +637,6 @@ TEST_P(HloDataflowAnalysisTest, SequentialWhiles) {
   EXPECT_TRUE(analysis.GetValueDefinedAt(constant1).live_out_of_module());
 }
 
-TEST_P(HloDataflowAnalysisTest, MultiLevelNestedWhile) {
-  // Test nested while instructions. The level0 body (most inner while) and
-  // level1 body pass through the parameter, while level2 (most outer while)
-  // modifies it.
-  //
-  // level0_body((F32[]) %tuple_param):
-  //   return Tuple(%tuple_param{0})
-  //
-  // level1_body((F32[]) %tuple_param):
-  //   return While(%tuple_param{0}), body=level0
-  //
-  // level2_body((F32[]) %tuple_param):
-  //   while = While(%tuple_param{0}), body=level1
-  //.  return negate(%while{0})
-  //
-  // entry:
-  //   %constant = Constant(1.0)
-  //   %tuple = Tuple(%constant)
-  //   return While(%tuple), body=level2
-  //
-  const Shape tuple_shape = ShapeUtil::MakeTupleShape({scalar_shape_});
-  auto cond_builder = HloComputation::Builder("condition");
-  cond_builder.AddInstruction(
-      HloInstruction::CreateParameter(0, tuple_shape, "param"));
-  cond_builder.AddInstruction(
-      HloInstruction::CreateConstant(LiteralUtil::CreateR0<bool>(false)));
-  HloComputation* condition =
-      module_->AddEmbeddedComputation(cond_builder.Build());
-
-  // level 0 passes transparently through the body.
-  auto level0_builder = HloComputation::Builder("level0_body");
-  auto level0_param = level0_builder.AddInstruction(
-      HloInstruction::CreateParameter(0, tuple_shape, "param"));
-  auto level0_element_0 = level0_builder.AddInstruction(
-      HloInstruction::CreateGetTupleElement(scalar_shape_, level0_param, 0));
-  auto level0_root = level0_builder.AddInstruction(
-      HloInstruction::CreateTuple({level0_element_0}));
-  HloComputation* level0_body =
-      module_->AddEmbeddedComputation(level0_builder.Build());
-
-  // Element 1 passes transparently through the body.
-  auto level1_builder = HloComputation::Builder("level1_body");
-  auto level1_param = level1_builder.AddInstruction(
-      HloInstruction::CreateParameter(0, tuple_shape, "param"));
-  auto level1_root = level1_builder.AddInstruction(HloInstruction::CreateWhile(
-      tuple_shape, condition, level0_body, level1_param));
-  HloComputation* level1_body =
-      module_->AddEmbeddedComputation(level1_builder.Build());
-
-  // Element 1 passes transparently through the body.
-  auto level2_builder = HloComputation::Builder("level2_body");
-  auto level2_param = level2_builder.AddInstruction(
-      HloInstruction::CreateParameter(0, tuple_shape, "param"));
-  auto level2_while = level2_builder.AddInstruction(HloInstruction::CreateWhile(
-      tuple_shape, condition, level1_body, level2_param));
-  auto level2_element_0 = level2_builder.AddInstruction(
-      HloInstruction::CreateGetTupleElement(scalar_shape_, level2_while, 0));
-  auto negate = level2_builder.AddInstruction(HloInstruction::CreateUnary(
-      scalar_shape_, HloOpcode::kNegate, level2_element_0));
-  level2_builder.AddInstruction(HloInstruction::CreateTuple({negate}));
-  HloComputation* level2_body =
-      module_->AddEmbeddedComputation(level2_builder.Build());
-
-  auto builder = HloComputation::Builder(TestName());
-  auto constant1 = builder.AddInstruction(
-      HloInstruction::CreateConstant(LiteralUtil::CreateR0<float>(1.0)));
-  auto tuple = builder.AddInstruction(HloInstruction::CreateTuple({constant1}));
-  builder.AddInstruction(
-      HloInstruction::CreateWhile(tuple_shape, condition, level2_body, tuple));
-  module_->AddEntryComputation(builder.Build());
-  SCOPED_TRACE(module_->ToString());
-
-  bool ssa_form = GetParam();
-  if (!ssa_form) {
-    return;
-  }
-  const HloDataflowAnalysis& analysis = RunAnalysis(ssa_form);
-
-  // Phi node on inner parameters and roots should have been eliminated.
-  EXPECT_FALSE(analysis.ValueIsDefinedAt(level1_param, /*index=*/{0}));
-  EXPECT_FALSE(analysis.ValueIsDefinedAt(level0_param, /*index=*/{0}));
-  EXPECT_FALSE(analysis.ValueIsDefinedAt(level1_root, /*index=*/{0}));
-  EXPECT_FALSE(analysis.ValueIsDefinedAt(level0_root, /*index=*/{0}));
-  EXPECT_TRUE(analysis.ValueIsDefinedAt(level2_param, /*index=*/{0}));
-  EXPECT_EQ(HloValuesAt(level1_param, /*index=*/{0}),
-            HloValuesAt(level2_param, /*index=*/{0}));
-  EXPECT_EQ(HloValuesAt(level0_param, /*index=*/{0}),
-            HloValuesAt(level2_param, /*index=*/{0}));
-  EXPECT_EQ(HloValuesAt(level1_root, /*index=*/{0}),
-            HloValuesAt(level2_param, /*index=*/{0}));
-  EXPECT_EQ(HloValuesAt(level0_root, /*index=*/{0}),
-            HloValuesAt(level2_param, /*index=*/{0}));
-}
-
 TEST_P(HloDataflowAnalysisTest, NestedWhiles) {
   // Test nested while instructions. The inner body passes through element 0 of
   // its parameter, and the outer body passes through element 1.  HLO:
@@ -724,7 +715,7 @@ TEST_P(HloDataflowAnalysisTest, NestedWhiles) {
   const HloDataflowAnalysis& analysis = RunAnalysis(ssa_form);
 
   EXPECT_THAT(HloValuesAt(inner_param, /*index=*/{0}),
-              UnorderedElementsAre(&analysis.GetValueDefinedAt(negate)));
+              UnorderedElementsAre(analysis.GetValueDefinedAt(negate)));
   if (ssa_form) {
     EXPECT_TRUE(analysis.ValueIsDefinedAt(inner_param, /*index=*/{1}));
     EXPECT_TRUE(
@@ -733,7 +724,7 @@ TEST_P(HloDataflowAnalysisTest, NestedWhiles) {
     // Element 0 of the nested while is %negate.
     EXPECT_FALSE(analysis.ValueIsDefinedAt(nested_while, /*index=*/{0}));
     EXPECT_THAT(HloValuesAt(inner_param, /*index=*/{0}),
-                UnorderedElementsAre(&analysis.GetValueDefinedAt(negate)));
+                UnorderedElementsAre(analysis.GetValueDefinedAt(negate)));
     // Element 1 is a phi value (join of %add and %constant2).
     EXPECT_TRUE(analysis.ValueIsDefinedAt(nested_while, /*index=*/{1}));
     EXPECT_TRUE(
@@ -748,74 +739,22 @@ TEST_P(HloDataflowAnalysisTest, NestedWhiles) {
         analysis.GetValueDefinedAt(entry_while, /*index=*/{1}).is_phi());
   } else {
     EXPECT_THAT(HloValuesAt(inner_param, /*index=*/{1}),
-                UnorderedElementsAre(&analysis.GetValueDefinedAt(add),
-                                     &analysis.GetValueDefinedAt(constant2)));
+                UnorderedElementsAre(analysis.GetValueDefinedAt(add),
+                                     analysis.GetValueDefinedAt(constant2)));
 
     EXPECT_THAT(HloValuesAt(nested_while, /*index=*/{0}),
-                UnorderedElementsAre(&analysis.GetValueDefinedAt(negate)));
+                UnorderedElementsAre(analysis.GetValueDefinedAt(negate)));
     EXPECT_THAT(HloValuesAt(nested_while, /*index=*/{1}),
-                UnorderedElementsAre(&analysis.GetValueDefinedAt(add),
-                                     &analysis.GetValueDefinedAt(constant2)));
+                UnorderedElementsAre(analysis.GetValueDefinedAt(add),
+                                     analysis.GetValueDefinedAt(constant2)));
 
     EXPECT_THAT(HloValuesAt(entry_while, /*index=*/{0}),
-                UnorderedElementsAre(&analysis.GetValueDefinedAt(negate),
-                                     &analysis.GetValueDefinedAt(constant1)));
+                UnorderedElementsAre(analysis.GetValueDefinedAt(negate),
+                                     analysis.GetValueDefinedAt(constant1)));
     EXPECT_THAT(HloValuesAt(entry_while, /*index=*/{1}),
-                UnorderedElementsAre(&analysis.GetValueDefinedAt(add),
-                                     &analysis.GetValueDefinedAt(constant2)));
+                UnorderedElementsAre(analysis.GetValueDefinedAt(add),
+                                     analysis.GetValueDefinedAt(constant2)));
   }
-}
-
-TEST_P(HloDataflowAnalysisTest, SwizzlingWhileSharedInput) {
-  // Test a while instruction with a body which permutes it's tuple parameter
-  // elements. HLO:
-  //
-  // body((F32[], F32[]) %tuple_param):
-  //   return Tuple(%tuple_param{1}, %tuple_param{0})
-  //
-  // condition((F32[], F32[]) %tuple_param):
-  //   return Constant(false)
-  //
-  // entry:
-  //   %constant1 = Constant(1.0)
-  //   %tuple = Tuple(%constant1, %constant1)
-  //   return While(%tuple, body, condition)
-  //
-  const Shape tuple_shape =
-      ShapeUtil::MakeTupleShape({scalar_shape_, scalar_shape_});
-
-  auto body_builder = HloComputation::Builder("body");
-  auto body_param = body_builder.AddInstruction(
-      HloInstruction::CreateParameter(0, tuple_shape, "param"));
-  auto body_element_0 = body_builder.AddInstruction(
-      HloInstruction::CreateGetTupleElement(scalar_shape_, body_param, 0));
-  auto body_element_1 = body_builder.AddInstruction(
-      HloInstruction::CreateGetTupleElement(scalar_shape_, body_param, 1));
-  body_builder.AddInstruction(
-      HloInstruction::CreateTuple({body_element_1, body_element_0}));
-  HloComputation* body = module_->AddEmbeddedComputation(body_builder.Build());
-
-  auto cond_builder = HloComputation::Builder("condition");
-  cond_builder.AddInstruction(
-      HloInstruction::CreateParameter(0, tuple_shape, "param"));
-  cond_builder.AddInstruction(
-      HloInstruction::CreateConstant(LiteralUtil::CreateR0<bool>(false)));
-  HloComputation* condition =
-      module_->AddEmbeddedComputation(cond_builder.Build());
-
-  auto builder = HloComputation::Builder(TestName());
-  auto constant1 = builder.AddInstruction(
-      HloInstruction::CreateConstant(LiteralUtil::CreateR0<float>(1.0)));
-  auto tuple = builder.AddInstruction(
-      HloInstruction::CreateTuple({constant1, constant1}));
-  builder.AddInstruction(
-      HloInstruction::CreateWhile(tuple_shape, condition, body, tuple));
-  module_->AddEntryComputation(builder.Build());
-  SCOPED_TRACE(module_->ToString());
-
-  bool ssa_form = GetParam();
-  const HloDataflowAnalysis& analysis = RunAnalysis(ssa_form);
-  EXPECT_FALSE(analysis.ValueIsDefinedAt(body_param, /*index=*/{0}));
 }
 
 TEST_P(HloDataflowAnalysisTest, SwizzlingWhile) {
@@ -899,11 +838,11 @@ TEST_P(HloDataflowAnalysisTest, SwizzlingWhile) {
   } else {
     // Elements 0 and 1 have both constants as reaching definitions.
     EXPECT_THAT(HloValuesAt(xla_while, /*index=*/{0}),
-                UnorderedElementsAre(&analysis.GetValueDefinedAt(constant1),
-                                     &analysis.GetValueDefinedAt(constant2)));
+                UnorderedElementsAre(analysis.GetValueDefinedAt(constant1),
+                                     analysis.GetValueDefinedAt(constant2)));
     EXPECT_THAT(HloValuesAt(xla_while, /*index=*/{1}),
-                UnorderedElementsAre(&analysis.GetValueDefinedAt(constant1),
-                                     &analysis.GetValueDefinedAt(constant2)));
+                UnorderedElementsAre(analysis.GetValueDefinedAt(constant1),
+                                     analysis.GetValueDefinedAt(constant2)));
     EXPECT_TRUE(analysis.GetValueDefinedAt(constant1).live_out_of_module());
     EXPECT_TRUE(analysis.GetValueDefinedAt(constant2).live_out_of_module());
   }
@@ -931,6 +870,234 @@ TEST_P(HloDataflowAnalysisTest, ArraySelect) {
   EXPECT_FALSE(analysis.GetValueDefinedAt(constant1).live_out_of_module());
   EXPECT_FALSE(analysis.GetValueDefinedAt(constant2).live_out_of_module());
   EXPECT_TRUE(analysis.GetValueDefinedAt(select).live_out_of_module());
+}
+
+TEST_P(HloDataflowAnalysisTest, TupleSelect) {
+  // Test a kTupleSelect. Non-top-level element flow through the instruction.
+  auto builder = HloComputation::Builder(TestName());
+  auto pred = builder.AddInstruction(
+      HloInstruction::CreateConstant(LiteralUtil::CreateR0<bool>(false)));
+  auto constant1 = builder.AddInstruction(
+      HloInstruction::CreateConstant(LiteralUtil::CreateR0<float>(1.0)));
+  auto constant2 = builder.AddInstruction(
+      HloInstruction::CreateConstant(LiteralUtil::CreateR0<float>(2.0)));
+  auto constant3 = builder.AddInstruction(
+      HloInstruction::CreateConstant(LiteralUtil::CreateR0<float>(3.0)));
+  auto constant4 = builder.AddInstruction(
+      HloInstruction::CreateConstant(LiteralUtil::CreateR0<float>(4.0)));
+  auto tuple1 =
+      builder.AddInstruction(HloInstruction::CreateTuple({constant1}));
+  auto tuple2 =
+      builder.AddInstruction(HloInstruction::CreateTuple({constant2}));
+  auto tuple3 =
+      builder.AddInstruction(HloInstruction::CreateTuple({constant3}));
+  auto tuple4 =
+      builder.AddInstruction(HloInstruction::CreateTuple({constant4}));
+  const Shape tuple_shape = tuple1->shape();
+  auto select11 = builder.AddInstruction(HloInstruction::CreateTernary(
+      tuple_shape, HloOpcode::kTupleSelect, pred, tuple1, tuple1));
+  auto select12 = builder.AddInstruction(HloInstruction::CreateTernary(
+      tuple_shape, HloOpcode::kTupleSelect, pred, tuple1, tuple2));
+  auto select34 = builder.AddInstruction(HloInstruction::CreateTernary(
+      tuple_shape, HloOpcode::kTupleSelect, pred, tuple3, tuple4));
+  auto select1234 = builder.AddInstruction(HloInstruction::CreateTernary(
+      tuple_shape, HloOpcode::kTupleSelect, pred, select12, select34));
+
+  module_->AddEntryComputation(builder.Build());
+  SCOPED_TRACE(module_->ToString());
+
+  bool ssa_form = GetParam();
+  const HloDataflowAnalysis& analysis = RunAnalysis(ssa_form);
+
+  // Top-level value is always defined by a kTupleSelect.
+  EXPECT_TRUE(analysis.ValueIsDefinedAt(select11));
+  EXPECT_TRUE(analysis.ValueIsDefinedAt(select12));
+  EXPECT_TRUE(analysis.ValueIsDefinedAt(select34));
+  EXPECT_TRUE(analysis.ValueIsDefinedAt(select1234));
+
+  EXPECT_FALSE(analysis.ValueIsDefinedAt(select11, /*index=*/{0}));
+  EXPECT_FALSE(analysis.ValueIsDefinedAt(select12, /*index=*/{0}));
+  EXPECT_FALSE(analysis.ValueIsDefinedAt(select34, /*index=*/{0}));
+  EXPECT_FALSE(analysis.ValueIsDefinedAt(select1234, /*index=*/{0}));
+
+  EXPECT_THAT(HloValuesAt(select11, /*index=*/{0}),
+              UnorderedElementsAre(analysis.GetValueDefinedAt(constant1)));
+  EXPECT_THAT(HloValuesAt(select12, /*index=*/{0}),
+              UnorderedElementsAre(analysis.GetValueDefinedAt(constant1),
+                                   analysis.GetValueDefinedAt(constant2)));
+  EXPECT_THAT(HloValuesAt(select34, /*index=*/{0}),
+              UnorderedElementsAre(analysis.GetValueDefinedAt(constant3),
+                                   analysis.GetValueDefinedAt(constant4)));
+  EXPECT_THAT(HloValuesAt(select1234, /*index=*/{0}),
+              UnorderedElementsAre(analysis.GetValueDefinedAt(constant1),
+                                   analysis.GetValueDefinedAt(constant2),
+                                   analysis.GetValueDefinedAt(constant3),
+                                   analysis.GetValueDefinedAt(constant4)));
+
+  EXPECT_THAT(
+      analysis.GetValueDefinedAt(tuple1, /*index=*/{}).uses(),
+      UnorderedElementsAre(HloUse{select11, 1, {}}, HloUse{select11, 2, {}},
+                           HloUse{select12, 1, {}}));
+
+  // The two constant values just pass through the Selects and are not
+  // used except at the root. They are live out however.
+  EXPECT_THAT(analysis.GetValueDefinedAt(constant1).uses(),
+              UnorderedElementsAre(HloUse{select1234, 1, {0}}));
+  EXPECT_THAT(analysis.GetValueDefinedAt(constant2).uses(),
+              UnorderedElementsAre(HloUse{select1234, 1, {0}}));
+  EXPECT_TRUE(analysis.GetValueDefinedAt(constant1).live_out_of_module());
+  EXPECT_TRUE(analysis.GetValueDefinedAt(constant2).live_out_of_module());
+}
+
+TEST_P(HloDataflowAnalysisTest, NestedTupleSelect) {
+  // Test kTupleSelect of a nested tuple.
+  auto builder = HloComputation::Builder(TestName());
+  auto pred = builder.AddInstruction(
+      HloInstruction::CreateConstant(LiteralUtil::CreateR0<bool>(false)));
+  auto constant1 = builder.AddInstruction(
+      HloInstruction::CreateConstant(LiteralUtil::CreateR0<float>(1.0)));
+  auto constant2 = builder.AddInstruction(
+      HloInstruction::CreateConstant(LiteralUtil::CreateR0<float>(2.0)));
+  auto constant3 = builder.AddInstruction(
+      HloInstruction::CreateConstant(LiteralUtil::CreateR0<float>(3.0)));
+  auto constant4 = builder.AddInstruction(
+      HloInstruction::CreateConstant(LiteralUtil::CreateR0<float>(4.0)));
+  auto constant5 = builder.AddInstruction(
+      HloInstruction::CreateConstant(LiteralUtil::CreateR0<float>(5.0)));
+  auto inner_tuple1 = builder.AddInstruction(
+      HloInstruction::CreateTuple({constant2, constant3}));
+  auto tuple1 = builder.AddInstruction(
+      HloInstruction::CreateTuple({constant1, inner_tuple1}));
+  auto inner_tuple2 = builder.AddInstruction(
+      HloInstruction::CreateTuple({constant5, constant3}));
+  auto tuple2 = builder.AddInstruction(
+      HloInstruction::CreateTuple({constant4, inner_tuple2}));
+  auto select = builder.AddInstruction(HloInstruction::CreateTernary(
+      tuple1->shape(), HloOpcode::kTupleSelect, pred, tuple1, tuple2));
+
+  module_->AddEntryComputation(builder.Build());
+  SCOPED_TRACE(module_->ToString());
+
+  bool ssa_form = GetParam();
+  const HloDataflowAnalysis& analysis = RunAnalysis(ssa_form);
+
+  EXPECT_TRUE(analysis.ValueIsDefinedAt(select));
+
+  EXPECT_THAT(HloValuesAt(select, /*index=*/{0}),
+              UnorderedElementsAre(analysis.GetValueDefinedAt(constant1),
+                                   analysis.GetValueDefinedAt(constant4)));
+  EXPECT_THAT(HloValuesAt(select, /*index=*/{1}),
+              UnorderedElementsAre(analysis.GetValueDefinedAt(inner_tuple1),
+                                   analysis.GetValueDefinedAt(inner_tuple2)));
+  EXPECT_THAT(HloValuesAt(select, /*index=*/{1, 0}),
+              UnorderedElementsAre(analysis.GetValueDefinedAt(constant2),
+                                   analysis.GetValueDefinedAt(constant5)));
+  EXPECT_THAT(HloValuesAt(select, /*index=*/{1, 1}),
+              UnorderedElementsAre(analysis.GetValueDefinedAt(constant3)));
+}
+
+TEST_P(HloDataflowAnalysisTest, TupleSelectToWhile) {
+  // Test a tuple-shaped kTupleSelect feeding a kWhile instruction. HLO:
+  //
+  // body((F32[], F32[]) %tuple_param):
+  //   %add = Add(%tuple_param{0}, %tuple_param{1})
+  //   return Tuple(%tuple_param{0}, %add)
+  //
+  // condition((F32[], F32[]) %tuple_param):
+  //   return Constant(false)
+  //
+  // entry:
+  //   %constant1 = Constant(1.0)
+  //   %constant2 = Constant(2.0)
+  //   %constant3 = Constant(3.0)
+  //   %tuple1 = Tuple(%constant1)
+  //   %tuple2 = Tuple(%constant2)
+  //   %select = Select(%tuple1, %tuple2)
+  //   %gte = GetTupleElement(%select, 0)
+  //   %tuple = Tuple(%gte, %constant3)
+  //   return While(%tuple, body, condition)
+  //
+  auto builder = HloComputation::Builder(TestName());
+
+  const Shape tuple_shape =
+      ShapeUtil::MakeTupleShape({scalar_shape_, scalar_shape_});
+
+  // Element 0 passes transparently through the body.
+  auto body_builder = HloComputation::Builder("body");
+  auto body_param = body_builder.AddInstruction(
+      HloInstruction::CreateParameter(0, tuple_shape, "param"));
+  auto body_element_0 = body_builder.AddInstruction(
+      HloInstruction::CreateGetTupleElement(scalar_shape_, body_param, 0));
+  auto body_element_1 = body_builder.AddInstruction(
+      HloInstruction::CreateGetTupleElement(scalar_shape_, body_param, 1));
+  auto add = body_builder.AddInstruction(HloInstruction::CreateBinary(
+      scalar_shape_, HloOpcode::kAdd, body_element_0, body_element_1));
+  body_builder.AddInstruction(
+      HloInstruction::CreateTuple({body_element_0, add}));
+  HloComputation* body = module_->AddEmbeddedComputation(body_builder.Build());
+
+  auto cond_builder = HloComputation::Builder("condition");
+  cond_builder.AddInstruction(
+      HloInstruction::CreateParameter(0, tuple_shape, "param"));
+  cond_builder.AddInstruction(
+      HloInstruction::CreateConstant(LiteralUtil::CreateR0<bool>(false)));
+  HloComputation* condition =
+      module_->AddEmbeddedComputation(cond_builder.Build());
+
+  auto pred = builder.AddInstruction(
+      HloInstruction::CreateConstant(LiteralUtil::CreateR0<bool>(false)));
+  auto constant1 = builder.AddInstruction(
+      HloInstruction::CreateConstant(LiteralUtil::CreateR0<float>(1.0)));
+  auto constant2 = builder.AddInstruction(
+      HloInstruction::CreateConstant(LiteralUtil::CreateR0<float>(2.0)));
+  auto constant3 = builder.AddInstruction(
+      HloInstruction::CreateConstant(LiteralUtil::CreateR0<float>(3.0)));
+  auto tuple1 =
+      builder.AddInstruction(HloInstruction::CreateTuple({constant1}));
+  auto tuple2 =
+      builder.AddInstruction(HloInstruction::CreateTuple({constant2}));
+  auto select = builder.AddInstruction(HloInstruction::CreateTernary(
+      tuple1->shape(), HloOpcode::kTupleSelect, pred, tuple1, tuple2));
+  auto gte = builder.AddInstruction(
+      HloInstruction::CreateGetTupleElement(scalar_shape_, select, 0));
+  auto tuple =
+      builder.AddInstruction(HloInstruction::CreateTuple({gte, constant3}));
+  auto xla_while = builder.AddInstruction(
+      HloInstruction::CreateWhile(tuple->shape(), condition, body, tuple));
+
+  module_->AddEntryComputation(builder.Build());
+  SCOPED_TRACE(module_->ToString());
+
+  bool ssa_form = GetParam();
+  const HloDataflowAnalysis& analysis = RunAnalysis(ssa_form);
+
+  if (ssa_form) {
+    EXPECT_TRUE(analysis.ValueIsDefinedAt(xla_while, /*index=*/{0}));
+    EXPECT_TRUE(analysis.GetValueDefinedAt(xla_while, /*index=*/{0}).is_phi());
+    EXPECT_TRUE(analysis.ValueIsDefinedAt(xla_while, /*index=*/{1}));
+    EXPECT_TRUE(analysis.GetValueDefinedAt(xla_while, /*index=*/{1}).is_phi());
+
+    EXPECT_FALSE(analysis.ValueIsDefinedAt(select, /*index=*/{0}));
+
+    EXPECT_FALSE(analysis.GetValueDefinedAt(constant1).live_out_of_module());
+    EXPECT_FALSE(analysis.GetValueDefinedAt(constant2).live_out_of_module());
+    EXPECT_FALSE(analysis.GetValueDefinedAt(constant3).live_out_of_module());
+    EXPECT_TRUE(analysis.GetValueDefinedAt(xla_while, /*index=*/{1})
+                    .live_out_of_module());
+  } else {
+    EXPECT_THAT(HloValuesAt(gte),
+                UnorderedElementsAre(analysis.GetValueDefinedAt(constant1),
+                                     analysis.GetValueDefinedAt(constant2)));
+    EXPECT_THAT(HloValuesAt(xla_while, /*index=*/{0}),
+                UnorderedElementsAre(analysis.GetValueDefinedAt(constant1),
+                                     analysis.GetValueDefinedAt(constant2)));
+    EXPECT_THAT(HloValuesAt(xla_while, /*index=*/{1}),
+                UnorderedElementsAre(analysis.GetValueDefinedAt(add),
+                                     analysis.GetValueDefinedAt(constant3)));
+    EXPECT_TRUE(analysis.GetValueDefinedAt(constant1).live_out_of_module());
+    EXPECT_TRUE(analysis.GetValueDefinedAt(constant2).live_out_of_module());
+    EXPECT_TRUE(analysis.GetValueDefinedAt(constant3).live_out_of_module());
+  }
 }
 
 TEST_P(HloDataflowAnalysisTest, BitcastDefinesValue) {
@@ -996,45 +1163,11 @@ TEST_P(HloDataflowAnalysisTest, TupleCopy) {
   EXPECT_FALSE(analysis.ValueIsDefinedAt(copy, /*index=*/{1}));
 
   EXPECT_THAT(HloValuesAt(copy, /*index=*/{0}),
-              UnorderedElementsAre(&analysis.GetValueDefinedAt(param0)));
+              UnorderedElementsAre(analysis.GetValueDefinedAt(param0)));
   EXPECT_THAT(HloValuesAt(copy, /*index=*/{1}),
-              UnorderedElementsAre(&analysis.GetValueDefinedAt(param1)));
+              UnorderedElementsAre(analysis.GetValueDefinedAt(param1)));
   EXPECT_TRUE(
       analysis.GetValueDefinedAt(copy, /*index=*/{}).live_out_of_module());
-}
-
-TEST_P(HloDataflowAnalysisTest, OptimizationBarrier) {
-  // Test that an optimization barrier is a nop.
-  auto builder = HloComputation::Builder(TestName());
-  auto param0 = builder.AddInstruction(
-      HloInstruction::CreateParameter(0, scalar_shape_, "param0"));
-  auto param1 = builder.AddInstruction(
-      HloInstruction::CreateParameter(1, scalar_shape_, "param1"));
-  auto tuple =
-      builder.AddInstruction(HloInstruction::CreateTuple({param0, param1}));
-  auto barrier = builder.AddInstruction(HloInstruction::CreateUnary(
-      tuple->shape(), HloOpcode::kOptimizationBarrier, tuple));
-  module_->AddEntryComputation(builder.Build());
-  SCOPED_TRACE(module_->ToString());
-
-  bool ssa_form = GetParam();
-  const HloDataflowAnalysis& analysis = RunAnalysis(ssa_form);
-
-  EXPECT_EQ(analysis.values().size(), 3);
-
-  EXPECT_TRUE(analysis.ValueIsDefinedAt(param0));
-  EXPECT_TRUE(analysis.ValueIsDefinedAt(param1));
-  EXPECT_TRUE(analysis.ValueIsDefinedAt(tuple, /*index=*/{}));
-  EXPECT_FALSE(analysis.ValueIsDefinedAt(tuple, /*index=*/{0}));
-  EXPECT_FALSE(analysis.ValueIsDefinedAt(tuple, /*index=*/{1}));
-  EXPECT_FALSE(analysis.ValueIsDefinedAt(barrier, /*index=*/{}));
-  EXPECT_FALSE(analysis.ValueIsDefinedAt(barrier, /*index=*/{0}));
-  EXPECT_FALSE(analysis.ValueIsDefinedAt(barrier, /*index=*/{1}));
-
-  EXPECT_THAT(HloValuesAt(barrier, /*index=*/{0}),
-              UnorderedElementsAre(&analysis.GetValueDefinedAt(param0)));
-  EXPECT_THAT(HloValuesAt(barrier, /*index=*/{1}),
-              UnorderedElementsAre(&analysis.GetValueDefinedAt(param1)));
 }
 
 TEST_P(HloDataflowAnalysisTest, CopyStartAndCopyDone) {
@@ -1043,10 +1176,10 @@ TEST_P(HloDataflowAnalysisTest, CopyStartAndCopyDone) {
   auto builder = HloComputation::Builder(TestName());
   auto constant = builder.AddInstruction(
       HloInstruction::CreateConstant(LiteralUtil::CreateR0<float>(1.0)));
-  auto copy_start = builder.AddInstruction(HloInstruction::CreateCopyStart(
-      ShapeUtil::MakeTupleShape({constant->shape(), constant->shape(),
-                                 ShapeUtil::MakeShape(U32, {})}),
-      constant));
+  auto copy_start = builder.AddInstruction(HloInstruction::CreateUnary(
+      ShapeUtil::MakeTupleShape(
+          {constant->shape(), ShapeUtil::MakeShape(U32, {})}),
+      HloOpcode::kCopyStart, constant));
   auto copy_done = builder.AddInstruction(HloInstruction::CreateUnary(
       constant->shape(), HloOpcode::kCopyDone, copy_start));
   module_->AddEntryComputation(builder.Build());
@@ -1059,128 +1192,13 @@ TEST_P(HloDataflowAnalysisTest, CopyStartAndCopyDone) {
 
   EXPECT_TRUE(analysis.ValueIsDefinedAt(copy_start, /*index=*/{}));
   EXPECT_TRUE(analysis.ValueIsDefinedAt(copy_start, /*index=*/{0}));
-  EXPECT_FALSE(analysis.ValueIsDefinedAt(copy_start, /*index=*/{1}));
-  EXPECT_TRUE(analysis.ValueIsDefinedAt(copy_start, /*index=*/{2}));
+  EXPECT_TRUE(analysis.ValueIsDefinedAt(copy_start, /*index=*/{1}));
   EXPECT_FALSE(analysis.ValueIsDefinedAt(copy_done, /*index=*/{}));
   EXPECT_THAT(
       HloValuesAt(copy_done, /*index=*/{}),
-      UnorderedElementsAre(&analysis.GetValueDefinedAt(copy_start, {0})));
+      UnorderedElementsAre(analysis.GetValueDefinedAt(copy_start, {0})));
   EXPECT_TRUE(analysis.GetValueDefinedAt(copy_start, /*index=*/{0})
                   .live_out_of_module());
-}
-
-TEST_P(HloDataflowAnalysisTest, AsyncOps) {
-  std::string hlo_str = R"(
-  HloModule module
-
-  ENTRY entry {
-    p0 = f32[2,3] parameter(0)
-    async-start = ((f32[2,3]), f32[2,3], u32[]) custom-call-start(p0), custom_call_target="foo"
-    async-update = ((f32[2,3]), f32[2,3], u32[]) custom-call-update(async-start), custom_call_target="foo"
-    ROOT async-done = f32[2,3] custom-call-done(async-update), custom_call_target="foo"
-  }
-)";
-  TF_ASSERT_OK_AND_ASSIGN(
-      module_, ParseAndReturnVerifiedModule(hlo_str, GetModuleConfigForTest()));
-
-  bool ssa_form = GetParam();
-  const HloDataflowAnalysis& analysis = RunAnalysis(ssa_form);
-
-  const HloInstruction* param =
-      module_->entry_computation()->parameter_instruction(0);
-  const HloInstruction* async_start =
-      FindInstruction(module_.get(), "async-start");
-  const HloInstruction* async_update =
-      FindInstruction(module_.get(), "async-update");
-  const HloInstruction* async_done =
-      FindInstruction(module_.get(), "async-done");
-  const HloInstruction* async_wrapped_instruction =
-      async_start->async_wrapped_instruction();
-
-  EXPECT_TRUE(analysis.ValueIsDefinedAt(async_start, /*index=*/{}));
-  EXPECT_FALSE(analysis.ValueIsDefinedAt(async_start, /*index=*/{0, 0}));
-  EXPECT_FALSE(analysis.ValueIsDefinedAt(async_start, /*index=*/{1}));
-  EXPECT_THAT(HloValuesAt(async_start, {1}),
-              UnorderedElementsAre(
-                  &analysis.GetValueDefinedAt(async_wrapped_instruction, {})));
-  EXPECT_TRUE(analysis.ValueIsDefinedAt(async_start, /*index=*/{2}));
-  EXPECT_THAT(HloValuesAt(async_start, /*index=*/{0, 0}),
-              UnorderedElementsAre(&analysis.GetValueDefinedAt(param, {})));
-  EXPECT_TRUE(analysis.GetValueDefinedAt(async_wrapped_instruction, {})
-                  .live_out_of_module());
-
-  EXPECT_TRUE(analysis.ValueIsDefinedAt(async_update, /*index=*/{}));
-  EXPECT_FALSE(analysis.ValueIsDefinedAt(async_update, /*index=*/{0, 0}));
-  EXPECT_FALSE(analysis.ValueIsDefinedAt(async_update, /*index=*/{1}));
-  EXPECT_FALSE(analysis.ValueIsDefinedAt(async_update, /*index=*/{2}));
-  EXPECT_THAT(HloValuesAt(async_update, /*index=*/{0, 0}),
-              UnorderedElementsAre(&analysis.GetValueDefinedAt(param, {})));
-  EXPECT_THAT(HloValuesAt(async_update, /*index=*/{1}),
-              UnorderedElementsAre(
-                  &analysis.GetValueDefinedAt(async_wrapped_instruction, {})));
-
-  EXPECT_FALSE(analysis.ValueIsDefinedAt(async_done, /*index=*/{}));
-  EXPECT_THAT(HloValuesAt(async_done, /*index=*/{}),
-              UnorderedElementsAre(
-                  &analysis.GetValueDefinedAt(async_wrapped_instruction, {})));
-}
-
-TEST_P(HloDataflowAnalysisTest, AsyncCall) {
-  std::string hlo_str = R"(
-HloModule AsyncCall
-
-%called_computation (param_0: f32[4096], param_1: f32[4096]) -> f32[4096] {
-  %param_0 = f32[4096]{0} parameter(0)
-  %param_1 = f32[4096]{0} parameter(1)
-  %negate_0 = f32[4096]{0} negate(f32[4096]{0} %param_0)
-  %negate_1 = f32[4096]{0} negate(f32[4096]{0} %param_1)
-  ROOT %result.1 = f32[4096]{0} add(f32[4096]{0} %negate_0, f32[4096]{0} %negate_1)
-}
-
-ENTRY %main (a: f32[4096], b: f32[4096]) -> f32[4096] {
-  %a = f32[4096]{0} parameter(0)
-  %b = f32[4096]{0} parameter(1)
-  %async-start = ((f32[4096]{0}, f32[4096]{0}), f32[4096]{0}, u32[]) call-start(f32[4096]{0} %a, f32[4096]{0} %b), to_apply=%called_computation
-  %negate_2 = f32[4096]{0} negate(f32[4096]{0} %a)
-  %async-update = ((f32[4096]{0}, f32[4096]{0}), f32[4096]{0}, u32[]) call-update(((f32[4096]{0}, f32[4096]{0}), f32[4096]{0}, u32[]) %async-start), to_apply=%called_computation
-  %negate_3 = f32[4096]{0} negate(f32[4096]{0} %b)
-  %add_0 = f32[4096]{0} add(f32[4096]{0} %negate_2, f32[4096]{0} %negate_3)
-  %async-done = f32[4096]{0} call-done(((f32[4096]{0}, f32[4096]{0}), f32[4096]{0}, u32[]) %async-update), to_apply=%called_computation
-  ROOT %add_1 = f32[4096]{0} add(f32[4096]{0} %add_0, f32[4096]{0} %async-done)
-}
-)";
-  TF_ASSERT_OK_AND_ASSIGN(
-      module_, ParseAndReturnVerifiedModule(hlo_str, GetModuleConfigForTest()));
-
-  bool ssa_form = GetParam();
-  const HloDataflowAnalysis& analysis = RunAnalysis(ssa_form);
-
-  const HloInstruction* a = FindInstruction(module_.get(), "a");
-  const HloInstruction* b = FindInstruction(module_.get(), "b");
-  const HloInstruction* async_done =
-      FindInstruction(module_.get(), "async-done");
-
-  // For each of the async operations, ensure the called computation
-  // parameter/root instructions have the same HloValues as the callees.
-  for (std::string async_name : {"async-start", "async-update", "async-done"}) {
-    const HloInstruction* async_op = FindInstruction(module_.get(), async_name);
-    const HloComputation* called_computation =
-        async_op->async_wrapped_instruction()->called_computations()[0];
-    const HloInstruction* parameter0 =
-        called_computation->parameter_instruction(0);
-    EXPECT_FALSE(analysis.ValueIsDefinedAt(parameter0));
-    EXPECT_THAT(HloValuesAt(parameter0),
-                UnorderedElementsAre(&analysis.GetValueDefinedAt(a)));
-    const HloInstruction* parameter1 =
-        called_computation->parameter_instruction(1);
-    EXPECT_FALSE(analysis.ValueIsDefinedAt(parameter1));
-    EXPECT_THAT(HloValuesAt(parameter1),
-                UnorderedElementsAre(&analysis.GetValueDefinedAt(b)));
-    const HloInstruction* root = called_computation->root_instruction();
-    EXPECT_TRUE(analysis.ValueIsDefinedAt(root));
-    EXPECT_THAT(HloValuesAt(async_done),
-                UnorderedElementsAre(&analysis.GetValueDefinedAt(root)));
-  }
 }
 
 TEST_P(HloDataflowAnalysisTest, SendAndSendDone) {
@@ -1207,30 +1225,7 @@ TEST_P(HloDataflowAnalysisTest, SendAndSendDone) {
   EXPECT_TRUE(analysis.ValueIsDefinedAt(send, /*index=*/{2}));
   EXPECT_TRUE(analysis.ValueIsDefinedAt(send_done));
   EXPECT_THAT(HloValuesAt(send, /*index=*/{0}),
-              UnorderedElementsAre(&analysis.GetValueDefinedAt(param)));
-}
-
-TEST_P(HloDataflowAnalysisTest, SetDimensionSizeForwardsValue) {
-  auto builder = HloComputation::Builder(TestName());
-  auto param = builder.AddInstruction(
-      HloInstruction::CreateParameter(0, vector_shape_, "param"));
-  auto size = builder.AddInstruction(
-      HloInstruction::CreateConstant(LiteralUtil::CreateR0<int32_t>(3)));
-  auto sds = builder.AddInstruction(
-      HloInstruction::CreateSetDimensionSize(vector_shape_, param, size, 0));
-
-  module_->AddEntryComputation(builder.Build());
-  SCOPED_TRACE(module_->ToString());
-
-  bool ssa_form = GetParam();
-  {
-    const HloDataflowAnalysis& analysis = RunAnalysis(ssa_form);
-    EXPECT_EQ(analysis.values().size(), 2);
-
-    EXPECT_TRUE(analysis.ValueIsDefinedAt(param));
-    EXPECT_FALSE(analysis.ValueIsDefinedAt(sds));
-    EXPECT_TRUE(analysis.GetValueDefinedAt(param).live_out_of_module());
-  }
+              UnorderedElementsAre(analysis.GetValueDefinedAt(param)));
 }
 
 TEST_P(HloDataflowAnalysisTest, RecvAndRecvDone) {
@@ -1257,7 +1252,7 @@ TEST_P(HloDataflowAnalysisTest, RecvAndRecvDone) {
   EXPECT_FALSE(analysis.ValueIsDefinedAt(recv_done, /*index=*/{0}));
   EXPECT_TRUE(analysis.ValueIsDefinedAt(recv_done, /*index=*/{1}));
   EXPECT_THAT(HloValuesAt(recv_done, /*index=*/{0}),
-              UnorderedElementsAre(&analysis.GetValueDefinedAt(recv, {0})));
+              UnorderedElementsAre(analysis.GetValueDefinedAt(recv, {0})));
   EXPECT_TRUE(
       analysis.GetValueDefinedAt(recv, /*index=*/{0}).live_out_of_module());
 }
@@ -1397,8 +1392,7 @@ TEST_P(HloDataflowAnalysisTest, WhileParameters_Sequential) {
   auto entry = module_->AddEntryComputation(builder.Build());
   SCOPED_TRACE(module_->ToString());
   bool ssa_form = GetParam();
-  RunAnalysis(ssa_form, /*bitcast_defines_value=*/false,
-              /*run_dce=*/false);
+  RunAnalysis(ssa_form);
 
   HloSchedule schedule(module_.get());
   schedule.set_sequence(entry, {param, xla_while});
@@ -1603,8 +1597,8 @@ TEST_P(HloDataflowAnalysisTest, EmbeddedComputationInterference) {
 
   DependencyHloOrdering ordering(module_.get());
 
-  // Exp only use is the call so it should not interfere with values inside
-  // the embedded computation.
+  // Exp only use is the call so it should not interfere with values inside the
+  // embedded computation.
   EXPECT_FALSE(InstructionsMayInterfere(ordering, exp, embedded_log));
 
   // Negate is live across the call and should interfere with values in the
@@ -1622,7 +1616,7 @@ ENTRY root {
   p1 = s32[1000] copy(param)
   ROOT t = (s32[1000], s32[1000]) tuple(p0, p1)
   })";
-  TF_ASSERT_OK_AND_ASSIGN(module_, ParseAndReturnVerifiedModule(hlo_text));
+  TF_ASSERT_OK_AND_ASSIGN(module_, ParseAndReturnUnverifiedModule(hlo_text));
   auto entry = module_->entry_computation();
   entry->GetInstructionWithName("t");
   auto& dataflow_analysis = RunAnalysis(GetParam());
@@ -1686,11 +1680,11 @@ TEST_P(HloDataflowAnalysisTest, ConditionalWithIdentity) {
   EXPECT_EQ(analysis.GetUniqueValueAt(false_param),
             analysis.GetValueDefinedAt(constant2));
 
-  EXPECT_THAT(analysis.GetValueDefinedAt(pred).GetUses(),
+  EXPECT_THAT(analysis.GetValueDefinedAt(pred).uses(),
               ElementsAre(HloUse{conditional, 0, {}}));
-  EXPECT_THAT(analysis.GetValueDefinedAt(constant1).GetUses(),
+  EXPECT_THAT(analysis.GetValueDefinedAt(constant1).uses(),
               ElementsAre(HloUse{conditional, 1, {}}));
-  EXPECT_THAT(analysis.GetValueDefinedAt(constant2).GetUses(),
+  EXPECT_THAT(analysis.GetValueDefinedAt(constant2).uses(),
               ElementsAre(HloUse{conditional, 2, {}}));
 
   bool ssa_form = GetParam();
@@ -1701,8 +1695,8 @@ TEST_P(HloDataflowAnalysisTest, ConditionalWithIdentity) {
     EXPECT_EQ(analysis.values().size(), 3);
     EXPECT_FALSE(analysis.ValueIsDefinedAt(conditional));
     EXPECT_THAT(HloValuesAt(conditional),
-                UnorderedElementsAre(&analysis.GetValueDefinedAt(constant1),
-                                     &analysis.GetValueDefinedAt(constant2)));
+                UnorderedElementsAre(analysis.GetValueDefinedAt(constant1),
+                                     analysis.GetValueDefinedAt(constant2)));
   }
 }
 
@@ -1795,17 +1789,17 @@ TEST_P(HloDataflowAnalysisTest, ConditionalTakingTupleOperand) {
   EXPECT_EQ(analysis.GetUniqueValueAt(false_y),
             analysis.GetValueDefinedAt(constant2));
 
-  EXPECT_THAT(analysis.GetValueDefinedAt(pred).GetUses(),
+  EXPECT_THAT(analysis.GetValueDefinedAt(pred).uses(),
               ElementsAre(HloUse{conditional, 0, {}}));
-  EXPECT_THAT(analysis.GetValueDefinedAt(constant1).GetUses(),
+  EXPECT_THAT(analysis.GetValueDefinedAt(constant1).uses(),
               UnorderedElementsAre(HloUse{conditional, 1, {0}},
                                    HloUse{conditional, 2, {0}},
                                    HloUse{add, 0, {}}, HloUse{sub, 0, {}}));
-  EXPECT_THAT(analysis.GetValueDefinedAt(constant2).GetUses(),
+  EXPECT_THAT(analysis.GetValueDefinedAt(constant2).uses(),
               UnorderedElementsAre(HloUse{conditional, 1, {1}},
                                    HloUse{conditional, 2, {1}},
                                    HloUse{add, 1, {}}, HloUse{sub, 1, {}}));
-  EXPECT_THAT(analysis.GetValueDefinedAt(tuple_operand).GetUses(),
+  EXPECT_THAT(analysis.GetValueDefinedAt(tuple_operand).uses(),
               UnorderedElementsAre(
                   HloUse{conditional, 1, {}}, HloUse{conditional, 2, {}},
                   HloUse{true_x, 0, {}}, HloUse{true_y, 0, {}},
@@ -1819,8 +1813,8 @@ TEST_P(HloDataflowAnalysisTest, ConditionalTakingTupleOperand) {
     EXPECT_EQ(analysis.values().size(), 6);
     EXPECT_FALSE(analysis.ValueIsDefinedAt(conditional));
     EXPECT_THAT(HloValuesAt(conditional),
-                UnorderedElementsAre(&analysis.GetValueDefinedAt(add),
-                                     &analysis.GetValueDefinedAt(sub)));
+                UnorderedElementsAre(analysis.GetValueDefinedAt(add),
+                                     analysis.GetValueDefinedAt(sub)));
   }
 }
 
@@ -1840,7 +1834,7 @@ TEST_P(HloDataflowAnalysisTest, NestedConditionals) {
   // inner_conditional((PRED, F32[], F32[]) %param_cond):
   //   %pred_cond = GetTupleElement(%param_cond, 0)
   //   %true_operand_cond = GetTupleElement(%param_cond, 1)
-  //   %false_operand_cond = GetTupleElement(%param_cond, 2)
+  //   %false_opearnd_cond = GetTupleElement(%param_cond, 2)
   //   return Conditional(%pred_cond, %true_operand_cond, computation1,
   //                      %false_operand_cond, computation2)
   //
@@ -1951,19 +1945,19 @@ TEST_P(HloDataflowAnalysisTest, NestedConditionals) {
     EXPECT_THAT(
         HloValuesAt(inner_conditional),
         UnorderedElementsAre(
-            &analysis.GetValueDefinedAt(computation1->root_instruction()),
-            &analysis.GetValueDefinedAt(computation2->root_instruction())));
+            analysis.GetValueDefinedAt(computation1->root_instruction()),
+            analysis.GetValueDefinedAt(computation2->root_instruction())));
     EXPECT_THAT(
         HloValuesAt(conditional),
         UnorderedElementsAre(
-            &analysis.GetValueDefinedAt(computation1->root_instruction()),
-            &analysis.GetValueDefinedAt(computation2->root_instruction()),
-            &analysis.GetValueDefinedAt(computation3->root_instruction())));
+            analysis.GetValueDefinedAt(computation1->root_instruction()),
+            analysis.GetValueDefinedAt(computation2->root_instruction()),
+            analysis.GetValueDefinedAt(computation3->root_instruction())));
   }
 }
 
 TEST_P(HloDataflowAnalysisTest, AddDependency) {
-  std::string module_string = R"(
+  string module_string = R"(
 HloModule AddDependency
 ENTRY %AddDependency (p: f32[3]) -> f32[3] {
   %p = f32[3] parameter(0)
@@ -1973,7 +1967,7 @@ ENTRY %AddDependency (p: f32[3]) -> f32[3] {
 )";
   TF_ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<HloModule> module,
-      ParseAndReturnVerifiedModule(module_string, GetModuleConfigForTest()));
+      ParseAndReturnUnverifiedModule(module_string, GetModuleConfigForTest()));
 
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloDataflowAnalysis> analysis,
                           HloDataflowAnalysis::Run(*module));
@@ -1986,141 +1980,37 @@ ENTRY %AddDependency (p: f32[3]) -> f32[3] {
   EXPECT_FALSE(analysis->ValueIsDefinedAt(root));
 }
 
-TEST_F(HloDataflowAnalysisTest, AllReduceStartAndDone) {
-  const char* hlo_text = R"(
-    HloModule test
-    add {
-      x = f32[] parameter(0)
-      y = f32[] parameter(1)
-      ROOT add = f32[] add(x, y)
-    }
-    ENTRY entry {
-      p0 = f32[2] parameter(0)
-      start = f32[2] all-reduce-start(p0), to_apply=add
-      ROOT done = f32[2] all-reduce-done(start)
-    }
-  )";
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
-                          ParseAndReturnVerifiedModule(hlo_text));
-
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloDataflowAnalysis> analysis,
-                          HloDataflowAnalysis::Run(*module));
-
-  HloInstruction* done = module->entry_computation()->root_instruction();
-  HloInstruction* start = done->mutable_operand(0);
-  HloInstruction* param0 = start->mutable_operand(0);
-
-  EXPECT_TRUE(analysis->ValueIsDefinedAt(start, /*index=*/{}));
-  EXPECT_FALSE(analysis->ValueIsDefinedAt(done));
-
-  EXPECT_THAT(analysis->GetValueDefinedAt(param0).GetUses(),
-              UnorderedElementsAre(HloUse{start, 0, {}}));
-  EXPECT_THAT(analysis->GetValueDefinedAt(start).GetUses(),
-              UnorderedElementsAre(HloUse{done, 0, {}}));
-}
-
-TEST_F(HloDataflowAnalysisTest, AllReduceStartAndDoneTwoOperands) {
-  const char* hlo_text = R"(
-    HloModule test
-    add {
-      x = f32[] parameter(0)
-      y = f32[] parameter(1)
-      ROOT add = f32[] add(x, y)
-    }
-    ENTRY entry {
-      p0 = f32[2] parameter(0)
-      p1 = f32[2] parameter(1)
-      start = (f32[2], f32[2]) all-reduce-start(p0, p1), to_apply=add
-      ROOT done = (f32[2], f32[2]) all-reduce-done(start)
-    }
-  )";
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
-                          ParseAndReturnVerifiedModule(hlo_text));
-
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloDataflowAnalysis> analysis,
-                          HloDataflowAnalysis::Run(*module));
-
-  HloInstruction* done = module->entry_computation()->root_instruction();
-  HloInstruction* start = done->mutable_operand(0);
-  HloInstruction* param0 = start->mutable_operand(0);
-  HloInstruction* param1 = start->mutable_operand(1);
-
-  EXPECT_TRUE(analysis->ValueIsDefinedAt(start, /*index=*/{}));
-  EXPECT_TRUE(analysis->ValueIsDefinedAt(start, /*index=*/{0}));
-  EXPECT_TRUE(analysis->ValueIsDefinedAt(start, /*index=*/{1}));
-  EXPECT_FALSE(analysis->ValueIsDefinedAt(done));
-
-  EXPECT_THAT(analysis->GetValueDefinedAt(param0).GetUses(),
-              UnorderedElementsAre(HloUse{start, 0, {}}));
-  EXPECT_THAT(analysis->GetValueDefinedAt(param1).GetUses(),
-              UnorderedElementsAre(HloUse{start, 1, {}}));
-  EXPECT_THAT(analysis->GetValueDefinedAt(start, {}).GetUses(),
-              UnorderedElementsAre(HloUse{done, 0, {}}));
-}
-
-TEST_F(HloDataflowAnalysisTest, AllGatherStartAndDoneWithTuple) {
-  const char* hlo_text = R"(
-    HloModule test
-    ENTRY entry {
-      p0 = f32[2] parameter(0)
-      p1 = bf16[2] parameter(1)
-      start = ((f32[2], bf16[2]), (f32[4], bf16[4])) all-gather-start(p0, p1), dimensions={0}
-      ROOT done = (f32[4], bf16[4]) all-gather-done(start)
-    }
-  )";
-  TF_ASSERT_OK_AND_ASSIGN(module_, ParseAndReturnVerifiedModule(hlo_text));
-  const HloDataflowAnalysis& analysis = RunAnalysis(/*ssa_form=*/false);
-  Status status = analysis.Verify();
-  EXPECT_TRUE(status.ok()) << status.ToString();
-
-  HloInstruction* done = module_->entry_computation()->root_instruction();
-  HloInstruction* start = done->mutable_operand(0);
-  HloInstruction* param0 = start->mutable_operand(0);
-  HloInstruction* param1 = start->mutable_operand(1);
-
-  EXPECT_TRUE(analysis.ValueIsDefinedAt(start, /*index=*/{}));
-  EXPECT_TRUE(analysis.ValueIsDefinedAt(start, /*index=*/{0}));
-  EXPECT_TRUE(analysis.ValueIsDefinedAt(start, /*index=*/{1}));
-  EXPECT_FALSE(analysis.ValueIsDefinedAt(start, /*index=*/{0, 0}));
-  EXPECT_FALSE(analysis.ValueIsDefinedAt(start, /*index=*/{0, 1}));
-  EXPECT_TRUE(analysis.ValueIsDefinedAt(start, /*index=*/{1, 0}));
-  EXPECT_TRUE(analysis.ValueIsDefinedAt(start, /*index=*/{1, 1}));
-
-  EXPECT_TRUE(analysis.ValueIsDefinedAt(done, /*index=*/{}));
-  EXPECT_FALSE(analysis.ValueIsDefinedAt(done, /*index=*/{0}));
-  EXPECT_FALSE(analysis.ValueIsDefinedAt(done, /*index=*/{1}));
-
-  EXPECT_THAT(
-      analysis.GetValueDefinedAt(param0).GetUses(),
-      UnorderedElementsAre(HloUse{start, 0, {}}, HloUse{done, 0, {0, 0}}));
-  EXPECT_THAT(
-      analysis.GetValueDefinedAt(param1).GetUses(),
-      UnorderedElementsAre(HloUse{start, 1, {}}, HloUse{done, 0, {0, 1}}));
-
-  EXPECT_THAT(HloValuesAt(start, /*index=*/{0, 0}),
-              UnorderedElementsAre(&analysis.GetValueDefinedAt(param0, {})));
-  EXPECT_THAT(HloValuesAt(start, /*index=*/{0, 1}),
-              UnorderedElementsAre(&analysis.GetValueDefinedAt(param1, {})));
-  EXPECT_THAT(HloValuesAt(done, /*index=*/{0}),
-              UnorderedElementsAre(&analysis.GetValueDefinedAt(start, {1, 0})));
-  EXPECT_THAT(HloValuesAt(done, /*index=*/{1}),
-              UnorderedElementsAre(&analysis.GetValueDefinedAt(start, {1, 1})));
-}
-
 INSTANTIATE_TEST_SUITE_P(HloDataflowAnalysisInstantiation,
                          HloDataflowAnalysisTest,
                          ::testing::Values(false, true));
 
-std::unique_ptr<HloDataflowAnalysis> RunAnalysis(
-    const HloModule& module,
-    const HloDataflowAnalysis::CanShareBuffer& can_share_buffer = nullptr) {
-  return HloDataflowAnalysis::Run(module, /*ssa_form=*/false,
-                                  /*bitcast_defines_value=*/false,
-                                  can_share_buffer)
-      .value();
-}
+class HloDataflowAnalysisTestBase : public HloTestBase {
+ protected:
+  void BuildModule(std::unique_ptr<HloComputation> computation) {
+    module_ = CreateNewUnverifiedModule();
+    computation_ = module_->AddEntryComputation(std::move(computation));
+  }
 
-using DoesNotUseOperandBufferTest = HloTestBase;
+  void RunAnalysis(
+      const HloDataflowAnalysis::CanShareBuffer& can_share_buffer = nullptr) {
+    CHECK_NOTNULL(module_.get());
+    dataflow_analysis_ = HloDataflowAnalysis::Run(
+                             *module_, /*ssa_form=*/false,
+                             /*bitcast_defines_value=*/false, can_share_buffer)
+                             .ConsumeValueOrDie();
+  }
+
+  void BuildModuleAndRunAnalysis(std::unique_ptr<HloComputation> computation) {
+    BuildModule(std::move(computation));
+    RunAnalysis();
+  }
+
+  std::unique_ptr<HloModule> module_;
+  HloComputation* computation_ = nullptr;
+  std::unique_ptr<HloDataflowAnalysis> dataflow_analysis_;
+};
+
+class DoesNotUseOperandBufferTest : public HloDataflowAnalysisTestBase {};
 
 TEST_F(DoesNotUseOperandBufferTest, GetTupleElement) {
   auto builder = HloComputation::Builder(TestName());
@@ -2135,16 +2025,14 @@ TEST_F(DoesNotUseOperandBufferTest, GetTupleElement) {
   builder.AddInstruction(
       HloInstruction::CreateBinary(elem_shape, HloOpcode::kAdd, gte0, gte1));
 
-  auto module = CreateNewVerifiedModule();
-  module->AddEntryComputation(builder.Build());
-  auto dataflow_analysis = RunAnalysis(*module);
+  BuildModuleAndRunAnalysis(builder.Build());
 
   // GetTupleElement instructions only access the top-level buffer of their
   // operand.
-  EXPECT_TRUE(dataflow_analysis->DoesNotUseOperandBuffer(tuple, {0}, gte0));
-  EXPECT_TRUE(dataflow_analysis->DoesNotUseOperandBuffer(tuple, {1}, gte1));
-  EXPECT_FALSE(dataflow_analysis->DoesNotUseOperandBuffer(tuple, {}, gte0));
-  EXPECT_FALSE(dataflow_analysis->DoesNotUseOperandBuffer(tuple, {}, gte1));
+  EXPECT_TRUE(dataflow_analysis_->DoesNotUseOperandBuffer(tuple, {0}, gte0));
+  EXPECT_TRUE(dataflow_analysis_->DoesNotUseOperandBuffer(tuple, {1}, gte1));
+  EXPECT_FALSE(dataflow_analysis_->DoesNotUseOperandBuffer(tuple, {}, gte0));
+  EXPECT_FALSE(dataflow_analysis_->DoesNotUseOperandBuffer(tuple, {}, gte1));
 }
 
 TEST_F(DoesNotUseOperandBufferTest, FusedDynamicUpdateSlice) {
@@ -2160,7 +2048,7 @@ TEST_F(DoesNotUseOperandBufferTest, FusedDynamicUpdateSlice) {
 
   // Create a DynamicUpdateSlice instruction of tuple element 1.
   auto starts = builder.AddInstruction(
-      HloInstruction::CreateConstant(LiteralUtil::CreateR0<int32_t>(2)));
+      HloInstruction::CreateConstant(LiteralUtil::CreateR0<int32>(2)));
   auto update = builder.AddInstruction(HloInstruction::CreateConstant(
       LiteralUtil::CreateR1<float>({2.f, 2.f, 2.f})));
   auto dynamic_update_slice =
@@ -2170,16 +2058,15 @@ TEST_F(DoesNotUseOperandBufferTest, FusedDynamicUpdateSlice) {
   builder.AddInstruction(
       HloInstruction::CreateTuple({gte0, dynamic_update_slice}));
 
-  auto module = CreateNewVerifiedModule();
-  auto computation = module->AddEntryComputation(builder.Build());
-  auto fusion = computation->CreateFusionInstruction(
+  BuildModule(builder.Build());
+  auto fusion = computation_->CreateFusionInstruction(
       {dynamic_update_slice, starts, update, gte1},
       HloInstruction::FusionKind::kLoop);
-  auto dataflow_analysis = RunAnalysis(*module);
+  RunAnalysis();
 
   // The fusion instruction never uses tuple element 0, but does use element 1.
-  EXPECT_TRUE(dataflow_analysis->DoesNotUseOperandBuffer(tuple, {0}, fusion));
-  EXPECT_FALSE(dataflow_analysis->DoesNotUseOperandBuffer(tuple, {1}, fusion));
+  EXPECT_TRUE(dataflow_analysis_->DoesNotUseOperandBuffer(tuple, {0}, fusion));
+  EXPECT_FALSE(dataflow_analysis_->DoesNotUseOperandBuffer(tuple, {1}, fusion));
 }
 
 // Similar to FusedDynamicUpdateSlice above, but tests indirect uses of the
@@ -2204,7 +2091,7 @@ TEST_F(DoesNotUseOperandBufferTest, IndirectUses) {
 
   // Create a DynamicUpdateSlice instruction of tuple element 1.
   auto starts = builder.AddInstruction(
-      HloInstruction::CreateConstant(LiteralUtil::CreateR0<int32_t>(2)));
+      HloInstruction::CreateConstant(LiteralUtil::CreateR0<int32>(2)));
   auto update = builder.AddInstruction(HloInstruction::CreateConstant(
       LiteralUtil::CreateR1<float>({2.f, 2.f, 2.f})));
   auto dynamic_update_slice =
@@ -2214,25 +2101,24 @@ TEST_F(DoesNotUseOperandBufferTest, IndirectUses) {
   builder.AddInstruction(
       HloInstruction::CreateTuple({gte0, dynamic_update_slice}));
 
-  auto module = CreateNewVerifiedModule();
-  auto computation = module->AddEntryComputation(builder.Build());
-  auto fusion = computation->CreateFusionInstruction(
+  BuildModule(builder.Build());
+  auto fusion = computation_->CreateFusionInstruction(
       {dynamic_update_slice, starts, update, gte1},
       HloInstruction::FusionKind::kLoop);
-  auto dataflow_analysis = RunAnalysis(*module);
+  RunAnalysis();
 
   // The fusion instruction never uses tuple element 0, but does use element 1.
-  EXPECT_TRUE(dataflow_analysis->DoesNotUseOperandBuffer(tuple, {0}, fusion));
-  EXPECT_FALSE(dataflow_analysis->DoesNotUseOperandBuffer(tuple, {1}, fusion));
-  // The same holds for the parameter tuple, except that the tuple elements
-  // are swapped in 'tuple'.
+  EXPECT_TRUE(dataflow_analysis_->DoesNotUseOperandBuffer(tuple, {0}, fusion));
+  EXPECT_FALSE(dataflow_analysis_->DoesNotUseOperandBuffer(tuple, {1}, fusion));
+  // The same holds for the parameter tuple, except that the tuple elements are
+  // swapped in 'tuple'.
   EXPECT_TRUE(
-      dataflow_analysis->DoesNotUseOperandBuffer(tuple_param, {1}, fusion));
+      dataflow_analysis_->DoesNotUseOperandBuffer(tuple_param, {1}, fusion));
   EXPECT_FALSE(
-      dataflow_analysis->DoesNotUseOperandBuffer(tuple_param, {0}, fusion));
+      dataflow_analysis_->DoesNotUseOperandBuffer(tuple_param, {0}, fusion));
 }
 
-using CanShareOperandBufferWithUserTest = HloTestBase;
+class CanShareOperandBufferWithUserTest : public HloDataflowAnalysisTestBase {};
 
 TEST_F(CanShareOperandBufferWithUserTest, ElementWiseSameShape) {
   auto builder = HloComputation::Builder(TestName());
@@ -2245,14 +2131,12 @@ TEST_F(CanShareOperandBufferWithUserTest, ElementWiseSameShape) {
   auto log = builder.AddInstruction(
       HloInstruction::CreateUnary(shape, HloOpcode::kLog, exp));
 
-  auto module = CreateNewVerifiedModule();
-  module->AddEntryComputation(builder.Build());
-  auto dataflow_analysis = RunAnalysis(*module);
+  BuildModuleAndRunAnalysis(builder.Build());
 
   EXPECT_TRUE(
-      dataflow_analysis->CanShareOperandBufferWithUser(param, {}, exp, {}));
+      dataflow_analysis_->CanShareOperandBufferWithUser(param, {}, exp, {}));
   EXPECT_TRUE(
-      dataflow_analysis->CanShareOperandBufferWithUser(exp, {}, log, {}));
+      dataflow_analysis_->CanShareOperandBufferWithUser(exp, {}, log, {}));
 }
 
 TEST_F(CanShareOperandBufferWithUserTest,
@@ -2269,14 +2153,13 @@ TEST_F(CanShareOperandBufferWithUserTest,
   auto reverse = builder.AddInstruction(
       HloInstruction::CreateReverse(data_shape, neg, {0, 1}));
 
-  auto module = CreateNewVerifiedModule();
-  auto computation = module->AddEntryComputation(builder.Build());
-  auto fusion = computation->CreateFusionInstruction(
+  BuildModule(builder.Build());
+  auto fusion = computation_->CreateFusionInstruction(
       {reverse, neg}, HloInstruction::FusionKind::kLoop);
-  auto dataflow_analysis = RunAnalysis(*module);
+  RunAnalysis();
 
-  EXPECT_FALSE(
-      dataflow_analysis->CanShareOperandBufferWithUser(param0, {}, fusion, {}));
+  EXPECT_FALSE(dataflow_analysis_->CanShareOperandBufferWithUser(param0, {},
+                                                                 fusion, {}));
 }
 
 TEST_F(CanShareOperandBufferWithUserTest,
@@ -2299,20 +2182,19 @@ TEST_F(CanShareOperandBufferWithUserTest,
   auto tuple =
       builder.AddInstruction(HloInstruction::CreateTuple({copy1, copy0}));
 
-  auto module = CreateNewVerifiedModule();
-  auto computation = module->AddEntryComputation(builder.Build());
-  auto fusion = computation->CreateFusionInstruction(
+  BuildModule(builder.Build());
+  auto fusion = computation_->CreateFusionInstruction(
       {tuple, copy1, copy0}, HloInstruction::FusionKind::kLoop);
-  auto dataflow_analysis = RunAnalysis(*module);
+  RunAnalysis();
 
-  EXPECT_TRUE(dataflow_analysis->CanShareOperandBufferWithUser(param0, {},
-                                                               fusion, {0}));
-  EXPECT_TRUE(dataflow_analysis->CanShareOperandBufferWithUser(param0, {},
-                                                               fusion, {1}));
-  EXPECT_TRUE(dataflow_analysis->CanShareOperandBufferWithUser(param1, {},
-                                                               fusion, {0}));
-  EXPECT_TRUE(dataflow_analysis->CanShareOperandBufferWithUser(param1, {},
-                                                               fusion, {1}));
+  EXPECT_TRUE(dataflow_analysis_->CanShareOperandBufferWithUser(param0, {},
+                                                                fusion, {0}));
+  EXPECT_TRUE(dataflow_analysis_->CanShareOperandBufferWithUser(param0, {},
+                                                                fusion, {1}));
+  EXPECT_TRUE(dataflow_analysis_->CanShareOperandBufferWithUser(param1, {},
+                                                                fusion, {0}));
+  EXPECT_TRUE(dataflow_analysis_->CanShareOperandBufferWithUser(param1, {},
+                                                                fusion, {1}));
 }
 
 TEST_F(CanShareOperandBufferWithUserTest,
@@ -2323,7 +2205,7 @@ TEST_F(CanShareOperandBufferWithUserTest,
   auto one = builder.AddInstruction(
       HloInstruction::CreateConstant(LiteralUtil::CreateR0<float>(1.0)));
   auto operand = builder.AddInstruction(
-      HloInstruction::CreateBroadcast(data_shape, one, {}));
+      HloInstruction::CreateBroadcast(data_shape, one, {1}));
 
   auto neg = builder.AddInstruction(
       HloInstruction::CreateUnary(data_shape, HloOpcode::kNegate, operand));
@@ -2331,14 +2213,13 @@ TEST_F(CanShareOperandBufferWithUserTest,
   auto exp = builder.AddInstruction(
       HloInstruction::CreateUnary(data_shape, HloOpcode::kExp, neg));
 
-  auto module = CreateNewVerifiedModule();
-  auto computation = module->AddEntryComputation(builder.Build());
-  auto fusion = computation->CreateFusionInstruction(
+  BuildModule(builder.Build());
+  auto fusion = computation_->CreateFusionInstruction(
       {exp, neg}, HloInstruction::FusionKind::kLoop);
-  auto dataflow_analysis = RunAnalysis(*module);
+  RunAnalysis();
 
-  EXPECT_TRUE(dataflow_analysis->CanShareOperandBufferWithUser(operand, {},
-                                                               fusion, {}));
+  EXPECT_TRUE(dataflow_analysis_->CanShareOperandBufferWithUser(operand, {},
+                                                                fusion, {}));
 }
 
 TEST_F(CanShareOperandBufferWithUserTest,
@@ -2350,21 +2231,50 @@ TEST_F(CanShareOperandBufferWithUserTest,
   auto param = builder.AddInstruction(
       HloInstruction::CreateParameter(0, data_shape, "param0"));
   auto zero = builder.AddInstruction(
-      HloInstruction::CreateConstant(LiteralUtil::CreateR0<int64_t>(0)));
+      HloInstruction::CreateConstant(LiteralUtil::CreateR0<int64>(0)));
   auto ds = builder.AddInstruction(HloInstruction::CreateDynamicSlice(
-      slice_shape, param, {zero, zero}, {1, 2}));
+      slice_shape, param, {zero, zero}, {1, 2, 2}));
 
   auto dus = builder.AddInstruction(HloInstruction::CreateDynamicUpdateSlice(
       data_shape, param, ds, {zero, zero}));
 
-  auto module = CreateNewVerifiedModule();
-  auto computation = module->AddEntryComputation(builder.Build());
-  auto fusion = computation->CreateFusionInstruction(
+  BuildModule(builder.Build());
+  auto fusion = computation_->CreateFusionInstruction(
       {dus, ds, zero}, HloInstruction::FusionKind::kLoop);
-  auto dataflow_analysis = RunAnalysis(*module);
+  RunAnalysis();
 
   EXPECT_TRUE(
-      dataflow_analysis->CanShareOperandBufferWithUser(param, {}, fusion, {}));
+      dataflow_analysis_->CanShareOperandBufferWithUser(param, {}, fusion, {}));
+}
+
+TEST_F(CanShareOperandBufferWithUserTest, DUSWithSliceWithDifferentIndices) {
+  const char* kModule = R"(
+    HloModule test
+
+    fused_computation {
+      p0 = f32[10,20,30] parameter(0)
+      p1 = s32[] parameter(1)
+      p2 = s32[] parameter(2)
+      p3 = s32[] parameter(3)
+      slice = f32[1,1,30] dynamic-slice(p0, p1, p2, p3), dynamic_slice_sizes={1,1,30}
+      ROOT dus = f32[10,20,30] dynamic-update-slice(p0, slice, p1, p3, p2)
+    }
+
+    ENTRY test {
+      p0 = f32[10,20,30] parameter(0)
+      p1 = s32[] parameter(1)
+      p2 = s32[] parameter(2)
+      p3 = s32[] parameter(3)
+      ROOT fusion = f32[10,20,30] fusion(p0, p1, p2, p3), kind=kLoop, calls=fused_computation
+    }
+  )";
+  TF_ASSERT_OK_AND_ASSIGN(module_, ParseAndReturnVerifiedModule(kModule));
+  auto* fusion = module_->entry_computation()->root_instruction();
+  auto* param = module_->entry_computation()->parameter_instruction(0);
+
+  RunAnalysis();
+  EXPECT_FALSE(
+      dataflow_analysis_->CanShareOperandBufferWithUser(param, {}, fusion, {}));
 }
 
 TEST_F(CanShareOperandBufferWithUserTest, DUSWithSliceWithSameIndices) {
@@ -2388,13 +2298,13 @@ TEST_F(CanShareOperandBufferWithUserTest, DUSWithSliceWithSameIndices) {
       ROOT fusion = f32[10,20,30] fusion(p0, p1, p2, p3), kind=kLoop, calls=fused_computation
     }
   )";
-  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kModule));
-  auto* fusion = module->entry_computation()->root_instruction();
-  auto* param = module->entry_computation()->parameter_instruction(0);
+  TF_ASSERT_OK_AND_ASSIGN(module_, ParseAndReturnVerifiedModule(kModule));
+  auto* fusion = module_->entry_computation()->root_instruction();
+  auto* param = module_->entry_computation()->parameter_instruction(0);
 
-  auto dataflow_analysis = RunAnalysis(*module);
+  RunAnalysis();
   EXPECT_TRUE(
-      dataflow_analysis->CanShareOperandBufferWithUser(param, {}, fusion, {}));
+      dataflow_analysis_->CanShareOperandBufferWithUser(param, {}, fusion, {}));
 }
 
 TEST_F(CanShareOperandBufferWithUserTest, ElementWiseDifferentShape) {
@@ -2409,14 +2319,12 @@ TEST_F(CanShareOperandBufferWithUserTest, ElementWiseDifferentShape) {
   auto result = builder.AddInstruction(HloInstruction::CreateCompare(
       out_shape, param0, param1, ComparisonDirection::kEq));
 
-  auto module = CreateNewVerifiedModule();
-  module->AddEntryComputation(builder.Build());
-  auto dataflow_analysis = RunAnalysis(*module);
+  BuildModuleAndRunAnalysis(builder.Build());
 
-  EXPECT_FALSE(
-      dataflow_analysis->CanShareOperandBufferWithUser(param0, {}, result, {}));
-  EXPECT_FALSE(
-      dataflow_analysis->CanShareOperandBufferWithUser(param1, {}, result, {}));
+  EXPECT_FALSE(dataflow_analysis_->CanShareOperandBufferWithUser(param0, {},
+                                                                 result, {}));
+  EXPECT_FALSE(dataflow_analysis_->CanShareOperandBufferWithUser(param1, {},
+                                                                 result, {}));
 }
 
 TEST_F(CanShareOperandBufferWithUserTest, CopyShares) {
@@ -2430,14 +2338,12 @@ TEST_F(CanShareOperandBufferWithUserTest, CopyShares) {
   auto copy = builder.AddInstruction(
       HloInstruction::CreateUnary(shape, HloOpcode::kCopy, exp));
 
-  auto module = CreateNewVerifiedModule();
-  module->AddEntryComputation(builder.Build());
-  auto dataflow_analysis = RunAnalysis(*module);
+  BuildModuleAndRunAnalysis(builder.Build());
 
   EXPECT_TRUE(
-      dataflow_analysis->CanShareOperandBufferWithUser(param, {}, exp, {}));
+      dataflow_analysis_->CanShareOperandBufferWithUser(param, {}, exp, {}));
   EXPECT_TRUE(
-      dataflow_analysis->CanShareOperandBufferWithUser(exp, {}, copy, {}));
+      dataflow_analysis_->CanShareOperandBufferWithUser(exp, {}, copy, {}));
 }
 
 TEST_F(CanShareOperandBufferWithUserTest, FusedDynamicUpdateSlice) {
@@ -2453,7 +2359,7 @@ TEST_F(CanShareOperandBufferWithUserTest, FusedDynamicUpdateSlice) {
 
   // Create a DynamicUpdateSlice instruction of tuple element 1.
   auto starts = builder.AddInstruction(
-      HloInstruction::CreateConstant(LiteralUtil::CreateR0<int32_t>(2)));
+      HloInstruction::CreateConstant(LiteralUtil::CreateR0<int32>(2)));
   auto update = builder.AddInstruction(HloInstruction::CreateConstant(
       LiteralUtil::CreateR1<float>({2.f, 2.f, 2.f})));
   auto dynamic_update_slice =
@@ -2463,18 +2369,17 @@ TEST_F(CanShareOperandBufferWithUserTest, FusedDynamicUpdateSlice) {
   builder.AddInstruction(
       HloInstruction::CreateTuple({gte0, dynamic_update_slice}));
 
-  auto module = CreateNewVerifiedModule();
-  auto computation = module->AddEntryComputation(builder.Build());
-  auto fusion = computation->CreateFusionInstruction(
+  BuildModule(builder.Build());
+  auto fusion = computation_->CreateFusionInstruction(
       {dynamic_update_slice, starts, update, gte1},
       HloInstruction::FusionKind::kLoop);
-  auto dataflow_analysis = RunAnalysis(*module);
+  RunAnalysis();
 
   // The fusion instruction can share with tuple element 1.
-  EXPECT_FALSE(
-      dataflow_analysis->CanShareOperandBufferWithUser(tuple, {0}, fusion, {}));
-  EXPECT_TRUE(
-      dataflow_analysis->CanShareOperandBufferWithUser(tuple, {1}, fusion, {}));
+  EXPECT_FALSE(dataflow_analysis_->CanShareOperandBufferWithUser(tuple, {0},
+                                                                 fusion, {}));
+  EXPECT_TRUE(dataflow_analysis_->CanShareOperandBufferWithUser(tuple, {1},
+                                                                fusion, {}));
 }
 
 TEST_F(CanShareOperandBufferWithUserTest,
@@ -2495,7 +2400,7 @@ TEST_F(CanShareOperandBufferWithUserTest,
 
   // Create a DynamicUpdateSlice instruction of tuple element 1.
   auto starts = builder.AddInstruction(
-      HloInstruction::CreateConstant(LiteralUtil::CreateR0<int32_t>(2)));
+      HloInstruction::CreateConstant(LiteralUtil::CreateR0<int32>(2)));
   auto update = builder.AddInstruction(HloInstruction::CreateConstant(
       LiteralUtil::CreateR1<float>({2.f, 2.f, 2.f})));
   auto dynamic_update_slice =
@@ -2507,45 +2412,46 @@ TEST_F(CanShareOperandBufferWithUserTest,
       HloInstruction::CreateConvert(data_shape, dynamic_update_slice));
   builder.AddInstruction(HloInstruction::CreateTuple({gte0, convert2}));
 
-  auto module = CreateNewVerifiedModule();
-  auto computation = module->AddEntryComputation(builder.Build());
-  auto fusion = computation->CreateFusionInstruction(
+  BuildModule(builder.Build());
+  auto fusion = computation_->CreateFusionInstruction(
       {convert2, dynamic_update_slice, starts, update, convert1},
       HloInstruction::FusionKind::kLoop);
-  auto dataflow_analysis = RunAnalysis(*module);
+  RunAnalysis();
 
   EXPECT_TRUE(
-      dataflow_analysis->CanShareOperandBufferWithUser(gte1, {}, fusion, {}));
+      dataflow_analysis_->CanShareOperandBufferWithUser(gte1, {}, fusion, {}));
 }
 
 TEST_F(CanShareOperandBufferWithUserTest, DynamicUpdateSliceCanShare) {
   auto builder = HloComputation::Builder(TestName());
 
-  Shape data_shape = ShapeUtil::MakeShape(F32, {1, 8});
-  Shape update_shape = ShapeUtil::MakeShape(F32, {1, 4});
-  Shape starts_shape = ShapeUtil::MakeShape(S32, {2});
+  Shape data_shape = ShapeUtil::MakeShape(F32, {8});
+  Shape update_shape = ShapeUtil::MakeShape(F32, {4});
+  Shape starts_shape = ShapeUtil::MakeShape(S32, {1});
   auto data = builder.AddInstruction(
       HloInstruction::CreateParameter(0, data_shape, "data"));
   auto update = builder.AddInstruction(
       HloInstruction::CreateParameter(1, update_shape, "update"));
-  auto start = builder.AddInstruction(
-      HloInstruction::CreateParameter(2, starts_shape, "start"));
+  auto start0 = builder.AddInstruction(
+      HloInstruction::CreateParameter(2, starts_shape, "start0"));
+  auto start1 = builder.AddInstruction(
+      HloInstruction::CreateParameter(3, starts_shape, "start1"));
 
   auto dus = builder.AddInstruction(HloInstruction::CreateDynamicUpdateSlice(
-      data_shape, data, update, {start}));
+      data_shape, data, update, {start0, start1}));
 
-  auto module = CreateNewVerifiedModule();
-  module->AddEntryComputation(builder.Build());
-  auto dataflow_analysis = RunAnalysis(*module);
+  BuildModuleAndRunAnalysis(builder.Build());
 
   // The DynamicUpdateSlice instruction can share with the data operand, but not
-  // with update or start.
+  // with update or starts.
   EXPECT_TRUE(
-      dataflow_analysis->CanShareOperandBufferWithUser(data, {}, dus, {}));
+      dataflow_analysis_->CanShareOperandBufferWithUser(data, {}, dus, {}));
   EXPECT_FALSE(
-      dataflow_analysis->CanShareOperandBufferWithUser(update, {}, dus, {}));
+      dataflow_analysis_->CanShareOperandBufferWithUser(update, {}, dus, {}));
   EXPECT_FALSE(
-      dataflow_analysis->CanShareOperandBufferWithUser(start, {}, dus, {}));
+      dataflow_analysis_->CanShareOperandBufferWithUser(start0, {}, dus, {}));
+  EXPECT_FALSE(
+      dataflow_analysis_->CanShareOperandBufferWithUser(start1, {}, dus, {}));
 }
 
 TEST_F(CanShareOperandBufferWithUserTest, ScatterCanShare) {
@@ -2569,81 +2475,21 @@ TEST_F(CanShareOperandBufferWithUserTest, ScatterCanShare) {
           index_vector_dim=1
     }
   )";
-  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_text));
-  auto computation = module->entry_computation();
-  auto dataflow_analysis = RunAnalysis(*module);
+  TF_ASSERT_OK_AND_ASSIGN(module_, ParseAndReturnUnverifiedModule(hlo_text));
+  computation_ = module_->entry_computation();
+  RunAnalysis();
 
-  HloInstruction* operand_param = computation->parameter_instruction(0);
-  HloInstruction* indices_param = computation->parameter_instruction(1);
-  HloInstruction* updates_param = computation->parameter_instruction(2);
-  HloInstruction* scatter = computation->root_instruction();
+  HloInstruction* operand_param = computation_->parameter_instruction(0);
+  HloInstruction* indices_param = computation_->parameter_instruction(1);
+  HloInstruction* updates_param = computation_->parameter_instruction(2);
+  HloInstruction* scatter = computation_->root_instruction();
 
-  EXPECT_TRUE(dataflow_analysis->CanShareOperandBufferWithUser(
+  EXPECT_TRUE(dataflow_analysis_->CanShareOperandBufferWithUser(
       operand_param, {}, scatter, {}));
-  EXPECT_FALSE(dataflow_analysis->CanShareOperandBufferWithUser(
+  EXPECT_FALSE(dataflow_analysis_->CanShareOperandBufferWithUser(
       indices_param, {}, scatter, {}));
-  EXPECT_FALSE(dataflow_analysis->CanShareOperandBufferWithUser(
+  EXPECT_FALSE(dataflow_analysis_->CanShareOperandBufferWithUser(
       updates_param, {}, scatter, {}));
-}
-
-TEST_F(CanShareOperandBufferWithUserTest, MultioutputScatterCanShare) {
-  const char* hlo_text = R"(
-    HloModule MultioutputScatter
-
-    update {
-      lhs0 = s32[] parameter(0)
-      lhs1 = f32[] parameter(1)
-      rhs0 = s32[] parameter(2)
-      rhs1 = f32[] parameter(3)
-      ROOT tuple = tuple(rhs0, rhs1)
-    }
-
-    ENTRY main {
-      operand0 = s32[3,3] parameter(0)
-      operand1 = f32[3,3] parameter(1)
-      indices = s32[2] parameter(2)
-      updates0 = s32[2,3] parameter(3)
-      updates1 = f32[2,3] parameter(4)
-      ROOT scatter = (s32[3,3], f32[3,3])
-      scatter(operand0, operand1, indices, updates0, updates1),
-          to_apply=update,
-          update_window_dims={1},
-          inserted_window_dims={0},
-          scatter_dims_to_operand_dims={0},
-          index_vector_dim=1
-    }
-  )";
-  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_text));
-  auto computation = module->entry_computation();
-  auto dataflow_analysis = RunAnalysis(*module);
-
-  HloInstruction* operand0_param = computation->parameter_instruction(0);
-  HloInstruction* operand1_param = computation->parameter_instruction(1);
-  HloInstruction* indices_param = computation->parameter_instruction(2);
-  HloInstruction* updates0_param = computation->parameter_instruction(3);
-  HloInstruction* updates1_param = computation->parameter_instruction(4);
-  HloInstruction* scatter = computation->root_instruction();
-
-  EXPECT_TRUE(dataflow_analysis->CanShareOperandBufferWithUser(
-      operand0_param, {}, scatter, {0}));
-  EXPECT_FALSE(dataflow_analysis->CanShareOperandBufferWithUser(
-      operand0_param, {}, scatter, {1}));
-  EXPECT_FALSE(dataflow_analysis->CanShareOperandBufferWithUser(
-      operand1_param, {}, scatter, {0}));
-  EXPECT_TRUE(dataflow_analysis->CanShareOperandBufferWithUser(
-      operand1_param, {}, scatter, {1}));
-  EXPECT_FALSE(dataflow_analysis->CanShareOperandBufferWithUser(
-      indices_param, {}, scatter, {0}));
-  EXPECT_FALSE(dataflow_analysis->CanShareOperandBufferWithUser(
-      indices_param, {}, scatter, {1}));
-  EXPECT_FALSE(dataflow_analysis->CanShareOperandBufferWithUser(
-      updates0_param, {}, scatter, {0}));
-  EXPECT_FALSE(dataflow_analysis->CanShareOperandBufferWithUser(
-      updates0_param, {}, scatter, {1}));
-  EXPECT_FALSE(dataflow_analysis->CanShareOperandBufferWithUser(
-      updates1_param, {}, scatter, {0}));
-  EXPECT_FALSE(dataflow_analysis->CanShareOperandBufferWithUser(
-      updates1_param, {}, scatter, {1}));
 }
 
 TEST_F(CanShareOperandBufferWithUserTest, TriangularSolveCanShare) {
@@ -2657,41 +2503,41 @@ TEST_F(CanShareOperandBufferWithUserTest, TriangularSolveCanShare) {
                                               transpose_a=NO_TRANSPOSE
     }
   )";
-  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_text));
-  auto computation = module->entry_computation();
-  auto dataflow_analysis = RunAnalysis(*module);
+  TF_ASSERT_OK_AND_ASSIGN(module_, ParseAndReturnUnverifiedModule(hlo_text));
+  computation_ = module_->entry_computation();
+  RunAnalysis();
 
-  HloInstruction* lhs_param = computation->parameter_instruction(0);
-  HloInstruction* rhs_param = computation->parameter_instruction(1);
-  HloInstruction* triangular_solve = computation->root_instruction();
+  HloInstruction* lhs_param = computation_->parameter_instruction(0);
+  HloInstruction* rhs_param = computation_->parameter_instruction(1);
+  HloInstruction* triangular_solve = computation_->root_instruction();
 
-  EXPECT_FALSE(dataflow_analysis->CanShareOperandBufferWithUser(
+  EXPECT_FALSE(dataflow_analysis_->CanShareOperandBufferWithUser(
       lhs_param, {}, triangular_solve, {}));
-  EXPECT_TRUE(dataflow_analysis->CanShareOperandBufferWithUser(
+  EXPECT_TRUE(dataflow_analysis_->CanShareOperandBufferWithUser(
       rhs_param, {}, triangular_solve, {}));
 }
 
 TEST_F(CanShareOperandBufferWithUserTest, SortCanShare) {
   auto builder = HloComputation::Builder(TestName());
-  auto module = CreateNewVerifiedModule();
+  module_ = CreateNewVerifiedModule();
 
   Shape keys_shape = ShapeUtil::MakeShape(F32, {8});
   auto keys = builder.AddInstruction(
       HloInstruction::CreateParameter(0, keys_shape, "keys"));
   TF_ASSERT_OK_AND_ASSIGN(
       auto* sort, MakeSortHlo(keys_shape, {keys}, -1, /*is_stable=*/false,
-                              &builder, module.get()));
+                              &builder, module_.get()));
 
-  module->AddEntryComputation(builder.Build());
-  auto dataflow_analysis = RunAnalysis(*module);
+  computation_ = module_->AddEntryComputation(builder.Build());
+  RunAnalysis();
 
   EXPECT_TRUE(
-      dataflow_analysis->CanShareOperandBufferWithUser(keys, {}, sort, {}));
+      dataflow_analysis_->CanShareOperandBufferWithUser(keys, {}, sort, {}));
 }
 
 TEST_F(CanShareOperandBufferWithUserTest, SortCanShareWithTupleUser) {
   auto builder = HloComputation::Builder(TestName());
-  auto module = CreateNewVerifiedModule();
+  module_ = CreateNewVerifiedModule();
 
   Shape keys_shape = ShapeUtil::MakeShape(F32, {8});
   Shape values_shape = ShapeUtil::MakeShape(F32, {8});
@@ -2703,22 +2549,22 @@ TEST_F(CanShareOperandBufferWithUserTest, SortCanShareWithTupleUser) {
       auto* sort,
       MakeSortHlo(ShapeUtil::MakeTupleShape({keys_shape, values_shape}),
                   {keys, values}, 0, /*is_stable=*/false, &builder,
-                  module.get()));
+                  module_.get()));
 
-  module->AddEntryComputation(builder.Build());
-  auto dataflow_analysis = RunAnalysis(*module);
+  computation_ = module_->AddEntryComputation(builder.Build());
+  RunAnalysis();
 
   // The buffer for the keys can be shared with the first tuple entry.
   EXPECT_TRUE(
-      dataflow_analysis->CanShareOperandBufferWithUser(keys, {}, sort, {0}));
+      dataflow_analysis_->CanShareOperandBufferWithUser(keys, {}, sort, {0}));
   // The buffer for the values can be shared with the second tuple entry.
   EXPECT_TRUE(
-      dataflow_analysis->CanShareOperandBufferWithUser(values, {}, sort, {1}));
+      dataflow_analysis_->CanShareOperandBufferWithUser(values, {}, sort, {1}));
   // Verify that the buffers are not shared with the "wrong" tuple entry.
   EXPECT_FALSE(
-      dataflow_analysis->CanShareOperandBufferWithUser(keys, {}, sort, {1}));
+      dataflow_analysis_->CanShareOperandBufferWithUser(keys, {}, sort, {1}));
   EXPECT_FALSE(
-      dataflow_analysis->CanShareOperandBufferWithUser(values, {}, sort, {0}));
+      dataflow_analysis_->CanShareOperandBufferWithUser(values, {}, sort, {0}));
 }
 
 TEST_F(CanShareOperandBufferWithUserTest, FusedDotAdd) {
@@ -2742,20 +2588,19 @@ TEST_F(CanShareOperandBufferWithUserTest, FusedDotAdd) {
   auto one = builder.AddInstruction(
       HloInstruction::CreateConstant(LiteralUtil::CreateR0<float>(1.0)));
   auto add_operand = builder.AddInstruction(
-      HloInstruction::CreateBroadcast(data_shape, one, {}));
+      HloInstruction::CreateBroadcast(data_shape, one, {1}));
 
   auto add = builder.AddInstruction(HloInstruction::CreateBinary(
       data_shape, HloOpcode::kAdd, dot, add_operand));
 
-  auto module = CreateNewVerifiedModule();
-  auto computation = module->AddEntryComputation(builder.Build());
-  auto fusion = computation->CreateFusionInstruction(
+  BuildModule(builder.Build());
+  auto fusion = computation_->CreateFusionInstruction(
       {add, dot}, HloInstruction::FusionKind::kOutput);
-  auto dataflow_analysis = RunAnalysis(*module);
+  RunAnalysis();
 
   // Output fused dot add should be able to share buffer with 'add_operand'.
-  EXPECT_TRUE(dataflow_analysis->CanShareOperandBufferWithUser(add_operand, {},
-                                                               fusion, {}));
+  EXPECT_TRUE(dataflow_analysis_->CanShareOperandBufferWithUser(add_operand, {},
+                                                                fusion, {}));
 }
 
 TEST_F(CanShareOperandBufferWithUserTest, OutputFusionCantAliasOperandBuffer) {
@@ -2765,7 +2610,7 @@ TEST_F(CanShareOperandBufferWithUserTest, OutputFusionCantAliasOperandBuffer) {
   auto one = builder.AddInstruction(
       HloInstruction::CreateConstant(LiteralUtil::CreateR0<float>(1.0)));
   auto operand = builder.AddInstruction(
-      HloInstruction::CreateBroadcast(data_shape, one, {}));
+      HloInstruction::CreateBroadcast(data_shape, one, {1}));
 
   auto reverse = builder.AddInstruction(
       HloInstruction::CreateReverse(data_shape, operand, {0, 1}));
@@ -2776,15 +2621,14 @@ TEST_F(CanShareOperandBufferWithUserTest, OutputFusionCantAliasOperandBuffer) {
   auto add = builder.AddInstruction(
       HloInstruction::CreateBinary(data_shape, HloOpcode::kAdd, reverse, two));
 
-  auto module = CreateNewVerifiedModule();
-  auto computation = module->AddEntryComputation(builder.Build());
-  auto fusion = computation->CreateFusionInstruction(
+  BuildModule(builder.Build());
+  auto fusion = computation_->CreateFusionInstruction(
       {add, two, reverse}, HloInstruction::FusionKind::kOutput);
-  auto dataflow_analysis = RunAnalysis(*module);
+  RunAnalysis();
 
   // Output fused operand->reverse->add cannot alias operand buffer 'operand'.
-  EXPECT_FALSE(dataflow_analysis->CanShareOperandBufferWithUser(operand, {},
-                                                                fusion, {}));
+  EXPECT_FALSE(dataflow_analysis_->CanShareOperandBufferWithUser(operand, {},
+                                                                 fusion, {}));
 }
 
 TEST_F(CanShareOperandBufferWithUserTest, FusionCanShareBufferCustomized) {
@@ -2794,7 +2638,7 @@ TEST_F(CanShareOperandBufferWithUserTest, FusionCanShareBufferCustomized) {
   auto one = builder.AddInstruction(
       HloInstruction::CreateConstant(LiteralUtil::CreateR0<float>(1.0)));
   auto operand = builder.AddInstruction(
-      HloInstruction::CreateBroadcast(data_shape, one, {}));
+      HloInstruction::CreateBroadcast(data_shape, one, {1}));
   auto mul = builder.AddInstruction(HloInstruction::CreateBinary(
       data_shape, HloOpcode::kMultiply, operand, operand));
   auto two = builder.AddInstruction(HloInstruction::CreateConstant(
@@ -2802,46 +2646,28 @@ TEST_F(CanShareOperandBufferWithUserTest, FusionCanShareBufferCustomized) {
   auto add = builder.AddInstruction(
       HloInstruction::CreateBinary(data_shape, HloOpcode::kAdd, mul, two));
 
-  auto module = CreateNewVerifiedModule();
-  auto computation = module->AddEntryComputation(builder.Build());
-  auto fusion = computation->CreateFusionInstruction(
+  BuildModule(builder.Build());
+  auto fusion = computation_->CreateFusionInstruction(
       {add, two, mul}, HloInstruction::FusionKind::kInput);
-  auto dataflow_analysis = RunAnalysis(
-      *module,
-      /*can_share_buffer=*/[](const HloInstruction* fusion,
-                              const HloInstruction*, const ShapeIndex&) {
-        return fusion->IsLoopFusion();
-      });
+  RunAnalysis(/*can_share_buffer=*/[](const HloInstruction* fusion,
+                                      const HloInstruction*,
+                                      const ShapeIndex&) {
+    return fusion->IsLoopFusion();
+  });
 
-  EXPECT_FALSE(dataflow_analysis->CanShareOperandBufferWithUser(operand, {},
-                                                                fusion, {}));
+  EXPECT_FALSE(dataflow_analysis_->CanShareOperandBufferWithUser(operand, {},
+                                                                 fusion, {}));
 }
 
 TEST_F(CanShareOperandBufferWithUserTest, WhileCanShare) {
-  auto module = CreateNewVerifiedModule();
   Shape data_shape = ShapeUtil::MakeShape(F32, {8});
-  Shape pred_scalar_shape = ShapeUtil::MakeShape(PRED, {});
 
-  auto b = HloComputation::Builder(TestName() + ".And");
-  auto p0 = b.AddInstruction(
-      HloInstruction::CreateParameter(0, pred_scalar_shape, "p0"));
-  auto p1 = b.AddInstruction(
-      HloInstruction::CreateParameter(1, pred_scalar_shape, "p1"));
-  b.AddInstruction(
-      HloInstruction::CreateBinary(pred_scalar_shape, HloOpcode::kAnd, p0, p1));
-  auto and_computation = module->AddEmbeddedComputation(b.Build());
-
-  auto make_cond = [&data_shape, &and_computation]() {
+  auto make_cond = [&data_shape]() {
     auto builder = HloComputation::Builder(TestName() + ".Cond");
     auto data = builder.AddInstruction(
         HloInstruction::CreateParameter(0, data_shape, "data"));
-    auto compare = builder.AddInstruction(HloInstruction::CreateCompare(
-        ShapeUtil::MakeShape(PRED, {8}), data, data, ComparisonDirection::kEq));
-    auto true_value = builder.AddInstruction(
-        HloInstruction::CreateConstant(LiteralUtil::CreateR0<bool>(true)));
-    builder.AddInstruction(
-        HloInstruction::CreateReduce(ShapeUtil::MakeShape(PRED, {}), compare,
-                                     true_value, {0}, and_computation));
+    builder.AddInstruction(HloInstruction::CreateCompare(
+        ShapeUtil::MakeShape(PRED, {}), data, data, ComparisonDirection::kEq));
     return builder.Build();
   };
 
@@ -2854,23 +2680,24 @@ TEST_F(CanShareOperandBufferWithUserTest, WhileCanShare) {
     return builder.Build();
   };
 
+  module_ = CreateNewUnverifiedModule();
   HloComputation* cond_computation =
-      module->AddEmbeddedComputation(make_cond());
+      module_->AddEmbeddedComputation(make_cond());
   HloComputation* body_computation =
-      module->AddEmbeddedComputation(make_body());
+      module_->AddEmbeddedComputation(make_body());
 
   auto builder = HloComputation::Builder(TestName());
   auto data = builder.AddInstruction(
       HloInstruction::CreateParameter(0, data_shape, "data"));
   auto whil = builder.AddInstruction(HloInstruction::CreateWhile(
       data_shape, cond_computation, body_computation, data));
-  module->AddEntryComputation(builder.Build());
+  computation_ = module_->AddEntryComputation(builder.Build());
 
-  auto dataflow_analysis = RunAnalysis(*module);
+  RunAnalysis();
 
   // The While instruction can share with the data operand.
   EXPECT_TRUE(
-      dataflow_analysis->CanShareOperandBufferWithUser(data, {}, whil, {}));
+      dataflow_analysis_->CanShareOperandBufferWithUser(data, {}, whil, {}));
 }
 
 // Tests that Call can alias operand buffer if the only use of the operand
@@ -2884,12 +2711,12 @@ TEST_F(CanShareOperandBufferWithUserTest, CallToComputationWithFusionRoot) {
   auto one = sub_builder.AddInstruction(
       HloInstruction::CreateConstant(LiteralUtil::CreateR0<float>(1.0)));
   auto ones = sub_builder.AddInstruction(
-      HloInstruction::CreateBroadcast(shape, one, {}));
+      HloInstruction::CreateBroadcast(shape, one, {1}));
   auto add = sub_builder.AddInstruction(
       HloInstruction::CreateBinary(shape, HloOpcode::kAdd, sub_param, ones));
 
-  auto module = CreateNewVerifiedModule();
-  auto sub_computation = module->AddEmbeddedComputation(sub_builder.Build());
+  module_ = CreateNewUnverifiedModule();
+  auto sub_computation = module_->AddEmbeddedComputation(sub_builder.Build());
   sub_computation->CreateFusionInstruction({add, ones},
                                            HloInstruction::FusionKind::kLoop);
 
@@ -2902,366 +2729,12 @@ TEST_F(CanShareOperandBufferWithUserTest, CallToComputationWithFusionRoot) {
       builder.AddInstruction(HloInstruction::CreateReverse(shape, param, {0}));
   auto call = builder.AddInstruction(
       HloInstruction::CreateCall(shape, {reverse}, sub_computation));
-  module->AddEntryComputation(builder.Build());
+  computation_ = module_->AddEntryComputation(builder.Build());
 
-  auto dataflow_analysis = RunAnalysis(*module);
+  RunAnalysis();
 
   EXPECT_TRUE(
-      dataflow_analysis->CanShareOperandBufferWithUser(reverse, {}, call, {}));
-}
-
-TEST_F(CanShareOperandBufferWithUserTest, ConcatSliceWithElementwise) {
-  const char* kModule = R"(
-    HloModule test
-
-    fused_computation {
-      p0 = f32[10,20] parameter(0)
-      p1 = f32[10,20] parameter(1)
-      p2 = f32[10,10] parameter(2)
-      p3 = f32[10,10] parameter(3)
-      add0 = f32[10, 20] add(p0, p1)
-      sub0 = f32[10, 10] subtract(p2, p3)
-      reshape0 = f32[200] reshape(add0)
-      reshape1 = f32[100] reshape(sub0)
-      concat0 = f32[300] concatenate(reshape0, reshape1), dimensions={0}
-      slice0 = f32[200] slice(concat0), slice={[0:200]}
-      slice1 = f32[100] slice(concat0), slice={[200:300]}
-      ROOT tuple = (f32[200], f32[100]) tuple(slice0, slice1)
-    }
-
-    ENTRY test {
-      p0 = f32[10,20] parameter(0)
-      p1 = f32[10,20] parameter(1)
-      p2 = f32[10,10] parameter(2)
-      p3 = f32[10,10] parameter(3)
-      ROOT fusion = (f32[200], f32[100]) fusion(p0, p1, p2, p3), kind=kInput, calls=fused_computation
-    }
-  )";
-  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kModule));
-  auto* fusion = module->entry_computation()->root_instruction();
-  auto* param0 = module->entry_computation()->parameter_instruction(0);
-  auto* param1 = module->entry_computation()->parameter_instruction(1);
-  auto* param2 = module->entry_computation()->parameter_instruction(2);
-  auto* param3 = module->entry_computation()->parameter_instruction(3);
-
-  auto dataflow_analysis = RunAnalysis(*module);
-  EXPECT_TRUE(dataflow_analysis->CanShareOperandBufferWithUser(param0, {},
-                                                               fusion, {0}));
-  EXPECT_TRUE(dataflow_analysis->CanShareOperandBufferWithUser(param1, {},
-                                                               fusion, {0}));
-  EXPECT_TRUE(dataflow_analysis->CanShareOperandBufferWithUser(param2, {},
-                                                               fusion, {1}));
-  EXPECT_TRUE(dataflow_analysis->CanShareOperandBufferWithUser(param3, {},
-                                                               fusion, {1}));
-  // Tensors of different sizes cannot share buffer.
-  EXPECT_FALSE(dataflow_analysis->CanShareOperandBufferWithUser(param0, {},
-                                                                fusion, {1}));
-}
-
-TEST_F(CanShareOperandBufferWithUserTest, ConcatSliceNegativeTest) {
-  const char* kModule = R"(
-    HloModule test
-
-    fused_computation {
-      // p0 has multiple transitive uses fed to concat. So, p0 cannot share
-      // buffer with outputs because the aliased output could be written before
-      // all the uses of p0 are finished.
-      p0 = f32[100] parameter(0)
-      p1 = f32[100] parameter(1)
-      add0 = f32[100] add(p0, p1)
-      concat0 = f32[200] concatenate(p0, add0), dimensions={0}
-      slice0 = f32[100] slice(concat0), slice={[0:100]}
-      slice1 = f32[100] slice(concat0), slice={[100:200]}
-      ROOT tuple = (f32[100], f32[100]) tuple(slice0, slice1)
-    }
-
-    ENTRY test {
-      p0 = f32[100] parameter(0)
-      p1 = f32[100] parameter(1)
-      ROOT fusion = (f32[100], f32[100]) fusion(p0, p1),
-                        kind=kInput, calls=fused_computation
-    }
-  )";
-  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kModule));
-  auto* fusion = module->entry_computation()->root_instruction();
-  auto* param0 = module->entry_computation()->parameter_instruction(0);
-  auto* param1 = module->entry_computation()->parameter_instruction(1);
-
-  auto dataflow_analysis = RunAnalysis(*module);
-  // p0 cannot share with either fusion{0} or fusion{1}.
-  EXPECT_FALSE(dataflow_analysis->CanShareOperandBufferWithUser(param0, {},
-                                                                fusion, {0}));
-  EXPECT_FALSE(dataflow_analysis->CanShareOperandBufferWithUser(param0, {},
-                                                                fusion, {1}));
-  // p1 cannot share with fusion{0} because we're not sure about their
-  // relationship.
-  EXPECT_FALSE(dataflow_analysis->CanShareOperandBufferWithUser(param1, {},
-                                                                fusion, {0}));
-  // p1 can share with fusion{1} because they will be executed in an
-  // elementwise manner.
-  EXPECT_TRUE(dataflow_analysis->CanShareOperandBufferWithUser(param1, {},
-                                                               fusion, {1}));
-}
-
-TEST_F(CanShareOperandBufferWithUserTest, MultipleConcatenates) {
-  const char* kModule = R"(
-    HloModule test
-
-    fused_computation {
-      p0 = f32[100] parameter(0)
-      p1 = f32[100] parameter(1)
-      add0 = f32[100] add(p0, p1)
-      sub0 = f32[100] subtract(p1, p1)
-      concat0 = f32[200] concatenate(p0, add0), dimensions={0}
-      slice0 = f32[100] slice(concat0), slice={[0:100]}
-      slice1 = f32[100] slice(concat0), slice={[100:200]}
-      concat1 = f32[200] concatenate(p0, sub0), dimensions={0}
-      slice2 = f32[100] slice(concat1), slice={[0:100]}
-      slice3 = f32[100] slice(concat1), slice={[100:200]}
-      ROOT tuple = (f32[100], f32[100], f32[100], f32[100])
-                       tuple(slice0, slice1, slice2, slice3)
-    }
-
-    ENTRY test {
-      p0 = f32[100] parameter(0)
-      p1 = f32[100] parameter(1)
-      ROOT fusion = (f32[100], f32[100], f32[100], f32[100])
-          fusion(p0, p1), kind=kInput, calls=fused_computation
-    }
-  )";
-  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kModule));
-  auto* fusion = module->entry_computation()->root_instruction();
-  auto* param0 = module->entry_computation()->parameter_instruction(0);
-  auto* param1 = module->entry_computation()->parameter_instruction(1);
-
-  auto dataflow_analysis = RunAnalysis(*module);
-  // p0 cannot share.
-  EXPECT_FALSE(dataflow_analysis->CanShareOperandBufferWithUser(param0, {},
-                                                                fusion, {0}));
-  EXPECT_FALSE(dataflow_analysis->CanShareOperandBufferWithUser(param0, {},
-                                                                fusion, {1}));
-  EXPECT_FALSE(dataflow_analysis->CanShareOperandBufferWithUser(param0, {},
-                                                                fusion, {2}));
-  EXPECT_FALSE(dataflow_analysis->CanShareOperandBufferWithUser(param0, {},
-                                                                fusion, {3}));
-  // p1 can share with either fusion{1} or fusion{3}.
-  EXPECT_TRUE(dataflow_analysis->CanShareOperandBufferWithUser(param1, {},
-                                                               fusion, {1}));
-  EXPECT_TRUE(dataflow_analysis->CanShareOperandBufferWithUser(param1, {},
-                                                               fusion, {3}));
-  EXPECT_FALSE(dataflow_analysis->CanShareOperandBufferWithUser(param1, {},
-                                                                fusion, {0}));
-  EXPECT_FALSE(dataflow_analysis->CanShareOperandBufferWithUser(param1, {},
-                                                                fusion, {2}));
-}
-
-using GetInPlaceInputOutputPairsTest = HloTestBase;
-
-TEST_F(GetInPlaceInputOutputPairsTest, DUS) {
-  const char* kModule = R"(
-    HloModule test
-
-    ENTRY test {
-      p0 = f32[10] parameter(0)
-      p1 = f32[5] parameter(1)
-      p2 = s32[] parameter(2)
-      ROOT dus = f32[10] dynamic-update-slice(p0, p1, p2)
-    }
-  )";
-  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kModule));
-  HloInstruction* dus = module->entry_computation()->root_instruction();
-
-  auto in_place_pairs = HloDataflowAnalysis::GetInPlaceInputOutputPairs(dus);
-  std::vector<std::pair<HloOperandIndex, ShapeIndex>> expected_pairs;
-  expected_pairs.push_back({HloOperandIndex{0, {}}, {}});
-  EXPECT_EQ(in_place_pairs, expected_pairs);
-}
-
-TEST_F(GetInPlaceInputOutputPairsTest, DUSFusion) {
-  const char* kModule = R"(
-    HloModule test
-
-    fused_computation {
-      p0 = f32[10] parameter(0)
-      p1 = f32[5] parameter(1)
-      p2 = s32[] parameter(2)
-      ROOT dus = f32[10] dynamic-update-slice(p0, p1, p2)
-    }
-
-    ENTRY test {
-      p0 = f32[10] parameter(0)
-      p1 = f32[5] parameter(1)
-      p2 = s32[] parameter(2)
-      ROOT fusion = f32[10] fusion(p0, p1, p2), kind=kLoop, calls=fused_computation
-    }
-  )";
-  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kModule));
-  HloInstruction* fusion = module->entry_computation()->root_instruction();
-
-  auto in_place_pairs = HloDataflowAnalysis::GetInPlaceInputOutputPairs(fusion);
-  std::vector<std::pair<HloOperandIndex, ShapeIndex>> expected_pairs;
-  expected_pairs.push_back({HloOperandIndex{0, {}}, {}});
-  EXPECT_EQ(in_place_pairs, expected_pairs);
-}
-
-TEST_F(GetInPlaceInputOutputPairsTest, DUSFusionWithOutputOperandAliasing) {
-  const char* kModule = R"(
-    HloModule test
-
-    fused_computation {
-      p0 = f32[10] parameter(0)
-      p1 = f32[5] parameter(1)
-      p2 = s32[] parameter(2)
-      dus = f32[10] dynamic-update-slice(p0, p1, p2)
-      ROOT tuple = (f32[5], f32[10]) tuple(p1, dus)
-    }
-
-    ENTRY test {
-      p0 = f32[10] parameter(0)
-      p1 = f32[5] parameter(1)
-      p2 = s32[] parameter(2)
-      ROOT fusion = (f32[5], f32[10]) fusion(p0, p1, p2), kind=kLoop, output_to_operand_aliasing={{0}: (1, {})}, calls=fused_computation
-    }
-  )";
-  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kModule));
-  HloInstruction* fusion = module->entry_computation()->root_instruction();
-
-  auto in_place_pairs = HloDataflowAnalysis::GetInPlaceInputOutputPairs(fusion);
-  std::vector<std::pair<HloOperandIndex, ShapeIndex>> expected_pairs;
-  expected_pairs.push_back({HloOperandIndex{0, {}}, {1}});  // discovered
-  expected_pairs.push_back({HloOperandIndex{1, {}}, {0}});  // annotated
-  EXPECT_EQ(in_place_pairs, expected_pairs);
-}
-
-TEST_F(GetInPlaceInputOutputPairsTest, NonDUSFusion) {
-  const char* kModule = R"(
-    HloModule test
-
-    fused_computation {
-      p0 = f32[10] parameter(0)
-      p1 = f32[10] parameter(1)
-      ROOT add = f32[10] add(p0, p1)
-    }
-
-    ENTRY test {
-      p0 = f32[10] parameter(0)
-      p1 = f32[10] parameter(1)
-      ROOT fusion = f32[10] fusion(p0, p1), kind=kLoop, calls=fused_computation
-    }
-  )";
-  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kModule));
-  HloInstruction* fusion = module->entry_computation()->root_instruction();
-
-  auto in_place_pairs = HloDataflowAnalysis::GetInPlaceInputOutputPairs(fusion);
-  EXPECT_THAT(in_place_pairs, IsEmpty());
-}
-
-TEST_F(GetInPlaceInputOutputPairsTest, NonDUSFusionWithOutputOperandAliasing) {
-  const char* kModule = R"(
-    HloModule test
-
-    fused_computation {
-      p0 = f32[10] parameter(0)
-      p1 = f32[10] parameter(1)
-      ROOT add = f32[10] add(p0, p1)
-    }
-
-    ENTRY test {
-      p0 = f32[10] parameter(0)
-      p1 = f32[10] parameter(1)
-      ROOT fusion = f32[10] fusion(p0, p1), kind=kLoop, output_to_operand_aliasing={{}: (0, {})}, calls=fused_computation
-    }
-  )";
-  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kModule));
-  HloInstruction* fusion = module->entry_computation()->root_instruction();
-  auto in_place_pairs = HloDataflowAnalysis::GetInPlaceInputOutputPairs(fusion);
-
-  std::vector<std::pair<HloOperandIndex, ShapeIndex>> expected_pairs;
-  expected_pairs.push_back({HloOperandIndex{0, {}}, {}});
-  EXPECT_EQ(in_place_pairs, expected_pairs);
-}
-
-TEST_F(GetInPlaceInputOutputPairsTest, NestedDUSFusion) {
-  const char* kModule = R"(
-    HloModule test
-
-    fused_computation1 {
-      p0 = f32[10] parameter(0)
-      p1 = f32[5] parameter(1)
-      p2 = s32[] parameter(2)
-      ROOT dus = f32[10] dynamic-update-slice(p0, p1, p2)
-    }
-
-    fused_computation2 {
-      p0 = f32[10] parameter(0)
-      p1 = f32[5] parameter(1)
-      p2 = s32[] parameter(2)
-      ROOT fusion = f32[10] fusion(p0, p1, p2), kind=kLoop, calls=fused_computation1
-    }
-
-    ENTRY test {
-      p0 = f32[10] parameter(0)
-      p1 = f32[5] parameter(1)
-      p2 = s32[] parameter(2)
-      ROOT fusion = f32[10] fusion(p0, p1, p2), kind=kLoop, calls=fused_computation2
-    }
-  )";
-  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kModule));
-  HloInstruction* fusion = module->entry_computation()->root_instruction();
-
-  auto in_place_pairs = HloDataflowAnalysis::GetInPlaceInputOutputPairs(fusion);
-  std::vector<std::pair<HloOperandIndex, ShapeIndex>> expected_pairs;
-  expected_pairs.push_back({HloOperandIndex{0, {}}, {}});
-  EXPECT_EQ(in_place_pairs, expected_pairs);
-}
-
-TEST_F(GetInPlaceInputOutputPairsTest, NestedMultiOutputDUSFusion) {
-  const char* kModule = R"(
-    HloModule test
-
-    fused_computation1 {
-      p0 = s32[] parameter(0)
-      p1 = (f32[5],f32[10]) parameter(1)
-      gte0 = f32[5] get-tuple-element(p1), index=0
-      gte1 = f32[10] get-tuple-element(p1), index=1
-      dus = f32[10] dynamic-update-slice(gte1, gte0, p0)
-      negate = f32[5] negate(gte0)
-      ROOT tuple = (f32[5],f32[10]) tuple(negate, dus)
-    }
-
-    fused_computation2 {
-      p0 = f32[5] parameter(0)
-      p1 = (f32[10],s32[]) parameter(1)
-      gte0 = f32[10] get-tuple-element(p1), index=0
-      gte1 = s32[] get-tuple-element(p1), index=1
-      in_tuple = (f32[5],f32[10]) tuple(p0, gte0)
-      inner_fusion = (f32[5],f32[10]) fusion(gte1, in_tuple), kind=kLoop, calls=fused_computation1
-      fusion_gte0 = f32[5] get-tuple-element(inner_fusion), index=0
-      fusion_gte1 = f32[10] get-tuple-element(inner_fusion), index=1
-      negate = f32[5] negate(p0)
-      ROOT tuple = (f32[5],f32[5],f32[10]) tuple(negate, fusion_gte0, fusion_gte1)
-    }
-
-    ENTRY test {
-      p0 = f32[5] parameter(0)
-      p1 = (f32[10],s32[]) parameter(1)
-      ROOT fusion = (f32[5],f32[5],f32[10]) fusion(p0, p1), kind=kLoop, calls=fused_computation2
-    }
-  )";
-  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kModule));
-  HloInstruction* fusion = module->entry_computation()->root_instruction();
-  HloInstruction* inner_fusion = FindInstruction(module.get(), "inner_fusion");
-
-  auto inner_in_place_pairs =
-      HloDataflowAnalysis::GetInPlaceInputOutputPairs(inner_fusion);
-  std::vector<std::pair<HloOperandIndex, ShapeIndex>> inner_expected_pairs;
-  inner_expected_pairs.push_back({HloOperandIndex{1, {1}}, {1}});
-  EXPECT_EQ(inner_in_place_pairs, inner_expected_pairs);
-
-  auto in_place_pairs = HloDataflowAnalysis::GetInPlaceInputOutputPairs(fusion);
-  std::vector<std::pair<HloOperandIndex, ShapeIndex>> expected_pairs;
-  expected_pairs.push_back({HloOperandIndex{1, {0}}, {2}});
-  EXPECT_EQ(in_place_pairs, expected_pairs);
+      dataflow_analysis_->CanShareOperandBufferWithUser(reverse, {}, call, {}));
 }
 
 }  // namespace

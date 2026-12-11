@@ -13,8 +13,10 @@
 # limitations under the License.
 # ==============================================================================
 """Keras backend config API."""
+from __future__ import absolute_import
+from __future__ import division
+from __future__ import print_function
 
-from tensorflow.python.util import dispatch
 from tensorflow.python.util.tf_export import keras_export
 
 # The type of float to use throughout a session.
@@ -28,7 +30,6 @@ _IMAGE_DATA_FORMAT = 'channels_last'
 
 
 @keras_export('keras.backend.epsilon')
-@dispatch.add_dispatch_support
 def epsilon():
   """Returns the value of the fuzz factor used in numeric expressions.
 
@@ -36,8 +37,9 @@ def epsilon():
       A float.
 
   Example:
-  >>> tf.keras.backend.epsilon()
-  1e-07
+  ```python
+  keras.backend.epsilon() >>>1e-07
+  ```
   """
   return _EPSILON
 
@@ -46,16 +48,10 @@ def epsilon():
 def set_epsilon(value):
   """Sets the value of the fuzz factor used in numeric expressions.
 
-  Args:
+  Arguments:
       value: float. New value of epsilon.
-
-  Example:
-  >>> tf.keras.backend.epsilon()
-  1e-07
-  >>> tf.keras.backend.set_epsilon(1e-5)
-  >>> tf.keras.backend.epsilon()
-  1e-05
-   >>> tf.keras.backend.set_epsilon(1e-7)
+  Example: ```python from keras import backend as K K.epsilon() >>> 1e-07
+    K.set_epsilon(1e-05) K.epsilon() >>> 1e-05 ```
   """
   global _EPSILON
   _EPSILON = value
@@ -65,14 +61,15 @@ def set_epsilon(value):
 def floatx():
   """Returns the default float type, as a string.
 
-  E.g. `'float16'`, `'float32'`, `'float64'`.
+  E.g. 'float16', 'float32', 'float64'.
 
   Returns:
       String, the current default float type.
 
   Example:
-  >>> tf.keras.backend.floatx()
-  'float32'
+  ```python
+  keras.backend.floatx() >>> 'float32'
+  ```
   """
   return _FLOATX
 
@@ -81,23 +78,10 @@ def floatx():
 def set_floatx(value):
   """Sets the default float type.
 
-  Note: It is not recommended to set this to float16 for training, as this will
-  likely cause numeric stability issues. Instead, mixed precision, which is
-  using a mix of float16 and float32, can be used by calling
-  `tf.keras.mixed_precision.set_global_policy('mixed_float16')`. See the
-  [mixed precision guide](
-    https://www.tensorflow.org/guide/keras/mixed_precision) for details.
-
-  Args:
-      value: String; `'float16'`, `'float32'`, or `'float64'`.
-
-  Example:
-  >>> tf.keras.backend.floatx()
-  'float32'
-  >>> tf.keras.backend.set_floatx('float64')
-  >>> tf.keras.backend.floatx()
-  'float64'
-  >>> tf.keras.backend.set_floatx('float32')
+  Arguments:
+      value: String; 'float16', 'float32', or 'float64'.
+  Example: ```python from keras import backend as K K.floatx() >>> 'float32'
+    K.set_floatx('float16') K.floatx() >>> 'float16' ```
 
   Raises:
       ValueError: In case of invalid value.
@@ -109,7 +93,6 @@ def set_floatx(value):
 
 
 @keras_export('keras.backend.image_data_format')
-@dispatch.add_dispatch_support
 def image_data_format():
   """Returns the default image data format convention.
 
@@ -117,8 +100,9 @@ def image_data_format():
       A string, either `'channels_first'` or `'channels_last'`
 
   Example:
-  >>> tf.keras.backend.image_data_format()
-  'channels_last'
+  ```python
+  keras.backend.image_data_format() >>> 'channels_first'
+  ```
   """
   return _IMAGE_DATA_FORMAT
 
@@ -127,16 +111,11 @@ def image_data_format():
 def set_image_data_format(data_format):
   """Sets the value of the image data format convention.
 
-  Args:
+  Arguments:
       data_format: string. `'channels_first'` or `'channels_last'`.
-
-  Example:
-  >>> tf.keras.backend.image_data_format()
-  'channels_last'
-  >>> tf.keras.backend.set_image_data_format('channels_first')
-  >>> tf.keras.backend.image_data_format()
-  'channels_first'
-  >>> tf.keras.backend.set_image_data_format('channels_last')
+  Example: ```python from keras import backend as K K.image_data_format() >>>
+    'channels_first' K.set_image_data_format('channels_last')
+    K.image_data_format() >>> 'channels_last' ```
 
   Raises:
       ValueError: In case of invalid `data_format` value.

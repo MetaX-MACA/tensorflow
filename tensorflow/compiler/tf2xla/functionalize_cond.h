@@ -17,8 +17,6 @@ limitations under the License.
 #define TENSORFLOW_COMPILER_TF2XLA_FUNCTIONALIZE_COND_H_
 
 #include <deque>
-
-#include "tensorflow/compiler/tf2xla/functionalize_control_flow_util.h"
 #include "tensorflow/compiler/xla/status_macros.h"
 #include "tensorflow/core/framework/function.h"
 #include "tensorflow/core/graph/graph.h"
@@ -28,17 +26,8 @@ namespace tensorflow {
 // Functionalize all the switch-merge nodes of a loop-free graph into If
 // nodes. That is, attempt to transform every remaining switch and merge nodes
 // in the graph into If nodes.
-//
-// If `node_filter` is defined, then only conditions for whose nodes
-// `node_filter` returns true are functionalized.
-//
-// Preconditions:
-// a) Same as for `FunctionalizeControlFlow` (see comment there).
-// b) While loops must have been functionalized before according to
-//    `node_filter` (e.g., by calling `FunctionalizeWhileLoop` with the same
-//    filter before calling this function).
-Status FunctionalizeCond(Graph* graph, FunctionLibraryDefinition* library,
-                         const NodeFilter& node_filter = {});
+// Precondition: All while loops have been removed from graph.
+Status FunctionalizeCond(Graph* graph, FunctionLibraryDefinition* library);
 
 // Internal functions/classes exposed for testing purposes.
 namespace functionalize_cond {
@@ -183,9 +172,11 @@ class StateMap {
 // of the given graph together.
 class FunctionalizeCond {
  public:
-  // See comment for function `FunctionalizeCond`.
-  static Status Functionalize(Graph* graph, FunctionLibraryDefinition* library,
-                              const NodeFilter& node_filter);
+  // Functionalize all the switch-merge nodes of a loop-free graph into If
+  // nodes. That is, attempt to transform every remaining switch and merge nodes
+  // in the graph into If nodes.
+  // Precondition: All while loops have been removed from graph.
+  static Status Functionalize(Graph* graph, FunctionLibraryDefinition* library);
 
   // Build identity node with the same name as the merge that will be replaced
   // in case the output is fetched/colocated.
@@ -193,8 +184,8 @@ class FunctionalizeCond {
 
   // Add a If node to the graph defined by def that will, amongst other, replace
   // replacee in the graph.
-  StatusOr<Node*> AddIfNode(const NodeDef& def, const Node* replacee,
-                            const OutputTensor& predicate);
+  xla::StatusOr<Node*> AddIfNode(const NodeDef& def, const Node* replacee,
+                                 const OutputTensor& predicate);
 
   // Propagates the state of a newly inserted node.
   Status PropagateUpdatedState(const Node* replacee);
@@ -206,8 +197,7 @@ class FunctionalizeCond {
   void AddSwitchId(int switch_id);
 
  private:
-  FunctionalizeCond(Graph* graph, FunctionLibraryDefinition* library,
-                    const NodeFilter& node_filter);
+  FunctionalizeCond(Graph* graph, FunctionLibraryDefinition* library);
 
   // Performs the actual cond functionalization. Iterate over groups of merge
   // nodes (linked by common predicates & ancestor IDs), from innermost to
@@ -223,7 +213,7 @@ class FunctionalizeCond {
   // This populates the state_map_.
   Status DetermineStates(std::vector<Node*> rev_topo_order);
 
-  // Determine the CondState for a given node using the incoming edges
+  // Determine the CondState for a given node using the incomming edges
   // to the node. Note: it is expected that this node's CondState is only
   // determined once its input's CondState is.
   Status DetermineCondState(Node* dst) {
@@ -238,11 +228,11 @@ class FunctionalizeCond {
   // Determines the dst node's CondState by joining the src and dst's CondState
   // where either the dst node is a merge or not.
   // These may modify state_map_.
-  StatusOr<StateMap::CondId> JoinCondStatesMerge(Node* merge,
-                                                 StateMap::CondId src,
-                                                 StateMap::CondId dst);
-  StatusOr<StateMap::CondId> JoinCondStatesNonMerge(StateMap::CondId src,
-                                                    StateMap::CondId dst);
+  xla::StatusOr<StateMap::CondId> JoinCondStatesMerge(Node* merge,
+                                                      StateMap::CondId src,
+                                                      StateMap::CondId dst);
+  xla::StatusOr<StateMap::CondId> JoinCondStatesNonMerge(StateMap::CondId src,
+                                                         StateMap::CondId dst);
 
   // Determines which switch/merge nodes are ancestors of this node.
   Status DetermineAncestorState(Node* dst);
@@ -278,9 +268,6 @@ class FunctionalizeCond {
   friend class FunctionalizeCondTest;
 
   std::vector<int> switch_ids_;
-
-  // Controls which nodes are skipped for functionalization.
-  NodeFilter node_filter_ = {};
 };
 
 }  // namespace functionalize_cond

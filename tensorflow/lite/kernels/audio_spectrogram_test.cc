@@ -13,13 +13,16 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include <functional>
+#include <memory>
 #include <vector>
 
 #include <gtest/gtest.h>
-#include "flatbuffers/flexbuffers.h"  // from @flatbuffers
-#include "tensorflow/lite/core/interpreter.h"
+#include "flatbuffers/flexbuffers.h"  // TF:flatbuffers
+#include "tensorflow/lite/interpreter.h"
+#include "tensorflow/lite/kernels/register.h"
 #include "tensorflow/lite/kernels/test_util.h"
-#include "tensorflow/lite/schema/schema_generated.h"
+#include "tensorflow/lite/model.h"
 
 namespace tflite {
 namespace ops {
@@ -67,7 +70,7 @@ TEST(BaseAudioSpectrogramOpModel, NonSquaredTest) {
   m.PopulateTensor<float>(m.input1(),
                           {-1.0f, 0.0f, 1.0f, 0.0f, -1.0f, 0.0f, 1.0f, 0.0f});
 
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
 
   std::vector<int> output_shape = m.GetOutputShape();
   EXPECT_EQ(3, output_shape.size());
@@ -83,7 +86,7 @@ TEST(SpectrogramOpTest, SquaredTest) {
   m.PopulateTensor<float>(m.input1(),
                           {-1.0f, 0.0f, 1.0f, 0.0f, -1.0f, 0.0f, 1.0f, 0.0f});
 
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
 
   std::vector<int> output_shape = m.GetOutputShape();
   EXPECT_EQ(3, output_shape.size());
@@ -99,7 +102,7 @@ TEST(SpectrogramOpTest, StrideTest) {
   m.PopulateTensor<float>(m.input1(), {-1.0f, 0.0f, 1.0f, 0.0f, -1.0f, 0.0f,
                                        1.0f, 0.0f, 1.0f, 0.0f});
 
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
 
   std::vector<int> output_shape = m.GetOutputShape();
   EXPECT_THAT(output_shape, ElementsAre(1, 2, 5));

@@ -17,21 +17,23 @@ limitations under the License.
 
 #include <memory>
 
-#include "tensorflow/compiler/xla/hlo/ir/hlo_casting_utils.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_computation.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_instruction.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_instructions.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_module.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_opcode.h"
+#include "absl/memory/memory.h"
 #include "tensorflow/compiler/xla/layout_util.h"
 #include "tensorflow/compiler/xla/literal_util.h"
+#include "tensorflow/compiler/xla/service/hlo_casting_utils.h"
+#include "tensorflow/compiler/xla/service/hlo_computation.h"
+#include "tensorflow/compiler/xla/service/hlo_instruction.h"
+#include "tensorflow/compiler/xla/service/hlo_instructions.h"
+#include "tensorflow/compiler/xla/service/hlo_module.h"
+#include "tensorflow/compiler/xla/service/hlo_opcode.h"
 #include "tensorflow/compiler/xla/shape_util.h"
 #include "tensorflow/compiler/xla/tests/hlo_test_base.h"
 #include "tensorflow/compiler/xla/tests/literal_test_util.h"
 #include "tensorflow/compiler/xla/tests/test_utils.h"
 #include "tensorflow/compiler/xla/types.h"
 #include "tensorflow/compiler/xla/xla_data.pb.h"
-#include "tensorflow/tsl/lib/core/status_test_util.h"
+#include "tensorflow/core/lib/core/status_test_util.h"
+#include "tensorflow/core/platform/types.h"
 
 namespace xla {
 namespace {
@@ -63,7 +65,7 @@ TEST_F(HloDceTest, NoDeadCode) {
   EXPECT_EQ(3, computation->instruction_count());
 
   HloDCE dce;
-  EXPECT_FALSE(dce.Run(module.get()).value());
+  EXPECT_FALSE(dce.Run(module.get()).ValueOrDie());
 
   EXPECT_EQ(3, computation->instruction_count());
 }
@@ -74,20 +76,19 @@ TEST_F(HloDceTest, InstructionsWithSideEffect) {
   auto constant = builder.AddInstruction(
       HloInstruction::CreateConstant(LiteralUtil::CreateR0<float>(42.0f)));
   auto token = builder.AddInstruction(HloInstruction::CreateToken());
-  auto send = builder.AddInstruction(
+  builder.AddInstruction(
       HloInstruction::CreateSend(constant, token, /*channel_id=*/0));
-  builder.AddInstruction(HloInstruction::CreateSendDone(send));
   builder.AddInstruction(HloInstruction::CreateTuple({}));
 
-  auto module = CreateNewVerifiedModule();
+  auto module = CreateNewUnverifiedModule();
   auto computation = module->AddEntryComputation(builder.Build());
 
-  EXPECT_EQ(5, computation->instruction_count());
+  EXPECT_EQ(4, computation->instruction_count());
 
   HloDCE dce;
-  EXPECT_FALSE(dce.Run(module.get()).value());
+  EXPECT_FALSE(dce.Run(module.get()).ValueOrDie());
 
-  EXPECT_EQ(5, computation->instruction_count());
+  EXPECT_EQ(4, computation->instruction_count());
 }
 
 TEST_F(HloDceTest, CustomCallInstructionsWithSideEffect) {
@@ -151,7 +152,7 @@ TEST_F(HloDceTest, DeadParameters) {
   EXPECT_EQ(1, dead_param1->user_count());
 
   HloDCE dce;
-  EXPECT_TRUE(dce.Run(module.get()).value());
+  EXPECT_TRUE(dce.Run(module.get()).ValueOrDie());
 
   EXPECT_EQ(4, computation->instruction_count());
   EXPECT_EQ(0, dead_param1->user_count());
@@ -198,7 +199,7 @@ TEST_F(HloDceTest, ControlDependencies) {
   EXPECT_TRUE(HasInstruction(*computation, dead_add_with_control_dep));
 
   HloDCE dce;
-  EXPECT_TRUE(dce.Run(module.get()).value());
+  EXPECT_TRUE(dce.Run(module.get()).ValueOrDie());
 
   EXPECT_EQ(5, computation->instruction_count());
   EXPECT_FALSE(HasInstruction(*computation, dead_negate));
@@ -239,7 +240,7 @@ TEST_F(HloDceTest, DeadInstructionWithCalledComputation) {
   EXPECT_TRUE(HasInstruction(*computation, dead_call));
 
   HloDCE dce;
-  EXPECT_TRUE(dce.Run(module.get()).value());
+  EXPECT_TRUE(dce.Run(module.get()).ValueOrDie());
 
   EXPECT_EQ(2, computation->instruction_count());
   EXPECT_EQ(1, param->user_count());
@@ -249,7 +250,7 @@ TEST_F(HloDceTest, DeadInstructionWithCalledComputation) {
 // Tests that a while instruction with an infeed (effectul instruction) in its
 // body is not removed, even its user count is 0.
 TEST_F(HloDceTest, CalledComputationWithSideEffect) {
-  auto module = CreateNewVerifiedModule();
+  auto module = CreateNewUnverifiedModule();
   Shape shape = ShapeUtil::MakeShape(F32, {});
 
   // Condition computation of a while instruction.
@@ -273,10 +274,8 @@ TEST_F(HloDceTest, CalledComputationWithSideEffect) {
     auto token = body_builder.AddInstruction(HloInstruction::CreateToken());
     auto infeed = body_builder.AddInstruction(
         HloInstruction::CreateInfeed(shape, token, ""));
-    auto infeed_data = body_builder.AddInstruction(
-        HloInstruction::CreateGetTupleElement(shape, infeed, 0));
-    body_builder.AddInstruction(HloInstruction::CreateBinary(
-        shape, HloOpcode::kAdd, param, infeed_data));
+    body_builder.AddInstruction(
+        HloInstruction::CreateBinary(shape, HloOpcode::kAdd, param, infeed));
   }
   auto body_computation = module->AddEmbeddedComputation(body_builder.Build());
 
@@ -297,7 +296,7 @@ TEST_F(HloDceTest, CalledComputationWithSideEffect) {
   EXPECT_TRUE(HasInstruction(*computation, live_while));
 
   HloDCE dce;
-  EXPECT_FALSE(dce.Run(module.get()).value());
+  EXPECT_FALSE(dce.Run(module.get()).ValueOrDie());
 
   EXPECT_EQ(3, computation->instruction_count());
   EXPECT_EQ(2, param->user_count());
@@ -307,7 +306,7 @@ TEST_F(HloDceTest, CalledComputationWithSideEffect) {
 
 // Tests that a nested call instruction with a side effect is not removed.
 TEST_F(HloDceTest, CalledComputationWithNestedSideEffect) {
-  auto module = CreateNewVerifiedModule();
+  auto module = CreateNewUnverifiedModule();
   Shape shape = ShapeUtil::MakeShape(F32, {});
 
   // Nested called computation with a side effect.
@@ -329,8 +328,8 @@ TEST_F(HloDceTest, CalledComputationWithNestedSideEffect) {
   {
     auto param = callee_builder.AddInstruction(
         HloInstruction::CreateParameter(0, shape, "param"));
-    callee_builder.AddInstruction(HloInstruction::CreateCall(
-        ShapeUtil::MakeTokenShape(), {param}, nested_called_computation));
+    callee_builder.AddInstruction(
+        HloInstruction::CreateCall(shape, {param}, nested_called_computation));
   }
   auto called_computation =
       module->AddEmbeddedComputation(callee_builder.Build());
@@ -339,20 +338,22 @@ TEST_F(HloDceTest, CalledComputationWithNestedSideEffect) {
   auto builder = HloComputation::Builder(TestName());
   auto param = builder.AddInstruction(
       HloInstruction::CreateParameter(0, shape, "param"));
-  auto live_call = builder.AddInstruction(HloInstruction::CreateCall(
-      ShapeUtil::MakeTokenShape(), {param}, called_computation));
+  auto live_call = builder.AddInstruction(
+      HloInstruction::CreateCall(shape, {param}, called_computation));
+  builder.AddInstruction(
+      HloInstruction::CreateUnary(shape, HloOpcode::kNegate, param));
   auto computation = module->AddEntryComputation(builder.Build());
 
-  EXPECT_EQ(2, computation->instruction_count());
-  EXPECT_EQ(1, param->user_count());
+  EXPECT_EQ(3, computation->instruction_count());
+  EXPECT_EQ(2, param->user_count());
   EXPECT_EQ(0, live_call->user_count());
   EXPECT_TRUE(HasInstruction(*computation, live_call));
 
   HloDCE dce;
-  EXPECT_FALSE(dce.Run(module.get()).value());
+  EXPECT_FALSE(dce.Run(module.get()).ValueOrDie());
 
-  EXPECT_EQ(2, computation->instruction_count());
-  EXPECT_EQ(1, param->user_count());
+  EXPECT_EQ(3, computation->instruction_count());
+  EXPECT_EQ(2, param->user_count());
   EXPECT_EQ(0, live_call->user_count());
   EXPECT_TRUE(HasInstruction(*computation, live_call));
 }
@@ -391,7 +392,7 @@ TEST_F(HloDceTest, RemoveDeadSubcomputation) {
   EXPECT_EQ(module->MakeComputationPostOrder().size(), 2);
 
   HloDCE dce;
-  EXPECT_TRUE(dce.Run(module.get()).value());
+  EXPECT_TRUE(dce.Run(module.get()).ValueOrDie());
 
   // We should have DCE'ed the reduction computation along with the reduction
   // instruction.
@@ -399,7 +400,7 @@ TEST_F(HloDceTest, RemoveDeadSubcomputation) {
 }
 
 TEST_F(HloDceTest, KeepUsedSubcomputation) {
-  auto module = CreateNewVerifiedModule();
+  auto module = CreateNewUnverifiedModule();
   HloComputation::Builder builder(TestName());
 
   HloComputation::Builder subcomp_builder("reduction_subcomp");
@@ -417,7 +418,7 @@ TEST_F(HloDceTest, KeepUsedSubcomputation) {
 
   // Create a dead reduce instruction.
   builder.AddInstruction(HloInstruction::CreateReduce(
-      ShapeUtil::MakeShape(F32, {}),
+      ShapeUtil::MakeShape(F32, {1}),
       builder.AddInstruction(HloInstruction::CreateParameter(
           /*parameter_number=*/0, ShapeUtil::MakeShape(F32, {100}), "param0")),
       builder.AddInstruction(
@@ -427,7 +428,7 @@ TEST_F(HloDceTest, KeepUsedSubcomputation) {
   // Add another instruction as the root of the computation that also uses
   // reduce_subcomp.
   builder.AddInstruction(HloInstruction::CreateReduce(
-      ShapeUtil::MakeShape(F32, {}),
+      ShapeUtil::MakeShape(F32, {1}),
       builder.AddInstruction(HloInstruction::CreateParameter(
           /*parameter_number=*/1, ShapeUtil::MakeShape(F32, {100}), "param1")),
       builder.AddInstruction(
@@ -438,73 +439,11 @@ TEST_F(HloDceTest, KeepUsedSubcomputation) {
   EXPECT_EQ(module->MakeComputationPostOrder().size(), 2);
 
   HloDCE dce;
-  EXPECT_TRUE(dce.Run(module.get()).value());
+  EXPECT_TRUE(dce.Run(module.get()).ValueOrDie());
 
   // We shouldn't have DCE'ed reduce_subcomp, even though we removed one of
   // its users.
   EXPECT_EQ(module->MakeComputationPostOrder().size(), 2);
-}
-
-TEST_F(HloDceTest, RemovedNestedDeadComputations) {
-  auto module = CreateNewVerifiedModule();
-  Shape shape = ShapeUtil::MakeShape(F32, {});
-
-  HloComputation::Builder called_subcomp_builder("called_dead_add");
-  {
-    auto* param0 =
-        called_subcomp_builder.AddInstruction(HloInstruction::CreateParameter(
-            /*parameter_number=*/0, shape, "param0"));
-    auto* param1 =
-        called_subcomp_builder.AddInstruction(HloInstruction::CreateParameter(
-            /*parameter_number=*/1, shape, "param1"));
-    called_subcomp_builder.AddInstruction(HloInstruction::CreateBinary(
-        ShapeUtil::MakeShape(F32, {}), HloOpcode::kAdd, param0, param1));
-  }
-  auto called_subcomp =
-      module->AddEmbeddedComputation(called_subcomp_builder.Build());
-
-  // Creates a module with unflattened control flow with two dead computations
-  // that both call the same subcomputation, which becomes dead after the two
-  // callers are removed.
-  {
-    HloComputation::Builder dead_subcomp_builder("dead_caller0");
-    auto* param0 = dead_subcomp_builder.AddInstruction(
-        HloInstruction::CreateParameter(0, shape, "param0"));
-    auto* param1 = dead_subcomp_builder.AddInstruction(
-        HloInstruction::CreateParameter(1, shape, "param1"));
-    dead_subcomp_builder.AddInstruction(
-        HloInstruction::CreateCall(shape, {param0, param1}, called_subcomp));
-    module->AddEmbeddedComputation(dead_subcomp_builder.Build());
-  }
-
-  {
-    HloComputation::Builder dead_subcomp_builder("dead_caller1");
-    auto* param0 = dead_subcomp_builder.AddInstruction(
-        HloInstruction::CreateParameter(0, shape, "param0"));
-    auto* param1 = dead_subcomp_builder.AddInstruction(
-        HloInstruction::CreateParameter(1, shape, "param1"));
-    dead_subcomp_builder.AddInstruction(
-        HloInstruction::CreateCall(shape, {param0, param1}, called_subcomp));
-    module->AddEmbeddedComputation(dead_subcomp_builder.Build());
-  }
-
-  HloComputation::Builder builder(TestName());
-
-  // Adds a constant instruction as the root of the computation.
-  builder.AddInstruction(
-      HloInstruction::CreateConstant(LiteralUtil::CreateR0<float>(0)));
-
-  module->AddEntryComputation(builder.Build());
-  EXPECT_EQ(module->MakeComputationPostOrder().size(), 4);
-
-  HloDCE dce;
-  auto changed = dce.Run(module.get());
-  ASSERT_TRUE(changed.ok());
-  EXPECT_TRUE(*changed);
-
-  // Only the entry computation should be left after eliminating the dead caller
-  // and callee subcomputations.
-  EXPECT_EQ(module->MakeComputationPostOrder().size(), 1);
 }
 
 }  // namespace

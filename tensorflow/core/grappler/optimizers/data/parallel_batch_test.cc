@@ -28,7 +28,7 @@ namespace tensorflow {
 namespace grappler {
 namespace {
 
-TEST(ParallelBatch, BatchDataset) {
+TEST(ParallelBatch, Batch) {
   using test::function::NDef;
   GrapplerItem item;
   item.graph = test::function::GDef(
@@ -50,7 +50,7 @@ TEST(ParallelBatch, BatchDataset) {
   EXPECT_TRUE(output.node(index).attr().at("parallel_copy").b());
 }
 
-TEST(ParallelBatch, PaddedBatchDataset) {
+TEST(ParallelBatch, PaddedBatch) {
   using test::function::NDef;
   GrapplerItem item;
   item.graph = test::function::GDef(

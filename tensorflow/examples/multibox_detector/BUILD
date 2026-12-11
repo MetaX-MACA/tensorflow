@@ -4,9 +4,11 @@
 load("//tensorflow:tensorflow.bzl", "tf_cc_binary")
 
 package(
-    # copybara:uncomment default_applicable_licenses = ["//tensorflow:license"],
-    licenses = ["notice"],
+    default_visibility = ["//tensorflow:internal"],
+    licenses = ["notice"],  # Apache 2.0
 )
+
+exports_files(["LICENSE"])
 
 tf_cc_binary(
     name = "detect_objects",

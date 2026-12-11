@@ -15,18 +15,16 @@ limitations under the License.
 
 #include "tensorflow/core/util/tensor_slice_reader.h"
 
-#include <climits>
 #include <utility>
 #include <vector>
-
-#include "tensorflow/core/framework/types.pb.h"
+#include "tensorflow/core/framework/types.pb_text.h"
 #include "tensorflow/core/framework/versions.h"
 #include "tensorflow/core/lib/core/errors.h"
+#include "tensorflow/core/lib/gtl/stl_util.h"
 #include "tensorflow/core/lib/io/iterator.h"
 #include "tensorflow/core/lib/io/table.h"
 #include "tensorflow/core/lib/io/table_options.h"
 #include "tensorflow/core/platform/env.h"
-#include "tensorflow/core/platform/errors.h"
 #include "tensorflow/core/platform/logging.h"
 #include "tensorflow/core/platform/protobuf.h"
 #include "tensorflow/core/public/version.h"
@@ -84,13 +82,13 @@ Status OpenTableTensorSliceReader(const string& fname,
       s = table::Table::Open(options, f.get(), file_size, &table);
       if (s.ok()) {
         *result = new TensorSliceReaderTable(f.release(), table);
-        return OkStatus();
+        return Status::OK();
       } else {
-        s = errors::CreateWithUpdatedMessage(
-            s, strings::StrCat(s.message(),
-                               ": perhaps your file is in a different "
-                               "file format and you need to use a "
-                               "different restore operator?"));
+        s = Status(s.code(),
+                   strings::StrCat(s.error_message(),
+                                   ": perhaps your file is in a different "
+                                   "file format and you need to use a "
+                                   "different restore operator?"));
       }
     }
   }
@@ -170,13 +168,9 @@ void TensorSliceReader::LoadShard(int shard) const {
                           "checkpoint");
   if (!status_.ok()) return;
   for (const SavedSliceMeta& ssm : sts.meta().tensor()) {
-    TensorShape ssm_shape;
-    status_ = TensorShape::BuildTensorShapeBase(ssm.shape(), &ssm_shape);
-    if (!status_.ok()) return;
+    TensorShape ssm_shape(ssm.shape());
     for (const TensorSliceProto& tsp : ssm.slice()) {
-      TensorSlice ss_slice;
-      status_ = TensorSlice::BuildTensorSlice(tsp, &ss_slice);
-      if (!status_.ok()) return;
+      TensorSlice ss_slice(tsp);
       status_ = RegisterTensorSlice(ssm.name(), ssm_shape, ssm.type(), fname,
                                     ss_slice, &tensors_);
       if (!status_.ok()) return;
@@ -202,12 +196,7 @@ const TensorSliceSet* TensorSliceReader::FindTensorSlice(
   return tss;
 }
 
-TensorSliceReader::~TensorSliceReader() {
-  for (auto& temp : tensors_) {
-    delete temp.second;
-  }
-  tensors_.clear();
-}
+TensorSliceReader::~TensorSliceReader() { gtl::STLDeleteValues(&tensors_); }
 
 bool TensorSliceReader::HasTensor(const string& name, TensorShape* shape,
                                   DataType* type) const {
@@ -254,18 +243,7 @@ Status TensorSliceReader::GetTensor(
     slice = tss->Slices().begin()->second.slice;
   }
 
-  std::unique_ptr<tensorflow::Tensor> t(new tensorflow::Tensor);
-  Status s = tensorflow::Tensor::BuildTensor(type, shape, t.get());
-  if (!s.ok()) return s;
-
-  for (const auto d : shape.dim_sizes()) {
-    if (d == LLONG_MAX) {
-      return errors::InvalidArgument("Unable to read dimensions of size ",
-                                     LLONG_MAX,
-                                     ". Got shape: ", shape.DebugString());
-    }
-  }
-
+  std::unique_ptr<tensorflow::Tensor> t(new tensorflow::Tensor(type, shape));
   bool success = false;
 
 #define READER_COPY(dt)                                                  \
@@ -283,7 +261,6 @@ Status TensorSliceReader::GetTensor(
     READER_COPY(DT_INT8);
     READER_COPY(DT_INT64);
     READER_COPY(DT_STRING);
-    READER_COPY(DT_BOOL);
     default:
       return errors::Unimplemented("Data type not supported");
   }
@@ -294,7 +271,7 @@ Status TensorSliceReader::GetTensor(
   }
   std::swap(*out_tensor, t);
 
-  return OkStatus();
+  return Status::OK();
 }
 
 TensorSliceReader::VarToShapeMap TensorSliceReader::GetVariableToShapeMap()
@@ -322,9 +299,9 @@ TensorSliceReader::GetVariableToDataTypeMap() const {
 const string TensorSliceReader::DebugString() const {
   string shape_str;
   if (status().ok()) {
-    for (const auto& e : Tensors()) {
+    for (auto e : Tensors()) {
       strings::StrAppend(&shape_str, e.first, " (",
-                         DataType_Name(e.second->type()), ") ",
+                         EnumName_DataType(e.second->type()), ") ",
                          e.second->shape().DebugString());
       // Indicates if a tensor has more than 1 slice (i.e., it's partitioned).
       const int num_slices = e.second->Slices().size();

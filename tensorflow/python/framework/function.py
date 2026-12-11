@@ -18,12 +18,16 @@ NOTE: At this time, functions are experimental and subject to change!. Proceed
 with caution.
 """
 
+from __future__ import absolute_import
+from __future__ import division
+from __future__ import print_function
+
 import collections
 import hashlib
 
 from tensorflow.core.framework import attr_value_pb2
 from tensorflow.core.framework import function_pb2
-from tensorflow.python.client import pywrap_tf_session as c_api
+from tensorflow.python import pywrap_tensorflow as c_api
 from tensorflow.python.eager import context
 from tensorflow.python.framework import c_api_util
 from tensorflow.python.framework import dtypes
@@ -34,41 +38,13 @@ from tensorflow.python.ops import resource_variable_ops
 from tensorflow.python.ops import variable_scope as vs
 from tensorflow.python.util import compat
 from tensorflow.python.util import function_utils
+from tensorflow.python.util import object_identity
 from tensorflow.python.util import tf_contextlib
 from tensorflow.python.util import tf_inspect
 
 
-# TODO(b/136040013): Drop support for Defun.
 class Defun(object):
-  """Obsolete. Slated for deletion. Please use tf.function instead.
-
-  Known feature gaps while migrating to tf.function (could be outdated):
-  - tf.function doesn’t support Send/Recv capability since it doesn’t share
-    rendezvous with the main graph but always creates a new one.
-  - tf.function doesn’t support custom gradient function directly, instead you
-    need to define the function inside a tf.custom_gradient wrapper together
-    with the gradient function.
-  - Unlike Defun, Keras layers used inside a tf.function need to be created only
-    once to avoid variable recreation.
-  - Defun respects the device assignments and applies them to the function body
-    but tf.function needs it to be done manually.
-  - Defun might prune out unused ops automatically but tf.function doesn't.
-
-  Limitations of Defun:
-  - Original source locations are not preserved so errors do not include
-    full/valid stack traces.
-  - Only supports linear sequence of arguments and return values, putting the
-    burden on the caller to pack/unpack everything across a Defun boundary into
-    tuples (as opposed to passing list and dict-like structures directly).
-  - Does not support overloading or late-bound specializations.
-  - Has its own way for defining gradient overrides which does not follow
-    current conventions.
-  - Cannot support imperative control flow or automatic control dependencies.
-  - Does not reflect statefulness in the graph and has a calling convention that
-    differs from how more modern tools interact.
-  - Is only compatible with graph building mode.
-
-  Decorator used to define TensorFlow functions.
+  """Decorator used to define TensorFlow functions.
 
   Use this decorator to make a Python function usable directly as a TensorFlow
   function.
@@ -155,15 +131,15 @@ class Defun(object):
   def __call__(self, func):
     # Various sanity checks on the callable func.
     if not callable(func):
-      raise ValueError(f"Function {func} must be a callable.")
+      raise ValueError("function %s must be callable" % func)
 
     # Func should not use kwargs and defaults.
     argspec = tf_inspect.getargspec(func)
     if argspec.keywords or argspec.defaults:
       raise ValueError(
-          "Functions with argument defaults or keywords arguments are not "
-          f"supported. {func} has defaults {argspec.defaults} and keywords "
-          f"{argspec.keywords}.")
+          "function with argument defaults or keywords arguments are not"
+          " supported. {} has defaults {} and keywords {}.".format(
+              func, argspec.defaults, argspec.keywords))
 
     # Computes how many arguments 'func' has.
     min_args = len(argspec.args)
@@ -182,10 +158,8 @@ class Defun(object):
       num = len(self._input_types)
       if num < min_args or num > max_args:
         raise ValueError(
-            "The number of tf.function input types is not compatible with the "
-            f"allowed arguments of {func}. The tf.function have {num} input "
-            f"types, while the python function allows minimum {min_args} and "
-            f"maximum {max_args} arguments.")
+            "The function has fewer arguments than the number of specified "
+            "input types.")
       return _DefinedFunction(
           func,
           argnames,
@@ -221,8 +195,6 @@ class Defun(object):
 class _DefinedFunctionDeleter(object):
   """Unregister function from eager context."""
 
-  __slots__ = ["name"]
-
   def __init__(self, name):
     self.name = name
 
@@ -248,7 +220,6 @@ class _DefinedFunction(object):
   Attributes:
     name: The function name.
     definition: The definition of this function. A FunctionDef proto.
-    cached_definition: Same as definition. Needed to match AtomicFunction API.
     grad_func_name: If not None, the name of this function's gradient function.
     python_grad_func: A python callable implementing the gradient of
       the function python-side.
@@ -264,7 +235,7 @@ class _DefinedFunction(object):
                out_names=None,
                shape_func=None,
                capture_by_value=False,
-               allowlisted_stateful_ops=None,
+               whitelisted_stateful_ops=None,
                capture_resource_var_by_value=True,
                **kwargs):
     """Creates _DefinedFunction.
@@ -286,7 +257,7 @@ class _DefinedFunction(object):
         output shapes.
       capture_by_value: Boolean (defaults to False). If True, captured values
         will be copied into the function body.
-      allowlisted_stateful_ops: A set of ops that if stateful we ignore and
+      whitelisted_stateful_ops: A set of ops that if stateful we ignore and
         copy into the function body, when `capture_by_value` is True.
       capture_resource_var_by_value: Boolean (defaults to True). If False,
         captured resource variable returns the handle instead of value.
@@ -305,9 +276,9 @@ class _DefinedFunction(object):
     self._out_names = out_names
     self._shape_func = shape_func
     self._capture_by_value = capture_by_value
-    self._allowlisted_stateful_ops = allowlisted_stateful_ops
-    if self._allowlisted_stateful_ops is None:
-      self._allowlisted_stateful_ops = set()
+    self._whitelisted_stateful_ops = whitelisted_stateful_ops
+    if self._whitelisted_stateful_ops is None:
+      self._whitelisted_stateful_ops = set()
     self._capture_resource_var_by_value = capture_resource_var_by_value
     self._extra_kwargs = kwargs
     # Constructed only when C API is disabled, lazily
@@ -320,7 +291,7 @@ class _DefinedFunction(object):
     device_funcs = ops.get_default_graph()._device_functions_outer_to_inner
     # pylint: enable=protected-access
 
-    # Get the innermost device if possible.
+    # Get the innermost device if possbile.
     self._caller_device = device_funcs[-1] if device_funcs else None
 
     # Cached OpDef for this function. When C API is enabled, this is
@@ -341,25 +312,20 @@ class _DefinedFunction(object):
     return self._func_name
 
   @property
-  def cached_definition(self):
-    return self.definition
-
-  @property
   def definition(self):
     """Function definition proto."""
     self._create_definition_if_needed()
     if self._c_func:
       with c_api_util.tf_buffer() as buf:
-        with self._c_func.get() as func:
-          c_api.TF_FunctionToFunctionDef(func, buf)
-          fdef = function_pb2.FunctionDef()
-          proto_data = c_api.TF_GetBuffer(buf)
-          fdef.ParseFromString(compat.as_bytes(proto_data))
-          with ops.init_scope():
-            if context.executing_eagerly():
-              context.add_c_function(func)
-              self._function_deleter = _DefinedFunctionDeleter(
-                  fdef.signature.name)
+        c_api.TF_FunctionToFunctionDef(self._c_func.func, buf)
+        fdef = function_pb2.FunctionDef()
+        proto_data = c_api.TF_GetBuffer(buf)
+        fdef.ParseFromString(compat.as_bytes(proto_data))
+        with ops.init_scope():
+          if context.executing_eagerly():
+            context.add_function(self._c_func.func)
+            self._function_deleter = _DefinedFunctionDeleter(
+                fdef.signature.name)
       return fdef
     return self._definition
 
@@ -422,9 +388,13 @@ class _DefinedFunction(object):
     variable_keys.extend(ops.GraphKeys._VARIABLE_COLLECTIONS)  # pylint: disable=protected-access
     variable_keys.append(vs._VARSTORE_KEY)  # pylint: disable=protected-access
 
-    parent_graph = ops.get_default_graph()
-    collections_ref = {
-        key: parent_graph.get_collection_ref(key) for key in variable_keys}
+    collections_ref = {}
+    parent_collections_ref = ops.get_default_graph()._collections  # pylint: disable=protected-access
+    for key in variable_keys:
+      if key not in parent_collections_ref:
+        parent_collections_ref[key] = collections_ref[key] = []
+      else:
+        collections_ref[key] = parent_collections_ref[key]
 
     temp_graph = func_graph_from_py_func(
         self._func,
@@ -434,7 +404,7 @@ class _DefinedFunction(object):
         self._capture_by_value,
         self._caller_device,
         collections_ref=collections_ref,
-        allowlisted_stateful_ops=self._allowlisted_stateful_ops,
+        whitelisted_stateful_ops=self._whitelisted_stateful_ops,
         capture_resource_var_by_value=self._capture_resource_var_by_value)
 
     self._extra_inputs = temp_graph.extra_inputs
@@ -451,7 +421,6 @@ class _DefinedFunction(object):
         base_func_name += ("_%s" % self._grad_func.name)
     kwargs_attr = _parse_kwargs_as_attrs(base_func_name, **self._extra_kwargs)
 
-    # FIXME(feyu): C API is always enabled now. The if-true branch never runs.
     if not temp_graph._c_graph:  # pylint: disable=protected-access
       # Build the FunctionDef
       self._definition = graph_to_function_def.graph_to_function_def(
@@ -483,20 +452,19 @@ class _DefinedFunction(object):
                       if self._out_names else [])
       description = self._func.__doc__ or None
       # pylint: disable=protected-access
-      with temp_graph._c_graph.get() as c_graph:
-        c_func = c_api.TF_GraphToFunction_wrapper(
-            c_graph,
-            base_func_name,
-            self._func_name is None,  # append_hash_to_fn_name
-            None,  # opers
-            [t._as_tf_output() for t in temp_graph.inputs],
-            [t._as_tf_output() for t in temp_graph.outputs],
-            output_names,
-            [],  # control_outputs
-            [],  # control_output_names
-            None,  # opts
-            description)
-      self._c_func = c_api_util.ScopedTFFunction(c_func, base_func_name)
+      c_func = c_api.TF_GraphToFunction_wrapper(
+          temp_graph._c_graph,
+          base_func_name,
+          self._func_name is None,  # append_hash_to_fn_name
+          None,  # opers
+          [t._as_tf_output() for t in temp_graph.inputs],
+          [t._as_tf_output() for t in temp_graph.outputs],
+          output_names,
+          [], # control_outputs
+          [], # control_output_names
+          None,  # opts
+          description)
+      self._c_func = c_api_util.ScopedTFFunction(c_func)
       # pylint: enable=protected-access
       self._set_c_attrs(kwargs_attr)
 
@@ -523,9 +491,8 @@ class _DefinedFunction(object):
       serialized = attr_value.SerializeToString()
       # TODO(skyewm): this creates and deletes a new TF_Status for every attr.
       # It might be worth creating a convenient way to re-use the same status.
-      with self._c_func.get() as func:
-        c_api.TF_FunctionSetAttrValueProto(func, compat.as_str(name),
-                                           serialized)
+      c_api.TF_FunctionSetAttrValueProto(self._c_func.func, compat.as_str(name),
+                                         serialized)
 
   def _create_hash_str(self, input_arg, output_arg, node_def):
     """Creates an 8-character string unique to this input.
@@ -587,7 +554,7 @@ class _DefinedFunction(object):
 
     # Ensures related sub-routines are defined in 'g', too.
     for f in self._sub_functions.values():
-      g._add_function_recursive(f)  # pylint: disable=protected-access
+      f.add_to_graph(g)
 
     # Adds its gradient function, too.
     if self._grad_func:
@@ -606,9 +573,8 @@ class _DefinedFunction(object):
     if self._shape_func is not None:
       shapes = self._shape_func(op)
       if len(shapes) != len(op.outputs):
-        raise ValueError(f"shape_func {self._shape_func} produced "
-                         f"{len(shapes):d} shapes, which does not match "
-                         f"{len(op.outputs)} outputs.")
+        raise ValueError("shape_func produced %d shapes for %d outputs" %
+                         (len(shapes), len(op.outputs)))
       for (t, shape) in zip(op.outputs, shapes):
         t.set_shape(shape)
     return ret
@@ -707,7 +673,7 @@ class _OverloadedFunction(object):
     for (i, x) in enumerate(args):
       x = ops.convert_to_tensor(x)
       if not isinstance(x, ops.Tensor):
-        raise ValueError(f"Expected a Tensor but got {x} with type {type(x)}.")
+        raise ValueError("Expect a Tensor but get ", x)
       input_types.append(x.dtype)
       args[i] = x
     return self.instantiate(input_types)(*args, **kwargs)
@@ -725,11 +691,11 @@ class _FuncGraph(ops.Graph):
   function argument and the caller passes in the captured tensor.
   """
 
-  def __init__(self, name, capture_by_value, allowlisted_stateful_ops,
+  def __init__(self, name, capture_by_value, whitelisted_stateful_ops,
                capture_resource_var_by_value, *args, **kwargs):
     super(_FuncGraph, self).__init__(*args, **kwargs)
     self._capture_by_value = capture_by_value
-    self._allowlisted_stateful_ops = allowlisted_stateful_ops
+    self._whitelisted_stateful_ops = whitelisted_stateful_ops
     self._capture_resource_var_by_value = capture_resource_var_by_value
     self._building_function = True
     self._outer_graph = ops.get_default_graph()
@@ -745,7 +711,7 @@ class _FuncGraph(ops.Graph):
     # _FuncGraph.
     self.outputs = []
     # Maps external tensor -> internal tensor (e.g. input placeholder).
-    self._captured = {}
+    self._captured = object_identity.ObjectIdentityDictionary()
     # The external tensors that have been captured as inputs and must be passed
     # to this function (empty if capturing by value, otherwise these are the
     # keys of _captured).
@@ -758,11 +724,6 @@ class _FuncGraph(ops.Graph):
     self.extra_vars = []
 
   # pylint: disable=g-doc-return-or-yield
-
-  @property
-  def outer_graph(self):
-    """The graph active when this _FuncGraph was created."""
-    return self._outer_graph
 
   @tf_contextlib.contextmanager
   def container(self, container_name):
@@ -839,43 +800,22 @@ class _FuncGraph(ops.Graph):
         return var.value()
       return var
 
-  def _create_op_internal(
-      self,
-      op_type,
-      inputs,
-      dtypes=None,  # pylint: disable=redefined-outer-name
-      input_types=None,
-      name=None,
-      attrs=None,
-      op_def=None,
-      compute_device=True):
+  def create_op(self, op_type, inputs, dtypes=None, **kwargs):  # pylint: disable=redefined-outer-name
     for i, x in enumerate(inputs):
       if isinstance(x, ops.EagerTensor) or x.graph is not self:
         inputs[i] = self.capture(x)
-    return super(_FuncGraph, self)._create_op_internal(
-        op_type,
-        inputs,
-        dtypes=dtypes,
-        input_types=input_types,
-        name=name,
-        attrs=attrs,
-        op_def=op_def,
-        compute_device=compute_device)
+    return super(_FuncGraph, self).create_op(op_type, inputs,
+                                             dtypes=dtypes, **kwargs)
 
   def capture(self, tensor, name=None):
     """Adds the given tensor to this graph and returns the captured tensor."""
-    if tensor.ref() in self._captured:
+    if tensor in self._captured:
       # Captured already.
-      return self._captured[tensor.ref()]
+      return self._captured[tensor]
     elif self._capture_by_value:
       return self._add_tensor_and_parents(tensor)
     else:
       return self._capture_tensor_as_extra_input(tensor, name)
-
-  @property
-  def captures(self):
-    """Pairs of tensors and captured tensor."""
-    return [(k.deref(), v) for k, v in self._captured.items()]
 
   def _capture_tensor_as_extra_input(self, tensor, name=None):
     # Substitute with a placeholder.
@@ -891,17 +831,15 @@ class _FuncGraph(ops.Graph):
       if handle_data:
         handle_data = handle_data.SerializeToString()
     else:
-      with tensor.graph._c_graph.get() as c_graph:
-        handle_data = c_api.GetHandleShapeAndType(c_graph,
-                                                  tensor._as_tf_output())
+      handle_data = c_api.GetHandleShapeAndType(tensor.graph._c_graph,
+                                                tensor._as_tf_output())
 
     if handle_data:
-      with ph.graph._c_graph.get() as c_graph:
-        c_api.SetHandleShapeAndType(c_graph, ph._as_tf_output(),
-                                    compat.as_bytes(handle_data))
+      c_api.SetHandleShapeAndType(ph.graph._c_graph, ph._as_tf_output(),
+                                  compat.as_bytes(handle_data))
     # pylint: enable=protected-access
     self.inputs.append(ph)
-    self._captured[tensor.ref()] = ph
+    self._captured[tensor] = ph
     self.extra_args.append(ph)
     if _is_guaranteed_const(tensor):
       with ops.control_dependencies(None):
@@ -916,17 +854,17 @@ class _FuncGraph(ops.Graph):
   def _add_op_and_parents(self, op):
     # pylint: disable=protected-access
     op_def = graph_to_function_def._get_op_def(op)
-    if op._is_stateful and op not in self._allowlisted_stateful_ops:
-      raise ValueError(f"Cannot capture a stateful node (name:{op.name}, "
-                       f"type:{op.type}) by value.")
+    if op._is_stateful and op not in self._whitelisted_stateful_ops:
+      raise ValueError("Cannot capture a stateful node (name:%s, type:%s) "
+                       "by value." % (op.name, op.type))
     elif op.type in ("Placeholder", "PlaceholderV2"):
-      raise ValueError(f"Cannot capture a placeholder (name:{op.name}, "
-                       f"type:{op.type}) by value.")
+      raise ValueError("Cannot capture a placeholder (name:%s, type:%s) "
+                       "by value." % (op.name, op.type))
     # pylint: enable=protected-access
 
     captured_inputs = [self._add_tensor_and_parents(x) for x in op.inputs]
 
-    captured_op = self._create_op_internal(
+    captured_op = self.create_op(
         op.type,
         captured_inputs, [o.dtype for o in op.outputs],
         name=op.name,
@@ -934,7 +872,7 @@ class _FuncGraph(ops.Graph):
         op_def=op_def)
 
     for t, captured_t in zip(op.outputs, captured_op.outputs):
-      self._captured[t.ref()] = captured_t
+      self._captured[t] = captured_t
 
     return captured_op
 
@@ -949,7 +887,7 @@ def func_graph_from_py_func(func,
                             container=None,
                             collections_ref=None,
                             arg_shapes=None,
-                            allowlisted_stateful_ops=None,
+                            whitelisted_stateful_ops=None,
                             capture_resource_var_by_value=True):
   """Returns a _FuncGraph generated from `func`.
 
@@ -968,7 +906,7 @@ def func_graph_from_py_func(func,
     collections_ref: A reference to a collections dict the _FuncGraph should
       use internally.
     arg_shapes: A sequence of the function's argument shapes.
-    allowlisted_stateful_ops: A set of ops that if stateful we ignore and
+    whitelisted_stateful_ops: A set of ops that if stateful we ignore and
       re-create.
     capture_resource_var_by_value: Boolean (defaults to True). If False,
       captured resource variable returns the handle instead of value.
@@ -981,7 +919,7 @@ def func_graph_from_py_func(func,
   """
   if not name:
     name = function_utils.get_func_name(func)
-  func_graph = _FuncGraph(name, capture_by_value, allowlisted_stateful_ops,
+  func_graph = _FuncGraph(name, capture_by_value, whitelisted_stateful_ops,
                           capture_resource_var_by_value)
 
   with func_graph.as_default(), ops.device(device):
@@ -1020,7 +958,7 @@ def func_graph_from_py_func(func,
       if not isinstance(outputs, (list, tuple)):
         outputs = (outputs,)
       if any(_ is None for _ in outputs):
-        raise ValueError(f"Function {name} can not return None.")
+        raise ValueError("Function %s can not return None." % name)
     # Ensures each output is a Tensor in the function graph.
     outputs = [ops.convert_to_tensor(t) for t in outputs]
     outputs = [func_graph.capture(t) if t.graph is not func_graph else t
@@ -1111,8 +1049,8 @@ def _call(sig, *inputs, **kwargs):
     ValueError: if the arguments are invalid.
   """
   if len(inputs) != len(sig.input_arg):
-    raise ValueError(f"Expected {len(sig.input_arg):d} arguments, got "
-                     f"{len(inputs):d}.")
+    raise ValueError("Expected number of arguments: %d, received: %d" % (len(
+        sig.input_arg), len(inputs)))
   name = kwargs.pop("name", None)
   g = ops.get_default_graph()
   func_name = sig.name
@@ -1120,7 +1058,7 @@ def _call(sig, *inputs, **kwargs):
     name = func_name
   attrs = _parse_kwargs_as_attrs(func_name, **kwargs)
   output_types = [dtypes.DType(x.type) for x in sig.output_arg]
-  op = g._create_op_internal(  # pylint: disable=protected-access
+  op = g.create_op(
       func_name, list(inputs), output_types, name=name, attrs=attrs, op_def=sig)
   if op.outputs:
     if len(op.outputs) == 1:
@@ -1162,7 +1100,7 @@ def _from_definition(fdef, grad_func=None):
   # pylint: disable=protected-access
   serialized = fdef.SerializeToString()
   c_func = c_api.TF_FunctionImportFunctionDef(serialized)
-  result._c_func = c_api_util.ScopedTFFunction(c_func, func_name)
+  result._c_func = c_api_util.ScopedTFFunction(c_func)
   result._extra_inputs = []
   result._op_def = fdef.signature
   # pylint: enable=protected-access
@@ -1194,11 +1132,11 @@ def from_library(lib):
   # Validate that all references function names have function defs
   for g in lib.gradient:
     if g.function_name not in funcs:
-      raise ValueError(f"FunctionDefLibrary missing '{g.function_name}' "
-                       f"FunctionDef\n{lib}")
+      raise ValueError("FunctionDefLibrary missing '%s' FunctionDef\n%s" %
+                       (g.function_name, str(lib)))
     if g.gradient_func not in funcs:
-      raise ValueError(f"FunctionDefLibrary missing '{g.gradient_func}' "
-                       f"FunctionDef\n{lib}")
+      raise ValueError("FunctionDefLibrary missing '%s' FunctionDef\n%s" %
+                       (g.gradient_func, str(lib)))
 
   # function name -> gradient function name
   func_to_grad = collections.defaultdict(lambda: None)
@@ -1215,7 +1153,7 @@ def from_library(lib):
   ]
   if not ready:
     raise ValueError(
-        f"FunctionDefLibrary contains cyclic gradient functions!\n{lib}")
+        "FunctionDefLibrary contains cyclic gradient functions!\n" + str(lib))
   # function name -> _DefinedFunction
   initialized = {}
 
@@ -1245,8 +1183,8 @@ def _get_experimental_kwarg_as_attr(attr_name, value):
   elif isinstance(value, str):
     return attr_value_pb2.AttrValue(s=compat.as_bytes(value))
   else:
-    raise ValueError(f"Attribute {attr_name} must be bool, int, float, or "
-                     f"str. Got {type(value)}.")
+    raise ValueError("Unsupported attribute type for %s with type %s" %
+                     (attr_name, type(value)))
 
 
 def _get_kwarg_as_str_attr(attr_name, value):
@@ -1254,7 +1192,8 @@ def _get_kwarg_as_str_attr(attr_name, value):
   if isinstance(value, str):
     return attr_value_pb2.AttrValue(s=compat.as_bytes(value))
   else:
-    raise ValueError(f"Attribute {attr_name} must be str. Got {type(value)}.")
+    raise ValueError("Unsupported attribute type for %s with type %s" %
+                     (attr_name, type(value)))
 
 
 def _parse_kwargs_as_attrs(func_name, **kwargs):
@@ -1294,7 +1233,7 @@ def _parse_kwargs_as_attrs(func_name, **kwargs):
       attrs[key] = _get_kwarg_as_str_attr(key, kwargs[key])
       del kwargs[key]
   if kwargs:
-    raise ValueError(f"Unknown keyword arguments: {kwargs.keys()}.")
+    raise ValueError("Unknown keyword arguments: %s" % kwargs.keys())
   return attrs
 
 
@@ -1347,11 +1286,8 @@ def get_extra_args():
 
 def _type_list_to_str(types):
   if any(_ not in _DTYPE_TO_STR for _ in types):
-    unsupported_types = [type_ for type_ in types if type_ not in _DTYPE_TO_STR]
-    raise ValueError(f"Unsupported dtypes {unsupported_types} in "
-                     "`types`. Supported dtypes are "
-                     f"{_DTYPE_TO_STR.keys()}.")
-  return "".join(_DTYPE_TO_STR[_] for _ in types)
+    raise ValueError("Unsupported dtypes: %s" % types)
+  return "".join([_DTYPE_TO_STR[_] for _ in types])
 
 
 # NOTE: The list needs to be extended when more data types are added.
@@ -1376,7 +1312,15 @@ _DTYPE_TO_STR = {
     dtypes.qint16: "qi16",
     dtypes.quint16: "qu16",
     dtypes.qint32: "qi32",
-    dtypes.bfloat16: "b16",
-    dtypes.float8_e5m2: "f8e5m2",
-    dtypes.float8_e4m3fn: "f8e4m3fn"
+    dtypes.bfloat16: "b16"
 }
+
+
+def function_def_from_tf_function(c_func):
+  """Converts a SWIG-wrapped TF_Function* to a FunctionDef proto."""
+  with c_api_util.tf_buffer() as buf:
+    c_api.TF_FunctionToFunctionDef(c_func, buf)
+    data = c_api.TF_GetBuffer(buf)
+  fdef = function_pb2.FunctionDef()
+  fdef.ParseFromString(compat.as_bytes(data))
+  return fdef

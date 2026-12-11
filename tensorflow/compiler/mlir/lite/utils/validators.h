@@ -19,8 +19,8 @@ limitations under the License.
 #ifndef TENSORFLOW_COMPILER_MLIR_LITE_UTILS_VALIDATORS_H_
 #define TENSORFLOW_COMPILER_MLIR_LITE_UTILS_VALIDATORS_H_
 
-#include "mlir/Dialect/Func/IR/FuncOps.h"  // from @llvm-project
-#include "mlir/IR/BuiltinTypes.h"  // from @llvm-project
+#include "mlir/Dialect/StandardOps/Ops.h"  // TF:local_config_mlir
+#include "mlir/IR/StandardTypes.h"  // TF:local_config_mlir
 
 namespace mlir {
 namespace TFL {
@@ -35,14 +35,6 @@ inline bool TFDataFormatIsNHWC(Operation *op) {
   return !attr || attr.getValue() == "NHWC";
 }
 
-// Returns true if the given TensorFlow op does not have a `data_format`
-// attribute (then default to "NDHWC"), or its `data_format` attribute is
-// "NDHWC".
-inline bool TFDataFormatIsNDHWC(Operation *op) {
-  auto attr = op->getAttrOfType<StringAttr>("data_format");
-  return !attr || attr.getValue() == "NDHWC";
-}
-
 // Returns true if the given `op`
 //   * has an attribute with the given `name`,
 //   * and the attribute is an integer list of the form [1, X, Y, 1],
@@ -51,44 +43,14 @@ bool TFIntListIs1XY1(Operation *op, StringRef name, IntegerAttr *x,
                      IntegerAttr *y);
 
 // Returns true if the attribute is an integer list of the form [1, X, Y, 1],
-bool TFIntListIs1XY1(const Attribute attr);
+bool TFIntListIs1XY1(const ArrayAttr &attr);
 
-// Returns true if the given `op`
-//   * has an attribute with the given `name`,
-//   * and the attribute is an integer list of the form [1, X, Y, Z, 1],
-// and writes X, Y as 32-bit integer attribute to `x`, `y`, z.
-bool TFIntListIs1XYZ1(Operation *op, StringRef name, IntegerAttr *x,
-                      IntegerAttr *y, IntegerAttr *z);
-
-// Returns true if every element of the attribute is 1. All elements of `attr`
-// must be `IntegerAttr`.
-bool TFIntListIsAllOnes(const Attribute attr);
-
-// Returns true iff the given value is a float32 tensor.
+// Returns true iff the given value is a float tensor.
 // is "DT_FLOAT".
-inline bool TFTypeIsFloat32Tensor(Value value) {
-  auto tensorType = value.getType().dyn_cast<TensorType>();
+inline bool TFTypeIsFloatTensor(Value *value) {
+  auto tensorType = value->getType().dyn_cast<TensorType>();
   if (!tensorType) return false;
-  return tensorType.getElementType().isF32();
-}
-
-// Returns true iff the given value is a bf16 tensor.
-inline bool TFTypeIsBFloat16Tensor(Value value) {
-  auto tensorType = value.getType().dyn_cast<TensorType>();
-  if (!tensorType) return false;
-  return tensorType.getElementType().isBF16();
-}
-
-// Returns true iff the given value is a f16 tensor.
-inline bool TFTypeIsHalfTensor(Value value) {
-  auto tensorType = value.getType().dyn_cast<TensorType>();
-  if (!tensorType) return false;
-  return tensorType.getElementType().isF16();
-}
-
-// Returns true iff the given value is a f16 or bf16 tensor.
-inline bool TFTypeIsBFloat16OrHalfTensor(Value value) {
-  return TFTypeIsBFloat16Tensor(value) || TFTypeIsHalfTensor(value);
+  return tensorType.getElementType().isa<FloatType>();
 }
 
 // Returns true iff the given TensorFlow op has a `padding` attribute whose
@@ -103,11 +65,7 @@ inline bool TFPaddingIsSameOrValid(Operation *op, StringAttr *padding) {
 
 /// Returns whether the given `a` and `b` have broadcast-compatible
 /// types.
-bool IsBroadcastableElementsAttrs(mlir::TypedAttr a, mlir::TypedAttr b);
-// Returns true if every dimension of the attribute is 1 except the last one.
-bool IsDimensionsDegenerateExceptLastOne(mlir::TypedAttr val);
-// Returns true if every element is 1 except the last one.
-bool IsDimensionsDegenerateExceptLastOne(ArrayRef<int64_t> elements_shape);
+bool IsBroadcastableElementsAttrs(mlir::Attribute a, mlir::Attribute b);
 
 }  // end namespace TFL
 }  // end namespace mlir

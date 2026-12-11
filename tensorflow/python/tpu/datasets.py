@@ -14,8 +14,11 @@
 # ======================================
 """Library of Cloud TPU helper functions for data loading."""
 
-from typing import Callable, Optional, Text, Union
+from __future__ import absolute_import
+from __future__ import division
+from __future__ import print_function
 
+from tensorflow.python.data.experimental.ops import batching
 from tensorflow.python.data.experimental.ops import interleave_ops
 from tensorflow.python.data.ops import dataset_ops
 from tensorflow.python.data.ops import iterator_ops
@@ -24,16 +27,15 @@ from tensorflow.python.framework import dtypes
 from tensorflow.python.framework import function
 from tensorflow.python.framework import ops
 from tensorflow.python.ops import functional_ops
-from tensorflow.python.types import data as data_types
 
 
-def _TextLineDataset(filename: Text) -> dataset_ops.Dataset:
+def _TextLineDataset(filename):
   buffer_size = 8 * 1024 * 1024  # 8 MiB per file
   dataset = readers.TextLineDataset(filename, buffer_size=buffer_size)
   return dataset
 
 
-def _TFRecordDataset(filename: Text) -> dataset_ops.Dataset:
+def _TFRecordDataset(filename):
   buffer_size = 8 * 1024 * 1024  # 8 MiB per file
   dataset = readers.TFRecordDataset(filename, buffer_size=buffer_size)
   return dataset
@@ -46,17 +48,15 @@ _FILETYPE_MAP = {
 }
 
 
-def StreamingFilesDataset(
-    files: Union[Text, dataset_ops.Dataset],
-    filetype: Optional[Union[Text, Callable[[Text],
-                                            dataset_ops.Dataset]]] = None,
-    file_reader_job: Optional[Text] = None,
-    worker_job: Optional[Text] = None,
-    num_epochs: Optional[int] = None,
-    filename_shuffle_buffer_size: Optional[Union[int, bool]] = None,
-    num_parallel_reads: Optional[int] = None,
-    batch_transfer_size: Optional[Union[int, bool]] = None,
-    sloppy: bool = True) -> dataset_ops.Dataset:
+def StreamingFilesDataset(files,
+                          filetype=None,
+                          file_reader_job=None,
+                          worker_job=None,
+                          num_epochs=None,
+                          filename_shuffle_buffer_size=None,
+                          num_parallel_reads=None,
+                          batch_transfer_size=None,
+                          sloppy=None):
   """StreamingFilesDataset constructs a dataset to stream from workers (GCE VM).
 
   Because Cloud TPUs are allocated over the network, a Cloud TPU cannot read
@@ -108,15 +108,12 @@ def StreamingFilesDataset(
 
   if isinstance(filetype, str):
     if filetype not in _FILETYPE_MAP:
-      raise ValueError(
-          f'Unexpected filetype. Received: {filetype}. Expected one of '
-          f'{list(_FILETYPE_MAP.keys())}')
+      raise ValueError('Unexpected filetype: %s' % filetype)
     reader_fn = _FILETYPE_MAP[filetype]
   elif callable(filetype):
     reader_fn = filetype
   else:
-    raise ValueError(f'Argument `filetype` should be a string or a callable. '
-                     f'Received: {filetype} of type {type(filetype)}.')
+    raise ValueError('filetype should be a string or a callable')
 
   file_reader_job = file_reader_job or 'coordinator'
 
@@ -130,6 +127,9 @@ def StreamingFilesDataset(
   if batch_transfer_size is None:
     batch_transfer_size = 256
 
+  if sloppy is None:
+    sloppy = True
+
   if file_reader_job == 'coordinator':
     file_reader_device = '/job:coordinator/task:0'
   else:
@@ -138,12 +138,10 @@ def StreamingFilesDataset(
   with ops.device(file_reader_device):
     if isinstance(files, str):
       source_dataset = dataset_ops.Dataset.list_files(files)
-    elif isinstance(files, data_types.DatasetV2):
+    elif isinstance(files, dataset_ops.DatasetV2):
       source_dataset = files
     else:
-      raise ValueError(
-          'Argument `files` should be a string or a `tf.data.Dataset` '
-          f'instance. Received: {files}')
+      raise ValueError('files was not a string or a dataset: %s' % files)
 
     if filename_shuffle_buffer_size:
       source_dataset = source_dataset.shuffle(
@@ -178,8 +176,7 @@ def StreamingFilesDataset(
     elif isinstance(source_dataset_output_types, (list, tuple)):
       output_types = source_dataset_output_types
     else:
-      raise ValueError('Source dataset has invalid output types. Only '
-                       'list/tuples or TensorFlow tensor types are accepted.')
+      raise ValueError('source dataset has invalid output types')
     remote_calls = functional_ops.remote_call(
         args=[source_handle],
         Tout=output_types,
@@ -197,6 +194,6 @@ def StreamingFilesDataset(
 
     if batch_transfer_size:
       # Undo the batching used during the transfer.
-      output_dataset = output_dataset.unbatch().prefetch(1)
+      output_dataset = output_dataset.apply(batching.unbatch()).prefetch(1)
 
   return output_dataset

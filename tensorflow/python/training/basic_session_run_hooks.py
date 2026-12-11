@@ -19,10 +19,15 @@ exported to v2 in tf.estimator namespace. See
 https://github.com/tensorflow/estimator/blob/master/tensorflow_estimator/python/estimator/hooks/basic_session_run_hooks.py
 """
 
+from __future__ import absolute_import
+from __future__ import division
+from __future__ import print_function
+
 import os
 import time
 
 import numpy as np
+import six
 
 from tensorflow.core.framework.summary_pb2 import Summary
 from tensorflow.core.protobuf import config_pb2
@@ -46,7 +51,7 @@ _HOOKS = "hooks"
 _STEPS_PER_RUN_VAR = "steps_per_run"
 
 
-class _HookTimer:
+class _HookTimer(object):
   """Base timer for determining when Hooks should trigger.
 
   Should not be instantiated directly.
@@ -178,14 +183,6 @@ class LoggingTensorHook(session_run_hook.SessionRunHook):
 
   Note that if `at_end` is True, `tensors` should not include any tensor
   whose evaluation produces a side effect such as consuming additional inputs.
-
-  @compatibility(TF2)
-  Please check this [notebook][notebook] on how to migrate the API to TF2.
-
-  [notebook]:https://github.com/tensorflow/docs/blob/master/site/en/guide/migrate/logging_stop_hook.ipynb
-
-  @end_compatibility
-
   """
 
   def __init__(self,
@@ -391,15 +388,7 @@ class _MultiStepStopAtStepHook(session_run_hook.SessionRunHook):
 
 @tf_export(v1=["train.StopAtStepHook"])
 class StopAtStepHook(session_run_hook.SessionRunHook):
-  """Hook that requests stop at a specified step.
-
-  @compatibility(TF2)
-  Please check this [notebook][notebook] on how to migrate the API to TF2.
-
-  [notebook]:https://github.com/tensorflow/docs/blob/master/site/en/guide/migrate/logging_stop_hook.ipynb
-
-  @end_compatibility
-  """
+  """Hook that requests stop at a specified step."""
 
   def __init__(self, num_steps=None, last_step=None):
     """Initializes a `StopAtStepHook`.
@@ -454,7 +443,7 @@ class StopAtStepHook(session_run_hook.SessionRunHook):
 
 
 @tf_export(v1=["train.CheckpointSaverListener"])
-class CheckpointSaverListener:
+class CheckpointSaverListener(object):
   """Interface for listeners that take action before or after checkpoint save.
 
   `CheckpointSaverListener` triggers only in steps when `CheckpointSaverHook` is
@@ -531,8 +520,7 @@ class CheckpointSaverHook(session_run_hook.SessionRunHook):
                saver=None,
                checkpoint_basename="model.ckpt",
                scaffold=None,
-               listeners=None,
-               save_graph_def=True):
+               listeners=None):
     """Initializes a `CheckpointSaverHook`.
 
     Args:
@@ -545,10 +533,6 @@ class CheckpointSaverHook(session_run_hook.SessionRunHook):
       listeners: List of `CheckpointSaverListener` subclass instances. Used for
         callbacks that run immediately before or after this hook saves the
         checkpoint.
-      save_graph_def: Whether to save the GraphDef and MetaGraphDef to
-        `checkpoint_dir`. The GraphDef is saved after the session is created as
-        `graph.pbtxt`. MetaGraphDefs are saved out for every checkpoint as
-        `model.ckpt-*.meta`.
 
     Raises:
       ValueError: One of `save_steps` or `save_secs` should be set.
@@ -564,11 +548,7 @@ class CheckpointSaverHook(session_run_hook.SessionRunHook):
     self._timer = SecondOrStepTimer(
         every_secs=save_secs, every_steps=save_steps)
     self._listeners = listeners or []
-    # Set sufficiently high default that it never skips checking the actual
-    # global step counter -- unless the user overrides it with the right value
-    # for the steps_per_run.
-    self._steps_per_run = 1000000
-    self._save_graph_def = save_graph_def
+    self._steps_per_run = 1
 
   def _set_steps_per_run(self, steps_per_run):
     self._steps_per_run = steps_per_run
@@ -584,13 +564,12 @@ class CheckpointSaverHook(session_run_hook.SessionRunHook):
 
   def after_create_session(self, session, coord):
     global_step = session.run(self._global_step_tensor)
-    if self._save_graph_def:
-      # We do write graph and saver_def at the first call of before_run.
-      # We cannot do this in begin, since we let other hooks to change graph and
-      # add variables in begin. Graph is finalized after all begin calls.
-      training_util.write_graph(
-          ops.get_default_graph().as_graph_def(add_shapes=True),
-          self._checkpoint_dir, "graph.pbtxt")
+    # We do write graph and saver_def at the first call of before_run.
+    # We cannot do this in begin, since we let other hooks to change graph and
+    # add variables in begin. Graph is finalized after all begin calls.
+    training_util.write_graph(
+        ops.get_default_graph().as_graph_def(add_shapes=True),
+        self._checkpoint_dir, "graph.pbtxt")
     saver_def = self._get_saver().saver_def if self._get_saver() else None
     graph = ops.get_default_graph()
     meta_graph_def = meta_graph.create_meta_graph_def(
@@ -624,20 +603,17 @@ class CheckpointSaverHook(session_run_hook.SessionRunHook):
 
   def _save(self, session, step):
     """Saves the latest checkpoint, returns should_stop."""
-    logging.info("Calling checkpoint listeners before saving checkpoint %d...",
-                 step)
+    logging.info("Saving checkpoints for %d into %s.", step, self._save_path)
+
     for l in self._listeners:
       l.before_save(session, step)
 
-    logging.info("Saving checkpoints for %d into %s.", step, self._save_path)
-    self._get_saver().save(session, self._save_path, global_step=step,
-                           write_meta_graph=self._save_graph_def)
+    self._get_saver().save(session, self._save_path, global_step=step)
     self._summary_writer.add_session_log(
         SessionLog(
             status=SessionLog.CHECKPOINT, checkpoint_path=self._save_path),
         step)
-    logging.info("Calling checkpoint listeners after saving checkpoint %d...",
-                 step)
+
     should_stop = False
     for l in self._listeners:
       if l.after_save(session, step):
@@ -1097,7 +1073,7 @@ class ProfilerHook(session_run_hook.SessionRunHook):
 def _as_graph_element(obj):
   """Retrieves Graph element."""
   graph = ops.get_default_graph()
-  if not isinstance(obj, str):
+  if not isinstance(obj, six.string_types):
     if not hasattr(obj, "graph") or obj.graph != graph:
       raise ValueError("Passed %s should have graph attribute that is equal "
                        "to current graph %s." % (obj, graph))

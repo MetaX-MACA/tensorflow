@@ -14,7 +14,6 @@ limitations under the License.
 ==============================================================================*/
 #include "tensorflow/core/kernels/data/cache_ops.h"
 
-#include "tensorflow/core/data/dataset_utils.h"
 #include "tensorflow/core/framework/dataset.h"
 #include "tensorflow/core/framework/partial_tensor_shape.h"
 #include "tensorflow/core/framework/resource_mgr.h"
@@ -27,18 +26,20 @@ namespace tensorflow {
 namespace data {
 namespace {
 
-constexpr char kMemoryCache[] = "MemoryCache";
+const char kMemoryCache[] = "MemoryCache";
 
 }  // namespace
 
-string MemoryCacheManager::DebugString() const { return kMemoryCache; }
+string MemoryCache::DebugString() const { return kMemoryCache; }
 
-void MemoryCache::Complete(std::vector<std::vector<Tensor>>&& cache) {
+void MemoryCache::Complete() {
   mutex_lock l(mu_);
-  if (!completed_) {
-    cache_ = std::move(cache);
-    completed_ = true;
-  }
+  completed_ = true;
+}
+
+bool MemoryCache::IsClaimed() {
+  tf_shared_lock l(mu_);
+  return claimed_;
 }
 
 bool MemoryCache::IsCompleted() {
@@ -46,16 +47,31 @@ bool MemoryCache::IsCompleted() {
   return completed_;
 }
 
+bool MemoryCache::MaybeClaim() {
+  mutex_lock l(mu_);
+  if (!claimed_) {
+    claimed_ = true;
+    return true;
+  }
+  return false;
+}
+
 void MemoryCache::Reset() {
   mutex_lock l(mu_);
+  claimed_ = false;
   completed_ = false;
   cache_.clear();
 }
 
-const std::vector<Tensor>& MemoryCache::at(int64_t index) {
+const std::vector<Tensor>& MemoryCache::at(int64 index) {
   tf_shared_lock l(mu_);
   DCHECK(index < cache_.size());
   return cache_[index];
+}
+
+void MemoryCache::emplace_back(std::vector<Tensor> element) {
+  mutex_lock l(mu_);
+  cache_.emplace_back(std::move(element));
 }
 
 size_t MemoryCache::size() {
@@ -63,34 +79,37 @@ size_t MemoryCache::size() {
   return cache_.size();
 }
 
-const std::vector<std::vector<Tensor>>& MemoryCache::data() {
-  tf_shared_lock l(mu_);
-  return cache_;
-}
-
 AnonymousMemoryCacheHandleOp::AnonymousMemoryCacheHandleOp(
     OpKernelConstruction* ctx)
-    : AnonymousResourceOp<MemoryCacheManager>(ctx,
-                                              /* ref_counting */ true,
-                                              /* return_deleter */ true) {}
+    : AnonymousResourceOp<MemoryCache>(ctx) {}
+
+void AnonymousMemoryCacheHandleOp::Compute(OpKernelContext* ctx) {
+  AnonymousResourceOp<MemoryCache>::Compute(ctx);
+}
 
 string AnonymousMemoryCacheHandleOp::name() { return kMemoryCache; }
 
 Status AnonymousMemoryCacheHandleOp::CreateResource(
     OpKernelContext* ctx, std::unique_ptr<FunctionLibraryDefinition> flib_def,
     std::unique_ptr<ProcessFunctionLibraryRuntime> pflr,
-    FunctionLibraryRuntime* lib, MemoryCacheManager** manager) {
-  *manager = new MemoryCacheManager();
-  return OkStatus();
+    FunctionLibraryRuntime* lib, MemoryCache** resource) {
+  *resource = new MemoryCache();
+  return Status::OK();
 }
 
 void DeleteMemoryCacheOp::Compute(OpKernelContext* ctx) {
   const ResourceHandle& handle = ctx->input(0).flat<ResourceHandle>()(0);
-  // The resource might have been already deleted by the dataset.
+  // The resource is guaranteed to exist because the variant tensor wrapping the
+  // deleter is provided as an unused input to this op, which guarantees that it
+  // has not run yet.
   Status s = ctx->resource_manager()->Delete(handle);
-  if (!errors::IsNotFound(s)) {
-    OP_REQUIRES_OK(ctx, s);
+  if (errors::IsNotFound(s)) {
+    // TODO(b/135948230): Investigate why is the above statement not true and
+    // then get rid of the special case.
+    ctx->SetStatus(Status::OK());
+    return;
   }
+  ctx->SetStatus(s);
 }
 
 namespace {
@@ -100,9 +119,6 @@ REGISTER_KERNEL_BUILDER(Name("AnonymousMemoryCache").Device(DEVICE_CPU),
 
 REGISTER_KERNEL_BUILDER(Name("DeleteMemoryCache").Device(DEVICE_CPU),
                         DeleteMemoryCacheOp);
-
-REGISTER_KERNEL_BUILDER(Name("DummyMemoryCache").Device(DEVICE_CPU),
-                        DummyResourceOp<MemoryCache>);
 
 }  // namespace
 }  // namespace data

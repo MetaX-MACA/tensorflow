@@ -15,22 +15,20 @@ limitations under the License.
 
 #include "tensorflow/compiler/xla/window_util.h"
 
-#include <functional>
-#include <string>
 #include <vector>
 
 #include "absl/algorithm/container.h"
-#include "absl/functional/function_ref.h"
 #include "absl/strings/str_cat.h"
+#include "tensorflow/compiler/xla/types.h"
 #include "tensorflow/compiler/xla/xla_data.pb.h"
-#include "tensorflow/tsl/platform/logging.h"
+#include "tensorflow/core/platform/logging.h"
 
 namespace xla {
 namespace window_util {
 
-Window MakeWindow(absl::Span<const int64_t> sizes) {
+Window MakeWindow(absl::Span<const int64> sizes) {
   Window window;
-  for (int64_t size : sizes) {
+  for (int64 size : sizes) {
     auto* dimension = window.add_dimensions();
     dimension->set_size(size);
     dimension->set_stride(1);
@@ -40,23 +38,9 @@ Window MakeWindow(absl::Span<const int64_t> sizes) {
   return window;
 }
 
-Window MakeWindow(absl::Span<const int64_t> sizes,
-                  absl::Span<const int64_t> strides) {
-  Window window;
-  CHECK_EQ(sizes.size(), strides.size());
-  for (auto nb = 0; nb < sizes.size(); ++nb) {
-    auto* dimension = window.add_dimensions();
-    dimension->set_size(sizes[nb]);
-    dimension->set_stride(strides[nb]);
-    dimension->set_base_dilation(1);
-    dimension->set_window_dilation(1);
-  }
-  return window;
-}
-
-PaddingConfig MakeSymmetricPadding(absl::Span<const int64_t> sizes) {
+PaddingConfig MakeSymmetricPadding(absl::Span<const int64> sizes) {
   PaddingConfig config;
-  for (int64_t size : sizes) {
+  for (int64 size : sizes) {
     auto* dimension = config.add_dimensions();
     dimension->set_edge_padding_low(size);
     dimension->set_edge_padding_high(size);
@@ -64,10 +48,10 @@ PaddingConfig MakeSymmetricPadding(absl::Span<const int64_t> sizes) {
   return config;
 }
 
-/* static */ std::string ToString(const WindowDimension& dim) {
+/* static */ string ToString(const WindowDimension& dim) {
   using absl::StrAppend;
   using absl::StrCat;
-  std::string str = StrCat("(size=", dim.size());
+  string str = StrCat("(size=", dim.size());
   if (dim.stride() != 1) {
     StrAppend(&str, ",stride=", dim.stride());
   }
@@ -90,14 +74,14 @@ PaddingConfig MakeSymmetricPadding(absl::Span<const int64_t> sizes) {
   return str;
 }
 
-std::string ToString(const Window& window) {
+string ToString(const Window& window) {
   using absl::StrAppend;
   using absl::StrCat;
 
-  std::string str;
+  string str;
   const auto add_field =
       [&](const char* heading,
-          absl::FunctionRef<std::string(const WindowDimension&)> format) {
+          std::function<string(const WindowDimension&)> format) {
         StrAppend(&str, heading, "=");
         const char* prefix = "";
         for (const auto& window_dimension : window.dimensions()) {
@@ -106,10 +90,8 @@ std::string ToString(const Window& window) {
         }
       };
 
-  if (window.dimensions_size() > 0) {
-    add_field("size",
-              [](const WindowDimension& dim) { return StrCat(dim.size()); });
-  }
+  add_field("size",
+            [](const WindowDimension& dim) { return StrCat(dim.size()); });
   if (HasStride(window)) {
     add_field(" stride",
               [](const WindowDimension& dim) { return StrCat(dim.stride()); });
@@ -224,16 +206,7 @@ bool IsTrivialWindowDimension(const WindowDimension& window_dimension) {
          window_dimension.base_dilation() == 1;
 }
 
-bool HasOverlappingWindow(const Window& window) {
-  for (const auto& dim : window.dimensions()) {
-    if (dim.size() > dim.stride()) {
-      return true;
-    }
-  }
-  return false;
-}
-
-int64_t DilatedBound(int64_t bound, int64_t dilation) {
+int64 DilatedBound(int64 bound, int64 dilation) {
   CHECK_GE(bound, 0);
   CHECK_GE(dilation, 1);
   if (bound == 0) {
@@ -247,7 +220,7 @@ int64_t DilatedBound(int64_t bound, int64_t dilation) {
   return (bound - 1) * dilation + 1;
 }
 
-int64_t StridedBound(int64_t bound, int64_t window_size, int64_t stride) {
+int64 StridedBound(int64 bound, int64 window_size, int64 stride) {
   CHECK_GE(window_size, 0);
   CHECK_GE(bound, 0);
   CHECK_GE(stride, 1);

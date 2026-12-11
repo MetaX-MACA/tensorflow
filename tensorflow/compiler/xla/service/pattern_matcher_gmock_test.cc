@@ -14,11 +14,10 @@ limitations under the License.
 ==============================================================================*/
 
 #include "tensorflow/compiler/xla/service/pattern_matcher_gmock.h"
-
 #include "tensorflow/compiler/xla/service/pattern_matcher.h"
 #include "tensorflow/compiler/xla/shape_util.h"
 #include "tensorflow/compiler/xla/test.h"
-#include "tensorflow/tsl/platform/test.h"
+#include "tensorflow/core/platform/test.h"
 
 namespace xla {
 namespace {
@@ -27,14 +26,14 @@ namespace m = ::xla::match;
 using ::testing::Not;
 
 template <typename MatchedTy>
-std::string Describe(const ::testing::Matcher<MatchedTy>& m) {
+string Describe(const ::testing::Matcher<MatchedTy>& m) {
   std::stringstream ss;
   m.DescribeTo(&ss);
   return ss.str();
 }
 
 template <typename MatchedTy>
-std::string Explain(
+string Explain(
     const MatchedTy& val,
     const ::testing::Matcher<typename std::remove_cv<MatchedTy>::type>& m) {
   ::testing::StringMatchResultListener listener;
@@ -57,6 +56,9 @@ TEST(PatternMatcherGmock, MatchShape) {
 TEST(PatternMatcherGmock, MatchLayout) {
   Layout l = LayoutUtil::MakeLayout({0, 1});
   EXPECT_THAT(l, GmockMatch(m::Layout()));
+  EXPECT_THAT(&l, Not(GmockMatch(m::Layout().WithSparseFormat())));
+  EXPECT_THAT(Describe<Layout>(GmockMatch(m::Layout().WithSparseFormat())),
+              "a layout with format SPARSE");
 }
 
 TEST(PatternMatchGmock, MatchInstruction) {

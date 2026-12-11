@@ -26,8 +26,6 @@ limitations under the License.
 #include "tensorflow/core/graph/node_builder.h"
 #include "tensorflow/core/kernels/ops_testutil.h"
 #include "tensorflow/core/kernels/ops_util.h"
-#include "tensorflow/core/lib/core/status_test_util.h"
-#include "tensorflow/core/platform/env.h"
 #include "tensorflow/core/platform/test.h"
 #include "tensorflow/core/platform/test_benchmark.h"
 #include "tensorflow/core/protobuf/rewriter_config.pb.h"
@@ -204,8 +202,8 @@ class FusedBatchNormExOpTestBase : public OpsTestBase {
         root,
         {"with_activation:0", "fused_batch_norm:1", "fused_batch_norm:2",
          "fused_batch_norm:3", "fused_batch_norm:4", "fused_batch_norm:5",
-         "fused_batch_norm_grad:0", "fused_batch_norm_grad:1",
-         "fused_batch_norm_grad:2"},
+         "activation_grad:0", "fused_batch_norm_grad:0",
+         "fused_batch_norm_grad:1", "fused_batch_norm_grad:2"},
         &out_tensors, /*allow_gpu_device=*/true);
 
     forward->y = out_tensors[0];
@@ -215,9 +213,10 @@ class FusedBatchNormExOpTestBase : public OpsTestBase {
     forward->reserve_space_2 = out_tensors[4];
     forward->reserve_space_3 = out_tensors[5];
 
-    backward->x_backprop = out_tensors[6];
-    backward->scale_backprop = out_tensors[7];
-    backward->offset_backprop = out_tensors[8];
+    backward->y_backprop = out_tensors[6];
+    backward->x_backprop = out_tensors[7];
+    backward->scale_backprop = out_tensors[8];
+    backward->offset_backprop = out_tensors[9];
   }
 
   void RunFusedBatchNormEx(const Tensor& y_backprop_data,
@@ -278,69 +277,46 @@ class FusedBatchNormExOpTestBase : public OpsTestBase {
                      .Attr("is_training", is_training)
                      .Finalize(&fused_batch_norm_ex));
 
-    NodeDef fused_batch_norm_grad;
     NodeDef activation_grad;
-    std::vector<Tensor> out_tensors;
-    std::vector<const NodeDef*> add_nodes;
-    if (is_training) {
-      TF_EXPECT_OK(
-          NodeDefBuilder("fused_batch_norm_grad", "_FusedBatchNormGradEx")
-              .Input({y_backprop.name(), 0, t_dtype})
-              .Input({input.name(), 0, t_dtype})
-              .Input({scale.name(), 0, u_dtype})
-              .Input({fused_batch_norm_ex.name(), 3, u_dtype})
-              .Input({fused_batch_norm_ex.name(), 4, u_dtype})
-              .Input({fused_batch_norm_ex.name(), 5, u_dtype})
-              .Input({offset.name(), 0, u_dtype})
-              .Input({fused_batch_norm_ex.name(), 0, t_dtype})
-              .Attr("T", t_dtype)
-              .Attr("U", u_dtype)
-              .Attr("data_format", ToString(data_format))
-              .Attr("epsilon", epsilon)
-              .Attr("activation_mode", activation_mode)
-              .Attr("num_side_inputs", num_side_inputs)
-              .Attr("is_training", is_training)
-              .Finalize(&fused_batch_norm_grad));
-      add_nodes = {&fused_batch_norm_ex, &fused_batch_norm_grad};
+    if (activation_mode == "Relu") {
+      TF_EXPECT_OK(NodeDefBuilder("activation_grad", "ReluGrad")
+                       .Input({y_backprop.name(), 0, t_dtype})
+                       .Input({fused_batch_norm_ex.name(), 0, t_dtype})
+                       .Attr("T", t_dtype)
+                       .Finalize(&activation_grad));
     } else {
-      if (activation_mode == "Relu") {
-        TF_EXPECT_OK(NodeDefBuilder("activation_grad", "ReluGrad")
-                         .Input({y_backprop.name(), 0, t_dtype})
-                         .Input({fused_batch_norm_ex.name(), 0, t_dtype})
-                         .Attr("T", t_dtype)
-                         .Finalize(&activation_grad));
-      } else {
-        TF_EXPECT_OK(NodeDefBuilder("activation_grad", "Identity")
-                         .Input({y_backprop.name(), 0, t_dtype})
-                         .Attr("T", t_dtype)
-                         .Finalize(&activation_grad));
-      }
-      TF_EXPECT_OK(
-          NodeDefBuilder("fused_batch_norm_grad", "FusedBatchNormGradV3")
-              .Input({activation_grad.name(), 0, t_dtype})
-              .Input({input.name(), 0, t_dtype})
-              .Input({scale.name(), 0, u_dtype})
-              .Input({fused_batch_norm_ex.name(), 3, u_dtype})
-              .Input({fused_batch_norm_ex.name(), 4, u_dtype})
-              .Input({fused_batch_norm_ex.name(), 5, u_dtype})
-              .Attr("T", t_dtype)
-              .Attr("U", u_dtype)
-              .Attr("data_format", ToString(data_format))
-              .Attr("epsilon", epsilon)
-              .Attr("is_training", is_training)
-              .Finalize(&fused_batch_norm_grad));
-      add_nodes = {&fused_batch_norm_ex, &activation_grad,
-                   &fused_batch_norm_grad};
+      TF_EXPECT_OK(NodeDefBuilder("activation_grad", "Identity")
+                       .Input({y_backprop.name(), 0, t_dtype})
+                       .Attr("T", t_dtype)
+                       .Finalize(&activation_grad));
     }
 
-    RunAndFetch(root,
-                {"fused_batch_norm_ex:0", "fused_batch_norm_ex:1",
-                 "fused_batch_norm_ex:2", "fused_batch_norm_ex:3",
-                 "fused_batch_norm_ex:4", "fused_batch_norm_ex:5",
-                 "fused_batch_norm_grad:0", "fused_batch_norm_grad:1",
-                 "fused_batch_norm_grad:2"},
-                &out_tensors,
-                /*allow_gpu_device=*/true, add_nodes);
+    NodeDef fused_batch_norm_grad;
+    TF_EXPECT_OK(NodeDefBuilder("fused_batch_norm_grad", "FusedBatchNormGradV3")
+                     .Input({activation_grad.name(), 0, t_dtype})
+                     .Input({input.name(), 0, t_dtype})
+                     .Input({scale.name(), 0, u_dtype})
+                     .Input({fused_batch_norm_ex.name(), 3, u_dtype})
+                     .Input({fused_batch_norm_ex.name(), 4, u_dtype})
+                     .Input({fused_batch_norm_ex.name(), 5, u_dtype})
+                     .Attr("T", t_dtype)
+                     .Attr("U", u_dtype)
+                     .Attr("data_format", ToString(data_format))
+                     .Attr("epsilon", epsilon)
+                     .Attr("is_training", is_training)
+                     .Finalize(&fused_batch_norm_grad));
+
+    std::vector<Tensor> out_tensors;
+    RunAndFetch(
+        root,
+        {"fused_batch_norm_ex:0", "fused_batch_norm_ex:1",
+         "fused_batch_norm_ex:2", "fused_batch_norm_ex:3",
+         "fused_batch_norm_ex:4", "fused_batch_norm_ex:5", "activation_grad:0",
+         "fused_batch_norm_grad:0", "fused_batch_norm_grad:1",
+         "fused_batch_norm_grad:2"},
+        &out_tensors,
+        /*allow_gpu_device=*/true,
+        {&fused_batch_norm_ex, &activation_grad, &fused_batch_norm_grad});
 
     forward->y = out_tensors[0];
     forward->batch_mean = out_tensors[1];
@@ -349,9 +325,10 @@ class FusedBatchNormExOpTestBase : public OpsTestBase {
     forward->reserve_space_2 = out_tensors[4];
     forward->reserve_space_3 = out_tensors[5];
 
-    backward->x_backprop = out_tensors[6];
-    backward->scale_backprop = out_tensors[7];
-    backward->offset_backprop = out_tensors[8];
+    backward->y_backprop = out_tensors[6];
+    backward->x_backprop = out_tensors[7];
+    backward->scale_backprop = out_tensors[8];
+    backward->offset_backprop = out_tensors[9];
   }
 
   void VerifyTensorsNear(int batch, int height, int width, int channels,
@@ -486,7 +463,6 @@ constexpr bool kWithSideInput = true;  // side_input == true
 // -------------------------------------------------------------------------- //
 // FusedBatchNormEx[is_training=true].
 
-#if defined(GOOGLE_CUDA) && (CUDNN_VERSION >= 7402)
 template <typename T>
 using FusedBatchNormExOpTrainingTest =
     FusedBatchNormExOpTestBase<T, float>;  // scale is always float
@@ -514,6 +490,7 @@ REGISTER_TYPED_TEST_SUITE_P(FusedBatchNormExOpTrainingTest,  //
                             TrainingWithReluInNHWCTest,      //
                             TrainingWithSideInputAndReluInNHWCTest);
 
+#if defined(GOOGLE_CUDA) && (CUDNN_VERSION >= 7402)
 using FusedBatchNormExTrainingDataTypes = ::testing::Types<Eigen::half>;
 INSTANTIATE_TYPED_TEST_SUITE_P(Test, FusedBatchNormExOpTrainingTest,
                                FusedBatchNormExTrainingDataTypes);
@@ -522,7 +499,6 @@ INSTANTIATE_TYPED_TEST_SUITE_P(Test, FusedBatchNormExOpTrainingTest,
 // -------------------------------------------------------------------------- //
 // FusedBatchNormEx[is_training=false].
 
-#if defined(GOOGLE_CUDA)
 template <typename T>
 using FusedBatchNormExOpInferenceTest =
     FusedBatchNormExOpTestBase<T, float>;  // scale is always float
@@ -550,6 +526,7 @@ REGISTER_TYPED_TEST_SUITE_P(FusedBatchNormExOpInferenceTest,  //
                             InferenceWithReluInNHWCTest,      //
                             InferenceWithSideInputAndReluInNHWCTest);
 
+#if defined(GOOGLE_CUDA)
 using FusedBatchNormExInferenceDataTypes = ::testing::Types<Eigen::half, float>;
 INSTANTIATE_TYPED_TEST_SUITE_P(Test, FusedBatchNormExOpInferenceTest,
                                FusedBatchNormExInferenceDataTypes);
@@ -623,19 +600,17 @@ static Graph* FusedBatchNormEx(int n, int h, int w, int c,
   BM_CONCAT(BM_FusedBatchNorm##_##DEVICE##_##T##_##N##_##H##_##W##_##C, \
             FORMAT##_##IS_TRAINING##_##A)
 
-#define BM_FusedBatchNorm(N, H, W, C, T, FORMAT, IS_TRAINING, ACTIVATION,    \
-                          DEVICE)                                            \
-  static void BM_NAME(N, H, W, C, T, FORMAT, IS_TRAINING, ACTIVATION,        \
-                      DEVICE)(::testing::benchmark::State & state) {         \
-    test::Benchmark(#DEVICE,                                                 \
-                    FusedBatchNormEx<T>(N, H, W, C, FORMAT_##FORMAT,         \
-                                        IS_TRAINING, {ACTIVATION}),          \
-                    /*old_benchmark_api*/ false)                             \
-        .Run(state);                                                         \
-    state.SetItemsProcessed(state.iterations() * N * H * W * C);             \
-  }                                                                          \
-  BENCHMARK(BM_NAME(N, H, W, C, T, FORMAT, IS_TRAINING, ACTIVATION, DEVICE)) \
-      ->UseRealTime();
+#define BM_FusedBatchNorm(N, H, W, C, T, FORMAT, IS_TRAINING, ACTIVATION,     \
+                          DEVICE)                                             \
+  static void BM_NAME(N, H, W, C, T, FORMAT, IS_TRAINING, ACTIVATION,         \
+                      DEVICE)(int iters) {                                    \
+    testing::UseRealTime();                                                   \
+    testing::ItemsProcessed(static_cast<int64>(iters) * N * H * W * C);       \
+    test::Benchmark(#DEVICE, FusedBatchNormEx<T>(N, H, W, C, FORMAT_##FORMAT, \
+                                                 IS_TRAINING, {ACTIVATION}))  \
+        .Run(iters);                                                          \
+  }                                                                           \
+  BENCHMARK(BM_NAME(N, H, W, C, T, FORMAT, IS_TRAINING, ACTIVATION, DEVICE));
 
 #if defined(GOOGLE_CUDA) && (CUDNN_VERSION >= 7402)
 BM_FusedBatchNorm(64, 14, 14, 256, fp16, NHWC, true, Identity, gpu);

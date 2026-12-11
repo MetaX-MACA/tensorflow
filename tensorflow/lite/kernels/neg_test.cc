@@ -12,16 +12,11 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
-#include <stdint.h>
-
-#include <initializer_list>
-#include <vector>
-
-#include <gmock/gmock.h>
 #include <gtest/gtest.h>
-#include "flatbuffers/flatbuffers.h"  // from @flatbuffers
+#include "tensorflow/lite/interpreter.h"
+#include "tensorflow/lite/kernels/register.h"
 #include "tensorflow/lite/kernels/test_util.h"
-#include "tensorflow/lite/schema/schema_generated.h"
+#include "tensorflow/lite/model.h"
 
 namespace tflite {
 namespace {
@@ -56,7 +51,7 @@ class NegOpModel : public SingleOpModel {
 TEST(NegOpModel, NegFloat) {
   NegOpModel m({TensorType_FLOAT32, {2, 3}}, {TensorType_FLOAT32, {2, 3}});
   m.SetInput<float>({-2.0f, -1.0f, 0.f, 1.0f, 2.0f, 3.0f});
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(m.GetOutput<float>(),
               ElementsAreArray({2.0f, 1.0f, 0.f, -1.0f, -2.0f, -3.0f}));
 }
@@ -64,14 +59,14 @@ TEST(NegOpModel, NegFloat) {
 TEST(NegOpModel, NegInt32) {
   NegOpModel m({TensorType_INT32, {2, 3}}, {TensorType_INT32, {2, 3}});
   m.SetInput<int32_t>({-2, -1, 0, 1, 2, 3});
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(m.GetOutput<int32_t>(), ElementsAreArray({2, 1, 0, -1, -2, -3}));
 }
 
 TEST(NegOpModel, NegInt64) {
   NegOpModel m({TensorType_INT64, {2, 3}}, {TensorType_INT64, {2, 3}});
   m.SetInput<int64_t>({-2, -1, 0, 1, 2, 3});
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(m.GetOutput<int64_t>(), ElementsAreArray({2, 1, 0, -1, -2, -3}));
 }
 

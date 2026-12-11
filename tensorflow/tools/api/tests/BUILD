@@ -3,13 +3,12 @@
 load(
     "//tensorflow:tensorflow.bzl",
     "py_test",
-    "tf_cc_binary",
 )
+load("//tensorflow:tensorflow.bzl", "tf_cc_binary")
 
 package(
-    # copybara:uncomment default_applicable_licenses = ["//tensorflow:license"],
     default_visibility = ["//tensorflow/tools/api:__subpackages__"],
-    licenses = ["notice"],
+    licenses = ["notice"],  # Apache 2.0
 )
 
 exports_files([
@@ -25,28 +24,37 @@ py_test(
         "//tensorflow/tools/api/golden:api_golden_v2",
         "//tensorflow/tools/api/tests:API_UPDATE_WARNING.txt",
         "//tensorflow/tools/api/tests:README.txt",
-        "//third_party/py/numpy/tf_numpy_api:api_golden",
     ],
-    python_version = "PY3",
-    srcs_version = "PY3",
+    python_version = "PY2",
+    srcs_version = "PY2AND3",
     tags = [
-        "no_mac",  # b/198669105
+        "no_mac",  # fails on the branch, failed at release time too
         "no_pip",
         "no_rocm",
-        "no_windows",  # Bugs due to some paths.
     ],
     deps = [
-        "@six_archive//:six",
-        # copybara:uncomment "//third_party/py/tensorflow:tensorflow_compat_v1_estimator",
-        # copybara:uncomment "//third_party/py/tensorflow:tensorflow_compat_v2_estimator",
         "//tensorflow:tensorflow_py",
         "//tensorflow/python:client_testlib",
         "//tensorflow/python:lib",
-        "//tensorflow/python/platform:resource_loader",
-        "//tensorflow/python/platform:tf_logging",
+        "//tensorflow/python:platform",
         "//tensorflow/tools/api/lib:python_object_to_proto_visitor",
         "//tensorflow/tools/common:public_api",
         "//tensorflow/tools/common:traverse",
+        "@six_archive//:six",
+    ],
+)
+
+py_test(
+    name = "deprecation_test",
+    srcs = ["deprecation_test.py"],
+    python_version = "PY2",
+    srcs_version = "PY2AND3",
+    tags = ["v1only"],
+    deps = [
+        "//tensorflow:tensorflow_py",
+        "//tensorflow/python:client_testlib",
+        "//third_party/py/numpy",
+        "@six_archive//:six",
     ],
 )
 
@@ -54,10 +62,7 @@ py_test(
     name = "module_test",
     srcs = ["module_test.py"],
     python_version = "PY3",
-    srcs_version = "PY3",
-    tags = [
-        "no_windows",  # Failing due to missing API symbols.
-    ],
+    srcs_version = "PY2AND3",
     deps = [
         "//tensorflow:tensorflow_py",
         "//tensorflow/python:client_testlib",

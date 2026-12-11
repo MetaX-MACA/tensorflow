@@ -31,10 +31,9 @@ typedef Eigen::GpuDevice GPUDevice;
 
 namespace {
 template <typename T, typename OutType>
-__global__ void UpperBoundKernel(const T* __restrict__ sorted_inputs,
-                                 int batch_size, int sorted_inputs_size,
-                                 int values_size, const T* __restrict__ values,
-                                 OutType* __restrict__ outputs) {
+__global__ void UpperBoundKernel(const T* sorted_inputs, int batch_size,
+                                 int sorted_inputs_size, int values_size,
+                                 const T* values, OutType* outputs) {
   GPU_1D_KERNEL_LOOP(work_unit_id, values_size * batch_size) {
     int bid = work_unit_id / values_size;
     T value = values[work_unit_id];
@@ -44,10 +43,9 @@ __global__ void UpperBoundKernel(const T* __restrict__ sorted_inputs,
 }
 
 template <typename T, typename OutType>
-__global__ void LowerBoundKernel(const T* __restrict__ sorted_inputs,
-                                 int batch_size, int sorted_inputs_size,
-                                 int values_size, const T* __restrict__ values,
-                                 OutType* __restrict__ outputs) {
+__global__ void LowerBoundKernel(const T* sorted_inputs, int batch_size,
+                                 int sorted_inputs_size, int values_size,
+                                 const T* values, OutType* outputs) {
   GPU_1D_KERNEL_LOOP(work_unit_id, values_size * batch_size) {
     int bid = work_unit_id / values_size;
     T value = values[work_unit_id];
@@ -66,10 +64,6 @@ struct UpperBoundFunctor<GPUDevice, T, OutType> {
                         int batch_size, int num_inputs, int num_values,
                         typename TTypes<OutType, 1>::Tensor* output) {
     const GPUDevice& device = context->eigen_device<GPUDevice>();
-    if (values.size() == 0) {
-      // GetGpuLaunchConfig requires work_element_count > 0
-      return OkStatus();
-    }
     GpuLaunchConfig config = GetGpuLaunchConfig(values.size(), device);
 
     TF_CHECK_OK(GpuLaunchKernel(
@@ -77,7 +71,7 @@ struct UpperBoundFunctor<GPUDevice, T, OutType> {
         config.thread_per_block, 0, device.stream(), sorted_inputs.data(),
         batch_size, num_inputs, num_values, values.data(), output->data()));
 
-    return OkStatus();
+    return Status::OK();
   }
 };
 
@@ -89,10 +83,6 @@ struct LowerBoundFunctor<GPUDevice, T, OutType> {
                         int batch_size, int num_inputs, int num_values,
                         typename TTypes<OutType, 1>::Tensor* output) {
     const GPUDevice& device = context->eigen_device<GPUDevice>();
-    if (values.size() == 0) {
-      // GetGpuLaunchConfig requires work_element_count > 0
-      return OkStatus();
-    }
     GpuLaunchConfig config = GetGpuLaunchConfig(values.size(), device);
 
     TF_CHECK_OK(GpuLaunchKernel(
@@ -100,7 +90,7 @@ struct LowerBoundFunctor<GPUDevice, T, OutType> {
         config.thread_per_block, 0, device.stream(), sorted_inputs.data(),
         batch_size, num_inputs, num_values, values.data(), output->data()));
 
-    return OkStatus();
+    return Status::OK();
   }
 };
 }  // namespace functor

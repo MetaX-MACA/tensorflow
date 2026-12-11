@@ -19,7 +19,6 @@ limitations under the License.
 
 #include "tensorflow/compiler/xla/client/client_library.h"
 #include "tensorflow/compiler/xla/client/local_client.h"
-#include "tensorflow/compiler/xla/client/sharding_builder.h"
 #include "tensorflow/compiler/xla/client/xla_builder.h"
 #include "tensorflow/compiler/xla/layout_util.h"
 #include "tensorflow/compiler/xla/literal.h"
@@ -29,9 +28,6 @@ limitations under the License.
 #include "tensorflow/compiler/xla/service/transfer_manager.h"
 #include "tensorflow/compiler/xla/shape_util.h"
 #include "tensorflow/compiler/xla/statusor.h"
-#include "tensorflow/compiler/xla/stream_executor/device_memory_allocator.h"
-#include "tensorflow/compiler/xla/stream_executor/host/host_platform_id.h"
-#include "tensorflow/compiler/xla/stream_executor/stream_executor.h"
 #include "tensorflow/compiler/xla/test.h"
 #include "tensorflow/compiler/xla/test_helpers.h"
 #include "tensorflow/compiler/xla/tests/literal_test_util.h"
@@ -39,10 +35,12 @@ limitations under the License.
 #include "tensorflow/compiler/xla/tests/test_macros.h"
 #include "tensorflow/compiler/xla/tests/test_utils.h"
 #include "tensorflow/compiler/xla/xla_data.pb.h"
-#include "tensorflow/tsl/platform/env.h"
-#include "tensorflow/tsl/platform/logging.h"
-#include "tensorflow/tsl/platform/test.h"
-#include "tensorflow/tsl/platform/test_benchmark.h"
+#include "tensorflow/core/platform/env.h"
+#include "tensorflow/core/platform/logging.h"
+#include "tensorflow/core/platform/stream_executor_no_cuda.h"
+#include "tensorflow/core/platform/test.h"
+#include "tensorflow/core/platform/test_benchmark.h"
+#include "tensorflow/stream_executor/device_memory_allocator.h"
 
 namespace xla {
 namespace {
@@ -58,7 +56,8 @@ XLA_TEST_F(LocalClientExecuteTest, Constant) {
   XlaBuilder builder(TestName());
   ConstantR0<float>(&builder, 123.0f);
 
-  ScopedShapedBuffer result = ExecuteLocallyOrDie(builder.Build().value(), {});
+  ScopedShapedBuffer result =
+      ExecuteLocallyOrDie(builder.Build().ValueOrDie(), {});
   LiteralTestUtil::ExpectR0Near<float>(123.f, ShapedBufferToLiteral(result),
                                        error_spec_);
 }
@@ -71,7 +70,7 @@ XLA_TEST_F(LocalClientExecuteTest, AddScalars) {
 
   auto x_value = LiteralToShapedBuffer(LiteralUtil::CreateR0<float>(42.0f));
   ScopedShapedBuffer result =
-      ExecuteLocallyOrDie(builder.Build().value(), {&x_value});
+      ExecuteLocallyOrDie(builder.Build().ValueOrDie(), {&x_value});
   LiteralTestUtil::ExpectR0Near<float>(165.f, ShapedBufferToLiteral(result),
                                        error_spec_);
 }
@@ -84,7 +83,7 @@ XLA_TEST_F(LocalClientExecuteTest, AddZeroElementVectors) {
 
   auto x_array = LiteralToShapedBuffer(LiteralUtil::CreateR1<float>({}));
   ScopedShapedBuffer result =
-      ExecuteLocallyOrDie(builder.Build().value(), {&x_array});
+      ExecuteLocallyOrDie(builder.Build().ValueOrDie(), {&x_array});
   LiteralTestUtil::ExpectR1Near<float>({}, ShapedBufferToLiteral(result),
                                        error_spec_);
 }
@@ -98,7 +97,7 @@ XLA_TEST_F(LocalClientExecuteTest, AddVectors) {
   auto x_array =
       LiteralToShapedBuffer(LiteralUtil::CreateR1<float>({0.0f, 1.0f, 2.0f}));
   ScopedShapedBuffer result =
-      ExecuteLocallyOrDie(builder.Build().value(), {&x_array});
+      ExecuteLocallyOrDie(builder.Build().ValueOrDie(), {&x_array});
   LiteralTestUtil::ExpectR1Near<float>(
       {2.0f, 4.0f, 6.0f}, ShapedBufferToLiteral(result), error_spec_);
 }
@@ -113,7 +112,7 @@ XLA_TEST_F(LocalClientExecuteTest, AddVectorsWithProfile) {
       LiteralToShapedBuffer(LiteralUtil::CreateR1<float>({0.0f, 1.0f, 2.0f}));
   ExecutionProfile profile;
   ScopedShapedBuffer result = ExecuteLocallyOrDie(
-      builder.Build().value(), {&x_array}, DefaultExecutableBuildOptions(),
+      builder.Build().ValueOrDie(), {&x_array}, DefaultExecutableBuildOptions(),
       DefaultExecutableRunOptions().set_execution_profile(&profile));
 
   LiteralTestUtil::ExpectR1Near<float>(
@@ -126,7 +125,7 @@ XLA_TEST_F(LocalClientExecuteTest, AddArraysWithDifferentInputLayouts) {
   auto x = Parameter(&builder, 0, ShapeUtil::MakeShape(F32, {2, 2}), "x");
   auto y = Parameter(&builder, 1, ShapeUtil::MakeShape(F32, {2, 2}), "y");
   Add(x, y);
-  auto computation = builder.Build().value();
+  auto computation = builder.Build().ConsumeValueOrDie();
 
   // Create x as a col-major array.
   auto x_array = LiteralToShapedBuffer(LiteralUtil::CreateR2WithLayout(
@@ -159,7 +158,7 @@ XLA_TEST_F(LocalClientExecuteTest, AddArraysWithDifferentOutputLayouts) {
   auto x = Parameter(&builder, 0, ShapeUtil::MakeShape(F32, {2, 2}), "x");
   auto y = Parameter(&builder, 1, ShapeUtil::MakeShape(F32, {2, 2}), "y");
   Add(x, y);
-  auto computation = builder.Build().value();
+  auto computation = builder.Build().ConsumeValueOrDie();
 
   auto x_array = LiteralToShapedBuffer(
       LiteralUtil::CreateR2<float>({{1.0f, 2.0f}, {3.0f, 4.0f}}));
@@ -167,12 +166,11 @@ XLA_TEST_F(LocalClientExecuteTest, AddArraysWithDifferentOutputLayouts) {
       LiteralUtil::CreateR2<float>({{10.0f, 20.0f}, {30.0f, 40.0f}}));
 
   // Run with col-major result layout.
-  ScopedShapedBuffer result_colmaj =
-      ExecuteLocallyOrDie(computation, {&x_array, &y_array},
-                          DefaultExecutableBuildOptions().set_result_layout(
-                              ShapeUtil::MakeShapeWithDenseLayout(
-                                  F32, /*dimensions=*/{2, 2}, {0, 1})),
-                          DefaultExecutableRunOptions());
+  ScopedShapedBuffer result_colmaj = ExecuteLocallyOrDie(
+      computation, {&x_array, &y_array},
+      DefaultExecutableBuildOptions().set_result_layout(
+          ShapeUtil::MakeShapeWithLayout(F32, /*dimensions=*/{2, 2}, {0, 1})),
+      DefaultExecutableRunOptions());
   EXPECT_TRUE(Layout::Equal().MinorToMajorOnly()(
       result_colmaj.on_device_shape().layout(),
       LayoutUtil::MakeLayout({0, 1})));
@@ -181,12 +179,11 @@ XLA_TEST_F(LocalClientExecuteTest, AddArraysWithDifferentOutputLayouts) {
                                        error_spec_);
 
   // Run with row-major result layout.
-  ScopedShapedBuffer result_rowmaj =
-      ExecuteLocallyOrDie(computation, {&x_array, &y_array},
-                          DefaultExecutableBuildOptions().set_result_layout(
-                              ShapeUtil::MakeShapeWithDenseLayout(
-                                  F32, /*dimensions=*/{2, 2}, {1, 0})),
-                          DefaultExecutableRunOptions());
+  ScopedShapedBuffer result_rowmaj = ExecuteLocallyOrDie(
+      computation, {&x_array, &y_array},
+      DefaultExecutableBuildOptions().set_result_layout(
+          ShapeUtil::MakeShapeWithLayout(F32, /*dimensions=*/{2, 2}, {1, 0})),
+      DefaultExecutableRunOptions());
   EXPECT_TRUE(Layout::Equal().MinorToMajorOnly()(
       result_rowmaj.on_device_shape().layout(),
       LayoutUtil::MakeLayout({1, 0})));
@@ -200,7 +197,7 @@ XLA_TEST_F(LocalClientExecuteTest, TupleResult) {
   auto x = Parameter(&builder, 0, ShapeUtil::MakeShape(F32, {2, 2}), "x");
   auto y = Parameter(&builder, 1, ShapeUtil::MakeShape(F32, {2, 2}), "y");
   Tuple(&builder, {x, y, x});
-  auto computation = builder.Build().value();
+  auto computation = builder.Build().ConsumeValueOrDie();
 
   auto x_array = LiteralToShapedBuffer(
       LiteralUtil::CreateR2<float>({{1.0f, 2.0f}, {3.0f, 4.0f}}));
@@ -228,7 +225,7 @@ XLA_TEST_F(LocalClientExecuteTest, NestedTupleResult) {
   auto y = Parameter(&builder, 1, ShapeUtil::MakeShape(F32, {2, 2}), "y");
   auto inner_tuple = Tuple(&builder, {x, y, x});
   Tuple(&builder, {inner_tuple, x});
-  auto computation = builder.Build().value();
+  auto computation = builder.Build().ConsumeValueOrDie();
 
   auto x_array = LiteralToShapedBuffer(
       LiteralUtil::CreateR2<float>({{1.0f, 2.0f}, {3.0f, 4.0f}}));
@@ -264,14 +261,14 @@ XLA_TEST_F(LocalClientExecuteTest, TupleResultWithLayout) {
 
   ExecutableBuildOptions options = DefaultExecutableBuildOptions();
   Shape shape_with_layout = ShapeUtil::MakeTupleShape(
-      {ShapeUtil::MakeShapeWithDenseLayout(F32, /*dimensions=*/{2, 2},
-                                           /*minor_to_major=*/{0, 1}),
-       ShapeUtil::MakeShapeWithDenseLayout(F32, /*dimensions=*/{2, 2},
-                                           /*minor_to_major=*/{1, 0})});
+      {ShapeUtil::MakeShapeWithLayout(F32, /*dimensions=*/{2, 2},
+                                      /*minor_to_major=*/{0, 1}),
+       ShapeUtil::MakeShapeWithLayout(F32, /*dimensions=*/{2, 2},
+                                      /*minor_to_major=*/{1, 0})});
   options.set_result_layout(shape_with_layout);
   ScopedShapedBuffer result =
-      ExecuteLocallyOrDie(builder.Build().value(), {&array, &array}, options,
-                          DefaultExecutableRunOptions());
+      ExecuteLocallyOrDie(builder.Build().ValueOrDie(), {&array, &array},
+                          options, DefaultExecutableRunOptions());
 
   Literal result_literal = ShapedBufferToLiteral(result);
   LiteralTestUtil::ExpectR2Equal<float>({{1.0f, 2.0f}, {3.0f, 4.0f}},
@@ -301,7 +298,7 @@ XLA_TEST_F(LocalClientExecuteTest, TupleArguments) {
   auto array_sum = Add(x_0, y_1);
   auto vector_diff = Sub(x_1, y_0);
   Tuple(&builder, {array_sum, vector_diff});
-  auto computation = builder.Build().value();
+  auto computation = builder.Build().ConsumeValueOrDie();
 
   auto x_literal = LiteralUtil::MakeTupleFromSlices(
       {LiteralUtil::CreateR2<float>({{1.0, 2.0}, {3.0, 4.0}}),
@@ -347,7 +344,7 @@ XLA_TEST_F(LocalClientExecuteTest, NestedTupleArgument) {
   auto negate_array = Neg(inner_array);
   auto vector_sum = Add(inner_vector, outer_vector);
   Tuple(&builder, {negate_array, vector_sum});
-  auto computation = builder.Build().value();
+  auto computation = builder.Build().ConsumeValueOrDie();
 
   auto arg_literal = LiteralUtil::MakeTupleFromSlices(
       {LiteralUtil::MakeTupleFromSlices(
@@ -379,7 +376,7 @@ XLA_TEST_F(LocalClientExecuteTest, PassingTupleResultBackIntoComputation) {
   auto element_0 = GetTupleElement(param, 0);
   auto element_1 = GetTupleElement(param, 1);
   Tuple(&builder, {Neg(element_0), Add(element_1, element_1)});
-  auto computation = builder.Build().value();
+  auto computation = builder.Build().ConsumeValueOrDie();
 
   auto arg_literal = LiteralUtil::MakeTupleFromSlices(
       {LiteralUtil::CreateR2<float>({{1.0, 2.0}, {3.0, 4.0}}),
@@ -422,18 +419,16 @@ XLA_TEST_F(LocalClientExecuteTest, LargeTuple) {
 
   // Add each element's tuple index value to every element.
   std::vector<XlaOp> result_elements;
-  result_elements.reserve(kElementCount);
   for (int i = 0; i < kElementCount; ++i) {
     auto element = GetTupleElement(param, i);
     result_elements.push_back(Add(element, ConstantR0<float>(&builder, i)));
   }
   Tuple(&builder, result_elements);
-  auto computation = builder.Build().value();
+  auto computation = builder.Build().ConsumeValueOrDie();
 
   // Feed in a tuple where each two-element vector element is {tuple_index,
   // -tuple_index}.
   std::vector<Literal> arg_elements;
-  arg_elements.reserve(kElementCount);
   for (int i = 0; i < kElementCount; ++i) {
     arg_elements.push_back(LiteralUtil::CreateR1<float>({1.0f * i, -1.0f * i}));
   }
@@ -467,11 +462,9 @@ XLA_TEST_F(LocalClientExecuteTest, LargeNestedTuple) {
   // The computation increments each leaf value by an amount equal to the leaf's
   // ordinal position in a traversal of the tuple.
   std::vector<XlaOp> result_elements;
-  result_elements.reserve(kFanout);
   for (int i = 0; i < kFanout; ++i) {
     auto outer_element = GetTupleElement(param, i);
     std::vector<XlaOp> inner_result_elements;
-    inner_result_elements.reserve(kFanout);
     for (int j = 0; j < kFanout; ++j) {
       auto inner_element = GetTupleElement(outer_element, j);
       inner_result_elements.push_back(
@@ -480,14 +473,12 @@ XLA_TEST_F(LocalClientExecuteTest, LargeNestedTuple) {
     result_elements.push_back(Tuple(&builder, inner_result_elements));
   }
   Tuple(&builder, result_elements);
-  auto computation = builder.Build().value();
+  auto computation = builder.Build().ConsumeValueOrDie();
 
   // Construct the argument to pass to the computation.
   std::vector<Literal> outer_tuple_elements;
-  outer_tuple_elements.reserve(kFanout);
   for (int i = 0; i < kFanout; ++i) {
     std::vector<Literal> inner_tuple_elements;
-    inner_tuple_elements.reserve(kFanout);
     for (int j = 0; j < kFanout; ++j) {
       inner_tuple_elements.push_back(LiteralUtil::CreateR0<float>(i + j));
     }
@@ -531,7 +522,7 @@ XLA_TEST_F(LocalClientExecuteTest, DeepTuple) {
   for (int i = 0; i < kTupleDepth; ++i) {
     output = Tuple(&builder, {output});
   }
-  auto computation = builder.Build().value();
+  auto computation = builder.Build().ConsumeValueOrDie();
 
   // Construct the argument to pass to the computation.
   Literal arg_literal = LiteralUtil::CreateR0<float>(123.0);
@@ -562,10 +553,11 @@ XLA_TEST_F(LocalClientExecuteTest, InvalidNumberOfArguments) {
 
   auto x_array =
       LiteralToShapedBuffer(LiteralUtil::CreateR1<float>({1.0f, 2.0f, 3.0f}));
-  auto execute_status = ExecuteLocally(builder.Build().value(), {&x_array});
+  auto execute_status =
+      ExecuteLocally(builder.Build().ValueOrDie(), {&x_array});
 
   EXPECT_FALSE(execute_status.ok());
-  EXPECT_THAT(execute_status.status().message(),
+  EXPECT_THAT(execute_status.status().error_message(),
               ContainsRegex("Invalid number of arguments"));
 }
 
@@ -577,10 +569,11 @@ XLA_TEST_F(LocalClientExecuteTest, IncorrectArgumentShape) {
 
   auto x_array = LiteralToShapedBuffer(
       LiteralUtil::CreateR2<float>({{0.0f, 1.0f}, {2.0f, 3.0f}}));
-  auto execute_status = ExecuteLocally(builder.Build().value(), {&x_array});
+  auto execute_status =
+      ExecuteLocally(builder.Build().ValueOrDie(), {&x_array});
 
   EXPECT_FALSE(execute_status.ok());
-  EXPECT_THAT(execute_status.status().message(),
+  EXPECT_THAT(execute_status.status().error_message(),
               ContainsRegex("Invalid argument shape"))
       << execute_status.status();
 }
@@ -594,15 +587,15 @@ XLA_TEST_F(LocalClientExecuteTest, InvalidResultLayout) {
   auto x_array = LiteralToShapedBuffer(
       LiteralUtil::CreateR2<float>({{0.0f, 1.0f}, {2.0f, 3.0f}}));
   auto execute_status = ExecuteLocally(
-      builder.Build().value(), {&x_array},
+      builder.Build().ValueOrDie(), {&x_array},
       DefaultExecutableBuildOptions().set_result_layout(
-          ShapeUtil::MakeShapeWithDenseLayout(F32,
-                                              /*dimensions=*/{1, 2, 3, 4},
-                                              /*minor_to_major=*/{0, 1, 2, 3})),
+          ShapeUtil::MakeShapeWithLayout(F32,
+                                         /*dimensions=*/{1, 2, 3, 4},
+                                         /*minor_to_major=*/{0, 1, 2, 3})),
       DefaultExecutableRunOptions());
 
   EXPECT_FALSE(execute_status.ok());
-  EXPECT_THAT(execute_status.status().message(),
+  EXPECT_THAT(execute_status.status().error_message(),
               ContainsRegex("not compatible with result shape"))
       << execute_status.status();
 }
@@ -612,7 +605,7 @@ XLA_TEST_F(LocalClientExecuteTest, RunOnAllDeviceOrdinals) {
   // specific device is not supported, check that the right error is returned.
   XlaBuilder builder(TestName());
   ConstantR0<float>(&builder, 42.0f);
-  auto computation = builder.Build().value();
+  auto computation = builder.Build().ConsumeValueOrDie();
   for (int d = 0; d < local_client_->device_count(); ++d) {
     if (!local_client_->device_ordinal_supported(d)) {
       auto execute_status =
@@ -620,7 +613,7 @@ XLA_TEST_F(LocalClientExecuteTest, RunOnAllDeviceOrdinals) {
                          DefaultExecutableBuildOptions().set_device_ordinal(d),
                          DefaultExecutableRunOptions().set_device_ordinal(d));
       EXPECT_FALSE(execute_status.ok());
-      EXPECT_THAT(execute_status.status().message(),
+      EXPECT_THAT(execute_status.status().error_message(),
                   ContainsRegex("device .* not supported"));
     } else {
       auto result = ExecuteLocallyOrDie(
@@ -639,7 +632,7 @@ XLA_TEST_F(LocalClientExecuteTest, InvalidDeviceOrdinalValues) {
   // exist.
   XlaBuilder builder(TestName());
   ConstantR0<float>(&builder, 42.0f);
-  auto computation = builder.Build().value();
+  auto computation = builder.Build().ConsumeValueOrDie();
 
   auto execute_status =
       ExecuteLocally(computation, {},
@@ -648,7 +641,7 @@ XLA_TEST_F(LocalClientExecuteTest, InvalidDeviceOrdinalValues) {
                      DefaultExecutableRunOptions().set_device_ordinal(
                          local_client_->device_count()));
   EXPECT_FALSE(execute_status.ok());
-  EXPECT_THAT(execute_status.status().message(),
+  EXPECT_THAT(execute_status.status().error_message(),
               ContainsRegex("Invalid device ordinal value"));
 }
 
@@ -656,14 +649,14 @@ XLA_TEST_F(LocalClientExecuteTest, RunOnStream) {
   // Run a computation on a specific stream on each device on the system.
   XlaBuilder builder(TestName());
   ConstantR0<float>(&builder, 42.0f);
-  auto computation = builder.Build().value();
+  auto computation = builder.Build().ConsumeValueOrDie();
 
   for (int d = 0; d < local_client_->device_count(); ++d) {
     if (!local_client_->device_ordinal_supported(d)) {
       continue;
     }
     se::StreamExecutor* executor =
-        local_client_->platform()->ExecutorForDevice(d).value();
+        local_client_->platform()->ExecutorForDevice(d).ValueOrDie();
     se::Stream stream(executor);
     stream.Init();
 
@@ -685,17 +678,17 @@ XLA_TEST_F(LocalClientExecuteTest,
   // match the platform of the service (!= CPU).
   se::Platform* wrong_platform =
       se::MultiPlatformManager::PlatformWithId(se::host::kHostPlatformId)
-          .value();
-  se::Stream wrong_stream(wrong_platform->ExecutorForDevice(0).value());
+          .ValueOrDie();
+  se::Stream wrong_stream(wrong_platform->ExecutorForDevice(0).ValueOrDie());
   wrong_stream.Init();
 
   XlaBuilder builder(TestName());
   ConstantR0<float>(&builder, 42.0f);
   auto execute_status = ExecuteLocally(
-      builder.Build().value(), {}, DefaultExecutableBuildOptions(),
+      builder.Build().ValueOrDie(), {}, DefaultExecutableBuildOptions(),
       DefaultExecutableRunOptions().set_stream(&wrong_stream));
   EXPECT_FALSE(execute_status.ok());
-  EXPECT_THAT(execute_status.status().message(),
+  EXPECT_THAT(execute_status.status().error_message(),
               ContainsRegex("stream is for platform .*, but service targets"));
 }
 
@@ -703,17 +696,17 @@ XLA_TEST_F(LocalClientExecuteTest,
            DISABLED_ON_CPU(AllocatorDoesNotMatchPlatform)) {
   se::Platform* wrong_platform =
       se::MultiPlatformManager::PlatformWithId(se::host::kHostPlatformId)
-          .value();
+          .ValueOrDie();
   TestAllocator allocator(wrong_platform);
 
   XlaBuilder builder(TestName());
   ConstantR0<float>(&builder, 123.0f);
 
   auto execute_status = ExecuteLocally(
-      builder.Build().value(), {}, DefaultExecutableBuildOptions(),
+      builder.Build().ValueOrDie(), {}, DefaultExecutableBuildOptions(),
       DefaultExecutableRunOptions().set_allocator(&allocator));
   EXPECT_FALSE(execute_status.ok());
-  EXPECT_THAT(execute_status.status().message(),
+  EXPECT_THAT(execute_status.status().error_message(),
               ContainsRegex("allocator platform .* does not match service"));
 }
 
@@ -726,16 +719,36 @@ XLA_TEST_F(LocalClientExecuteTest, RunOnUninitializedStream) {
   se::StreamExecutor* executor =
       local_client_->platform()
           ->ExecutorForDevice(local_client_->default_device_ordinal())
-          .value();
+          .ValueOrDie();
   se::Stream stream(executor);
   // Don't call stream.Init().
 
   auto execute_status = ExecuteLocally(
-      builder.Build().value(), {}, DefaultExecutableBuildOptions(),
+      builder.Build().ValueOrDie(), {}, DefaultExecutableBuildOptions(),
       DefaultExecutableRunOptions().set_stream(&stream));
   EXPECT_FALSE(execute_status.ok());
-  EXPECT_THAT(execute_status.status().message(),
+  EXPECT_THAT(execute_status.status().error_message(),
               ContainsRegex("stream is uninitialized or in an error state"));
+}
+
+XLA_TEST_F(LocalClientExecuteTest, SelectBetweenTuples) {
+  XlaBuilder builder(TestName());
+
+  std::initializer_list<float> vec1 = {1.f, 2.f, 3.f};
+  std::initializer_list<float> vec2 = {2.f, 4.f, 6.f};
+  auto tuple12 = Tuple(&builder, {ConstantR1<float>(&builder, vec1),
+                                  ConstantR1<float>(&builder, vec2)});
+  auto tuple21 = Tuple(&builder, {ConstantR1<float>(&builder, vec2),
+                                  ConstantR1<float>(&builder, vec1)});
+  Select(ConstantR0<bool>(&builder, false), tuple12, tuple21);
+
+  ScopedShapedBuffer result =
+      ExecuteLocallyOrDie(builder.Build().ValueOrDie(), {});
+  Literal tuple_literal = ShapedBufferToLiteral(result);
+  LiteralTestUtil::ExpectR1Equal<float>({2.0f, 4.0f, 6.0f},
+                                        LiteralSlice(tuple_literal, {0}));
+  LiteralTestUtil::ExpectR1Equal<float>({1.0f, 2.0f, 3.0f},
+                                        LiteralSlice(tuple_literal, {1}));
 }
 
 XLA_TEST_F(LocalClientExecuteTest, CompileExecutable) {
@@ -745,78 +758,26 @@ XLA_TEST_F(LocalClientExecuteTest, CompileExecutable) {
   Add(x, y);
 
   Shape argument_layout =
-      local_client_->backend().compiler()->DefaultDeviceShapeRepresentation(
-          ShapeUtil::MakeShapeWithDenseLayout(F32, /*dimensions=*/{3}, {0}));
-  TF_ASSERT_OK_AND_ASSIGN(
-      auto executables,
-      local_client_->Compile(builder.Build().value(), {&argument_layout},
-                             ExecutableBuildOptions()));
-  EXPECT_EQ(1, executables.size());
+      ShapeUtil::MakeShapeWithLayout(F32, /*dimensions=*/{3}, {0});
+  auto executable_status =
+      local_client_->Compile(builder.Build().ValueOrDie(), {&argument_layout},
+                             ExecutableBuildOptions());
+  ASSERT_IS_OK(executable_status);
+  std::unique_ptr<LocalExecutable> executable =
+      executable_status.ConsumeValueOrDie();
 
   auto x_array =
       LiteralToShapedBuffer(LiteralUtil::CreateR1<float>({0.0f, 1.0f, 2.0f}));
   ScopedShapedBuffer result =
-      executables[0]->Run({&x_array}, DefaultExecutableRunOptions()).value();
+      executable->Run({&x_array}, DefaultExecutableRunOptions())
+          .ConsumeValueOrDie();
   ASSERT_IS_OK(local_client_->mutable_backend()
                    ->BorrowStream(0)
-                   .value()
+                   .ValueOrDie()
                    ->BlockHostUntilDone());
 
   LiteralTestUtil::ExpectR1Near<float>(
       {2.0f, 4.0f, 6.0f}, ShapedBufferToLiteral(result), error_spec_);
-}
-
-XLA_TEST_F(LocalClientExecuteTest, CompilePartitionedExecutable) {
-  if (local_client_->device_count() < 2) {
-    GTEST_SKIP_("requires two devices");
-  }
-
-  XlaBuilder builder(TestName());
-  auto x = Parameter(&builder, 0, ShapeUtil::MakeShape(F32, {3}), "x");
-  auto y = ConstantR1<float>(&builder, {2.0f, 3.0f, 4.0f});
-  auto z = ConstantR1<float>(&builder, {5.0f, 6.0f, 7.0f});
-  auto r = Add(x, y);
-  builder.SetSharding(sharding_builder::AssignDevice(1));
-  Add(r, z);
-  builder.ClearSharding();
-
-  Shape argument_layout =
-      ShapeUtil::MakeShapeWithDenseLayout(F32, /*dimensions=*/{3}, {0});
-  ExecutableBuildOptions build_options;
-  build_options.set_num_partitions(2);
-  TF_ASSERT_OK_AND_ASSIGN(
-      auto executables,
-      local_client_->Compile(builder.Build().value(), {&argument_layout},
-                             build_options));
-  EXPECT_EQ(2, executables.size());
-}
-
-XLA_TEST_F(LocalClientExecuteTest,
-           DISABLED_ON_INTERPRETER(SizeOfGeneratedCodeInBytes)) {
-  if (IsMlirLoweringEnabled()) {
-    // SizeOfGeneratedCodeInBytes is not supported by the MLIR pipeline.
-    GTEST_SKIP();
-  }
-
-  XlaBuilder builder(TestName());
-  auto x = Parameter(&builder, 0, ShapeUtil::MakeShape(F32, {}), "x");
-  constexpr int size = 100000;
-  TF_ASSERT_OK_AND_ASSIGN(auto literal,
-                          LiteralUtil::CreateRandomLiteral<F32>(
-                              ShapeUtil::MakeShape(F32, {size}), 0.0, 1.0));
-  auto y = ConstantLiteral(&builder, literal);
-  Add(x, y);
-
-  Shape argument_layout =
-      ShapeUtil::MakeShapeWithDenseLayout(F32, /*dimensions=*/{}, {});
-  TF_ASSERT_OK_AND_ASSIGN(
-      auto executables,
-      local_client_->Compile(builder.Build().value(), {&argument_layout},
-                             ExecutableBuildOptions()));
-  EXPECT_EQ(1, executables.size());
-  // The executable should be at least as large as the constant it contains.
-  EXPECT_GT(executables.front()->executable()->SizeOfGeneratedCodeInBytes(),
-            int64_t{sizeof(float) * size});
 }
 
 XLA_TEST_F(LocalClientExecuteTest, ShapeBufferToLiteralConversion) {
@@ -839,7 +800,7 @@ XLA_TEST_F(LocalClientExecuteTest, ShapeBufferToLiteralConversion) {
   test_to_device_and_back(LiteralUtil::CreateR1<float>({1.0, 42.0, 744.4}));
   test_to_device_and_back(
       LiteralUtil::CreateR2<float>({{1.0, 2.0, 3.0}, {44.0, 0.1, -3}}));
-  test_to_device_and_back(LiteralUtil::CreateR2<int32_t>({{2, 1}, {4444, 56}}));
+  test_to_device_and_back(LiteralUtil::CreateR2<int32>({{2, 1}, {4444, 56}}));
 
   // Null shape (empty tuple).
   test_to_device_and_back(LiteralUtil::MakeTuple({}));
@@ -873,14 +834,14 @@ XLA_TEST_F(LocalClientExecuteTest, ShapeBufferToLiteralConversion64bit) {
     EXPECT_EQ(literal, transferred_literal);
   };
 
-  test_to_device_and_back(LiteralUtil::CreateR2<double>(
-      {{1.0, 2.0, 3.0}, {44.0, 0.099999999999999978, -3}}));
-  test_to_device_and_back(LiteralUtil::CreateR2<int64_t>({{2, 1}, {4444, 56}}));
   test_to_device_and_back(
-      LiteralUtil::CreateR2<uint64_t>({{20000000000ULL, 1}, {4444, 56}}));
+      LiteralUtil::CreateR2<double>({{1.0, 2.0, 3.0}, {44.0, 0.1, -3}}));
+  test_to_device_and_back(LiteralUtil::CreateR2<int64>({{2, 1}, {4444, 56}}));
+  test_to_device_and_back(
+      LiteralUtil::CreateR2<uint64>({{20000000000ULL, 1}, {4444, 56}}));
   test_to_device_and_back(LiteralUtil::MakeTupleFromSlices(
       {LiteralUtil::CreateR1<double>({1.0, -42.0}),
-       LiteralUtil::CreateR0<int64_t>(123456789000LL)}));
+       LiteralUtil::CreateR0<int64>(123456789000LL)}));
 }
 
 // Disabled on interpreter backend since infeed HLO is unsupported.
@@ -892,11 +853,12 @@ XLA_TEST_F(LocalClientExecuteTest, DISABLED_ON_INTERPRETER(InfeedTest)) {
   Add(in, constant);
 
   Literal result;
-  std::unique_ptr<tsl::Thread> thread(tsl::Env::Default()->StartThread(
-      tsl::ThreadOptions(), "execute_thread", [&] {
-        result = ShapedBufferToLiteral(
-            ExecuteLocallyOrDie(builder.Build().value(), /*arguments=*/{}));
-      }));
+  std::unique_ptr<tensorflow::Thread> thread(
+      tensorflow::Env::Default()->StartThread(
+          tensorflow::ThreadOptions(), "execute_thread", [&] {
+            result = ShapedBufferToLiteral(ExecuteLocallyOrDie(
+                builder.Build().ValueOrDie(), /*arguments=*/{}));
+          }));
 
   ASSERT_IS_OK(local_client_->TransferToInfeedLocal(
       LiteralUtil::CreateR1<float>({-5.0, 123.0, 42.0}),
@@ -917,29 +879,34 @@ XLA_TEST_F(LocalClientExecuteTest, DISABLED_ON_INTERPRETER(InfeedOutfeedTest)) {
   auto sum = Add(in, constant);
   Outfeed(sum, shape, /*outfeed_config=*/"");
 
-  std::unique_ptr<tsl::Thread> thread(tsl::Env::Default()->StartThread(
-      tsl::ThreadOptions(), "execute_thread",
-      [&] { ExecuteLocallyOrDie(builder.Build().value(), {}); }));
+  std::unique_ptr<tensorflow::Thread> thread(
+      tensorflow::Env::Default()->StartThread(
+          tensorflow::ThreadOptions(), "execute_thread",
+          [&] { ExecuteLocallyOrDie(builder.Build().ValueOrDie(), {}); }));
 
   ASSERT_IS_OK(local_client_->TransferToInfeedLocal(
       LiteralUtil::CreateR1<float>({-5.0, 123.0, 42.0}),
       local_client_->default_device_ordinal()));
 
-  Literal result(shape);
-  ASSERT_IS_OK(local_client_->TransferFromOutfeedLocal(
-      local_client_->default_device_ordinal(), &result));
+  TF_ASSERT_OK_AND_ASSIGN(Literal result,
+                          local_client_->TransferFromOutfeedLocal(
+                              shape, local_client_->default_device_ordinal()));
 
   LiteralTestUtil::ExpectR1Equal<float>({-4.0, 125.0, 45.0}, result);
 }
 
 // Benchmark that measures the overhead of the LocalClient API when running a
 // trivial computation
-void BM_LocalClientOverhead(::testing::benchmark::State& state) {
-  se::Platform* platform = PlatformUtil::GetDefaultPlatform().value();
-  auto executors = PlatformUtil::GetStreamExecutors(platform).value();
+void BM_LocalClientOverhead(int num_iters) {
+  tensorflow::testing::StopTiming();
+
+  se::Platform* platform = PlatformUtil::GetDefaultPlatform().ValueOrDie();
+  auto executors = PlatformUtil::GetStreamExecutors(platform).ValueOrDie();
   se::StreamExecutorMemoryAllocator allocator(platform, executors);
-  LocalClient* client = ClientLibrary::GetOrCreateLocalClient(platform).value();
-  auto* transfer_manager = TransferManager::GetForPlatform(platform).value();
+  LocalClient* client =
+      ClientLibrary::GetOrCreateLocalClient(platform).ValueOrDie();
+  auto* transfer_manager =
+      TransferManager::GetForPlatform(platform).ValueOrDie();
   int device_ordinal = client->default_device_ordinal();
 
   // Use a tiny add operation as the computation.
@@ -947,23 +914,25 @@ void BM_LocalClientOverhead(::testing::benchmark::State& state) {
   auto shape = ShapeUtil::MakeShape(F32, {2, 3});
   auto x = Parameter(&builder, 0, shape, "x");
   Add(x, x);
-  auto computation = builder.Build().value();
+  auto computation = builder.Build().ConsumeValueOrDie();
 
   auto buffer =
       transfer_manager
           ->AllocateScopedShapedBuffer(shape, &allocator, /*device_ordinal=*/0)
-          .value();
+          .ConsumeValueOrDie();
   auto literal = LiteralUtil::CreateR2<float>({{0, 0, 0}, {0, 0, 0}});
-  auto stream = client->mutable_backend()->BorrowStream(device_ordinal).value();
+  auto stream =
+      client->mutable_backend()->BorrowStream(device_ordinal).ValueOrDie();
   ASSERT_IS_OK(
       transfer_manager->TransferLiteralToDevice(stream.get(), literal, buffer));
 
   const int kWarmups = 2;
 
-  TF_ASSERT_OK_AND_ASSIGN(
-      auto executables, client->Compile(computation, {&buffer.on_host_shape()},
-                                        ExecutableBuildOptions()));
-  std::unique_ptr<LocalExecutable> executable = std::move(executables[0]);
+  auto executable_status = client->Compile(
+      computation, {&buffer.on_host_shape()}, ExecutableBuildOptions());
+  ASSERT_IS_OK(executable_status);
+  std::unique_ptr<LocalExecutable> executable =
+      executable_status.ConsumeValueOrDie();
 
   ExecutableRunOptions run_options;
   run_options.set_allocator(&allocator).set_stream(stream.get());
@@ -973,7 +942,8 @@ void BM_LocalClientOverhead(::testing::benchmark::State& state) {
     ASSERT_IS_OK(result);
   }
 
-  for (auto s : state) {
+  tensorflow::testing::StartTiming();
+  for (int i = 0; i < num_iters; ++i) {
     auto result = executable->Run({&buffer}, run_options);
     ASSERT_IS_OK(result);
   }

@@ -16,12 +16,12 @@ limitations under the License.
 #ifndef TENSORFLOW_COMPILER_XLA_TESTS_CONV_DEPTHWISE_COMMON_H_
 #define TENSORFLOW_COMPILER_XLA_TESTS_CONV_DEPTHWISE_COMMON_H_
 
-#include <optional>
-
+#include "absl/types/optional.h"
 #include "tensorflow/compiler/xla/client/xla_computation.h"
 #include "tensorflow/compiler/xla/execution_options_util.h"
+#include "tensorflow/compiler/xla/service/bfloat16_normalization.h"
 #include "tensorflow/compiler/xla/service/despecializer.h"
-#include "tensorflow/compiler/xla/service/float_normalization.h"
+#include "tensorflow/compiler/xla/service/hlo_parser.h"
 #include "tensorflow/compiler/xla/status_macros.h"
 #include "tensorflow/compiler/xla/test.h"
 #include "tensorflow/compiler/xla/tests/client_library_test_base.h"
@@ -29,24 +29,23 @@ limitations under the License.
 #include "tensorflow/compiler/xla/tests/test_macros.h"
 
 namespace xla {
-std::string GetFloatDataType(bool use_bfloat16);
+string GetFloatDataType(bool use_bfloat16);
 
 struct DepthwiseConvolution2DSpec {
-  int64_t output_feature = -1, window = -1, stride = -1, pad = -1,
-          lhs_dilate = -1;
-  std::vector<int64_t> activation_dims;
-  std::vector<int64_t> activation_layout;
-  std::vector<int64_t> kernel_dims;
-  std::vector<int64_t> kernel_layout;
-  std::vector<int64_t> output_dims;
-  std::vector<int64_t> output_layout;
+  int64 output_feature, window, stride, pad, lhs_dilate;
+  std::vector<int64> activation_dims;
+  std::vector<int64> activation_layout;
+  std::vector<int64> kernel_dims;
+  std::vector<int64> kernel_layout;
+  std::vector<int64> output_dims;
+  std::vector<int64> output_layout;
 };
 
-std::string DepthwiseConvolution2DTestDataToString(
+string DepthwiseConvolution2DTestDataToString(
     const ::testing::TestParamInfo<
         ::testing::tuple<DepthwiseConvolution2DSpec, bool>>& data);
 
-std::string BuildHloTextDepthwiseConvolution2D(
+string BuildHloTextDepthwiseConvolution2D(
     const DepthwiseConvolution2DSpec& spec, bool use_bfloat16,
     bool is_scheduled = false);
 

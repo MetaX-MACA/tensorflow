@@ -19,17 +19,15 @@ limitations under the License.
 
 #include <algorithm>
 #include <functional>
-#include <utility>
 
+#include "absl/container/flat_hash_map.h"
+#include "absl/container/flat_hash_set.h"
 #include "llvm/IR/BasicBlock.h"
-#include "llvm/IR/IRBuilder.h"
-#include "llvm/IR/Module.h"
 #include "llvm/IR/Value.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_computation.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_instruction.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_opcode.h"
 #include "tensorflow/compiler/xla/service/elemental_ir_emitter.h"
-#include "tensorflow/compiler/xla/service/fusion_node_indexing_evaluation.h"
+#include "tensorflow/compiler/xla/service/hlo_computation.h"
+#include "tensorflow/compiler/xla/service/hlo_instruction.h"
+#include "tensorflow/compiler/xla/service/hlo_opcode.h"
 #include "tensorflow/compiler/xla/service/llvm_ir/ir_array.h"
 #include "tensorflow/compiler/xla/service/llvm_ir/llvm_util.h"
 #include "tensorflow/compiler/xla/service/llvm_ir/tuple_ops.h"
@@ -38,196 +36,311 @@ limitations under the License.
 #include "tensorflow/compiler/xla/status_macros.h"
 #include "tensorflow/compiler/xla/statusor.h"
 #include "tensorflow/compiler/xla/util.h"
-#include "tensorflow/tsl/platform/errors.h"
-#include "tensorflow/tsl/platform/logging.h"
-#include "tensorflow/tsl/platform/statusor.h"
+#include "tensorflow/core/platform/logging.h"
 
 namespace xla {
 
 using llvm_ir::IrArray;
 
-StatusOr<FusedIrEmitter::IndexedGenerator> FusedIrEmitter::DefaultAction(
-    const HloInstruction& instruction) {
-  IndexedGenerator generator = elemental_emitter_.MakeElementGenerator(
-      &instruction, indexed_generators_, data_multiple);
+Status FusedIrEmitter::DefaultAction(HloInstruction* hlo) {
+  indexed_generators_[hlo] =
+      [=](const IrArray::Index& index) -> StatusOr<llvm::Value*> {
+    if (generated_value_cache_[hlo].contains(index.multidim())) {
+      llvm::Value* generated_value =
+          generated_value_cache_[hlo][index.multidim()];
+      llvm::BasicBlock* generated_value_bb = nullptr;
+      if (auto* generated_instruction =
+              llvm::dyn_cast<llvm::Instruction>(generated_value)) {
+        generated_value_bb = generated_instruction->getParent();
+      }
+      // Ideally, we should be able to reuse the cached generated value if it
+      // dominates the current insertion block. However, the check for dominance
+      // can be expensive and unreliable when the function is being constructed.
+      //
+      // It's also worth experimenting what if we don't do caching at all.
+      // LLVM's CSE or GVN should be able to easily merge common subexpressions
+      // that would be regenerated without caching. But this might increase the
+      // JIT compilation time.
+      if (generated_value_bb == nullptr ||
+          generated_value_bb == b_->GetInsertBlock()) {
+        VLOG(3) << "The cached generated value is reused.";
+        return generated_value;
+      }
+      VLOG(3) << "The cached generated value can't be reused, because it is in "
+                 "a different BB ("
+              << generated_value_bb->getName().str()
+              << ") from the current insertion block ("
+              << b_->GetInsertBlock()->getName().str() << ").";
+    }
 
-  return StatusOr<IndexedGenerator>([&, generator = std::move(generator)](
-                                        const IrArray::Index& index)
-                                        -> StatusOr<llvm::Value*> {
-    ValueCacheKey key{&instruction, index.multidim()};
-    llvm::Value* value = value_cache_.insert({key, nullptr}).first->second;
+    TF_ASSIGN_OR_RETURN(generated_value_cache_[hlo][index.multidim()],
+                        elemental_emitter_->MakeElementGenerator(
+                            hlo, indexed_generators_)(index));
+    return generated_value_cache_[hlo][index.multidim()];
+  };
+  return Status::OK();
+}
 
-    if (value != nullptr) {
-      if (const auto* generated_instruction =
-              llvm::dyn_cast<llvm::Instruction>(value)) {
-        const llvm::BasicBlock* bb = generated_instruction->getParent();
+Status FusedIrEmitter::HandleConstant(HloInstruction* constant) {
+  unsigned global_address_space =
+      llvm_ir::GetGlobalMemoryAddressSpace(*module_);
+  indexed_generators_[constant] = [=](const IrArray::Index& index) {
+    const Literal& literal = constant->literal();
+    llvm::Constant* initializer =
+        llvm_ir::ConvertLiteralToIrConstant(literal, module_);
+    llvm::GlobalVariable* global = new llvm::GlobalVariable(
+        *b_->GetInsertBlock()->getModule(), initializer->getType(),
+        /*isConstant=*/true,
+        /*Linkage=*/llvm::GlobalValue::PrivateLinkage,
+        /*Initializer=*/initializer,
+        /*Name=*/"", /*InsertBefore=*/nullptr,
+        /*TLMode=*/llvm::GlobalValue::NotThreadLocal,
+        /*AddressSpace=*/global_address_space,
+        /*isExternallyInitialized=*/false);
 
-        // Ideally, we should be able to reuse the cached generated value if it
-        // dominates the current insertion block. However, the check for
-        // dominance can be expensive and unreliable when the function is being
-        // constructed.
-        //
-        // It's also worth experimenting what if we don't do caching at all.
-        // LLVM's CSE or GVN should be able to easily merge common
-        // subexpressions that would be regenerated without caching. But this
-        // might increase the JIT compilation time.
-        llvm::IRBuilder<>* b = elemental_emitter_.b();
+    global->setUnnamedAddr(llvm::GlobalVariable::UnnamedAddr::Global);
+    llvm::Constant* shape_constant =
+        llvm::ConstantExpr::getPointerBitCastOrAddrSpaceCast(
+            global,
+            llvm_ir::ShapeToIrType(literal.shape(), module_)->getPointerTo());
+    
+    IrArray array(shape_constant, constant->shape());
 
-        // Temporarily disable cache reuse for bitcasts that are used as operands of
-        // Concatenate. Reusing the cached value here may bypass Concatenate's delayed
-        // load handling and prevent the operand from being materialized correctly.
-        bool is_concat_operand_bitcast = false;
+    // if(data_multiple_ > 1){
+    //   llvm::Value* val = array.EmitReadArrayElement(index, b_, constant->name());
+    //   return b_->CreateVectorSplat(data_multiple_, val);
+    // } else {
+    return array.EmitReadArrayElement(index, b_, constant->name());
+    // }
+  };
 
-        if (instruction.opcode() == xla::HloOpcode::kBitcast) {
-          for (const xla::HloInstruction* user : instruction.users()) {
-            if (user->opcode() == xla::HloOpcode::kConcatenate) {
-              is_concat_operand_bitcast = true;
-              break;
-            }
-          }
-        }
+  return Status::OK();
+}
 
-        if (bb == b->GetInsertBlock() && !is_concat_operand_bitcast) {
-          VLOG(3) << "The cached generated value is reused.";
-          return value;
-        }
+Status FusedIrEmitter::HandleGetTupleElement(
+    HloInstruction* get_tuple_element) {
+  auto emit_tuple_element_ptr = [=]() -> StatusOr<llvm::Value*> {
+    const HloInstruction* tuple_operand = get_tuple_element->operand(0);
+    llvm::Value* tuple_ptr;
+    if (tuple_operand->opcode() == HloOpcode::kGetTupleElement) {
+      TF_ASSIGN_OR_RETURN(tuple_ptr, non_indexed_generators_[tuple_operand]());
+    } else {
+      if (tuple_operand->opcode() != HloOpcode::kParameter) {
+        return Unimplemented(
+            "GetTupleElement fusion currently only supports parameter or "
+            "nested"
+            "GetTupleElement as tuple operand, found an exception: %s",
+            tuple_operand->name());
+      }
+      tuple_ptr =
+          GetBasePointerForFusedParameter(tuple_operand->parameter_number());
+    }
 
-        VLOG(3)
-            << "The cached generated value can't be reused, because it is in "
-               "a different BB ("
-            << bb->getName().str() << ") from the current insertion block ("
-            << b->GetInsertBlock()->getName().str() << ").";
+    // Lookup tuple element pointer.
+    return llvm_ir::EmitGetTupleElement(get_tuple_element->shape(),
+                                        get_tuple_element->tuple_index(),
+                                        /*alignment=*/1, tuple_ptr, b_);
+  };
+
+  if (!get_tuple_element->shape().IsTuple()) {
+    indexed_generators_[get_tuple_element] =
+        [=](const IrArray::Index& index) -> StatusOr<llvm::Value*> {
+      // TODO(b/34080002) Add aliasing information to tuple element IrArray.
+      TF_ASSIGN_OR_RETURN(llvm::Value * tuple_element_ptr,
+                          emit_tuple_element_ptr());
+      return IrArray(tuple_element_ptr, get_tuple_element->shape())
+          .EmitReadArrayElement(index, b_);
+    };
+  } else {
+    non_indexed_generators_[get_tuple_element] = emit_tuple_element_ptr;
+  }
+  return Status::OK();
+}
+
+Status FusedIrEmitter::HandleParameter(HloInstruction* parameter) {
+  indexed_generators_[parameter] =
+      [=](const IrArray::Index& index) -> llvm::Value* {
+    int64 param_num = parameter->parameter_number();
+    if (param_shmem_buffers_.size() > param_num) {
+      if (llvm::Value* param_tile_buffer = param_shmem_buffers_[param_num]) {
+        // TODO(jlebar): Add AA metadata to this load.  Tile buffers are global
+        // variables, so LLVM's points-to analysis doesn't help us much.  And we
+        // want the AA info to be present before address spaces are inferred
+        // (which is pretty late in the pipeline), so even if we had
+        // address-space-based AA in LLVM, it wouldn't help us much here.
+        return b_->CreateLoad(
+            b_->CreateGEP(param_tile_buffer, {index.GetConstantWithIndexType(0),
+                                              tile_param_x_, tile_param_y_}),
+            "tiled_buffer");
       }
     }
-
-    TF_ASSIGN_OR_RETURN(value, generator(index));
-    value_cache_[std::move(key)] = value;
-    return value;
-  });
+    return GetIrArrayForFusedParameter(param_num).EmitReadArrayElement(index,
+                                                                       b_);
+  };
+  return Status::OK();
 }
 
-FusedIrEmitter::IndexedGenerator FusedIrEmitter::HandleConstant(
-    const HloInstruction& constant) {
-  llvm::Module* module = elemental_emitter_.module();
-  llvm::IRBuilder<>* b = elemental_emitter_.b();
+Status FusedIrEmitter::HandleTuple(HloInstruction* tuple) {
+  absl::Span<HloInstruction* const> operands(tuple->operands());
+  std::vector<llvm::Type*> operand_elemental_ir_types;
+  for (HloInstruction* operand : operands) {
+    operand_elemental_ir_types.push_back(llvm_ir::PrimitiveTypeToIrType(
+        operand->shape().element_type(), module_));
+  }
 
-  llvm::Constant* initializer =
-      llvm_ir::ConvertLiteralToIrConstant(constant.literal(), module);
-  llvm::GlobalVariable* global = new llvm::GlobalVariable(
-      *b->GetInsertBlock()->getModule(), initializer->getType(),
-      /*isConstant=*/true,
-      /*Linkage=*/llvm::GlobalValue::PrivateLinkage,
-      /*Initializer=*/initializer,
-      /*Name=*/"", /*InsertBefore=*/nullptr,
-      /*TLMode=*/llvm::GlobalValue::NotThreadLocal,
-      /*AddressSpace=*/0,
-      /*isExternallyInitialized=*/false);
-  global->setUnnamedAddr(llvm::GlobalVariable::UnnamedAddr::Global);
+  llvm::Type* type = llvm::StructType::get(b_->getContext(), operand_elemental_ir_types);
+  
+  indexed_generators_[tuple] =
+      [=](const IrArray::Index& index) -> StatusOr<llvm::Value*> {
+    llvm::Value* ret = llvm::UndefValue::get(type);
+    bool bChange = true;
+    for (size_t i = 0; i < ShapeUtil::TupleElementCount(tuple->shape()); ++i) {
+      TF_ASSIGN_OR_RETURN(llvm::Value * val_i,
+                          indexed_generators_[operands[i]](index));
+      // TODO: want to change in maca?
+      // type is vector?
+      if(bChange && val_i->getType() != type && val_i->getType()->isVectorTy()) {
+        llvm::VectorType* vectorType = llvm::dyn_cast<llvm::VectorType>(val_i->getType());
+	      unsigned numElements = vectorType->getArrayNumElements();
+        std::vector<llvm::Type*> ir_types;
+        ir_types.reserve(tuple->operand_count());
+        for (const HloInstruction* operand : tuple->operands()) {
+          llvm::VectorType *Vec4Ty = llvm::VectorType::get(llvm_ir::PrimitiveTypeToIrType(
+                              operand->shape().element_type(), elemental_emitter_->module()), numElements, false);
+          ir_types.push_back(Vec4Ty);
+        }
+        llvm::Type* vectype = llvm::StructType::get(b_->getContext(), ir_types);
+        ret = llvm::UndefValue::get(vectype);
+        bChange = false;
+      }
 
-  llvm::Type* shape_type = llvm_ir::ShapeToIrType(constant.shape(), module);
-  llvm::Constant* global_with_shape =
-      llvm::ConstantExpr::getPointerBitCastOrAddrSpaceCast(
-          global, shape_type->getPointerTo());
+      llvm::Value* insVal = val_i;
+      if(llvm::StructType* structType = llvm::dyn_cast<llvm::StructType>(ret->getType())) {
+        if(llvm::Type* struct_element_ty = structType->getElementType(i)){
+          if(val_i->getType() != struct_element_ty && struct_element_ty->isVectorTy()){
+          llvm::VectorType* vectorType = llvm::dyn_cast<llvm::VectorType>(struct_element_ty);
+          insVal = b_->CreateVectorSplat(vectorType->getArrayNumElements(), val_i);
+          }
+        }
+      }
+      ret = b_->CreateInsertValue(ret, insVal, i);
+    }
+    return ret;
+  };
+  return Status::OK();
+}
 
-  IrArray array(global_with_shape, shape_type, constant.shape());
+Status FusedIrEmitter::FinishVisit(HloInstruction* root) {
+  fused_root_ = root;
+  return Status::OK();
+}
 
-  return [&, b, array = std::move(array)](const IrArray::Index& index) {
-    if (data_multiple > 1) {
-      llvm::Value* val = array.EmitReadArrayElement(index, b, constant.name());
-      return b->CreateVectorSplat(data_multiple, val);
-    } else {
-      return array.EmitReadArrayElement(index, b, constant.name());
+FusedIrEmitter::IndexedGenerator FusedIrEmitter::GetRootGenerator() const {
+  CHECK_NE(nullptr, fused_root_)
+      << "GetRootGenerator should be called after Accept.";
+  return indexed_generators_.at(fused_root_);
+}
+
+FusedIrEmitter::IndexedGenerator FusedIrEmitter::GetGenerator(
+    const HloInstruction* instruction) const {
+  return indexed_generators_.at(instruction);
+}
+
+bool FusedIrEmitter::IsFusedIrEmitterInefficient(
+    const HloInstruction* consumer, const HloInstruction* producer) {
+  if (consumer->opcode() != HloOpcode::kFusion) {
+    return false;
+  }
+  // Collects for each instruction in the fusion node from which (indirect)
+  // users newly created index values are passed. Roughly speaking, we reuse
+  // index values if the shapes are equal when ignoring the element type (we may
+  // reuse also if the shape change is a bitcast, but we don't consider that
+  // here). By ignoring potential reuses our estimate whether the fusion emitter
+  // is inefficient is a bit more conservative than necessary.
+  absl::flat_hash_map<const HloInstruction*,
+                      absl::flat_hash_set<const HloInstruction*>>
+      indexing_users;
+  // Stores the number of different index accesses for each instruction in the
+  // fusion node. The fusion emitter caches access with the same index, so this
+  // value indicates how many times a specific instruction will be emitted.
+  absl::flat_hash_map<const HloInstruction*, int64> index_usage_count;
+  index_usage_count[consumer] = 1;
+
+  auto evaluate_fusion_computation = [&indexing_users, &index_usage_count](
+                                         const HloInstruction* fusion) {
+    auto postorder =
+        fusion->fused_instructions_computation()->MakeInstructionPostOrder();
+    std::reverse(postorder.begin(), postorder.end());
+    for (const auto* instruction : postorder) {
+      if (instruction->opcode() == HloOpcode::kParameter) {
+        continue;
+      }
+      int64& total = index_usage_count[instruction];
+      if (indexing_users[instruction].empty()) {
+        total = index_usage_count[fusion];
+      } else {
+        total = 0;
+        for (const auto* user : indexing_users[instruction]) {
+          int64 weight = 1;
+          // Concatenate is special: the index differs for each operand, so
+          // in the worst case we have to deal with as many index values as
+          // the number of operands of Concatenate. By considering the worst
+          // case, we are more conservative than necessary regarding
+          // refusing to fuse.
+          if (user->opcode() == HloOpcode::kConcatenate) {
+            weight = user->operand_count();
+          }
+          total += index_usage_count[user] * weight;
+        }
+      }
+      for (const auto* operand : instruction->operands()) {
+        // For simplicity we assume that all shape and layout changing
+        // operations invalidate index reuse.
+        if (Shape::Equal().IgnoreElementType()(operand->shape(),
+                                               instruction->shape())) {
+          // If the index is reused, it means the operand gets index values
+          // from the same set of (indirect) users as 'instruction' itself.
+          indexing_users[operand].insert(indexing_users[instruction].begin(),
+                                         indexing_users[instruction].end());
+        } else {
+          // If the index is not reused, it means 'instruction' computes a
+          // new index derived from the index it gets.
+          indexing_users[operand].insert(instruction);
+        }
+      }
     }
   };
-}
+  evaluate_fusion_computation(consumer);
 
-StatusOr<FusedIrEmitter::IndexedGenerator> FusedIrEmitter::HandleTuple(
-    const HloInstruction& tuple) {
-  std::vector<llvm::Type*> element_ir_types;
-  element_ir_types.reserve(tuple.operand_count());
-
-  for (const HloInstruction* operand : tuple.operands()) {
-    //TODO: temp want in maca
-    //llvm::VectorType *Vec4Ty = llvm::VectorType::get(llvm_ir::PrimitiveTypeToIrType(
-    //      operand->shape().element_type(), elemental_emitter_.module()), 4, false);
-    //element_ir_types.push_back(Vec4Ty);
-
-    element_ir_types.push_back(llvm_ir::PrimitiveTypeToIrType(
-        operand->shape().element_type(), elemental_emitter_.module()));
+  // Also account for the 'producer' if it would be fused. Find the operand it
+  // corresponds to.
+  for (int64 operand_num = 0; operand_num < consumer->operand_count();
+       ++operand_num) {
+    if (consumer->operand(operand_num) == producer) {
+      auto instruction = consumer->fused_parameter(operand_num);
+      int64& total = index_usage_count[producer];
+      total = 0;
+      for (const auto* user : indexing_users[instruction]) {
+        total += index_usage_count[user];
+      }
+      break;
+    }
   }
 
-  llvm::IRBuilder<>* b = elemental_emitter_.b();
-  llvm::Type* type = llvm::StructType::get(b->getContext(), element_ir_types);
-
-  return StatusOr<IndexedGenerator>(
-      [&, b, type](const IrArray::Index& index) -> StatusOr<llvm::Value*> {
-        llvm::Value* ret = llvm::UndefValue::get(type);
-        bool bChange = true;
-        for (size_t i = 0; i < tuple.operand_count(); ++i) {
-          TF_ASSIGN_OR_RETURN(llvm::Value * value,
-                              indexed_generators_.at(tuple.operand(i))(index));
-          // TODO: want to change in maca?
-          // type is vector?
-          if(bChange && value->getType() != type && value->getType()->isVectorTy()) {
-	    llvm::VectorType* vectorType = llvm::dyn_cast<llvm::VectorType>(value->getType());
-	    unsigned numElements = vectorType->getArrayNumElements();
-            std::vector<llvm::Type*> ir_types;
-            ir_types.reserve(tuple.operand_count());
-            for (const HloInstruction* operand : tuple.operands()) {
-              llvm::VectorType *Vec4Ty = llvm::VectorType::get(llvm_ir::PrimitiveTypeToIrType(
-                                 operand->shape().element_type(), elemental_emitter_.module()), numElements, false);
-              ir_types.push_back(Vec4Ty);
-            }
-            llvm::Type* vectype = llvm::StructType::get(b->getContext(), ir_types);
-            ret = llvm::UndefValue::get(vectype);
-            bChange = false;
-          }
-
-	  llvm::Value* insVal = value;
-	  if(llvm::StructType* structType = llvm::dyn_cast<llvm::StructType>(ret->getType())) {
-	     if(llvm::Type* struct_element_ty = structType->getElementType(i)){
-	        if(value->getType() != struct_element_ty && struct_element_ty->isVectorTy()){
-		  llvm::VectorType* vectorType = llvm::dyn_cast<llvm::VectorType>(struct_element_ty);
-		  insVal = b->CreateVectorSplat(vectorType->getArrayNumElements(), value);
-		}
-	     }
-	  }
-          ret = b->CreateInsertValue(ret, insVal, i);
-        }
-        return ret;
-      });
-}
-
-StatusOr<FusedIrEmitter::IndexedGenerator> FusedIrEmitter::CreateGenerator(
-    const HloInstruction& instruction) {
-  switch (instruction.opcode()) {
-    case HloOpcode::kConstant:
-      return HandleConstant(instruction);
-    case HloOpcode::kGetTupleElement:
-      return InternalError("Tuple parameters are not supported for fusion");
-    case HloOpcode::kParameter:
-      return InvalidArgument("Unbound parameter: %s", instruction.ToString());
-    case HloOpcode::kTuple:
-      return HandleTuple(instruction);
-    default:
-      return DefaultAction(instruction);
+  // If 'producer' is a fusion node as well, also evaluate it.
+  if (producer->opcode() == HloOpcode::kFusion) {
+    evaluate_fusion_computation(producer);
   }
-}
 
-StatusOr<FusedIrEmitter::IndexedGenerator> FusedIrEmitter::GetGenerator(
-    const HloInstruction& instruction) {
-  std::vector<const HloInstruction*> stack = {&instruction};
-  while (!stack.empty()) {
-    const HloInstruction& instr = *stack.back();
-    stack.pop_back();
-
-    IndexedGenerator& indexed_generator = indexed_generators_[&instr];
-    if (indexed_generator != nullptr) continue;
-
-    stack.insert(stack.end(), instr.operands().begin(), instr.operands().end());
-    TF_ASSIGN_OR_RETURN(indexed_generator, CreateGenerator(instr));
+  // Sum up the total number of emitted ops.
+  int64 total = 0;
+  for (const auto& entry : index_usage_count) {
+    total += entry.second;
   }
-  return indexed_generators_[&instruction];
+
+  // Check that the code duplication has at most a factor of 15 (where 15 is an
+  // arbitrary constant that seems to work).
+  return total > 15 * index_usage_count.size();
 }
 
 }  // namespace xla

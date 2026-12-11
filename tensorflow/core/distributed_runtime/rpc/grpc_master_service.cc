@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-// GrpcMasterService implements the RPC service MasterService.
+// GrpcMasterService implements the RPC service MasterSerivce.
 //
 // A GrpcMasterService maintains the state of live graph computation
 // sessions, each session orchestrates both local and remote devices
@@ -30,11 +30,11 @@ limitations under the License.
 // RunGraph on workers.
 #include "tensorflow/core/distributed_runtime/rpc/grpc_master_service.h"
 
-#include <string>
-
 #include "grpcpp/alarm.h"
 #include "grpcpp/server_builder.h"
 #include "tensorflow/core/distributed_runtime/master.h"
+#include "tensorflow/core/distributed_runtime/rpc/async_service_interface.h"
+#include "tensorflow/core/distributed_runtime/rpc/grpc_call.h"
 #include "tensorflow/core/distributed_runtime/rpc/grpc_master_service_impl.h"
 #include "tensorflow/core/distributed_runtime/rpc/grpc_util.h"
 #include "tensorflow/core/platform/logging.h"
@@ -42,12 +42,10 @@ limitations under the License.
 #include "tensorflow/core/platform/tracing.h"
 #include "tensorflow/core/profiler/lib/traceme.h"
 #include "tensorflow/core/protobuf/master.pb.h"
-#include "tensorflow/tsl/distributed_runtime/rpc/async_service_interface.h"
-#include "tensorflow/tsl/distributed_runtime/rpc/grpc_call.h"
 
 namespace tensorflow {
 
-class GrpcMasterService : public tsl::AsyncServiceInterface {
+class GrpcMasterService : public AsyncServiceInterface {
  public:
   GrpcMasterService(Master* master, const ConfigProto& default_session_config,
                     ::grpc::ServerBuilder* builder)
@@ -94,8 +92,8 @@ class GrpcMasterService : public tsl::AsyncServiceInterface {
   do {                                                                        \
     mutex_lock l(mu_);                                                        \
     if (!is_shutdown_) {                                                      \
-      tsl::Call<GrpcMasterService, grpc::MasterService::AsyncService,         \
-                method##Request, method##Response>::                          \
+      Call<GrpcMasterService, grpc::MasterService::AsyncService,              \
+           method##Request, method##Response>::                               \
           EnqueueRequest(&master_service_, cq_.get(),                         \
                          &grpc::MasterService::AsyncService::Request##method, \
                          &GrpcMasterService::method##Handler,                 \
@@ -122,8 +120,8 @@ class GrpcMasterService : public tsl::AsyncServiceInterface {
     void* tag;
     bool ok;
     while (cq_->Next(&tag, &ok)) {
-      tsl::UntypedCall<GrpcMasterService>::Tag* callback_tag =
-          static_cast<tsl::UntypedCall<GrpcMasterService>::Tag*>(tag);
+      UntypedCall<GrpcMasterService>::Tag* callback_tag =
+          static_cast<UntypedCall<GrpcMasterService>::Tag*>(tag);
       if (callback_tag) {
         callback_tag->OnCompleted(this, ok);
       } else {
@@ -140,14 +138,13 @@ class GrpcMasterService : public tsl::AsyncServiceInterface {
   grpc::MasterService::AsyncService master_service_;
 
   mutex mu_;
-  bool is_shutdown_ TF_GUARDED_BY(mu_);
+  bool is_shutdown_ GUARDED_BY(mu_);
   const ConfigProto default_session_config_;
   ::grpc::Alarm* shutdown_alarm_ = nullptr;
 
   template <class RequestMessage, class ResponseMessage>
-  using MasterCall =
-      tsl::Call<GrpcMasterService, grpc::MasterService::AsyncService,
-                RequestMessage, ResponseMessage>;
+  using MasterCall = Call<GrpcMasterService, grpc::MasterService::AsyncService,
+                          RequestMessage, ResponseMessage>;
 
   // RPC handler for creating a session.
   void CreateSessionHandler(
@@ -199,19 +196,15 @@ class GrpcMasterService : public tsl::AsyncServiceInterface {
     call->SetCancelCallback([call_opts]() { call_opts->StartCancel(); });
     master_impl_->RunStep(
         call_opts, wrapped_request, wrapped_response,
-        [call, call_opts, wrapped_request, wrapped_response,
-         trace](const Status& status) {
+        [call, call_opts, wrapped_request, trace](const Status& status) {
           call->ClearCancelCallback();
           delete call_opts;
           delete wrapped_request;
-          delete wrapped_response;
           delete trace;
           if (call->request.store_errors_in_response_body() && !status.ok()) {
-            call->response.set_status_code(
-                static_cast<error::Code>(status.code()));
-            call->response.set_status_error_message(
-                std::string(status.message()));
-            call->SendResponse(ToGrpcStatus(OkStatus()));
+            call->response.set_status_code(status.code());
+            call->response.set_status_error_message(status.error_message());
+            call->SendResponse(ToGrpcStatus(Status::OK()));
           } else {
             call->SendResponse(ToGrpcStatus(status));
           }
@@ -306,7 +299,7 @@ class GrpcMasterService : public tsl::AsyncServiceInterface {
   TF_DISALLOW_COPY_AND_ASSIGN(GrpcMasterService);
 };
 
-tsl::AsyncServiceInterface* NewGrpcMasterService(
+AsyncServiceInterface* NewGrpcMasterService(
     Master* master, const ConfigProto& default_session_config,
     ::grpc::ServerBuilder* builder) {
   return new GrpcMasterService(master, default_session_config, builder);

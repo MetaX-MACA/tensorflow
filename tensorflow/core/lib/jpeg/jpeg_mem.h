@@ -89,7 +89,7 @@ struct UncompressFlags {
 uint8* Uncompress(const void* srcdata, int datasize,
                   const UncompressFlags& flags, int* width, int* height,
                   int* components,  // Output only: useful with autodetect
-                  int64_t* nwarn);
+                  int64* nwarn);
 
 // Version of Uncompress that allocates memory via a callback.  The callback
 // arguments are (width, height, components).  If the size is known ahead of
@@ -97,7 +97,7 @@ uint8* Uncompress(const void* srcdata, int datasize,
 // the buffer to be shaped based on the JPEG header.  The caller is responsible
 // for freeing the memory *even along error paths*.
 uint8* Uncompress(const void* srcdata, int datasize,
-                  const UncompressFlags& flags, int64_t* nwarn,
+                  const UncompressFlags& flags, int64* nwarn,
                   std::function<uint8*(int, int, int)> allocate_output);
 
 // Read jpeg header and get image information.  Returns true on success.
@@ -149,12 +149,12 @@ struct CompressFlags {
 // The encoded data is returned as a string.
 // If not empty, XMP metadata can be embedded in the image header
 // On error, returns the empty string (which is never a valid jpeg).
-tstring Compress(const void* srcdata, int width, int height,
-                 const CompressFlags& flags);
+string Compress(const void* srcdata, int width, int height,
+                const CompressFlags& flags);
 
 // On error, returns false and sets output to empty.
 bool Compress(const void* srcdata, int width, int height,
-              const CompressFlags& flags, tstring* output);
+              const CompressFlags& flags, string* output);
 
 }  // namespace jpeg
 }  // namespace tensorflow

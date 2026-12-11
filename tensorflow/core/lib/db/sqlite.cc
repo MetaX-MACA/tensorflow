@@ -14,7 +14,6 @@ limitations under the License.
 ==============================================================================*/
 #include "tensorflow/core/lib/db/sqlite.h"
 
-#include "absl/status/status.h"
 #include "tensorflow/core/lib/core/errors.h"
 #include "tensorflow/core/lib/strings/stringprintf.h"
 
@@ -23,49 +22,49 @@ extern "C" int sqlite3_snapfn_init(sqlite3*, const char**, const void*);
 namespace tensorflow {
 namespace {
 
-absl::StatusCode GetTfErrorCode(int code) {
+error::Code GetTfErrorCode(int code) {
   // See: https://sqlite.org/rescode.html
   switch (code & 0xff) {
     case SQLITE_OK:    // Successful result
     case SQLITE_ROW:   // Step has another row ready
     case SQLITE_DONE:  // Step has finished executing
-      return absl::StatusCode::kOk;
+      return error::OK;
     case SQLITE_ABORT:  // Callback routine requested an abort
-      return absl::StatusCode::kAborted;
+      return error::ABORTED;
     case SQLITE_READONLY:  // Attempt to write a readonly database
     case SQLITE_MISMATCH:  // Data type mismatch
-      return absl::StatusCode::kFailedPrecondition;
+      return error::FAILED_PRECONDITION;
     case SQLITE_MISUSE:    // Library used incorrectly
     case SQLITE_INTERNAL:  // Internal logic error in SQLite
-      return absl::StatusCode::kInternal;
+      return error::INTERNAL;
     case SQLITE_RANGE:  // 2nd parameter to sqlite3_bind out of range
-      return absl::StatusCode::kOutOfRange;
+      return error::OUT_OF_RANGE;
     case SQLITE_CANTOPEN:    // Unable to open the database file
     case SQLITE_CONSTRAINT:  // Abort due to constraint violation
     case SQLITE_NOTFOUND:    // Unknown opcode or statement parameter name
     case SQLITE_NOTADB:      // File opened that is not a database file
-      return absl::StatusCode::kInvalidArgument;
+      return error::INVALID_ARGUMENT;
     case SQLITE_CORRUPT:  // The database disk image is malformed
-      return absl::StatusCode::kDataLoss;
+      return error::DATA_LOSS;
     case SQLITE_AUTH:  // Authorization denied
     case SQLITE_PERM:  // Access permission denied
-      return absl::StatusCode::kPermissionDenied;
+      return error::PERMISSION_DENIED;
     case SQLITE_FULL:    // Insertion failed because database is full
     case SQLITE_TOOBIG:  // String or BLOB exceeds size limit
     case SQLITE_NOLFS:   // Uses OS features not supported on host
-      return absl::StatusCode::kResourceExhausted;
+      return error::RESOURCE_EXHAUSTED;
     case SQLITE_BUSY:      // The database file is locked
     case SQLITE_LOCKED:    // A table in the database is locked
     case SQLITE_PROTOCOL:  // Database lock protocol error
     case SQLITE_NOMEM:     // Out of heap or perhaps lookaside memory
-      return absl::StatusCode::kUnavailable;
+      return error::UNAVAILABLE;
     case SQLITE_INTERRUPT:  // Operation terminated by sqlite3_interrupt
-      return absl::StatusCode::kCancelled;
+      return error::CANCELLED;
     case SQLITE_ERROR:   // SQL error or missing database
     case SQLITE_IOERR:   // Some kind of disk I/O error occurred
     case SQLITE_SCHEMA:  // The database schema changed
     default:
-      return absl::StatusCode::kUnknown;
+      return error::UNKNOWN;
   }
 }
 
@@ -83,7 +82,7 @@ sqlite3_stmt* PrepareRawOrDie(sqlite3* db, const char* sql) {
 }
 
 Status SetPragma(Sqlite* db, const char* pragma, const StringPiece& value) {
-  if (value.empty()) return OkStatus();
+  if (value.empty()) return Status::OK();
   for (auto p = value.begin(); p < value.end(); ++p) {
     if (!(('0' <= *p && *p <= '9') || ('A' <= *p && *p <= 'Z') ||
           ('a' <= *p && *p <= 'z') || *p == '-')) {
@@ -105,7 +104,7 @@ const StringPiece GetEnv(const char* var) {
 Status EnvPragma(Sqlite* db, const char* pragma, const char* var) {
   TF_RETURN_WITH_CONTEXT_IF_ERROR(SetPragma(db, pragma, GetEnv(var)), "getenv(",
                                   var, ")");
-  return OkStatus();
+  return Status::OK();
 }
 
 }  // namespace
@@ -130,7 +129,7 @@ Status Sqlite::Open(const string& path, int flags, Sqlite** db) {
   sqlite3_stmt* commit = PrepareRawOrDie(sqlite, "COMMIT");
   sqlite3_stmt* rollback = PrepareRawOrDie(sqlite, "ROLLBACK");
   *db = new Sqlite(sqlite, begin, commit, rollback);
-  Status s = OkStatus();
+  Status s = Status::OK();
   // Up until 2016 the default SQLite page_size was 1024. This ensures
   // the new default regardless of linkage unless configured otherwise.
   s.Update(SetPragma(*db, "page_size", "4096"));
@@ -172,7 +171,7 @@ Status Sqlite::Prepare(const StringPiece& sql, SqliteStatement* stmt) {
                         sql.size(), sql.data());
   }
   *stmt = SqliteStatement(this, ps);
-  return OkStatus();
+  return Status::OK();
 }
 
 Status SqliteStatement::Step(bool* is_done) {
@@ -188,10 +187,10 @@ Status SqliteStatement::Step(bool* is_done) {
   switch (rc) {
     case SQLITE_ROW:
       *is_done = false;
-      return OkStatus();
+      return Status::OK();
     case SQLITE_DONE:
       *is_done = true;
-      return OkStatus();
+      return Status::OK();
     default:
       *is_done = true;
       return PrintfStatus(rc, "Step() failed: [%d] %s: %s", rc, db_->errmsg(),
@@ -211,7 +210,7 @@ Status SqliteStatement::StepOnce() {
   if (TF_PREDICT_FALSE(is_done)) {
     return errors::Internal("No rows returned: ", sql());
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 const SqliteStatement& SqliteStatement::StepOnceOrDie() {
@@ -277,7 +276,7 @@ Status SqliteTransaction::Commit() {
   sqlite3_reset(db_->commit_);
   sqlite3_reset(db_->begin_);
   Begin();
-  return OkStatus();
+  return Status::OK();
 }
 
 }  // namespace tensorflow

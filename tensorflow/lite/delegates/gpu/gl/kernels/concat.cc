@@ -16,12 +16,9 @@ limitations under the License.
 #include "tensorflow/lite/delegates/gpu/gl/kernels/concat.h"
 
 #include <algorithm>
-#include <any>
 #include <cstdint>
 #include <cstring>
-#include <memory>
 #include <string>
-#include <utility>
 #include <vector>
 
 #include "absl/memory/memory.h"
@@ -37,36 +34,46 @@ namespace {
 class AlignedConcatByChannels : public NodeShader {
  public:
   static bool IsSupported(const GenerationContext& ctx) {
-    const auto& attr = std::any_cast<const ConcatAttributes&>(ctx.op_attr);
+    auto attr =
+        absl::any_cast<ConcatAttributes>(ctx.node->operation.attributes);
+    auto inputs = ctx.graph->FindInputs(ctx.node->id);
 
     // Implementation supports concatenation by channels only.
-    if (attr.axis != Axis::CHANNELS) return false;
+    if (attr.axis != Axis::CHANNELS) {
+      return false;
+    }
 
     // Implementation supports concatenation of 2 tensors only.
-    if (ctx.input_shapes.size() != 2) return false;
+    if (inputs.size() != 2) {
+      return false;
+    }
 
     // H and W must be the same for every concatenated tensor.
-    for (int i = 1; i < ctx.input_shapes.size(); i++) {
-      if (ctx.input_shapes[0][1] != ctx.input_shapes[i][1] ||
-          ctx.input_shapes[0][2] != ctx.input_shapes[i][2]) {
+    auto shape0 = inputs[0]->tensor.shape;
+    for (int i = 1; i < inputs.size(); i++) {
+      auto current_shape = inputs[i]->tensor.shape;
+      if (shape0.h != current_shape.h || shape0.w != current_shape.w) {
         return false;
       }
     }
 
     // Channels must be aligned by 4 for every concatenated tensor.
-    for (const auto& shape : ctx.input_shapes) {
-      if (shape[3] % 4 != 0) return false;
+    for (int i = 0; i < inputs.size(); i++) {
+      if (inputs[i]->tensor.shape.c % 4 != 0) {
+        return false;
+      }
     }
 
     return true;
   }
 
-  absl::Status GenerateCode(const GenerationContext& ctx,
-                            GeneratedCode* generated_code) const final {
+  Status GenerateCode(const GenerationContext& ctx,
+                      GeneratedCode* generated_code) const final {
     if (!IsSupported(ctx)) {
-      return absl::InvalidArgumentError(
+      return InvalidArgumentError(
           "This case is not supported by aligned concat");
     }
+    auto inputs = ctx.graph->FindInputs(ctx.node->id);
 
     // Shader below concatenates 2 tensors which channels are aligned by 4
     std::string source = R"(
@@ -78,8 +85,7 @@ class AlignedConcatByChannels : public NodeShader {
       }
 )";
     *generated_code = {
-        /*parameters=*/{
-            {"border", static_cast<int>(ctx.input_shapes[0][3]) / 4}},
+        /*parameters=*/{{"border", inputs[0]->tensor.shape.c / 4}},
         /*objects=*/{},
         /*shared_variables=*/{},
         /*workload=*/uint3(),
@@ -88,25 +94,32 @@ class AlignedConcatByChannels : public NodeShader {
         /*input=*/IOStructure::ONLY_DEFINITIONS,
         /*output=*/IOStructure::AUTO,
     };
-    return absl::OkStatus();
+    return OkStatus();
   }
 };
 
 class ConcatByAnyChannel : public NodeShader {
  public:
   static bool IsSupported(const GenerationContext& ctx) {
-    const auto& attr = std::any_cast<const ConcatAttributes&>(ctx.op_attr);
+    auto attr =
+        absl::any_cast<ConcatAttributes>(ctx.node->operation.attributes);
+    auto inputs = ctx.graph->FindInputs(ctx.node->id);
 
     // Implementation supports concatenation by channels only.
-    if (attr.axis != Axis::CHANNELS) return false;
+    if (attr.axis != Axis::CHANNELS) {
+      return false;
+    }
 
     // Implementation supports concatenation of more that 1 tensors only.
-    if (ctx.input_shapes.size() <= 1) return false;
+    if (inputs.size() <= 1) {
+      return false;
+    }
 
     // H and W must be the same for every concatenated tensor.
-    for (int i = 1; i < ctx.input_shapes.size(); i++) {
-      if (ctx.input_shapes[0][1] != ctx.input_shapes[i][1] ||
-          ctx.input_shapes[0][2] != ctx.input_shapes[i][2]) {
+    auto shape0 = inputs[0]->tensor.shape;
+    for (int i = 1; i < inputs.size(); i++) {
+      auto current_shape = inputs[i]->tensor.shape;
+      if (shape0.h != current_shape.h || shape0.w != current_shape.w) {
         return false;
       }
     }
@@ -114,11 +127,14 @@ class ConcatByAnyChannel : public NodeShader {
     return true;
   }
 
-  absl::Status GenerateCode(const GenerationContext& ctx,
-                            GeneratedCode* generated_code) const final {
+  Status GenerateCode(const GenerationContext& ctx,
+                      GeneratedCode* generated_code) const final {
     if (!IsSupported(ctx)) {
-      return absl::UnimplementedError("This case is not supported by concat");
+      return UnimplementedError("This case is not supported by concat");
     }
+
+    auto inputs = ctx.graph->FindInputs(ctx.node->id);
+    auto output = ctx.graph->FindOutputs(ctx.node->id)[0];
 
     std::string code = DeclareVariables();
 
@@ -130,12 +146,12 @@ class ConcatByAnyChannel : public NodeShader {
     // This macros instantiate the variable "var" and
     // reads the value from buffer "buff" by address "addr"
     int t = 0;
-    for (int current_input_id = 0; current_input_id < ctx.input_shapes.size();
+    for (int current_input_id = 0; current_input_id < inputs.size();
          current_input_id++) {
       // Start joining next inout tensor
 
       // Grab channels amount
-      int in_ch = ctx.input_shapes[current_input_id][3];
+      int in_ch = inputs[current_input_id]->tensor.shape.c;
       code += PrintStartMessage(current_input_id, in_ch, already_written);
 
       // Construct the buffer name associated with this tensor
@@ -160,15 +176,13 @@ class ConcatByAnyChannel : public NodeShader {
         /*parameters=*/{},
         /*objects=*/{},
         /*shared_variables=*/{},
-        /*workload=*/
-        uint3(static_cast<int>(ctx.output_shapes[0][2]),
-              static_cast<int>(ctx.output_shapes[0][1]), 1),
+        /*workload=*/uint3(output->tensor.shape.w, output->tensor.shape.h, 1),
         /*workgroup=*/uint3(),
         /*source_code=*/std::move(code),
         /*input=*/IOStructure::ONLY_DEFINITIONS,
         /*output=*/IOStructure::ONLY_DEFINITIONS,
     };
-    return absl::OkStatus();
+    return OkStatus();
   }
 
  private:
@@ -213,7 +227,7 @@ vec4 val = vec4(0.0f);
     // * - you are going to write into these cells
     // @ - you will fill these cells next cycles
     // ^ - first elem you start writing from
-    int blocks_amount = DivideRoundUp<int>(in_ch, 4);
+    int blocks_amount = IntegralDivideRoundUp<int>(in_ch, 4);
     code += "// Aligned case\n";
     code += "// I'm going to make " + std::to_string(blocks_amount) +
             " write(s)\n\n";
@@ -308,18 +322,25 @@ vec4 val = vec4(0.0f);
 class FlatConcatByHeight : public NodeShader {
  public:
   static bool IsSupported(const GenerationContext& ctx) {
-    const auto& attr = std::any_cast<const ConcatAttributes&>(ctx.op_attr);
+    auto attr =
+        absl::any_cast<ConcatAttributes>(ctx.node->operation.attributes);
+    auto inputs = ctx.graph->FindInputs(ctx.node->id);
 
     // Implementation supports concatenation by height only.
-    if (attr.axis != Axis::HEIGHT) return false;
+    if (attr.axis != Axis::HEIGHT) {
+      return false;
+    }
 
     // Implementation supports concatenation of more that 1 tensors only.
-    if (ctx.input_shapes.size() <= 1) return false;
+    if (inputs.size() <= 1) {
+      return false;
+    }
 
     // C and W must be the same for every concatenated tensor.
-    for (int i = 1; i < ctx.input_shapes.size(); i++) {
-      if (ctx.input_shapes[0][3] != ctx.input_shapes[i][3] ||
-          ctx.input_shapes[0][2] != ctx.input_shapes[i][2]) {
+    auto shape0 = inputs[0]->tensor.shape;
+    for (int i = 1; i < inputs.size(); i++) {
+      auto current_shape = inputs[i]->tensor.shape;
+      if (shape0.c != current_shape.c || shape0.w != current_shape.w) {
         return false;
       }
     }
@@ -327,27 +348,28 @@ class FlatConcatByHeight : public NodeShader {
     return true;
   }
 
-  absl::Status GenerateCode(const GenerationContext& ctx,
-                            GeneratedCode* generated_code) const final {
+  Status GenerateCode(const GenerationContext& ctx,
+                      GeneratedCode* generated_code) const final {
+    auto inputs = ctx.graph->FindInputs(ctx.node->id);
     std::string code;
     std::vector<Variable> params;
-    for (int i = 0, shift = 0; i < ctx.input_shapes.size();
-         shift += ctx.input_shapes[i][1], i++) {
+    for (int i = 0, shift = 0; i < inputs.size();
+         shift += inputs[i]->tensor.shape.h, i++) {
       code += "if (";
       if (i != 0) {
         code += "$input_data_" + std::to_string(i - 1) + "_h$ <= gid.y && ";
       }
-      code +=
-          "gid.y < " + std::to_string(shift + ctx.input_shapes[i][1]) + ") {\n";
+      code += "gid.y < " + std::to_string(shift + inputs[i]->tensor.shape.h) +
+              ") {\n";
       code += "if (gid.y - " + std::to_string(shift) + " >= $input_data_" +
               std::to_string(i) + "_h$) return;\n";
       code += "value_0 = $input_data_" + std::to_string(i) +
               "[gid.x, gid.y - " + std::to_string(shift) + ", gid.z]$;\n}\n";
-      if (i != ctx.input_shapes.size() - 1) {
+      if (i != inputs.size() - 1) {
         code += " else ";
       }
       params.push_back({"input_data_" + std::to_string(i) + "_h",
-                        static_cast<int>(ctx.input_shapes[i][1])});
+                        inputs[i]->tensor.shape.h});
     }
 
     *generated_code = {
@@ -360,25 +382,32 @@ class FlatConcatByHeight : public NodeShader {
         /*input=*/IOStructure::ONLY_DEFINITIONS,
         /*output=*/IOStructure::AUTO,
     };
-    return absl::OkStatus();
+    return OkStatus();
   }
 };
 
 class FlatConcatByWidth : public NodeShader {
  public:
   static bool IsSupported(const GenerationContext& ctx) {
-    const auto& attr = std::any_cast<const ConcatAttributes&>(ctx.op_attr);
+    auto attr =
+        absl::any_cast<ConcatAttributes>(ctx.node->operation.attributes);
+    auto inputs = ctx.graph->FindInputs(ctx.node->id);
 
     // Implementation supports concatenation by width only.
-    if (attr.axis != Axis::WIDTH) return false;
+    if (attr.axis != Axis::WIDTH) {
+      return false;
+    }
 
     // Implementation supports concatenation of more that 1 tensors only.
-    if (ctx.input_shapes.size() <= 1) return false;
+    if (inputs.size() <= 1) {
+      return false;
+    }
 
     // C and H must be the same for every concatenated tensor.
-    for (int i = 1; i < ctx.input_shapes.size(); i++) {
-      if (ctx.input_shapes[0][3] != ctx.input_shapes[i][3] ||
-          ctx.input_shapes[0][1] != ctx.input_shapes[i][1]) {
+    auto shape0 = inputs[0]->tensor.shape;
+    for (int i = 1; i < inputs.size(); i++) {
+      auto current_shape = inputs[i]->tensor.shape;
+      if (shape0.c != current_shape.c || shape0.h != current_shape.h) {
         return false;
       }
     }
@@ -386,27 +415,28 @@ class FlatConcatByWidth : public NodeShader {
     return true;
   }
 
-  absl::Status GenerateCode(const GenerationContext& ctx,
-                            GeneratedCode* generated_code) const final {
+  Status GenerateCode(const GenerationContext& ctx,
+                      GeneratedCode* generated_code) const final {
+    auto inputs = ctx.graph->FindInputs(ctx.node->id);
     std::string code;
     std::vector<Variable> params;
-    for (int i = 0, shift = 0; i < ctx.input_shapes.size();
-         shift += ctx.input_shapes[i][2], i++) {
+    for (int i = 0, shift = 0; i < inputs.size();
+         shift += inputs[i]->tensor.shape.w, i++) {
       code += "if (";
       if (i != 0) {
         code += "$input_data_" + std::to_string(i - 1) + "_w$ <= gid.x && ";
       }
-      code +=
-          "gid.x < " + std::to_string(shift + ctx.input_shapes[i][2]) + ") {\n";
+      code += "gid.x < " + std::to_string(shift + inputs[i]->tensor.shape.w) +
+              ") {\n";
       code += "if (gid.x - " + std::to_string(shift) + " >= $input_data_" +
               std::to_string(i) + "_w$) return;\n";
       code += "value_0 = $input_data_" + std::to_string(i) + "[gid.x - " +
               std::to_string(shift) + ", gid.y, gid.z]$;\n}\n";
-      if (i != ctx.input_shapes.size() - 1) {
+      if (i != inputs.size() - 1) {
         code += " else ";
       }
       params.push_back({"input_data_" + std::to_string(i) + "_w",
-                        static_cast<int>(ctx.input_shapes[i][2])});
+                        inputs[i]->tensor.shape.w});
     }
 
     *generated_code = {
@@ -419,22 +449,21 @@ class FlatConcatByWidth : public NodeShader {
         /*input=*/IOStructure::ONLY_DEFINITIONS,
         /*output=*/IOStructure::AUTO,
     };
-    return absl::OkStatus();
+    return OkStatus();
   }
 };
 
 class FlatConcat : public NodeShader {
  public:
-  absl::Status GenerateCode(const GenerationContext& ctx,
-                            GeneratedCode* generated_code) const final {
+  Status GenerateCode(const GenerationContext& ctx,
+                      GeneratedCode* generated_code) const final {
     if (FlatConcatByHeight::IsSupported(ctx)) {
       return flat_concat_by_height_.GenerateCode(ctx, generated_code);
     }
     if (FlatConcatByWidth::IsSupported(ctx)) {
       return flat_concat_by_width_.GenerateCode(ctx, generated_code);
     }
-    return absl::InvalidArgumentError(
-        "This case is not supported by flat concat");
+    return InvalidArgumentError("This case is not supported by flat concat");
   }
 
  private:
@@ -445,15 +474,15 @@ class FlatConcat : public NodeShader {
 }  // namespace
 
 std::unique_ptr<NodeShader> NewAlignedConcatNodeShader() {
-  return std::make_unique<AlignedConcatByChannels>();
+  return absl::make_unique<AlignedConcatByChannels>();
 }
 
 std::unique_ptr<NodeShader> NewConcatNodeShader() {
-  return std::make_unique<ConcatByAnyChannel>();
+  return absl::make_unique<ConcatByAnyChannel>();
 }
 
 std::unique_ptr<NodeShader> NewFlatConcatNodeShader() {
-  return std::make_unique<FlatConcat>();
+  return absl::make_unique<FlatConcat>();
 }
 
 }  // namespace gl

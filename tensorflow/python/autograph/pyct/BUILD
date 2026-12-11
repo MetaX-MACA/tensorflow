@@ -1,283 +1,120 @@
-load("//tensorflow:strict.default.bzl", "py_strict_library", "py_strict_test")
+load("//tensorflow:tensorflow.bzl", "py_test")
 
 package(
-    # copybara:uncomment default_applicable_licenses = ["//tensorflow:license"],
-    licenses = ["notice"],
+    licenses = ["notice"],  # Apache 2.0
 )
 
-py_strict_library(
-    name = "templates",
-    srcs = ["templates.py"],
+exports_files(["LICENSE"])
+
+filegroup(
+    name = "all_files",
+    srcs = glob(
+        ["**/*"],
+        exclude = [
+            "**/METADATA",
+            "**/OWNERS",
+        ],
+    ),
+    visibility = ["//tensorflow:__subpackages__"],
+)
+
+py_library(
+    name = "pyct",
+    srcs = [
+        "__init__.py",
+        "anno.py",
+        "ast_util.py",
+        "cfg.py",
+        "compiler.py",
+        "errors.py",
+        "inspect_utils.py",
+        "origin_info.py",
+        "parser.py",
+        "pretty_printer.py",
+        "qual_names.py",
+        "templates.py",
+        "transformer.py",
+    ],
+    srcs_version = "PY2AND3",
     visibility = ["//visibility:public"],
     deps = [
-        ":anno",
-        ":ast_util",
-        ":parser",
-        ":qual_names",
+        "//tensorflow/python/autograph/pyct/common_transformers",
+        "@astor_archive//:astor",
         "@gast_archive//:gast",
-    ],
-)
-
-py_strict_library(
-    name = "transpiler",
-    srcs = ["transpiler.py"],
-    visibility = ["//visibility:public"],
-    deps = [
-        ":cache",
-        ":inspect_utils",
-        ":loader",
-        ":naming",
-        ":origin_info",
-        ":parser",
-        ":templates",
-        ":transformer",
-        "//tensorflow/python/autograph/utils:ag_logging",
-        "@gast_archive//:gast",
-    ],
-)
-
-py_strict_library(
-    name = "ast_util",
-    srcs = ["ast_util.py"],
-    visibility = ["//visibility:public"],
-    deps = [
-        ":anno",
-        ":parser",
-        ":qual_names",
-        "@gast_archive//:gast",
-    ],
-)
-
-py_strict_library(
-    name = "loader",
-    srcs = ["loader.py"],
-    visibility = ["//visibility:public"],
-    deps = [
-        ":origin_info",
-        ":parser",
-    ],
-)
-
-py_strict_library(
-    name = "gast_util",
-    srcs = ["gast_util.py"],
-    visibility = ["//visibility:public"],
-    deps = ["@gast_archive//:gast"],
-)
-
-py_strict_library(
-    name = "__init__",
-    srcs = ["__init__.py"],
-    visibility = ["//visibility:public"],
-)
-
-py_strict_library(
-    name = "parser",
-    srcs = ["parser.py"],
-    visibility = ["//visibility:public"],
-    deps = [
-        ":errors",
-        ":inspect_utils",
-        "//tensorflow/python/util:tf_inspect",
-        "@astunparse_archive//:astunparse",
-        "@gast_archive//:gast",
-    ],
-)
-
-py_strict_library(
-    name = "naming",
-    srcs = ["naming.py"],
-    visibility = ["//visibility:public"],
-    deps = [":qual_names"],
-)
-
-py_strict_library(
-    name = "inspect_utils",
-    srcs = ["inspect_utils.py"],
-    visibility = ["//visibility:public"],
-    deps = ["//tensorflow/python/util:tf_inspect"],
-)
-
-py_strict_library(
-    name = "origin_info",
-    srcs = ["origin_info.py"],
-    visibility = ["//visibility:public"],
-    deps = [
-        ":anno",
-        ":ast_util",
-        ":parser",
-        ":pretty_printer",
-        "//tensorflow/python/util:tf_inspect",
-        "@gast_archive//:gast",
-    ],
-)
-
-py_strict_library(
-    name = "anno",
-    srcs = ["anno.py"],
-    visibility = ["//visibility:public"],
-    deps = ["@gast_archive//:gast"],
-)
-
-py_strict_library(
-    name = "errors",
-    srcs = ["errors.py"],
-    visibility = ["//visibility:public"],
-)
-
-py_strict_library(
-    name = "transformer",
-    srcs = ["transformer.py"],
-    visibility = ["//visibility:public"],
-    deps = [
-        ":anno",
-        ":parser",
-        ":pretty_printer",
-        ":templates",
-        "@gast_archive//:gast",
-    ],
-)
-
-py_strict_library(
-    name = "qual_names",
-    srcs = ["qual_names.py"],
-    visibility = ["//visibility:public"],
-    deps = [
-        ":anno",
-        ":parser",
-        "@gast_archive//:gast",
-    ],
-)
-
-py_strict_library(
-    name = "cfg",
-    srcs = ["cfg.py"],
-    visibility = ["//visibility:public"],
-    deps = [
-        ":anno",
-        "@astunparse_archive//:astunparse",
-        "@gast_archive//:gast",
-    ],
-)
-
-py_strict_library(
-    name = "error_utils",
-    srcs = ["error_utils.py"],
-    visibility = ["//visibility:public"],
-    deps = [
-        ":origin_info",
-        "//tensorflow/python/util:traceback_utils",
-    ],
-)
-
-py_strict_library(
-    name = "cache",
-    srcs = ["cache.py"],
-    visibility = ["//visibility:public"],
-)
-
-py_strict_library(
-    name = "pretty_printer",
-    srcs = ["pretty_printer.py"],
-    visibility = ["//visibility:public"],
-    deps = [
-        "@gast_archive//:gast",
+        "@six_archive//:six",
         "@termcolor_archive//:termcolor",
     ],
 )
 
-py_strict_test(
+py_test(
     name = "anno_test",
     srcs = ["anno_test.py"],
     python_version = "PY3",
-    srcs_version = "PY3",
+    srcs_version = "PY2AND3",
     deps = [
-        ":anno",
+        ":pyct",
         "//tensorflow/python:client_testlib",
     ],
 )
 
-py_strict_test(
+py_test(
     name = "ast_util_test",
     srcs = ["ast_util_test.py"],
     python_version = "PY3",
-    srcs_version = "PY3",
+    srcs_version = "PY2AND3",
     deps = [
-        ":anno",
-        ":ast_util",
-        ":loader",
-        ":parser",
-        ":pretty_printer",
-        ":qual_names",
+        ":pyct",
         "//tensorflow/python:client_testlib",
         "@gast_archive//:gast",
     ],
 )
 
-py_strict_test(
-    name = "cache_test",
-    srcs = ["cache_test.py"],
-    python_version = "PY3",
-    srcs_version = "PY3",
-    deps = [
-        ":cache",
-        "//tensorflow/python:client_testlib",
-    ],
-)
-
-py_strict_test(
+py_test(
     name = "cfg_test",
     srcs = ["cfg_test.py"],
     python_version = "PY3",
-    srcs_version = "PY3",
+    srcs_version = "PY2AND3",
     deps = [
-        ":cfg",
-        ":parser",
+        ":pyct",
         "//tensorflow/python:client_testlib",
         "@gast_archive//:gast",
     ],
 )
 
-py_strict_test(
-    name = "loader_test",
-    srcs = ["loader_test.py"],
+py_test(
+    name = "compiler_test",
+    srcs = ["compiler_test.py"],
     python_version = "PY3",
-    srcs_version = "PY3",
+    srcs_version = "PY2AND3",
     deps = [
-        ":ast_util",
-        ":loader",
-        ":parser",
-        ":pretty_printer",
+        ":pyct",
         "//tensorflow/python:client_testlib",
-        "//tensorflow/python/util:tf_inspect",
         "@gast_archive//:gast",
     ],
 )
 
-py_strict_test(
-    name = "error_utils_test",
-    srcs = ["error_utils_test.py"],
+py_test(
+    name = "errors_test",
+    srcs = ["errors_test.py"],
     python_version = "PY3",
-    srcs_version = "PY3",
+    srcs_version = "PY2AND3",
     deps = [
-        ":error_utils",
-        ":origin_info",
+        ":pyct",
         "//tensorflow/python:client_testlib",
+        "@gast_archive//:gast",
     ],
 )
 
-py_strict_test(
+py_test(
     name = "inspect_utils_test",
     srcs = ["inspect_utils_test.py"],
     python_version = "PY3",
-    srcs_version = "PY3",
+    srcs_version = "PY2AND3",
     deps = [
-        ":inspect_utils",
+        ":pyct",
         "//tensorflow/python:client_testlib",
-        "//tensorflow/python/autograph/pyct/testing:basic_definitions",
-        "//tensorflow/python/autograph/pyct/testing:decorators",
-        "//tensorflow/python/framework:constant_op",
-        "//tensorflow/python/lib:__init__",
+        "//tensorflow/python/autograph/pyct/testing",
+        "@gast_archive//:gast",
     ],
 )
 
@@ -287,111 +124,71 @@ sh_test(
     tags = ["no_oss"],
 )
 
-py_strict_test(
-    name = "naming_test",
-    srcs = ["naming_test.py"],
-    python_version = "PY3",
-    srcs_version = "PY3",
-    deps = [
-        ":naming",
-        "//tensorflow/python:client_testlib",
-    ],
-)
-
-py_strict_test(
+py_test(
     name = "origin_info_test",
     srcs = ["origin_info_test.py"],
     python_version = "PY3",
-    srcs_version = "PY3",
+    srcs_version = "PY2AND3",
     deps = [
-        ":anno",
-        ":inspect_utils",
-        ":origin_info",
-        ":parser",
+        ":pyct",
         "//tensorflow/python:client_testlib",
-        "//tensorflow/python/autograph/pyct/testing:basic_definitions",
-        "//tensorflow/python/util:tf_inspect",
+        "//tensorflow/python/autograph/pyct/testing",
     ],
 )
 
-py_strict_test(
+py_test(
     name = "parser_test",
     srcs = ["parser_test.py"],
     python_version = "PY3",
-    srcs_version = "PY3",
+    srcs_version = "PY2AND3",
     deps = [
-        ":ast_util",
-        ":errors",
-        ":parser",
-        ":pretty_printer",
+        ":pyct",
         "//tensorflow/python:client_testlib",
-        "@gast_archive//:gast",
     ],
 )
 
-py_strict_test(
+py_test(
     name = "pretty_printer_test",
     srcs = ["pretty_printer_test.py"],
     python_version = "PY3",
-    srcs_version = "PY3",
+    srcs_version = "PY2AND3",
     deps = [
-        ":pretty_printer",
+        ":pyct",
         "//tensorflow/python:client_testlib",
     ],
 )
 
-py_strict_test(
+py_test(
     name = "qual_names_test",
     srcs = ["qual_names_test.py"],
     python_version = "PY3",
-    srcs_version = "PY3",
+    srcs_version = "PY2AND3",
     deps = [
-        ":anno",
-        ":parser",
-        ":qual_names",
+        ":pyct",
         "//tensorflow/python:client_testlib",
     ],
 )
 
-py_strict_test(
+py_test(
     name = "templates_test",
     srcs = ["templates_test.py"],
     python_version = "PY3",
-    srcs_version = "PY3",
+    srcs_version = "PY2AND3",
     deps = [
-        ":loader",
-        ":parser",
-        ":qual_names",
-        ":templates",
+        ":pyct",
         "//tensorflow/python:client_testlib",
         "@absl_py//absl/testing:parameterized",
         "@gast_archive//:gast",
     ],
 )
 
-py_strict_test(
+py_test(
     name = "transformer_test",
     srcs = ["transformer_test.py"],
     python_version = "PY3",
-    srcs_version = "PY3",
+    srcs_version = "PY2AND3",
     deps = [
-        ":anno",
-        ":origin_info",
-        ":parser",
-        ":transformer",
-        "//tensorflow/python:client_testlib",
-        "@gast_archive//:gast",
-    ],
-)
-
-py_strict_test(
-    name = "transpiler_test",
-    srcs = ["transpiler_test.py"],
-    python_version = "PY3",
-    srcs_version = "PY3",
-    deps = [
-        ":transformer",
-        ":transpiler",
+        ":pyct",
         "//tensorflow/python:client_testlib",
         "@gast_archive//:gast",
     ],

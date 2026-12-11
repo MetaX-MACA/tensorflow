@@ -37,6 +37,7 @@ class KernelDefBuilder {
   // Required: specify the type of device this kernel supports.
   // Returns *this.
   KernelDefBuilder& Device(const char* device_type);
+  //  KernelDefBuilder& Device(DeviceType device_type);
 
   // Specify that this kernel supports a limited set of values for a
   // particular type or list(type) attr (a further restriction than
@@ -63,7 +64,7 @@ class KernelDefBuilder {
   // Like TypeConstraint, but (a) gets the type from a template parameter
   // and (b) only supports a constraint to a single type.
   template <class T>
-  KernelDefBuilder& TypeConstraint(const char* attr_name) TF_ATTRIBUTE_NOINLINE;
+  KernelDefBuilder& TypeConstraint(const char* attr_name);
   // TODO(josh11b): Support other types of attr constraints as needed.
 
   // Specify that this kernel requires/provides an input/output arg
@@ -76,7 +77,7 @@ class KernelDefBuilder {
   KernelDefBuilder& Label(const char* label);
 
   // Specify a priority number for this kernel.
-  KernelDefBuilder& Priority(int32_t priority);
+  KernelDefBuilder& Priority(int32 priority);
 
   // Returns a pointer to a KernelDef with fields set based on the
   // above calls to this instance.

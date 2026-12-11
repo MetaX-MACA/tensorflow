@@ -14,6 +14,10 @@
 # =============================================================================
 """Tests for python.compiler.xla.xla."""
 
+from __future__ import absolute_import
+from __future__ import division
+from __future__ import print_function
+
 from absl.testing import parameterized
 
 from tensorflow.python import summary
@@ -29,7 +33,6 @@ from tensorflow.python.ops import logging_ops
 from tensorflow.python.ops import math_ops
 from tensorflow.python.ops import state_ops
 from tensorflow.python.ops import variable_scope
-from tensorflow.python.ops import while_loop
 from tensorflow.python.platform import test
 from tensorflow.python.tpu import tpu_feed
 
@@ -109,7 +112,7 @@ class XLACompileContextTest(test.TestCase, parameterized.TestCase):
 
     context = self.create_test_xla_compile_context()
     context.Enter()
-    with self.assertRaisesRegex(
+    with self.assertRaisesRegexp(
         NotImplementedError, 'Non-resource Variables are not supported inside '
         r'XLA computations \(operator name: Assign\)'):
       state_ops.assign(a, a + 1)
@@ -123,8 +126,8 @@ class XLACompileContextTest(test.TestCase, parameterized.TestCase):
 
     context2 = self.create_test_xla_compile_context()
     context2.Enter()
-    with self.assertRaisesRegex(ValueError,
-                                'XLA compiled computations cannot be nested'):
+    with self.assertRaisesRegexp(ValueError,
+                                 'XLA compiled computations cannot be nested'):
       constant_op.constant(1)
     context2.Exit()
     context1.Exit()
@@ -168,7 +171,7 @@ class XLACompileContextTest(test.TestCase, parameterized.TestCase):
       self.assertNotIn(op1.op, op3.op.control_inputs)
       return op3
 
-    while_loop.while_loop(
+    control_flow_ops.while_loop(
         cond=lambda i: math_ops.less(i, 10), body=while_body, loop_vars=[i])
 
   @test_util.build_as_function_and_v1_graph
@@ -214,8 +217,6 @@ class XLACompileContextTest(test.TestCase, parameterized.TestCase):
 class XlaCompileTest(test.TestCase):
 
   @test_util.run_v2_only
-  @test_util.disable_tfrt(
-      'Legacy XLA test. It depends on EncapsulateXlaComputationsPass.')
   def test_xla_compile_eager(self):
     """Tests that xla.compile raises proper exception when used eagerly."""
 
@@ -224,8 +225,6 @@ class XlaCompileTest(test.TestCase):
 
     self.assertEqual(self.evaluate(xla.compile(computation, [1, 2])[0]), 3)
 
-  @test_util.disable_tfrt(
-      'Legacy XLA test. It depends on EncapsulateXlaComputationsPass.')
   def test_xla_compile_in_function(self):
     """Tests that xla.compile works in tf.function."""
 
@@ -239,8 +238,6 @@ class XlaCompileTest(test.TestCase):
 
     self.assertEqual(self.evaluate(func_wrapper(1))[0], 2)
 
-  @test_util.disable_tfrt(
-      'Legacy XLA test. It depends on EncapsulateXlaComputationsPass.')
   def test_xla_compile_write_variable_in_function(self):
     """Tests that xla.compile works with variable in tf.function."""
     a = variable_scope.get_variable(

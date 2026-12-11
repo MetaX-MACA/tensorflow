@@ -16,14 +16,13 @@ limitations under the License.
 #include "tensorflow/core/kernels/cwise_ops_common.h"
 
 namespace tensorflow {
-REGISTER6(UnaryOp, CPU, "Atan", functor::atan, Eigen::half, bfloat16, float,
-          double, complex64, complex128);
+REGISTER2(UnaryOp, CPU, "Atan", functor::atan, float, double);
 
 #if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
-#if !defined(MLIR_GENERATED_GPU_KERNELS_ENABLED)
-REGISTER3(UnaryOp, GPU, "Atan", functor::atan, Eigen::half, float, double);
-#endif
-REGISTER(UnaryOp, GPU, "Atan", functor::atan, bfloat16)
+REGISTER2(UnaryOp, GPU, "Atan", functor::atan, float, double);
 #endif
 
+#if TENSORFLOW_USE_SYCL
+REGISTER2(UnaryOp, SYCL, "Atan", functor::atan, float, double);
+#endif  // TENSORFLOW_USE_SYCL
 }  // namespace tensorflow

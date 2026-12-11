@@ -17,20 +17,23 @@ limitations under the License.
 #define TENSORFLOW_COMPILER_XLA_SERVICE_BFLOAT16_PROPAGATION_H_
 
 #include <memory>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_instruction.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_module.h"
-#include "tensorflow/compiler/xla/service/float_support.h"
+#include "tensorflow/compiler/xla/service/bfloat16_support.h"
 #include "tensorflow/compiler/xla/service/hlo_dataflow_analysis.h"
+#include "tensorflow/compiler/xla/service/hlo_instruction.h"
+#include "tensorflow/compiler/xla/service/hlo_module.h"
 #include "tensorflow/compiler/xla/service/hlo_pass_interface.h"
+#include "tensorflow/core/lib/hash/hash.h"
 
 namespace xla {
 
 // HLO pass which reduces the precision of some HLO instructions to BF16
-// according to the backend-specific FloatSupport rule provided by the
+// according to the backend-specific BFloat16Support rule provided by the
 // caller.
 //
 // This pass can be used to reduce instruction precision without affecting the
@@ -44,10 +47,10 @@ namespace xla {
 // !!! WARNING !!! This pass can introduce mixed precision in individual HLOs,
 // which has two issues:
 //
-// 1) It does not guarantee to respect the passed-in FloatSupport
+// 1) It does not guarantee to respect the passed-in BFloat16Support
 // specification in terms of mixed precision, so the backend may not support an
 // HLO that has mixed precision produced by this pass. To address this issue,
-// run FloatNormalization with the same FloatSupport after this pass.
+// run BFloat16Normalization with the same BFloat16Support after this pass.
 //
 // 2) In general, mixed precision may break the assumptions of some other HLO
 // passes even if the specific backend supports the individual HLOs. Such
@@ -59,7 +62,7 @@ namespace xla {
 // pass.
 class BFloat16Propagation : public HloModulePass {
  public:
-  explicit BFloat16Propagation(const FloatSupport* bfloat16_support);
+  explicit BFloat16Propagation(const BFloat16Support* bfloat16_support);
 
   ~BFloat16Propagation() override = default;
 
@@ -67,23 +70,16 @@ class BFloat16Propagation : public HloModulePass {
 
   // Runs the pass on the given module. Returns whether the module was changed
   // (precision reductions were added).
-  using HloPassInterface::Run;
-  StatusOr<bool> Run(
-      HloModule* module,
-      const absl::flat_hash_set<absl::string_view>& execution_threads) override;
-
-  // Returns whether we should avoid changing the precision of inst regardless
-  // of the producers and users.
-  virtual bool ShouldKeepPrecisionUnchanged(const HloInstruction* inst);
-
-  // Determines whether we should consider changing the precision of the given
-  // instruction in the forward pass.
-  virtual bool InstructionIsCandidateForBF16Output(HloInstruction* hlo);
+  StatusOr<bool> Run(HloModule* module) override;
 
  private:
   // ***************************
   // Function called and state produced by the forward analysis pass (from
   // parameters to root) that determines the candidate HLOs to use BF16 outputs.
+
+  // Determines whether we should consider changing the precision of the given
+  // instruction in the forward pass.
+  bool InstructionIsCandidateForBF16Output(HloInstruction* hlo);
 
   // The set of instructions to consider using bfloat16, computed in the forward
   // pass.
@@ -114,11 +110,6 @@ class BFloat16Propagation : public HloModulePass {
   // Precondition: hlo->opcode() == kWhile
   void DetermineWhileComputationsPrecision(HloInstruction* while_hlo);
 
-  // Special handling in the opportunity-finding pass for conditional branches.
-  //
-  // Precondition: hlo->opcode() == kConditional
-  void DetermineConditionalComputationsPrecision(HloInstruction* cond);
-
   // The set of HloInstructions that have been visited in the
   // opportunity-finding pass.
   absl::flat_hash_set<const HloInstruction*>
@@ -135,9 +126,7 @@ class BFloat16Propagation : public HloModulePass {
   // Adjusts the output shapes of HloInstructions such that if two
   // HloInstructions have aliasing buffers in their outputs, they must have the
   // same precision.
-  void ResolveInconsistencyOfAliasingBuffers(
-      HloModule* module,
-      const absl::flat_hash_set<absl::string_view>& execution_threads);
+  void ResolveInconsistencyOfAliasingBuffers(HloModule* module);
 
   // Resolves inconsistency of aliasing buffers for the given computation, and
   // recursively runs on a while instruction's condition and body until a fixed
@@ -159,21 +148,15 @@ class BFloat16Propagation : public HloModulePass {
 
   // Resolves inconsistencies introduced by this pass for fusions with
   // tuple-type output.
-  Status ResolveInconsistentFusions(
-      HloModule* module,
-      const absl::flat_hash_set<absl::string_view>& execution_threads);
+  Status ResolveInconsistentFusions(HloModule* module);
 
   // Converts the literals in kConstant HLOs which have their types changed to
   // BF16 by this pass.
-  Status ResolveConvertedConstants(
-      HloModule* module,
-      const absl::flat_hash_set<absl::string_view>& execution_threads);
+  Status ResolveConvertedConstants(HloModule* module);
 
   // Skips no-op conversions (same source and target shapes) that can be
   // produced this pass, i.e., replaces them in their uses with their operands.
-  Status SkipNoopConversions(
-      HloModule* module,
-      const absl::flat_hash_set<absl::string_view>& execution_threads);
+  Status SkipNoopConversions(HloModule* module);
 
   // ***************************
   // Functions called and state used by two or more passes.
@@ -205,7 +188,7 @@ class BFloat16Propagation : public HloModulePass {
 
   // Mapping from each HloComputation to the number of callers to it in the
   // module. Populated at the beginning of this pass.
-  absl::flat_hash_map<const HloComputation*, int64_t> caller_counts_;
+  absl::flat_hash_map<const HloComputation*, int64> caller_counts_;
 
   // We first store the potential F32-to-BF16 changes to changes_to_bf16_, which
   // are subject to further adjustment, then finally applied to the HLOs. This
@@ -220,7 +203,7 @@ class BFloat16Propagation : public HloModulePass {
   // Whether the last processed HLO module has been changed by this pass.
   bool changed_ = false;
 
-  const FloatSupport* bfloat16_support_;
+  const BFloat16Support* bfloat16_support_;
   std::unique_ptr<HloDataflowAnalysis> dataflow_;
 };
 

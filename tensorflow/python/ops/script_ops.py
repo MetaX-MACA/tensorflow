@@ -15,6 +15,10 @@
 """Script Language Operators."""
 
 # pylint: disable=g-bad-name
+from __future__ import absolute_import
+from __future__ import division
+from __future__ import print_function
+
 import threading
 
 # Used by py_util.cc to get tracebacks.
@@ -22,32 +26,20 @@ import traceback  # pylint: disable=unused-import
 import weakref
 
 import numpy as np
+import six
 
-from tensorflow.python.autograph.impl import api as autograph
+from tensorflow.python import pywrap_tensorflow
 from tensorflow.python.eager import backprop
-from tensorflow.python.eager import backprop_util
 from tensorflow.python.eager import context
-from tensorflow.python.eager import record
-from tensorflow.python.framework import composite_tensor
 from tensorflow.python.framework import constant_op
-from tensorflow.python.framework import dtypes
-from tensorflow.python.framework import func_graph
 from tensorflow.python.framework import function
 from tensorflow.python.framework import ops
-from tensorflow.python.framework import tensor_spec
-from tensorflow.python.framework import type_spec
-from tensorflow.python.lib.core import _pywrap_py_func
-from tensorflow.python.ops import autograph_ops  # pylint: disable=unused-import
 from tensorflow.python.ops import gen_script_ops
 from tensorflow.python.ops import resource_variable_ops
 from tensorflow.python.util import compat
 from tensorflow.python.util import deprecation
-from tensorflow.python.util import dispatch
 from tensorflow.python.util import nest
-from tensorflow.python.util import tf_inspect
-from tensorflow.python.util import variable_utils
 from tensorflow.python.util.tf_export import tf_export
-
 
 # Map from EagerPyFunc token to tuple (tape, eager args, eager outputs);
 # used for differentiation.
@@ -67,7 +59,7 @@ def _maybe_copy_to_context_device(tensor, device_name):
     return tensor._copy()  # pylint: disable=protected-access
 
 
-class EagerFunc:
+class EagerFunc(object):
   """A wrapper for a function owned by an EagerPyFunc."""
 
   def __init__(self, func, Tout, is_grad_func):
@@ -83,15 +75,6 @@ class EagerFunc:
     self._func = func
     self._out_dtypes = Tout
     self._is_grad_func = is_grad_func
-    self._support_graph_mode_gradient = False
-
-  def set_support_graph_mode_gradient(self):
-    """Indicates the object shall support gradient ops.
-
-    This function is internally used by _EagerPyFuncGrad to support
-    graph mode gradient of EagerFunc via tf.gradient().
-    """
-    self._support_graph_mode_gradient = True
 
   def _convert(self, value, dtype):
     """Converts `value` to a tensor of type `dtype`, with error checking.
@@ -102,7 +85,7 @@ class EagerFunc:
 
     Returns:
       A tensor of type `dtype`, or a zeros tensor if value is None and
-      this function is in fact a gradient function.
+      this function is in fact a grdient function.
 
     Raises:
       RuntimeError: if `value` is a variable.
@@ -114,10 +97,10 @@ class EagerFunc:
           "Only numeric data structures like Tensors or NumPy arrays should "
           "be returned; to return the value of a variable, make sure to obtain "
           "the Tensor backing it by calling `.read_value()` on the variable in "
-          f"question: {value}")
+          "question: %s" % value)
     if value is None and self._is_grad_func:
       # Gradient functions may legitimately return a list that contains
-      # both Tensors and Python Nones. Unfortunately this breaks the
+      # both Tensors and Python Nones. Unfortuantely this breaks the
       # OpKernel, so for now we replace None objects with zeros, which is
       # mathematically correct but will prevent short-circuiting gradient
       # computations.
@@ -128,26 +111,14 @@ class EagerFunc:
     return ops.convert_to_tensor(value, dtype=dtype)
 
   def __call__(self, device, token, args):
-    """Calls `self._func` in eager mode, recording the tape if needed."""
-    use_tape_cache = (
-        self._support_graph_mode_gradient or record.could_possibly_record())
-
-    if use_tape_cache:
-      with backprop.GradientTape() as tape:
-        for tensor in args:
-          for t in nest.flatten(tensor):
-            if backprop_util.IsTrainable(t):
-              tape.watch(t)
-        outputs = self._call(device, args)
-      tape_cache[compat.as_bytes(token)] = (tape, args, outputs)
-    else:
-      outputs = self._call(device, args)
-
-    return outputs
-
-  def _call(self, device, args):
     """Passes `args` to `self._func`, which is executed eagerly."""
-    with context.eager_mode():
+
+    with context.eager_mode(), backprop.GradientTape() as tape:
+      # Only watch tensors with a floating dtype.
+      for tensor in args:
+        for t in nest.flatten(tensor):
+          if t.dtype.is_floating:
+            tape.watch(t)
       ret = self._func(*args)
       # copy the returned tensors to the PyFunc op's device if necessary.
       device_name = device
@@ -167,10 +138,11 @@ class EagerFunc:
         else:
           outputs = _maybe_copy_to_context_device(
               self._convert(ret, dtype=self._out_dtypes[0]), device_name)
+    tape_cache[compat.as_bytes(token)] = (tape, args, outputs)
     return outputs
 
 
-class FuncRegistry:
+class FuncRegistry(object):
   """A helper class to keep track of registered py functions.
 
   FuncRegistry keeps a map from unique tokens (string) to python
@@ -201,10 +173,6 @@ class FuncRegistry:
   def remove(self, token):
     """Removes the registered function corresponding to `token`."""
     self._funcs.pop(token, None)
-
-  def get(self, token, default=None):
-    """Gets the registered function corresponding to `token`."""
-    return self._funcs.get(token, default)
 
   @staticmethod
   def _convert(value, dtype=None):
@@ -251,10 +219,9 @@ class FuncRegistry:
     Raises:
       ValueError: if no function is registered for `token`.
     """
-    func = self.get(token, None)
+    func = self._funcs.get(token, None)
     if func is None:
-      raise ValueError(f"Could not find callback with key={token} in the "
-                       "registry.")
+      raise ValueError("callback %s is not found" % token)
     if isinstance(func, EagerFunc):
       # NB: Different invocations of the same py_func will share the same
       # token, and the entries they stash in the tape_cache will collide.
@@ -268,7 +235,7 @@ class FuncRegistry:
       ret = func(*args)
       # Strings seem to lead to a memory leak here if they're not wrapped in a
       # list.
-      if isinstance(ret, bytes):
+      if isinstance(ret, six.binary_type):
         ret = [ret]
       # Ensures that we return either a single numpy array or a list of numpy
       # arrays.
@@ -292,81 +259,53 @@ class FuncRegistry:
 # Global registry for py functions.
 _py_funcs = FuncRegistry()
 
-_pywrap_py_func.initialize_py_trampoline(_py_funcs)
+pywrap_tensorflow.InitializePyTrampoline(_py_funcs)
 
 
 def _internal_py_func(func,
                       inp,
                       Tout,
                       stateful=None,
-                      use_eager_py_func=False,
+                      eager=False,
                       is_grad_func=False,
                       name=None):
   """See documentation for py_func and eager_py_func."""
   if not callable(func):
-    raise ValueError(
-        f"Expected func to be callable. Received func={func} of type "
-        f"{type(func)}.")
+    raise ValueError("Expected func to be callable, got func of type {}".format(
+        type(func)))
 
-  original_func = func
-  func = autograph.do_not_convert(func)
-  inp = variable_utils.convert_variables_to_tensors(list(inp))
+  is_list_or_tuple = False
+  if isinstance(Tout, (list, tuple)):
+    is_list_or_tuple = True
+  else:
+    Tout = [Tout]
 
-  # Normalize Tout.
-  is_list_or_tuple = isinstance(Tout, (list, tuple))
-  Tout = Tout if is_list_or_tuple else [Tout]
-  Tout = [_as_dtype_or_type_spec(t) for t in Tout]
-
-  # Check if we need to handle CompositeTensor inputs or outputs.
-  handle_composite_tensors = (
-      use_eager_py_func and
-      (any(isinstance(v, composite_tensor.CompositeTensor) for v in inp) or
-       any(isinstance(t, type_spec.TypeSpec) for t in Tout)))
-  if handle_composite_tensors:
-    func, inp, Tout, out_structure = _wrap_for_composites(func, inp, Tout)
-
-  if use_eager_py_func:
+  if eager:
     func = EagerFunc(func, Tout, is_grad_func)
-
-  # Tying the registered function's lifetime with the current default graph is
-  # not reliable. For example, Estimator-based binaries may switch graphs in
-  # between model training end evaluation, via saved_model. Those binaries work
-  # because the original function is global, and break once the registered
-  # function is an anonymous lambda, like the one produced by do_not_convert.
-  # To avoid breaking those cases, we attach the wrapper to the original
-  # function so that their lifetime is connected.
-  # TODO(b/144286616): Remove this.
-  if tf_inspect.isfunction(original_func):
-    # Note: this check is needed because original_func may be a descriptor
-    # (https://docs.python.org/3/howto/descriptor.html)
-    # and we can't attach attributes to those.
-    original_func.ag_dnc_wrapper__ = func
 
   token = _py_funcs.insert(func)
   # We tie the registered function's lifetime with the current default graph,
   # i.e., when the current graph is destroyed, we remove its py funcs.
   graph = ops.get_default_graph()
 
-  while True:
-    current_graph = graph
-    if isinstance(graph, function._FuncGraph):  # pylint: disable=protected-access
-      graph = graph._outer_graph  # pylint: disable=protected-access
-    elif isinstance(graph, func_graph.FuncGraph):
-      graph = graph.outer_graph
-    if graph is current_graph:
-      break
+  # pylint: disable=protected-access
+  while isinstance(graph, function._FuncGraph):
+    # If the py_func was declared inside a _FuncGraph, its lifetime should be
+    # bound to that of the outer graph instead.
+    graph = graph._outer_graph
 
   # TODO(zhifengc): Consider adding a Graph method to collect
   # `cleanup` objects in one of its member.
   if not hasattr(graph, "_py_funcs_used_in_graph"):
-    graph._py_funcs_used_in_graph = []  # pylint: disable=protected-access
+    graph._py_funcs_used_in_graph = []
 
   # Store a reference to the function in the graph to ensure it stays alive
   # as long as the graph lives. When the graph is destroyed, the function
   # is left to the garbage collector for destruction as well.
-  graph._py_funcs_used_in_graph.append(func)  # pylint: disable=protected-access
+  graph._py_funcs_used_in_graph.append(func)
+  # pylint: enable=protected-access
 
-  if use_eager_py_func:
+  if eager:
     result = gen_script_ops.eager_py_func(
         input=inp,
         token=token,
@@ -380,11 +319,6 @@ def _internal_py_func(func,
     else:
       result = gen_script_ops.py_func_stateless(
           input=inp, token=token, Tout=Tout, name=name)
-
-  if handle_composite_tensors and Tout:
-    result = nest.pack_sequence_as(
-        out_structure, result, expand_composites=True)
-
   return result if is_list_or_tuple else result[0]
 
 
@@ -400,25 +334,15 @@ def _EagerPyFuncGrad(op, *dy):
     return tape.gradient(eager_outputs, eager_inputs, output_gradients=dy)
 
   with ops.control_dependencies(op.outputs):
-    gradient_op = _internal_py_func(
+    return _internal_py_func(
         func=eagerly_executed_grad,
         inp=dy,
         Tout=[tensor.dtype for tensor in op.inputs],
-        use_eager_py_func=True,
+        eager=True,
         is_grad_func=True)
-
-  if not context.executing_eagerly():
-    # In graph mode, we find the func object from its token and
-    # notify the eager func object it needs to support the gradients.
-    func = _py_funcs.get(token.decode())
-    assert isinstance(func, EagerFunc), (
-        f"EagerPyFuncGrad called on a non-EagerFunc object: {func}.")
-    func.set_support_graph_mode_gradient()
-  return gradient_op
 
 
 @tf_export("py_function")
-@dispatch.add_dispatch_support
 def eager_py_func(func, inp, Tout, name=None):
   """Wraps a python function into a TensorFlow op that executes it eagerly.
 
@@ -438,15 +362,17 @@ def eager_py_func(func, inp, Tout, name=None):
     else:
       return m**2 * (1 - 2 * tf.math.log(m) + tf.math.log(x**2))
 
-  x = tf.constant(1.0)
-  m = tf.constant(2.0)
+  x = tf.compat.v1.placeholder(tf.float32)
+  m = tf.compat.v1.placeholder(tf.float32)
 
-  with tf.GradientTape() as t:
-    t.watch([x, m])
-    y = tf.py_function(func=log_huber, inp=[x, m], Tout=tf.float32)
+  y = tf.py_function(func=log_huber, inp=[x, m], Tout=tf.float32)
+  dy_dx = tf.gradients(y, x)[0]
 
-  dy_dx = t.gradient(y, x)
-  assert dy_dx.numpy() == 2.0
+  with tf.compat.v1.Session() as sess:
+    # The session executes `log_huber` eagerly. Given the feed values below,
+    # it will take the first branch, so `y` evaluates to 1.0 and
+    # `dy_dx` evaluates to 2.0.
+    y, dy_dx = sess.run([y, dy_dx], feed_dict={x: 1.0, m: 2.0})
   ```
 
   You can also use `tf.py_function` to debug your models at runtime
@@ -461,18 +387,14 @@ def eager_py_func(func, inp, Tout, name=None):
   `tf.py_function` is similar in spirit to `tf.compat.v1.py_func`, but unlike
   the latter, the former lets you use TensorFlow operations in the wrapped
   Python function. In particular, while `tf.compat.v1.py_func` only runs on CPUs
-  and wraps functions that take NumPy arrays as inputs and return NumPy arrays
-  as outputs, `tf.py_function` can be placed on GPUs and wraps functions
+  and
+  wraps functions that take NumPy arrays as inputs and return NumPy arrays as
+  outputs, `tf.py_function` can be placed on GPUs and wraps functions
   that take Tensors as inputs, execute TensorFlow operations in their bodies,
   and return Tensors as outputs.
 
-  Note: We recommend to avoid using `tf.py_function` outside of prototyping
-  and experimentation due to the following known limitations:
-
-  * Calling `tf.py_function` will acquire the Python Global Interpreter Lock
-    (GIL) that allows only one thread to run at any point in time. This will
-    preclude efficient parallelization and distribution of the execution of the
-    program.
+  Like `tf.compat.v1.py_func`, `tf.py_function` has the following limitations
+  with respect to serialization and distribution:
 
   * The body of the function (i.e. `func`) will not be serialized in a
     `GraphDef`. Therefore, you should not use this function if you need to
@@ -484,41 +406,23 @@ def eager_py_func(func, inp, Tout, name=None):
     program that calls `tf.py_function()` and you must pin the created
     operation to a device in that server (e.g. using `with tf.device():`).
 
-  * Currently `tf.py_function` is not compatible with XLA. Calling
-    `tf.py_function` inside `tf.function(jit_compile=True)` will raise an
-    error.
 
   Args:
-    func: A Python function that accepts `inp` as arguments, and returns a
-      value (or list of values) whose type is described by `Tout`.
-
-    inp: Input arguments for `func`.  A list whose elements are `Tensor`s or
-      `CompositeTensors` (such as `tf.RaggedTensor`); or a single `Tensor` or
-      `CompositeTensor`.
-
-    Tout: The type(s) of the value(s) returned by `func`.  One of the
-      following.
-
-      * If `func` returns a `Tensor` (or a value that can be converted to a
-        Tensor): the `tf.DType` for that value.
-      * If `func` returns a `CompositeTensor`: The `tf.TypeSpec` for that value.
-      * If `func` returns `None`: the empty list (`[]`).
-      * If `func` returns a list of `Tensor` and `CompositeTensor` values:
-        a corresponding list of `tf.DType`s and `tf.TypeSpec`s for each value.
-
+    func: A Python function which accepts a list of `Tensor` objects having
+      element types that match the corresponding `tf.Tensor` objects in `inp`
+      and returns a list of `Tensor` objects (or a single `Tensor`, or `None`)
+      having element types that match the corresponding values in `Tout`.
+    inp: A list of `Tensor` objects.
+    Tout: A list or tuple of tensorflow data types or a single tensorflow data
+      type if there is only one, indicating what `func` returns; an empty list
+      if no value is returned (i.e., if the return value is `None`).
     name: A name for the operation (optional).
 
   Returns:
-    The value(s) computed by `func`: a `Tensor`, `CompositeTensor`, or list of
-    `Tensor` and `CompositeTensor`; or an empty list if `func` returns `None`.
+    A list of `Tensor` or a single `Tensor` which `func` computes; an empty list
+    if `func` returns None.
   """
-  if ops.executing_eagerly_outside_functions():
-    with ops.device(context.context().host_address_space()):
-      return _internal_py_func(
-          func=func, inp=inp, Tout=Tout, use_eager_py_func=True, name=name)
-
-  return _internal_py_func(
-      func=func, inp=inp, Tout=Tout, use_eager_py_func=True, name=name)
+  return _internal_py_func(func=func, inp=inp, Tout=Tout, eager=True, name=name)
 
 
 def py_func_common(func, inp, Tout, stateful=True, name=None):
@@ -554,30 +458,6 @@ def py_func_common(func, inp, Tout, stateful=True, name=None):
     in that
     server (e.g. using `with tf.device():`).
 
-  Note: It produces tensors of unknown shape and rank as shape inference
-    does not work on arbitrary Python code.
-    If you need the shape, you need to set it based on statically
-    available information.
-
-    E.g.
-    ```python
-    import tensorflow as tf
-    import numpy as np
-
-    def make_synthetic_data(i):
-        return np.cast[np.uint8](i) * np.ones([20,256,256,3],
-                dtype=np.float32) / 10.
-
-    def preprocess_fn(i):
-        ones = tf.py_function(make_synthetic_data,[i],tf.float32)
-        ones.set_shape(tf.TensorShape([None, None, None, None]))
-        ones = tf.image.resize(ones, [224,224])
-        return ones
-
-    ds = tf.data.Dataset.range(10)
-    ds = ds.map(preprocess_fn)
-    ```
-
   Args:
     func: A Python function, which accepts `ndarray` objects as arguments and
       returns a list of `ndarray` objects (or a single `ndarray`). This function
@@ -600,38 +480,9 @@ def py_func_common(func, inp, Tout, stateful=True, name=None):
 
   Returns:
     A list of `Tensor` or a single `Tensor` which `func` computes.
-
-  @compatibility(TF2)
-
-  This name was deprecated and removed in TF2, but `tf.numpy_function` is a
-  near-exact replacement, just drop the `stateful` argument (all
-  `tf.numpy_function` calls are considered stateful). It is compatible with
-  eager execution and `tf.function`.
-
-  `tf.py_function` is a close but not an exact replacement, passing TensorFlow
-  tensors to the wrapped function instead of NumPy arrays, which provides
-  gradients and can take advantage of accelerators.
-
-  Before:
-
-  >>> def fn_using_numpy(x):
-  ...   x[0] = 0.
-  ...   return x
-  >>> tf.compat.v1.py_func(fn_using_numpy, inp=[tf.constant([1., 2.])],
-  ...     Tout=tf.float32, stateful=False)
-  <tf.Tensor: shape=(2,), dtype=float32, numpy=array([0., 2.], dtype=float32)>
-
-  After:
-
-  >>> tf.numpy_function(fn_using_numpy, inp=[tf.constant([1., 2.])],
-  ...     Tout=tf.float32)
-  <tf.Tensor: shape=(2,), dtype=float32, numpy=array([0., 2.], dtype=float32)>
-
-  @end_compatibility
-
   """
   if context.executing_eagerly():
-    result = func(*[np.array(x) for x in inp])
+    result = func(*[x.numpy() for x in inp])
     result = nest.flatten(result)
 
     result = [x if x is None else ops.convert_to_tensor(x) for x in result]
@@ -640,23 +491,8 @@ def py_func_common(func, inp, Tout, stateful=True, name=None):
       result, = result
     return result
 
-  if ops.executing_eagerly_outside_functions():
-    with ops.device(context.context().host_address_space()):
-      return _internal_py_func(
-          func=func,
-          inp=inp,
-          Tout=Tout,
-          stateful=stateful,
-          use_eager_py_func=False,
-          name=name)
-
   return _internal_py_func(
-      func=func,
-      inp=inp,
-      Tout=Tout,
-      stateful=stateful,
-      use_eager_py_func=False,
-      name=name)
+      func=func, inp=inp, Tout=Tout, stateful=stateful, eager=False, name=name)
 
 
 @deprecation.deprecated(
@@ -673,7 +509,6 @@ def py_func_common(func, inp, Tout, stateful=True, name=None):
     stateful argument making all functions stateful.
     """)
 @tf_export(v1=["py_func"])
-@dispatch.add_dispatch_support
 def py_func(func, inp, Tout, stateful=True, name=None):
   return py_func_common(func, inp, Tout, stateful, name=name)
 
@@ -682,162 +517,12 @@ py_func.__doc__ = "%s" % py_func_common.__doc__
 
 
 @tf_export("numpy_function")
-@dispatch.add_dispatch_support
-def numpy_function(func, inp, Tout, stateful=True, name=None):
-  """Wraps a python function and uses it as a TensorFlow op.
-
-  Given a python function `func` wrap this function as an operation in a
-  TensorFlow function. `func` must take numpy arrays as its arguments and
-  return numpy arrays as its outputs.
-
-  The following example creates a TensorFlow graph with `np.sinh()` as an
-  operation in the graph:
-
-  >>> def my_numpy_func(x):
-  ...   # x will be a numpy array with the contents of the input to the
-  ...   # tf.function
-  ...   return np.sinh(x)
-  >>> @tf.function(input_signature=[tf.TensorSpec(None, tf.float32)])
-  ... def tf_function(input):
-  ...   y = tf.numpy_function(my_numpy_func, [input], tf.float32)
-  ...   return y * y
-  >>> tf_function(tf.constant(1.))
-  <tf.Tensor: shape=(), dtype=float32, numpy=1.3810978>
-
-  Comparison to `tf.py_function`:
-  `tf.py_function` and `tf.numpy_function` are very similar, except that
-  `tf.numpy_function` takes numpy arrays, and not `tf.Tensor`s. If you want the
-  function to contain `tf.Tensors`, and have any TensorFlow operations executed
-  in the function be differentiable, please use `tf.py_function`.
-
-  Note: We recommend to avoid using `tf.numpy_function` outside of
-  prototyping and experimentation due to the following known limitations:
-
-  * Calling `tf.numpy_function` will acquire the Python Global Interpreter Lock
-    (GIL) that allows only one thread to run at any point in time. This will
-    preclude efficient parallelization and distribution of the execution of the
-    program. Therefore, you are discouraged to use `tf.numpy_function` outside
-    of prototyping and experimentation.
-
-  * The body of the function (i.e. `func`) will not be serialized in a
-    `tf.SavedModel`. Therefore, you should not use this function if you need to
-    serialize your model and restore it in a different environment.
-
-  * The operation must run in the same address space as the Python program
-    that calls `tf.numpy_function()`. If you are using distributed
-    TensorFlow, you must run a `tf.distribute.Server` in the same process as the
-    program that calls `tf.numpy_function`  you must pin the created
-    operation to a device in that server (e.g. using `with tf.device():`).
-
-  * Currently `tf.numpy_function` is not compatible with XLA. Calling
-    `tf.numpy_function` inside `tf.function(jit_compile=True)` will raise an
-    error.
-
-  * Since the function takes numpy arrays, you cannot take gradients
-    through a numpy_function. If you require something that is differentiable,
-    please consider using tf.py_function.
-
-  Args:
-    func: A Python function, which accepts `numpy.ndarray` objects as arguments
-      and returns a list of `numpy.ndarray` objects (or a single
-      `numpy.ndarray`). This function must accept as many arguments as there are
-      tensors in `inp`, and these argument types will match the corresponding
-      `tf.Tensor` objects in `inp`. The returns `numpy.ndarray`s must match the
-      number and types defined `Tout`.
-      Important Note: Input and output `numpy.ndarray`s of `func` are not
-        guaranteed to be copies. In some cases their underlying memory will be
-        shared with the corresponding TensorFlow tensors. In-place modification
-        or storing `func` input or return values in python datastructures
-        without explicit (np.)copy can have non-deterministic consequences.
-    inp: A list of `tf.Tensor` objects.
-    Tout: A list or tuple of tensorflow data types or a single tensorflow data
-      type if there is only one, indicating what `func` returns.
-    stateful: (Boolean.) Setting this argument to False tells the runtime to
-      treat the function as stateless, which enables certain optimizations.
-      A function is stateless when given the same input it will return the
-      same output and have no side effects; its only purpose is to have a
-      return value.
-      The behavior for a stateful function with the `stateful` argument False
-      is undefined. In particular, caution should be taken when
-      mutating the input arguments as this is a stateful operation.
-    name: (Optional) A name for the operation.
-
-  Returns:
-    Single or list of `tf.Tensor` which `func` computes.
-  """
-  return py_func_common(func, inp, Tout, stateful=stateful, name=name)
+def numpy_function(func, inp, Tout, name=None):
+  return py_func_common(func, inp, Tout, stateful=True, name=name)
 
 
-def _as_dtype_or_type_spec(t):
-  return t if isinstance(t, type_spec.TypeSpec) else dtypes.as_dtype(t)
-
-
-def _wrap_for_composites(func, inp, Tout):
-  """Wraps user inputs to support composite tensors for `py_function`.
-
-  1. Flattens `inp` to a list of Tensors (by flattening any composite tensors).
-  2. Creates a wrapper fuction for `func` that expects flat inputs and:
-     - Packs the inputs into the input structure expected by `func`.
-     - Calls `func` with the packed inputs.
-     - Checks that `func`'s output matches `Tout`.
-     - Flattens func`'s output to a list of Tensors (flattening any composite
-       tensors).
-
-  Args:
-    func: The function to wrap (`func` argument to `py_function`).
-    inp: The input arguments for func (`inp` argument to `py_function`).
-    Tout: The expected output types for func (`Tout` argument to `py_function).
-
-  Returns:
-    A tuple `(func, inp, Tout, out_structure)`, where `func` is the wrapped
-    function, `inp` is the flattened inputs, `Tout` is the list of expected
-    dtypes for the flattened outputs, and `out_structure` is the expected
-    output structure (which can be used to pack the output tensors).
-  """
-  in_structure = [
-      v if isinstance(v, composite_tensor.CompositeTensor) else 1 for v in inp
-  ]
-  inp = nest.flatten_up_to(in_structure, inp, expand_composites=True)
-  out_structure = Tout
-  Tout = [
-      v.dtype if isinstance(v, tensor_spec.TensorSpec) else v
-      for v in nest.flatten(Tout, expand_composites=True)
-  ]
-
-  def wrapped_func(*flat_inp):
-    structured_inp = nest.pack_sequence_as(
-        in_structure, flat_inp, expand_composites=True)
-    out = func(*structured_inp)
-    if not out_structure:
-      return []  # Ignore return value if none is requested/expected.
-    if not isinstance(out, (list, tuple)):
-      out = [out]  # func may return a single value instead of a list.
-    flat_out = []
-    for elt, expected_type in zip(out, out_structure):
-      if (isinstance(expected_type, type_spec.TypeSpec) and
-          not isinstance(expected_type, tensor_spec.TensorSpec)):
-        if not expected_type.is_compatible_with(elt):
-          # pylint: disable=protected-access
-          raise ValueError(
-              f"py_function: func={func} returned {out!r}, "
-              f"which did not match Tout={out_structure!r}.\nIn particular, "
-              f"{elt!r} is not compatible with {expected_type!r}.")
-        flat_out.extend(nest.flatten(elt, expand_composites=True))
-      else:
-        # Pro-actively check if the return value is a composite tensor when
-        # we expect a Tensor.  We would catch this later (when we call
-        # convert_to_tensor), but checking it here lets us give a better
-        # error message.
-        if isinstance(elt, composite_tensor.CompositeTensor):
-          raise ValueError(
-              f"py_function: func={func} returned {out!r}, "
-              f"which did not match Tout={out_structure!r}.\nIn particular, "
-              f"{elt!r} is not a Tensor.")
-        flat_out.append(elt)
-    return flat_out
-
-  return wrapped_func, inp, Tout, out_structure
-
+numpy_function.__doc__ = py_func_common.__doc__.replace("py_func",
+                                                        "numpy_function")
 
 ops.NotDifferentiable("PyFunc")
 ops.NotDifferentiable("PyFuncStateless")

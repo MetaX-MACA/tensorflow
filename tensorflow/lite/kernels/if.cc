@@ -13,21 +13,16 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include <stddef.h>
-
 #include <cstring>
-#include <memory>
-#include <vector>
 
-#include "tensorflow/lite/core/c/builtin_op_data.h"
-#include "tensorflow/lite/core/c/common.h"
+#include "tensorflow/lite/c/builtin_op_data.h"
+#include "tensorflow/lite/c/c_api_internal.h"
 #include "tensorflow/lite/core/subgraph.h"
-#include "tensorflow/lite/kernels/internal/compatibility.h"
 #include "tensorflow/lite/kernels/kernel_util.h"
 
 namespace tflite {
 namespace ops {
-namespace builtin {
+namespace custom {
 namespace if_kernel {
 
 struct OpData {
@@ -53,8 +48,7 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
   TF_LITE_ENSURE(context, node->inputs->size > 0);
 
   // The first input is the condition.
-  const TfLiteTensor* cond;
-  TF_LITE_ENSURE_OK(context, GetInputSafe(context, node, 0, &cond));
+  const TfLiteTensor* cond = GetInput(context, node, 0);
   // Currently only bool is supported.
   // TODO(ycling): Support other types since TensorFlow also support
   // non-bool types as condition.
@@ -85,16 +79,12 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
     for (int i = 0; i < num_inputs; ++i) {
       // The first input of the node is the condition. The indices of the inputs
       // passed to the subgraphs are offset by 1.
-      const TfLiteTensor* input;
-      TF_LITE_ENSURE_OK(context, GetInputSafe(context, node, i + 1, &input));
+      const TfLiteTensor* input = GetInput(context, node, i + 1);
       std::vector<int> dims(input->dims->data,
                             input->dims->data + input->dims->size);
-      TF_LITE_ENSURE_OK(context, subgraph->ResizeInputTensor(i, dims));
+      subgraph->ResizeInputTensor(i, dims);
       TfLiteTensor* subgraph_input = subgraph->tensor(subgraph->inputs()[i]);
-      if (IsDynamicTensor(input)) {
-        SetTensorToDynamic(subgraph_input);
-      }
-      TF_LITE_ENSURE_TYPES_EQ(context, input->type, subgraph_input->type);
+      TF_LITE_ENSURE_EQ(context, input->type, subgraph_input->type);
     }
     // Note: The `Prepare` function is responsible to run `AllocateTensors` on
     // both subgraphs. It's intentionally not to break out of the loop when
@@ -119,8 +109,7 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
   }
 
   for (int i = 0; i < num_outputs; ++i) {
-    TfLiteTensor* output;
-    TF_LITE_ENSURE_OK(context, GetOutputSafe(context, node, i, &output));
+    TfLiteTensor* output = GetOutput(context, node, i);
     if (has_dynamic_output_tensors) {
       SetTensorToDynamic(output);
     } else {
@@ -140,8 +129,7 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
 TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
   const OpData* op_data = reinterpret_cast<OpData*>(node->user_data);
 
-  const TfLiteTensor* cond;
-  TF_LITE_ENSURE_OK(context, GetInputSafe(context, node, 0, &cond));
+  const TfLiteTensor* cond = GetInput(context, node, 0);
   bool cond_value = cond->data.b[0];
 
   Subgraph* this_subgraph = reinterpret_cast<Subgraph*>(context->impl_);
@@ -154,25 +142,16 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
       cond_value ? op_data->then_subgraph_index : op_data->else_subgraph_index;
   Subgraph& active_branch_subgraph =
       *(*subgraphs)[active_branch_subgraph_index];
-
-  // We release memory of the subgraph at the end of evaluation to save memory.
-  // So it's required to call AllocateTensors() for the second run.
-  TF_LITE_ENSURE_OK(context, active_branch_subgraph.AllocateTensors());
-
   for (int i = 0; i < active_branch_subgraph.inputs().size(); ++i) {
-    const TfLiteTensor* input;
-    TF_LITE_ENSURE_OK(context, GetInputSafe(context, node, i + 1, &input));
+    const TfLiteTensor* input = GetInput(context, node, i + 1);
     TfLiteTensor* subgraph_input =
         active_branch_subgraph.tensor(active_branch_subgraph.inputs()[i]);
-
-    if (IsDynamicTensor(subgraph_input)) {
-      TfLiteTensorRealloc(input->bytes, subgraph_input);
-    }
-
     TF_LITE_ENSURE_EQ(context, input->bytes, subgraph_input->bytes);
-    TfLiteTensorCopy(input, subgraph_input);
+    memcpy(subgraph_input->data.raw, input->data.raw, input->bytes);
   }
 
+  // Note: It's guaranteed that the subgraphs' `AllocateTensors` are called
+  // in `Prepare`, so we don't need to do it here again.
   TF_LITE_ENSURE_OK(context, active_branch_subgraph.Invoke());
 
   for (int tensor_index : active_branch_subgraph.outputs()) {
@@ -181,8 +160,7 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
 
   bool has_dynamic_output_tensors = false;
   for (int i = 0; i < node->outputs->size; ++i) {
-    TfLiteTensor* output;
-    TF_LITE_ENSURE_OK(context, GetOutputSafe(context, node, i, &output));
+    TfLiteTensor* output = GetOutput(context, node, i);
     if (IsDynamicTensor(output)) {
       has_dynamic_output_tensors = true;
       break;
@@ -191,8 +169,7 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
 
   if (has_dynamic_output_tensors) {
     for (int i = 0; i < node->outputs->size; ++i) {
-      TfLiteTensor* output;
-      TF_LITE_ENSURE_OK(context, GetOutputSafe(context, node, i, &output));
+      TfLiteTensor* output = GetOutput(context, node, i);
       TfLiteTensor* subgraph_output =
           active_branch_subgraph.tensor(active_branch_subgraph.outputs()[i]);
       TfLiteIntArray* output_size = TfLiteIntArrayCopy(subgraph_output->dims);
@@ -204,25 +181,10 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
   for (int i = 0; i < active_branch_subgraph.outputs().size(); ++i) {
     const TfLiteTensor* subgraph_output =
         active_branch_subgraph.tensor(active_branch_subgraph.outputs()[i]);
-    TfLiteTensor* output;
-    TF_LITE_ENSURE_OK(context, GetOutputSafe(context, node, i, &output));
-
-    if (IsDynamicTensor(output)) {
-      TfLiteTensorRealloc(subgraph_output->bytes, output);
-    }
-
+    TfLiteTensor* output = GetOutput(context, node, i);
     TF_LITE_ENSURE_EQ(context, output->bytes, subgraph_output->bytes);
-    TfLiteTensorCopy(subgraph_output, output);
+    memcpy(output->data.raw, subgraph_output->data.raw, output->bytes);
   }
-
-  // Release memory of subgraphs to save the memory. Though it impacts latency,
-  // actual impacts looks very little, so no additional option is introduced for
-  // the feature until we find a different case.
-  Subgraph* then_subgraph = (*subgraphs)[op_data->then_subgraph_index].get();
-  Subgraph* else_subgraph = (*subgraphs)[op_data->else_subgraph_index].get();
-  TF_LITE_ENSURE_OK(context, then_subgraph->ReleaseMemory());
-  TF_LITE_ENSURE_OK(context, else_subgraph->ReleaseMemory());
-
   return kTfLiteOk;
 }
 
@@ -234,6 +196,6 @@ TfLiteRegistration* Register_IF() {
   return &r;
 }
 
-}  // namespace builtin
+}  // namespace custom
 }  // namespace ops
 }  // namespace tflite

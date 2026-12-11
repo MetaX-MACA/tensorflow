@@ -13,11 +13,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 #include "tensorflow/lite/testing/tokenize.h"
-
 #include <istream>
 #include <string>
-
-#include "tensorflow/lite/string_type.h"
+#include "tensorflow/lite/string.h"
 
 namespace tflite {
 namespace testing {

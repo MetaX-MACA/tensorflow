@@ -86,7 +86,7 @@ Status ReadLabelsFile(const string& file_name, std::vector<string>* result,
   while (result->size() % padding) {
     result->emplace_back();
   }
-  return ::tensorflow::OkStatus();
+  return Status::OK();
 }
 
 static Status ReadEntireFile(tensorflow::Env* env, const string& filename,
@@ -108,7 +108,7 @@ static Status ReadEntireFile(tensorflow::Env* env, const string& filename,
                                         data.size());
   }
   output->scalar<tstring>()() = tstring(data);
-  return ::tensorflow::OkStatus();
+  return Status::OK();
 }
 
 // Given an image file name, read in the data, try to decode it as an image,
@@ -167,8 +167,8 @@ Status ReadTensorFromImageFile(const string& file_name, const int input_height,
       root, dims_expander,
       Const(root.WithOpName("size"), {input_height, input_width}));
   // Subtract the mean and divide by the scale.
-  Div output_op(root.WithOpName(output_name), Sub(root, resized, {input_mean}),
-                {input_std});
+  Div(root.WithOpName(output_name), Sub(root, resized, {input_mean}),
+      {input_std});
 
   // This runs the GraphDef network definition that we've just constructed, and
   // returns the results in the output tensor.
@@ -179,7 +179,7 @@ Status ReadTensorFromImageFile(const string& file_name, const int input_height,
       tensorflow::NewSession(tensorflow::SessionOptions()));
   TF_RETURN_IF_ERROR(session->Create(graph));
   TF_RETURN_IF_ERROR(session->Run({inputs}, {output_name}, {}, out_tensors));
-  return ::tensorflow::OkStatus();
+  return Status::OK();
 }
 
 // Reads a model graph definition from disk, and creates a session object you
@@ -198,7 +198,7 @@ Status LoadGraph(const string& graph_file_name,
   if (!session_create_status.ok()) {
     return session_create_status;
   }
-  return ::tensorflow::OkStatus();
+  return Status::OK();
 }
 
 // Analyzes the output of the Inception graph to retrieve the highest scores and
@@ -209,7 +209,7 @@ Status GetTopLabels(const std::vector<Tensor>& outputs, int how_many_labels,
   using namespace ::tensorflow::ops;  // NOLINT(build/namespaces)
 
   string output_name = "top_k";
-  TopK top_k(root.WithOpName(output_name), outputs[0], how_many_labels);
+  TopK(root.WithOpName(output_name), outputs[0], how_many_labels);
   // This runs the GraphDef network definition that we've just constructed, and
   // returns the results in the output tensors.
   tensorflow::GraphDef graph;
@@ -225,7 +225,7 @@ Status GetTopLabels(const std::vector<Tensor>& outputs, int how_many_labels,
                                   {}, &out_tensors));
   *scores = out_tensors[0];
   *indices = out_tensors[1];
-  return ::tensorflow::OkStatus();
+  return Status::OK();
 }
 
 // Given the output of a model run, and the name of a file containing the labels
@@ -251,7 +251,7 @@ Status PrintTopLabels(const std::vector<Tensor>& outputs,
     const float score = scores_flat(pos);
     LOG(INFO) << labels[label_index] << " (" << label_index << "): " << score;
   }
-  return ::tensorflow::OkStatus();
+  return Status::OK();
 }
 
 // This is a testing function that returns whether the top label index is the
@@ -271,7 +271,7 @@ Status CheckTopLabel(const std::vector<Tensor>& outputs, int expected,
   } else {
     *is_expected = true;
   }
-  return ::tensorflow::OkStatus();
+  return Status::OK();
 }
 
 int main(int argc, char* argv[]) {
@@ -284,8 +284,8 @@ int main(int argc, char* argv[]) {
       "tensorflow/examples/label_image/data/inception_v3_2016_08_28_frozen.pb";
   string labels =
       "tensorflow/examples/label_image/data/imagenet_slim_labels.txt";
-  int32_t input_width = 299;
-  int32_t input_height = 299;
+  int32 input_width = 299;
+  int32 input_height = 299;
   float input_mean = 0;
   float input_std = 255;
   string input_layer = "input";

@@ -16,9 +16,7 @@ limitations under the License.
 #define TENSORFLOW_LITE_TESTING_TFLITE_DIFF_FLAGS_H_
 
 #include <cstring>
-#include <string>
 
-#include "absl/strings/match.h"
 #include "tensorflow/core/util/command_line_flags.h"
 #include "tensorflow/lite/testing/split.h"
 #include "tensorflow/lite/testing/tflite_diff_util.h"
@@ -27,7 +25,7 @@ limitations under the License.
 namespace tflite {
 namespace testing {
 
-inline DiffOptions ParseTfliteDiffFlags(int* argc, char** argv) {
+DiffOptions ParseTfliteDiffFlags(int* argc, char** argv) {
   struct {
     string tensorflow_model;
     string tflite_model;
@@ -37,7 +35,6 @@ inline DiffOptions ParseTfliteDiffFlags(int* argc, char** argv) {
     string output_layer;
     int32_t num_runs_per_pass = 100;
     string delegate_name;
-    string reference_tflite_model;
   } values;
 
   std::string delegate_name;
@@ -63,10 +60,6 @@ inline DiffOptions ParseTfliteDiffFlags(int* argc, char** argv) {
       tensorflow::Flag("delegate", &values.delegate_name,
                        "[optional] Delegate to use for executing ops. Must be "
                        "`{\"\", NNAPI, GPU, FLEX}`"),
-      tensorflow::Flag("reference_tflite_model", &values.reference_tflite_model,
-                       "[optional] Path of the TensorFlow Lite model to "
-                       "compare inference results against the model given in "
-                       "`tflite_model`."),
   };
 
   bool no_inputs = *argc == 1;
@@ -83,11 +76,11 @@ inline DiffOptions ParseTfliteDiffFlags(int* argc, char** argv) {
 
   TfLiteDriver::DelegateType delegate = TfLiteDriver::DelegateType::kNone;
   if (!values.delegate_name.empty()) {
-    if (absl::EqualsIgnoreCase(values.delegate_name, "nnapi")) {
+    if (delegate_name == "NNAPI") {
       delegate = TfLiteDriver::DelegateType::kNnapi;
-    } else if (absl::EqualsIgnoreCase(values.delegate_name, "gpu")) {
+    } else if (values.delegate_name == "GPU") {
       delegate = TfLiteDriver::DelegateType::kGpu;
-    } else if (absl::EqualsIgnoreCase(values.delegate_name, "flex")) {
+    } else if (values.delegate_name == "FLEX") {
       delegate = TfLiteDriver::DelegateType::kFlex;
     } else {
       fprintf(stderr, "%s", tensorflow::Flags::Usage(argv[0], flags).c_str());
@@ -102,8 +95,7 @@ inline DiffOptions ParseTfliteDiffFlags(int* argc, char** argv) {
           Split<string>(values.input_layer_shape, ":"),
           Split<string>(values.output_layer, ","),
           values.num_runs_per_pass,
-          delegate,
-          values.reference_tflite_model};
+          delegate};
 }
 
 }  // namespace testing

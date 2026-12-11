@@ -18,13 +18,22 @@ limitations under the License.
 #ifndef TENSORFLOW_COMPILER_XLA_SERVICE_LLVM_IR_FUSED_IR_EMITTER_H_
 #define TENSORFLOW_COMPILER_XLA_SERVICE_LLVM_IR_FUSED_IR_EMITTER_H_
 
-#include <utility>
+#include <map>
+#include <unordered_map>
 
 #include "absl/container/flat_hash_map.h"
+#include "absl/types/optional.h"
+#include "absl/types/span.h"
+#include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Value.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_instruction.h"
+#include "tensorflow/compiler/xla/service/dfs_hlo_visitor_with_default.h"
 #include "tensorflow/compiler/xla/service/elemental_ir_emitter.h"
+#include "tensorflow/compiler/xla/service/hlo_instruction.h"
+#include "tensorflow/compiler/xla/service/llvm_ir/ir_array.h"
+#include "tensorflow/compiler/xla/service/llvm_ir/kernel_tiling.h"
+#include "tensorflow/compiler/xla/service/llvm_ir/loop_emitter.h"
 #include "tensorflow/compiler/xla/statusor.h"
+#include "tensorflow/compiler/xla/xla_data.pb.h"
 
 namespace xla {
 
@@ -45,48 +54,139 @@ namespace xla {
 // created produces an LLVM struct with N elements, one for each element of the
 // arrays in the tuple.  It follows that the arrays in the tuple must have the
 // same length.
-class FusedIrEmitter {
+class FusedIrEmitter : public DfsHloVisitorWithDefault {
  public:
   using IndexedGenerator = llvm_ir::ElementGenerator;
+  using NonIndexedGenerator = std::function<StatusOr<llvm::Value*>()>;
+  using GeneratorForOperandIrArrays =
+      std::function<std::vector<llvm_ir::IrArray>()>;
 
-  explicit FusedIrEmitter(ElementalIrEmitter& elemental_emitter)
-      : elemental_emitter_(elemental_emitter) {}
+  FusedIrEmitter(GeneratorForOperandIrArrays operand_arrays_generator,
+                 ElementalIrEmitter* elemental_emitter,
+                 llvm::Value* tile_param_x = nullptr,
+                 llvm::Value* tile_param_y = nullptr,
+                 absl::Span<llvm::Value* const> param_shmem_buffers = {})
+      : operand_arrays_(),
+        operand_arrays_generator_(std::move(operand_arrays_generator)),
+        tile_param_x_(tile_param_x),
+        tile_param_y_(tile_param_y),
+        param_shmem_buffers_(param_shmem_buffers.begin(),
+                             param_shmem_buffers.end()),
+        elemental_emitter_(elemental_emitter),
+        b_(elemental_emitter->b()),
+        module_(elemental_emitter->module()) {}
 
-  void BindGenerator(const HloInstruction& instruction,
-                     llvm_ir::ElementGenerator generator) {
-    indexed_generators_[&instruction] = std::move(generator);
-  }
+  Status DefaultAction(HloInstruction* hlo) override;
+
+  Status HandleConstant(HloInstruction* constant) override;
+
+  Status HandleGetTupleElement(HloInstruction* get_tuple_element) override;
+
+  Status HandleParameter(HloInstruction* parameter) override;
+
+  // Emits the ir value for each element in the tuple.
+  Status HandleTuple(HloInstruction* tuple) override;
+
+  Status FinishVisit(HloInstruction* root) override;
+
+  // Returns the generator function for the root of the fused computation.
+  IndexedGenerator GetRootGenerator() const;
 
   // Returns the generator function for the given instruction.
-  StatusOr<IndexedGenerator> GetGenerator(const HloInstruction& instruction);
+  IndexedGenerator GetGenerator(const HloInstruction* instruction) const;
 
-  void setMultiData(unsigned int val) { data_multiple = val;}
-  unsigned int getMultiData() { return data_multiple;}
+  void setMultiData(unsigned int val) { 
+    data_multiple_ = val;
+    if (operand_arrays_.has_value()) {
+      for(auto &ir_array: operand_arrays_.value()){
+        ir_array.setMultiData(data_multiple_);
+      }
+    }
+  }
+  unsigned int getMultiData() { return data_multiple_;}
+
+  void setSpecialData(bool val) { 
+    data_special_ = val;
+    if (operand_arrays_.has_value()) {
+      for(auto &ir_array: operand_arrays_.value()){
+        ir_array.setSpecialData(data_special_);
+      }
+    }
+  }
+
+  // Evaluates whether fusing 'producer' into 'consumer' might cause exponential
+  // behavior in FusedIrEmitter. We currently can have exponential time/memory
+  // requirements for emitting certain fusion kernels, in which case we don't
+  // want to fuse.
+  // TODO(b/119692968): Remove this once we have fixed our fusion emitter.
+  static bool IsFusedIrEmitterInefficient(const HloInstruction* consumer,
+                                          const HloInstruction* producer);
+
+ protected:
+  // Returns the IrArrays for the fusion instruction operands.
+  llvm_ir::IrArray& GetIrArrayForFusedParameter(int64 parameter_number) {
+    if (!operand_arrays_.has_value()) {
+      operand_arrays_ = operand_arrays_generator_();
+      for(auto &ir_array: operand_arrays_.value()){
+        ir_array.setMultiData(data_multiple_);
+        ir_array.setSpecialData(data_special_);
+      }
+    }
+    return operand_arrays_.value()[parameter_number];
+  }
+
+  llvm::Value* GetBasePointerForFusedParameter(int64 parameter_number) {
+    return GetIrArrayForFusedParameter(parameter_number).GetBasePointer();
+  }
 
  private:
-  StatusOr<IndexedGenerator> CreateGenerator(const HloInstruction& instruction);
-  StatusOr<IndexedGenerator> DefaultAction(const HloInstruction& instruction);
-  IndexedGenerator HandleConstant(const HloInstruction& constant);
-  StatusOr<IndexedGenerator> HandleTuple(const HloInstruction& tuple);
+  // IrArrays for the fusion instruction operands, whose base addresses are the
+  // base address of the corresponding parameters in the fused computation.
+  absl::optional<std::vector<llvm_ir::IrArray>> operand_arrays_;
+  GeneratorForOperandIrArrays operand_arrays_generator_;
+
+  // The x coordinate within a tile.
+  llvm::Value* tile_param_x_;
+
+  // The y coordinate within a tile.
+  llvm::Value* tile_param_y_;
+
+  // Param_buffers_[i] stores the tile buffer for the ith parameter or nullptr
+  // if the parameter is not tiled.
+  std::vector<llvm::Value*> param_shmem_buffers_;
 
   // Multiple data merge processing.
   // For example, when the number is 4, four data are combined for operation.
-  unsigned int data_multiple = 1;
+  unsigned int data_multiple_ = 1;
+  bool data_special_ = false;
 
-  ElementalIrEmitter& elemental_emitter_;
+  ElementalIrEmitter* elemental_emitter_;
+
+  // This member will be set by FinishVisit and used in GetRootGenerator.
+  const HloInstruction* fused_root_ = nullptr;
+
+  // Borrowed
+  llvm::IRBuilder<>* b_;
+  llvm::Module* module_;
 
   // Map from instructions to functions that generate code for the output
   // elements. If an instruction is a GetTupleElement instruction, the
   // instruction produces non-tuple result.
-  absl::flat_hash_map<const HloInstruction*, IndexedGenerator>
+  std::unordered_map<const HloInstruction*, IndexedGenerator>
       indexed_generators_;
 
+  // Map from tuple-result-producing GetTupleELement instructions to functions
+  // that generate the base pointers for the output elements. This is used to
+  // support the translation of nested GetTupleElement instructions.
+  std::unordered_map<const HloInstruction*, NonIndexedGenerator>
+      non_indexed_generators_;
+
   // Cache of generated values, lest we regenerate an element of a node with
-  // multiple outgoing edges.
-  // Use instruction and index values as the key.
-  using ValueCacheKey =
-      std::pair<const HloInstruction*, std::vector<llvm::Value*>>;
-  absl::flat_hash_map<ValueCacheKey, llvm::Value*> value_cache_;
+  // multiple outgoing edges
+  absl::flat_hash_map<
+      const HloInstruction*,
+      absl::flat_hash_map<std::vector<llvm::Value*>, llvm::Value*>>
+      generated_value_cache_;
 };
 
 }  // namespace xla

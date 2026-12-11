@@ -17,27 +17,15 @@ limitations under the License.
 #include <unordered_map>
 #include <vector>
 
-#include "tensorflow/core/platform/logging.h"
 #include "tensorflow/lite/toco/graph_transformations/graph_transformations.h"
 #include "tensorflow/lite/toco/model.h"
 #include "tensorflow/lite/toco/runtime/types.h"
 #include "tensorflow/lite/toco/tooling_util.h"
+#include "tensorflow/core/platform/logging.h"
 
 namespace toco {
 
 namespace {
-
-int GetBiasIndex(const Operator& op) {
-  if (op.type == OperatorType::kConv ||
-      op.type == OperatorType::kFullyConnected ||
-      op.type == OperatorType::kDepthwiseConv) {
-    return 2;
-  } else if (op.type == OperatorType::kTransposeConv) {
-    return 3;
-  }
-  LOG(FATAL) << "Unhandled operator type";
-  return 0;
-}
 
 void FuseAddOrSubParamsIntoPrecedingAffine(Model* model, Operator* preceding_op,
                                            const Operator* add_or_sub_op,
@@ -48,8 +36,7 @@ void FuseAddOrSubParamsIntoPrecedingAffine(Model* model, Operator* preceding_op,
   if (preceding_op->inputs.size() < 3) {
     LOG(FATAL) << "Missing bias parameter";
   }
-  const auto bias_ind = GetBiasIndex(*preceding_op);
-  auto& bias = model->GetArray(preceding_op->inputs[bias_ind]);
+  auto& bias = model->GetArray(preceding_op->inputs[2]);
   bias.minmax = nullptr;
   const auto& operand =
       model->GetArray(add_or_sub_op->inputs[index_of_constant_input]);
@@ -114,8 +101,7 @@ void FuseMulOrDivParamsIntoPrecedingAffine(Model* model, Operator* preceding_op,
     LOG(FATAL) << "Missing bias parameter";
   }
   const auto& weights_name = preceding_op->inputs[1];
-  const auto bias_ind = GetBiasIndex(*preceding_op);
-  const auto& bias_name = preceding_op->inputs[bias_ind];
+  const auto& bias_name = preceding_op->inputs[2];
   auto& weights = model->GetArray(weights_name);
   DropMinMax(model, weights_name);
   auto& bias = model->GetArray(bias_name);
@@ -150,8 +136,7 @@ void FuseMulOrDivParamsIntoPrecedingAffine(Model* model, Operator* preceding_op,
   int output_depth;
 
   if (preceding_op->type == OperatorType::kConv ||
-      preceding_op->type == OperatorType::kFullyConnected ||
-      preceding_op->type == OperatorType::kTransposeConv) {
+      preceding_op->type == OperatorType::kFullyConnected) {
     output_depth = weights_shape.dims(0);
   } else if (preceding_op->type == OperatorType::kDepthwiseConv) {
     output_depth = weights_shape.dims(weights_shape.dimensions_count() - 1);
@@ -213,7 +198,7 @@ void FuseMulOrDivParamsIntoPrecedingAffine(Model* model, Operator* preceding_op,
       binary_op->type != OperatorType::kMul &&
       binary_op->type != OperatorType::kSub &&
       binary_op->type != OperatorType::kDiv) {
-    return ::tensorflow::OkStatus();
+    return ::tensorflow::Status::OK();
   }
 
   CHECK_EQ(binary_op->inputs.size(), 2);
@@ -231,12 +216,12 @@ void FuseMulOrDivParamsIntoPrecedingAffine(Model* model, Operator* preceding_op,
   };
   if (!is_input_constant[0] && !is_input_constant[1]) {
     // Neither input is constant, so nothing we can fuse into a constant.
-    return ::tensorflow::OkStatus();
+    return ::tensorflow::Status::OK();
   }
   if (is_input_constant[0] && is_input_constant[1]) {
     // Both inputs are constants. That's a job for constants
     // propagation, not for us to handle here.
-    return ::tensorflow::OkStatus();
+    return ::tensorflow::Status::OK();
   }
   const int index_of_constant_input = is_input_constant[0] ? 0 : 1;
   const int index_of_variable_input = is_input_constant[0] ? 1 : 0;
@@ -248,7 +233,7 @@ void FuseMulOrDivParamsIntoPrecedingAffine(Model* model, Operator* preceding_op,
     if (index_of_constant_input != 1) {
       AddMessageF("Not fusing %s because the denominator is not constant",
                   LogName(*binary_op));
-      return ::tensorflow::OkStatus();
+      return ::tensorflow::Status::OK();
     }
   }
 
@@ -257,31 +242,23 @@ void FuseMulOrDivParamsIntoPrecedingAffine(Model* model, Operator* preceding_op,
   if (!preceding_op) {
     AddMessageF("Not fusing %s because it is not the output of another op",
                 LogName(*binary_op));
-    return ::tensorflow::OkStatus();
+    return ::tensorflow::Status::OK();
   }
 
-  for (const std::string& output_array : model->flags.output_arrays()) {
+  for (const string& output_array : model->flags.output_arrays()) {
     if (preceding_op->outputs[0] == output_array) {
-      return ::tensorflow::OkStatus();
+      return ::tensorflow::Status::OK();
     }
   }
 
   if (preceding_op->type != OperatorType::kConv &&
       preceding_op->type != OperatorType::kFullyConnected &&
-      preceding_op->type != OperatorType::kDepthwiseConv &&
-      preceding_op->type != OperatorType::kTransposeConv) {
+      preceding_op->type != OperatorType::kDepthwiseConv) {
     AddMessageF(
         "Not fusing %s because the preceding %s is not of one of the supported "
         "types",
         LogName(*binary_op), LogName(*preceding_op));
-    return ::tensorflow::OkStatus();
-  }
-
-  if (preceding_op->type == OperatorType::kTransposeConv &&
-      binary_op->type != OperatorType::kAdd) {
-    AddMessageF("Not fusing %s to preceding %s", LogName(*binary_op),
-                LogName(*preceding_op));
-    return ::tensorflow::OkStatus();
+    return ::tensorflow::Status::OK();
   }
 
   if (preceding_op->fused_activation_function !=
@@ -290,19 +267,18 @@ void FuseMulOrDivParamsIntoPrecedingAffine(Model* model, Operator* preceding_op,
         "Not fusing %s because the preceding %s has a fused activation "
         "function",
         LogName(*binary_op), LogName(*preceding_op));
-    return ::tensorflow::OkStatus();
+    return ::tensorflow::Status::OK();
   }
 
   if (preceding_op->inputs.size() < 3) {
     AddMessageF(
         "Not fusing %s because the preceding %s does not have a bias vector",
         LogName(*binary_op), LogName(*preceding_op));
-    return ::tensorflow::OkStatus();
+    return ::tensorflow::Status::OK();
   }
 
   const auto& weights_name = preceding_op->inputs[1];
-  const auto bias_ind = GetBiasIndex(*preceding_op);
-  const auto& bias_name = preceding_op->inputs[bias_ind];
+  const auto& bias_name = preceding_op->inputs[2];
   const auto& weights = model->GetArray(weights_name);
   const auto& bias = model->GetArray(bias_name);
 
@@ -314,7 +290,7 @@ void FuseMulOrDivParamsIntoPrecedingAffine(Model* model, Operator* preceding_op,
         LogName(*binary_op), LogName(*preceding_op),
         ArrayDataTypeName(weights.data_type),
         ArrayDataTypeName(bias.data_type));
-    return ::tensorflow::OkStatus();
+    return ::tensorflow::Status::OK();
   }
 
   const int count_ops_consuming_bias = CountOpsWithInput(*model, bias_name);
@@ -328,14 +304,14 @@ void FuseMulOrDivParamsIntoPrecedingAffine(Model* model, Operator* preceding_op,
           "Not fusing %s because the preceding %s has a non-constant bias "
           "array",
           LogName(*binary_op), LogName(*preceding_op));
-      return ::tensorflow::OkStatus();
+      return ::tensorflow::Status::OK();
     }
     if (count_ops_consuming_bias > 1) {
       AddMessageF(
           "Not fusing %s because the bias of the preceding %s is consumed by "
           "another op",
           LogName(*binary_op), LogName(*preceding_op));
-      return ::tensorflow::OkStatus();
+      return ::tensorflow::Status::OK();
     }
   } else {
     if (!weights.buffer || !bias.buffer) {
@@ -343,14 +319,14 @@ void FuseMulOrDivParamsIntoPrecedingAffine(Model* model, Operator* preceding_op,
           "Not fusing %s because the preceding %s has non-constant weights or "
           "bias arrays",
           LogName(*binary_op), LogName(*preceding_op));
-      return ::tensorflow::OkStatus();
+      return ::tensorflow::Status::OK();
     }
     if (count_ops_consuming_weights > 1 || count_ops_consuming_bias > 1) {
       AddMessageF(
           "Not fusing %s because the weights or bias of the preceding %s is "
           "consumed by another op",
           LogName(*binary_op), LogName(*preceding_op));
-      return ::tensorflow::OkStatus();
+      return ::tensorflow::Status::OK();
     }
   }
 
@@ -362,7 +338,7 @@ void FuseMulOrDivParamsIntoPrecedingAffine(Model* model, Operator* preceding_op,
         "Not fusing %s because the output of the preceding %s is consumed by "
         "another op",
         LogName(*binary_op), LogName(*preceding_op));
-    return ::tensorflow::OkStatus();
+    return ::tensorflow::Status::OK();
   }
 
   AddMessageF("Fusing %s into the preceding %s", LogName(*binary_op),
@@ -386,7 +362,7 @@ void FuseMulOrDivParamsIntoPrecedingAffine(Model* model, Operator* preceding_op,
       binary_op->fused_activation_function;
   DeleteOpAndArrays(model, binary_op);
   *modified = true;
-  return ::tensorflow::OkStatus();
+  return ::tensorflow::Status::OK();
 }
 
 }  // namespace toco

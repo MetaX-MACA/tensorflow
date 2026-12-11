@@ -15,14 +15,11 @@ limitations under the License.
 
 #include "tensorflow/core/common_runtime/direct_session.h"
 
-#include <algorithm>
 #include <atomic>
 #include <string>
 #include <vector>
 
 #include "absl/container/flat_hash_set.h"
-#include "absl/time/time.h"
-#include "absl/types/optional.h"
 #include "tensorflow/core/common_runtime/collective_executor_mgr.h"
 #include "tensorflow/core/common_runtime/collective_param_resolver_local.h"
 #include "tensorflow/core/common_runtime/constant_folding.h"
@@ -32,27 +29,27 @@ limitations under the License.
 #include "tensorflow/core/common_runtime/executor.h"
 #include "tensorflow/core/common_runtime/executor_factory.h"
 #include "tensorflow/core/common_runtime/function.h"
-#include "tensorflow/core/common_runtime/graph_constructor.h"
 #include "tensorflow/core/common_runtime/graph_optimizer.h"
-#include "tensorflow/core/common_runtime/local_session_selection.h"
 #include "tensorflow/core/common_runtime/memory_types.h"
+#include "tensorflow/core/common_runtime/metrics.h"
 #include "tensorflow/core/common_runtime/optimization_registry.h"
 #include "tensorflow/core/common_runtime/process_util.h"
 #include "tensorflow/core/common_runtime/rendezvous_mgr.h"
 #include "tensorflow/core/common_runtime/scoped_allocator_mgr.h"
 #include "tensorflow/core/common_runtime/step_stats_collector.h"
 #include "tensorflow/core/framework/function.h"
+#include "tensorflow/core/framework/graph.pb_text.h"
 #include "tensorflow/core/framework/graph.pb.h"
 #include "tensorflow/core/framework/graph_def_util.h"
 #include "tensorflow/core/framework/log_memory.h"
 #include "tensorflow/core/framework/logging.h"
-#include "tensorflow/core/framework/metrics.h"
 #include "tensorflow/core/framework/node_def.pb.h"
 #include "tensorflow/core/framework/run_handler.h"
 #include "tensorflow/core/framework/tensor.h"
 #include "tensorflow/core/framework/versions.pb.h"
 #include "tensorflow/core/graph/algorithm.h"
 #include "tensorflow/core/graph/graph.h"
+#include "tensorflow/core/graph/graph_constructor.h"
 #include "tensorflow/core/graph/graph_partition.h"
 #include "tensorflow/core/graph/subgraph.h"
 #include "tensorflow/core/graph/tensor_id.h"
@@ -63,21 +60,20 @@ limitations under the License.
 #include "tensorflow/core/lib/core/threadpool.h"
 #include "tensorflow/core/lib/core/threadpool_options.h"
 #include "tensorflow/core/lib/gtl/array_slice.h"
+#include "tensorflow/core/lib/gtl/stl_util.h"
 #include "tensorflow/core/lib/monitoring/counter.h"
 #include "tensorflow/core/lib/random/random.h"
 #include "tensorflow/core/lib/strings/numbers.h"
 #include "tensorflow/core/lib/strings/str_util.h"
 #include "tensorflow/core/lib/strings/strcat.h"
-#include "tensorflow/core/nccl/collective_communicator.h"
 #include "tensorflow/core/platform/byte_order.h"
 #include "tensorflow/core/platform/cpu_info.h"
 #include "tensorflow/core/platform/logging.h"
 #include "tensorflow/core/platform/mutex.h"
 #include "tensorflow/core/platform/tracing.h"
 #include "tensorflow/core/platform/types.h"
-#include "tensorflow/core/profiler/lib/connected_traceme.h"
-#include "tensorflow/core/profiler/lib/device_profiler_session.h"
-#include "tensorflow/core/profiler/lib/traceme_encode.h"
+#include "tensorflow/core/profiler/lib/profiler_session.h"
+#include "tensorflow/core/profiler/lib/traceme.h"
 #include "tensorflow/core/protobuf/config.pb.h"
 #include "tensorflow/core/util/device_name_utils.h"
 #include "tensorflow/core/util/env_var.h"
@@ -94,7 +90,7 @@ Status NewThreadPoolFromThreadPoolOptions(
     const SessionOptions& options,
     const ThreadPoolOptionProto& thread_pool_options, int pool_number,
     thread::ThreadPool** pool, bool* owned) {
-  int32_t num_threads = thread_pool_options.num_threads();
+  int32 num_threads = thread_pool_options.num_threads();
   if (num_threads == 0) {
     num_threads = NumInterOpThreadsFromSessionOptions(options);
   }
@@ -108,7 +104,7 @@ Status NewThreadPoolFromThreadPoolOptions(
         num_threads, !options.config.experimental().disable_thread_spinning(),
         /*allocator=*/nullptr);
     *owned = true;
-    return OkStatus();
+    return Status::OK();
   }
 
   // Global, named threadpool.
@@ -135,16 +131,12 @@ Status NewThreadPoolFromThreadPoolOptions(
   }
   *owned = false;
   *pool = mvalue->second;
-  return OkStatus();
+  return Status::OK();
 }
 
-// Function to create a global thread pool for sessions. The thread number is
-// set as `num_threads` if `num_threads` > 0, otherwise it will be parsed from
-// SessionOptions.
-thread::ThreadPool* GlobalThreadPool(const SessionOptions& options,
-                                     int32_t num_threads) {
+thread::ThreadPool* GlobalThreadPool(const SessionOptions& options) {
   static thread::ThreadPool* const thread_pool =
-      NewThreadPoolFromSessionOptions(options, num_threads);
+      NewThreadPoolFromSessionOptions(options);
   return thread_pool;
 }
 
@@ -167,9 +159,7 @@ class DirectSessionFactory : public SessionFactory {
   DirectSessionFactory() {}
 
   bool AcceptsOptions(const SessionOptions& options) override {
-    return options.target.empty() &&
-           !options.config.experimental().use_tfrt() &&
-           GetDefaultLocalSessionImpl() == LocalSessionImpl::kDirectSession;
+    return options.target.empty();
   }
 
   Status NewSession(const SessionOptions& options,
@@ -193,20 +183,20 @@ class DirectSessionFactory : public SessionFactory {
 
     // Must do this before the CPU allocator is created.
     if (options.config.graph_options().build_cost_model() > 0) {
-      EnableCPUAllocatorFullStats();
+      EnableCPUAllocatorFullStats(true);
     }
     std::vector<std::unique_ptr<Device>> devices;
     TF_RETURN_IF_ERROR(DeviceFactory::AddDevices(
         options, "/job:localhost/replica:0/task:0", &devices));
 
-    DirectSession* session = new DirectSession(
-        options, new StaticDeviceMgr(std::move(devices)), this);
+    DirectSession* session =
+        new DirectSession(options, new DeviceMgr(std::move(devices)), this);
     {
       mutex_lock l(sessions_lock_);
       sessions_.push_back(session);
     }
     *out_session = session;
-    return OkStatus();
+    return Status::OK();
   }
 
   Status Reset(const SessionOptions& options,
@@ -247,9 +237,8 @@ class DirectSessionFactory : public SessionFactory {
   }
 
   mutex sessions_lock_;
-  std::vector<DirectSession*> sessions_ TF_GUARDED_BY(sessions_lock_);
-  absl::flat_hash_set<string> session_metadata_keys_
-      TF_GUARDED_BY(sessions_lock_);
+  std::vector<DirectSession*> sessions_ GUARDED_BY(sessions_lock_);
+  absl::flat_hash_set<string> session_metadata_keys_ GUARDED_BY(sessions_lock_);
 };
 
 class DirectSessionRegistrar {
@@ -294,12 +283,8 @@ static RunHandlerPool* GetOrCreateRunHandlerPool(
     }
   }
 
-  static RunHandlerPool* pool = [&]() {
-    LOG(INFO) << "Creating run-handler pool with "
-                 "[num_inter_threads, num_intra_threads] as ["
-              << num_inter_threads << "," << num_intra_threads << "]";
-    return new RunHandlerPool(num_inter_threads, num_intra_threads);
-  }();
+  static RunHandlerPool* pool =
+      new RunHandlerPool(num_inter_threads, num_intra_threads);
   return pool;
 }
 
@@ -342,6 +327,7 @@ DirectSession::DirectSession(const SessionOptions& options,
     thread_pools_.emplace_back(NewThreadPoolFromSessionOptions(options_),
                                true /* owned */);
   } else {
+    thread_pools_.emplace_back(GlobalThreadPool(options), false /* owned */);
     // Run locally if environment value of TF_NUM_INTEROP_THREADS is negative
     // and config.inter_op_parallelism_threads is unspecified or negative.
     static const int env_num_threads = NumInterOpThreadsFromEnvironment();
@@ -350,32 +336,25 @@ DirectSession::DirectSession(const SessionOptions& options,
          env_num_threads < 0)) {
       run_in_caller_thread_ = true;
     }
-
-    // `run_in_caller_thread_` means the session is expected to run with single
-    // thread, but it will be dispatched to global thread pool if there're
-    // multiple executors. To keep consistent behavior, set thread number to 1.
-    thread_pools_.emplace_back(
-        GlobalThreadPool(options, run_in_caller_thread_ ? 1 : 0),
-        false /* owned */);
   }
   // The default value of sync_on_finish will be flipped soon and this
   // environment variable will be removed as well.
   const Status status =
       ReadBoolFromEnvVar("TF_SYNC_ON_FINISH", true, &sync_on_finish_);
   if (!status.ok()) {
-    LOG(ERROR) << status.message();
+    LOG(ERROR) << status.error_message();
   }
   session_handle_ =
       strings::StrCat("direct", strings::FpToString(random::New64()));
   int devices_added = 0;
   if (options.config.log_device_placement()) {
     const string mapping_str = device_mgr_->DeviceMappingString();
-    string msg;
     if (mapping_str.empty()) {
-      msg = "Device mapping: no known devices.";
+      printf("Device mapping: no known devices.\n");
     } else {
-      msg = strings::StrCat("Device mapping:\n", mapping_str);
+      printf("Device mapping:\n%s", mapping_str.c_str());
     }
+    string msg = strings::StrCat("Device mapping:\n", mapping_str);
     if (!logging::LogToListeners(msg)) {
       LOG(INFO) << msg;
     }
@@ -430,7 +409,7 @@ Status DirectSession::Create(GraphDef&& graph) {
     }
     return ExtendLocked(std::move(graph));
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 Status DirectSession::Extend(const GraphDef& graph) {
@@ -443,35 +422,30 @@ Status DirectSession::Extend(GraphDef&& graph) {
   return ExtendLocked(std::move(graph));
 }
 
-Status DirectSession::ExtendLocked(GraphDef&& graph) {
-  if (finalized_) {
-    return errors::FailedPrecondition("Session has been finalized.");
-  }
+Status DirectSession::ExtendLocked(GraphDef graph) {
   if (!(flib_def_ && execution_state_)) {
     // If this is the first call, we can initialize the execution state
     // with `graph` and do not need to call `Extend()`.
+    // NOTE(mrry): The function library created here will be used for
+    // all subsequent extensions of the graph.
+    flib_def_.reset(
+        new FunctionLibraryDefinition(OpRegistry::Global(), graph.library()));
     GraphExecutionStateOptions options;
     options.device_set = &device_set_;
     options.session_options = &options_;
     options.session_handle = session_handle_;
     TF_RETURN_IF_ERROR(GraphExecutionState::MakeForBaseGraph(
         std::move(graph), options, &execution_state_));
-    // NOTE(mrry): The function library created here will be used for
-    // all subsequent extensions of the graph. Also, note how using the copy
-    // constructor of FunctionLibraryDefinition avoids duplicating the memory
-    // that is occupied by its shared_ptr members.
-    flib_def_.reset(
-        new FunctionLibraryDefinition(execution_state_->flib_def()));
     graph_created_ = true;
   } else {
+    TF_RETURN_IF_ERROR(flib_def_->AddLibrary(graph.library()));
     std::unique_ptr<GraphExecutionState> state;
     // TODO(mrry): Rewrite GraphExecutionState::Extend() to take `graph` by
     // value and move `graph` in here.
     TF_RETURN_IF_ERROR(execution_state_->Extend(graph, &state));
     execution_state_.swap(state);
-    TF_RETURN_IF_ERROR(flib_def_->AddLibrary(graph.library()));
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 Status DirectSession::Run(const NamedTensorList& inputs,
@@ -484,8 +458,8 @@ Status DirectSession::Run(const NamedTensorList& inputs,
 }
 
 Status DirectSession::CreateDebuggerState(
-    const CallableOptions& callable_options, int64_t global_step,
-    int64_t session_run_index, int64_t executor_step_index,
+    const CallableOptions& callable_options, int64 global_step,
+    int64 session_run_index, int64 executor_step_index,
     std::unique_ptr<DebuggerStateInterface>* debugger_state) {
   TF_RETURN_IF_ERROR(DebuggerStateRegistry::CreateState(
       callable_options.run_options().debug_options(), debugger_state));
@@ -499,7 +473,7 @@ Status DirectSession::CreateDebuggerState(
   TF_RETURN_IF_ERROR(debugger_state->get()->PublishDebugMetadata(
       global_step, session_run_index, executor_step_index, input_names,
       output_names, target_names));
-  return OkStatus();
+  return Status::OK();
 }
 
 Status DirectSession::DecorateAndPublishGraphForDebug(
@@ -510,38 +484,30 @@ Status DirectSession::DecorateAndPublishGraphForDebug(
 
   TF_RETURN_IF_ERROR(decorator->DecorateGraph(graph, device));
   TF_RETURN_IF_ERROR(decorator->PublishGraph(*graph, device->name()));
-  return OkStatus();
+  return Status::OK();
 }
 
 Status DirectSession::RunInternal(
-    int64_t step_id, const RunOptions& run_options,
+    int64 step_id, const RunOptions& run_options,
     CallFrameInterface* call_frame, ExecutorsAndKeys* executors_and_keys,
     RunMetadata* run_metadata,
     const thread::ThreadPoolOptions& threadpool_options) {
   const uint64 start_time_usecs = options_.env->NowMicros();
-  const int64_t executor_step_count =
-      executors_and_keys->step_count.fetch_add(1);
+  const int64 executor_step_count = executors_and_keys->step_count.fetch_add(1);
   RunState run_state(step_id, &devices_);
-  const size_t num_executors = executors_and_keys->items.size();
 
-  profiler::TraceMeProducer activity(
-      // To TraceMeConsumers in ExecutorState::Process/Finish.
+  profiler::TraceMe activity(
       [&] {
         if (options_.config.experimental().has_session_metadata()) {
           const auto& model_metadata =
               options_.config.experimental().session_metadata();
-          string model_id = strings::StrCat(model_metadata.name(), ":",
-                                            model_metadata.version());
-          return profiler::TraceMeEncode("SessionRun",
-                                         {{"id", step_id},
-                                          {"_r", 1} /*root_event*/,
-                                          {"model_id", model_id}});
+          return strings::StrCat("SessionRun #id=", step_id,
+                                 ",model_id=", model_metadata.name(), ":",
+                                 model_metadata.version(), "#");
         } else {
-          return profiler::TraceMeEncode(
-              "SessionRun", {{"id", step_id}, {"_r", 1} /*root_event*/});
+          return strings::StrCat("SessionRun #id=", step_id, "#");
         }
       },
-      profiler::ContextType::kTfExecutor, step_id,
       profiler::TraceMeLevel::kInfo);
 
   std::unique_ptr<DebuggerStateInterface> debugger_state;
@@ -552,12 +518,7 @@ Status DirectSession::RunInternal(
                             executor_step_count, &debugger_state));
   }
 
-  if (run_metadata != nullptr &&
-      options_.config.experimental().has_session_metadata()) {
-    *run_metadata->mutable_session_metadata() =
-        options_.config.experimental().session_metadata();
-  }
-
+  run_state.rendez = new IntraProcessRendezvous(device_mgr_.get());
 #ifndef __ANDROID__
   // Set up for collectives if ExecutorsAndKeys declares a key.
   if (executors_and_keys->collective_graph_key !=
@@ -576,119 +537,56 @@ Status DirectSession::RunInternal(
       }
     }
     if (!collective_executor_mgr_) {
-      collective_executor_mgr_ = CreateProdLocalCollectiveExecutorMgr(
-          options_.config, device_mgr_.get(),
-          MaybeCreateNcclCommunicator(options_.config));
+      std::unique_ptr<DeviceResolverInterface> drl(
+          new DeviceResolverLocal(device_mgr_.get()));
+      std::unique_ptr<ParamResolverInterface> cprl(
+          new CollectiveParamResolverLocal(options_.config, device_mgr_.get(),
+                                           drl.get(),
+                                           "/job:localhost/replica:0/task:0"));
+      collective_executor_mgr_.reset(new CollectiveExecutorMgr(
+          options_.config, device_mgr_.get(), std::move(drl), std::move(cprl)));
     }
     run_state.collective_executor.reset(new CollectiveExecutor::Handle(
         collective_executor_mgr_->FindOrCreate(step_id), true /*inherit_ref*/));
   }
 #endif
 
-  thread::ThreadPool* pool;
-  // Use std::unique_ptr to ensure garbage collection
-  std::unique_ptr<thread::ThreadPool> threadpool_wrapper;
-
-  const bool inline_execution_requested =
-      run_in_caller_thread_ || run_options.inter_op_thread_pool() == -1;
-
-  if (inline_execution_requested) {
-    // We allow using the caller thread only when having a single executor
-    // specified.
-    if (executors_and_keys->items.size() > 1) {
-      pool = thread_pools_[0].first;
-    } else {
-      VLOG(1) << "Executing Session::Run() synchronously!";
-      pool = nullptr;
-    }
-  } else if (threadpool_options.inter_op_threadpool != nullptr) {
-    threadpool_wrapper = std::make_unique<thread::ThreadPool>(
-        threadpool_options.inter_op_threadpool);
-    pool = threadpool_wrapper.get();
-  } else {
-    if (run_options.inter_op_thread_pool() < -1 ||
-        run_options.inter_op_thread_pool() >=
-            static_cast<int32>(thread_pools_.size())) {
-      return errors::InvalidArgument("Invalid inter_op_thread_pool: ",
-                                     run_options.inter_op_thread_pool());
-    }
-
-    pool = thread_pools_[run_options.inter_op_thread_pool()].first;
-  }
-
-  const int64_t call_timeout = run_options.timeout_in_ms() > 0
-                                   ? run_options.timeout_in_ms()
-                                   : operation_timeout_in_ms_;
-  absl::optional<absl::Time> deadline;
-  if (call_timeout > 0) {
-    deadline = absl::Now() + absl::Milliseconds(call_timeout);
-  }
-
-  std::unique_ptr<RunHandler> handler;
-  if (ShouldUseRunHandlerPool(run_options) &&
-      run_options.experimental().use_run_handler_pool()) {
-    VLOG(1) << "Using RunHandler to scheduler inter-op closures.";
-    handler = GetOrCreateRunHandlerPool(options_)->Get(
-        step_id, call_timeout,
-        run_options.experimental().run_handler_pool_options());
-    if (!handler) {
-      return errors::DeadlineExceeded(
-          "Could not obtain RunHandler for request after waiting for ",
-          call_timeout, "ms.");
-    }
-  }
-  auto* handler_ptr = handler.get();
-
-  Executor::Args::Runner default_runner = nullptr;
-
-  if (pool == nullptr) {
-    default_runner = [](const Executor::Args::Closure& c) { c(); };
-  } else if (handler_ptr != nullptr) {
-    default_runner = [handler_ptr](Executor::Args::Closure c) {
-      handler_ptr->ScheduleInterOpClosure(std::move(c));
-    };
-  } else {
-    default_runner = [pool](Executor::Args::Closure c) {
-      pool->Schedule(std::move(c));
-    };
-  }
-
   // Start parallel Executors.
-
-  // We can execute this step synchronously on the calling thread whenever
-  // there is a single device and the timeout mechanism is not used.
-  //
-  // When timeouts are used, we must execute the graph(s) asynchronously, in
-  // order to invoke the cancellation manager on the calling thread if the
-  // timeout expires.
-  const bool can_execute_synchronously =
-      executors_and_keys->items.size() == 1 && call_timeout == 0;
+  const size_t num_executors = executors_and_keys->items.size();
+  ExecutorBarrier* barrier = new ExecutorBarrier(
+      num_executors, run_state.rendez, [&run_state](const Status& ret) {
+        {
+          mutex_lock l(run_state.mu_);
+          run_state.status.Update(ret);
+        }
+        run_state.executors_done.Notify();
+      });
 
   Executor::Args args;
   args.step_id = step_id;
   args.call_frame = call_frame;
+  args.rendezvous = run_state.rendez;
   args.collective_executor =
       (run_state.collective_executor ? run_state.collective_executor->get()
                                      : nullptr);
+  CancellationManager step_cancellation_manager;
+  args.cancellation_manager = &step_cancellation_manager;
   args.session_state = &session_state_;
   args.session_handle = session_handle_;
   args.tensor_store = &run_state.tensor_store;
   args.step_container = &run_state.step_container;
   args.sync_on_finish = sync_on_finish_;
   args.user_intra_op_threadpool = threadpool_options.intra_op_threadpool;
-  args.run_all_kernels_inline = pool == nullptr;
-  args.start_time_usecs = start_time_usecs;
-  args.deadline = deadline;
 
   const bool do_trace = (run_options.trace_level() > RunOptions::NO_TRACE);
 
   bool update_cost_model = false;
   if (options_.config.graph_options().build_cost_model() > 0) {
-    const int64_t build_cost_model_every =
+    const int64 build_cost_model_every =
         options_.config.graph_options().build_cost_model();
-    const int64_t build_cost_model_after =
+    const int64 build_cost_model_after =
         options_.config.graph_options().build_cost_model_after();
-    int64_t measure_step_count = executor_step_count - build_cost_model_after;
+    int64 measure_step_count = executor_step_count - build_cost_model_after;
     if (measure_step_count >= 0) {
       update_cost_model =
           ((measure_step_count + 1) % build_cost_model_every == 0);
@@ -701,92 +599,125 @@ Status DirectSession::RunInternal(
     args.stats_collector = run_state.collector.get();
   }
 
-  std::unique_ptr<DeviceProfilerSession> device_profiler_session;
+  std::unique_ptr<ProfilerSession> profiler_session;
   if (run_options.trace_level() >= RunOptions::HARDWARE_TRACE) {
-    device_profiler_session = DeviceProfilerSession::Create();
+    profiler_session = ProfilerSession::Create();
+  }
+
+  if (run_options.inter_op_thread_pool() < -1 ||
+      run_options.inter_op_thread_pool() >=
+          static_cast<int32>(thread_pools_.size())) {
+    run_state.executors_done.Notify();
+    delete barrier;
+    return errors::InvalidArgument("Invalid inter_op_thread_pool: ",
+                                   run_options.inter_op_thread_pool());
   }
 
   // Register this step with session's cancellation manager, so that
   // `Session::Close()` will cancel the step.
-  CancellationManager step_cancellation_manager(cancellation_manager_);
-  if (step_cancellation_manager.IsCancelled()) {
+  const CancellationToken cancellation_token =
+      cancellation_manager_->get_cancellation_token();
+  const bool already_cancelled = !cancellation_manager_->RegisterCallback(
+      cancellation_token, [&step_cancellation_manager]() {
+        step_cancellation_manager.StartCancel();
+      });
+  if (already_cancelled) {
+    // NOTE(mrry): If we don't explicitly notify
+    // `run_state.executors_done`, the RunState destructor would
+    // block on this notification.
+    run_state.executors_done.Notify();
+    delete barrier;
     return errors::Cancelled("Run call was cancelled");
   }
-  args.cancellation_manager = &step_cancellation_manager;
 
-  Status run_status;
+  // Use std::unique_ptr to ensure garbage collection
+  std::unique_ptr<thread::ThreadPool> threadpool_wrapper;
+  thread::ThreadPool* pool = nullptr;
 
-  auto set_threadpool_args_for_item =
-      [&default_runner, &handler](const PerPartitionExecutorsAndLib& item,
-                                  Executor::Args* args) {
-        // TODO(azaks): support partial run.
-        // TODO(azaks): if the device picks its own threadpool, we need to
-        // assign
-        //     less threads to the main compute pool by default.
-        thread::ThreadPool* device_thread_pool =
-            item.device->tensorflow_device_thread_pool();
-        // TODO(crk): Investigate usage of RunHandlerPool when using device
-        // specific thread pool(s).
-        if (!device_thread_pool) {
-          args->runner = default_runner;
-        } else {
-          args->runner = [device_thread_pool](Executor::Args::Closure c) {
-            device_thread_pool->Schedule(std::move(c));
-          };
-        }
-        if (handler != nullptr) {
-          args->user_intra_op_threadpool =
-              handler->AsIntraThreadPoolInterface();
-        }
-      };
+  if (run_in_caller_thread_) {
+    pool = nullptr;
+  } else if (threadpool_options.inter_op_threadpool != nullptr) {
+    threadpool_wrapper = absl::make_unique<thread::ThreadPool>(
+        threadpool_options.inter_op_threadpool);
+    pool = threadpool_wrapper.get();
+  } else if (run_options.inter_op_thread_pool() >= 0) {
+    pool = thread_pools_[run_options.inter_op_thread_pool()].first;
+  }
 
-  if (can_execute_synchronously) {
-    PrivateIntraProcessRendezvous rendezvous(device_mgr_.get());
-    args.rendezvous = &rendezvous;
+  if (pool == nullptr) {
+    // We allow using the caller thread only when having a single executor
+    // specified.
+    if (executors_and_keys->items.size() > 1) {
+      pool = thread_pools_[0].first;
+    } else {
+      VLOG(1) << "Executing Session::Run() synchronously!";
+    }
+  }
 
-    const auto& item = executors_and_keys->items[0];
-    set_threadpool_args_for_item(item, &args);
-    run_status = item.executor->Run(args);
+  std::unique_ptr<RunHandler> handler;
+  if (ShouldUseRunHandlerPool(run_options) &&
+      run_options.experimental().use_run_handler_pool()) {
+    VLOG(1) << "Using RunHandler to scheduler inter-op closures.";
+    handler = GetOrCreateRunHandlerPool(options_)->Get(step_id);
+  }
+  auto* handler_ptr = handler.get();
+
+  Executor::Args::Runner default_runner = nullptr;
+
+  if (pool == nullptr) {
+    default_runner = [](Executor::Args::Closure c) { c(); };
+  } else if (handler_ptr != nullptr) {
+    default_runner = [handler_ptr](Executor::Args::Closure c) {
+      handler_ptr->ScheduleInterOpClosure(std::move(c));
+    };
   } else {
-    core::RefCountPtr<RefCountedIntraProcessRendezvous> rendezvous(
-        new RefCountedIntraProcessRendezvous(device_mgr_.get()));
-    args.rendezvous = rendezvous.get();
+    default_runner = [this, pool](Executor::Args::Closure c) {
+      pool->Schedule(std::move(c));
+    };
+  }
 
-    // `barrier` will delete itself after the final executor finishes.
-    Notification executors_done;
-    ExecutorBarrier* barrier =
-        new ExecutorBarrier(num_executors, rendezvous.get(),
-                            [&run_state, &executors_done](const Status& ret) {
-                              {
-                                mutex_lock l(run_state.mu);
-                                run_state.status.Update(ret);
-                              }
-                              executors_done.Notify();
-                            });
-
-    for (const auto& item : executors_and_keys->items) {
-      set_threadpool_args_for_item(item, &args);
-      item.executor->RunAsync(args, barrier->Get());
+  for (const auto& item : executors_and_keys->items) {
+    // TODO(azaks): support partial run.
+    // TODO(azaks): if the device picks its own threadpool, we need to assign
+    //     less threads to the main compute pool by default.
+    thread::ThreadPool* device_thread_pool =
+        item.device->tensorflow_device_thread_pool();
+    // TODO(crk): Investigate usage of RunHandlerPool when using device specific
+    // thread pool(s).
+    if (!device_thread_pool) {
+      args.runner = default_runner;
+    } else {
+      args.runner = [this, device_thread_pool](Executor::Args::Closure c) {
+        device_thread_pool->Schedule(std::move(c));
+      };
+    }
+    if (handler != nullptr) {
+      args.user_intra_op_threadpool = handler->AsIntraThreadPoolInterface();
     }
 
-    WaitForNotification(&executors_done, &run_state, &step_cancellation_manager,
-                        call_timeout);
-    {
-      tf_shared_lock l(run_state.mu);
-      run_status = run_state.status;
-    }
+    item.executor->RunAsync(args, barrier->Get());
   }
 
-  if (step_cancellation_manager.IsCancelled()) {
-    run_status.Update(errors::Cancelled("Run call was cancelled"));
+  WaitForNotification(&run_state, &step_cancellation_manager,
+                      run_options.timeout_in_ms() > 0
+                          ? run_options.timeout_in_ms()
+                          : operation_timeout_in_ms_);
+
+  if (!cancellation_manager_->DeregisterCallback(cancellation_token)) {
+    // The step has been cancelled: make sure we don't attempt to receive the
+    // outputs as this would make it block forever.
+    mutex_lock l(run_state.mu_);
+    run_state.status.Update(errors::Cancelled("Run call was cancelled"));
   }
 
-  if (device_profiler_session) {
-    TF_RETURN_IF_ERROR(device_profiler_session->CollectData(
-        run_metadata->mutable_step_stats()));
+  if (profiler_session) {
+    TF_RETURN_IF_ERROR(profiler_session->CollectData(run_metadata));
   }
 
-  TF_RETURN_IF_ERROR(run_status);
+  {
+    mutex_lock l(run_state.mu_);
+    TF_RETURN_IF_ERROR(run_state.status);
+  }
 
   // Save the output tensors of this run we choose to keep.
   if (!run_state.tensor_store.empty()) {
@@ -806,8 +737,8 @@ Status DirectSession::RunInternal(
     std::unordered_map<string, const Graph*> device_to_graph;
     for (const PerPartitionExecutorsAndLib& partition :
          executors_and_keys->items) {
-      const Graph* graph = partition.graph.get();
-      const string& device = partition.flib->device()->name();
+      const Graph* graph = partition.graph;
+      const string device = partition.flib->device()->name();
       device_to_graph[device] = graph;
     }
 
@@ -818,29 +749,23 @@ Status DirectSession::RunInternal(
     CostGraphDef* cost_graph = run_metadata->mutable_cost_graph();
     for (const auto& item : executors_and_keys->items) {
       TF_RETURN_IF_ERROR(
-          cost_model_manager_.AddToCostGraphDef(item.graph.get(), cost_graph));
+          cost_model_manager_.AddToCostGraphDef(item.graph, cost_graph));
     }
   }
 
   // If requested via RunOptions, output the partition graphs.
   if (run_options.output_partition_graphs()) {
-    if (options_.config.experimental().disable_output_partition_graphs()) {
-      return errors::InvalidArgument(
-          "RunOptions.output_partition_graphs() is not supported when "
-          "disable_output_partition_graphs is true.");
-    } else {
-      protobuf::RepeatedPtrField<GraphDef>* partition_graph_defs =
-          run_metadata->mutable_partition_graphs();
-      for (const PerPartitionExecutorsAndLib& exec_and_lib :
-           executors_and_keys->items) {
-        GraphDef* partition_graph_def = partition_graph_defs->Add();
-        exec_and_lib.graph->ToGraphDef(partition_graph_def);
-      }
+    protobuf::RepeatedPtrField<GraphDef>* partition_graph_defs =
+        run_metadata->mutable_partition_graphs();
+    for (const PerPartitionExecutorsAndLib& exec_and_lib :
+         executors_and_keys->items) {
+      GraphDef* partition_graph_def = partition_graph_defs->Add();
+      exec_and_lib.graph->ToGraphDef(partition_graph_def);
     }
   }
   metrics::UpdateGraphExecTime(options_.env->NowMicros() - start_time_usecs);
 
-  return OkStatus();
+  return Status::OK();
 }
 
 Status DirectSession::Run(const RunOptions& run_options,
@@ -849,17 +774,6 @@ Status DirectSession::Run(const RunOptions& run_options,
                           const std::vector<string>& target_nodes,
                           std::vector<Tensor>* outputs,
                           RunMetadata* run_metadata) {
-  return Run(run_options, inputs, output_names, target_nodes, outputs,
-             run_metadata, thread::ThreadPoolOptions());
-}
-
-Status DirectSession::Run(const RunOptions& run_options,
-                          const NamedTensorList& inputs,
-                          const std::vector<string>& output_names,
-                          const std::vector<string>& target_nodes,
-                          std::vector<Tensor>* outputs,
-                          RunMetadata* run_metadata,
-                          const thread::ThreadPoolOptions& threadpool_options) {
   TF_RETURN_IF_ERROR(CheckNotClosed());
   TF_RETURN_IF_ERROR(CheckGraphCreated("Run()"));
   direct_session_runs->GetCell()->IncrementBy(1);
@@ -906,12 +820,12 @@ Status DirectSession::Run(const RunOptions& run_options,
   }
   const Status s = call_frame.SetArgs(feed_args);
   if (errors::IsInternal(s)) {
-    return errors::InvalidArgument(s.message());
+    return errors::InvalidArgument(s.error_message());
   } else if (!s.ok()) {
     return s;
   }
 
-  const int64_t step_id = step_id_counter_.fetch_add(1);
+  const int64 step_id = step_id_counter_.fetch_add(1);
 
   if (LogMemory::IsEnabled()) {
     LogMemory::RecordStep(step_id, run_state_args.handle);
@@ -919,7 +833,7 @@ Status DirectSession::Run(const RunOptions& run_options,
 
   TF_RETURN_IF_ERROR(RunInternal(step_id, run_options, &call_frame,
                                  executors_and_keys, run_metadata,
-                                 threadpool_options));
+                                 thread::ThreadPoolOptions()));
 
   // Receive outputs.
   if (outputs) {
@@ -927,7 +841,7 @@ Status DirectSession::Run(const RunOptions& run_options,
     const Status s = call_frame.ConsumeRetvals(
         &sorted_outputs, /* allow_dead_tensors = */ false);
     if (errors::IsInternal(s)) {
-      return errors::InvalidArgument(s.message());
+      return errors::InvalidArgument(s.error_message());
     } else if (!s.ok()) {
       return s;
     }
@@ -937,11 +851,14 @@ Status DirectSession::Run(const RunOptions& run_options,
     // output_names[i] == output_names[j].
     std::vector<int> first_indices;
     if (!unique_outputs) {
-      first_indices.reserve(output_names.size());
-      for (const auto& name : output_names) {
-        first_indices.push_back(
-            std::find(output_names.begin(), output_names.end(), name) -
-            output_names.begin());
+      first_indices.resize(output_names.size());
+      for (int i = 0; i < output_names.size(); ++i) {
+        for (int j = 0; j <= i; ++j) {
+          if (output_names[i] == output_names[j]) {
+            first_indices[i] = j;
+            break;
+          }
+        }
       }
     }
     outputs->clear();
@@ -961,7 +878,7 @@ Status DirectSession::Run(const RunOptions& run_options,
     metrics::RecordGraphOutputTensors(output_size);
   }
 
-  return OkStatus();
+  return Status::OK();
 }
 
 Status DirectSession::PRunSetup(const std::vector<string>& input_names,
@@ -987,14 +904,14 @@ Status DirectSession::PRunSetup(const std::vector<string>& input_names,
   // Create the run state and save it for future PRun calls.
   Executor::Args args;
   args.step_id = step_id_counter_.fetch_add(1);
-  PartialRunState* run_state =
-      new PartialRunState(input_names, output_names, args.step_id, &devices_);
-  run_state->rendez.reset(new IntraProcessRendezvous(device_mgr_.get()));
+  RunState* run_state =
+      new RunState(input_names, output_names, args.step_id, &devices_);
+  run_state->rendez = new IntraProcessRendezvous(device_mgr_.get());
   {
     mutex_lock l(executor_lock_);
     if (!partial_runs_
              .emplace(run_state_args.handle,
-                      std::unique_ptr<PartialRunState>(run_state))
+                      std::unique_ptr<RunState>(run_state))
              .second) {
       return errors::Internal("The handle '", run_state_args.handle,
                               "' created for this partial run is not unique.");
@@ -1004,15 +921,15 @@ Status DirectSession::PRunSetup(const std::vector<string>& input_names,
   // Start parallel Executors.
   const size_t num_executors = executors_and_keys->items.size();
   ExecutorBarrier* barrier = new ExecutorBarrier(
-      num_executors, run_state->rendez.get(), [run_state](const Status& ret) {
+      num_executors, run_state->rendez, [run_state](const Status& ret) {
         if (!ret.ok()) {
-          mutex_lock l(run_state->mu);
+          mutex_lock l(run_state->mu_);
           run_state->status.Update(ret);
         }
         run_state->executors_done.Notify();
       });
 
-  args.rendezvous = run_state->rendez.get();
+  args.rendezvous = run_state->rendez;
   args.cancellation_manager = cancellation_manager_;
   // Note that Collectives are not supported in partial runs
   // because RunOptions is not passed in so we can't know whether
@@ -1040,7 +957,7 @@ Status DirectSession::PRunSetup(const std::vector<string>& input_names,
   }
 
   *handle = run_state_args.handle;
-  return OkStatus();
+  return Status::OK();
 }
 
 Status DirectSession::PRun(const string& handle, const NamedTensorList& inputs,
@@ -1051,7 +968,7 @@ Status DirectSession::PRun(const string& handle, const NamedTensorList& inputs,
   const string& key = parts[0];
   // Get the executors for this partial run.
   ExecutorsAndKeys* executors_and_keys;
-  PartialRunState* run_state;
+  RunState* run_state;
   {
     mutex_lock l(executor_lock_);  // could use reader lock
     auto exc_it = executors_.find(key);
@@ -1099,8 +1016,7 @@ Status DirectSession::PRun(const string& handle, const NamedTensorList& inputs,
       CheckFetch(inputs, output_names, executors_and_keys, run_state));
 
   // Send inputs.
-  Status s =
-      SendPRunInputs(inputs, executors_and_keys, run_state->rendez.get());
+  Status s = SendPRunInputs(inputs, executors_and_keys, run_state->rendez);
 
   // Receive outputs.
   if (s.ok()) {
@@ -1118,7 +1034,7 @@ Status DirectSession::PRun(const string& handle, const NamedTensorList& inputs,
     bool done = true;
     if (s.ok()) {
       {
-        mutex_lock l(run_state->mu);
+        mutex_lock l(run_state->mu_);
         if (!run_state->status.ok()) {
           LOG(WARNING) << "An error unrelated to this prun has been detected. "
                        << run_state->status;
@@ -1135,8 +1051,8 @@ Status DirectSession::PRun(const string& handle, const NamedTensorList& inputs,
       done = run_state->PendingDone();
     }
     if (done) {
-      WaitForNotification(&run_state->executors_done, run_state,
-                          cancellation_manager_, operation_timeout_in_ms_);
+      WaitForNotification(run_state, cancellation_manager_,
+                          operation_timeout_in_ms_);
       partial_runs_.erase(handle);
     }
   }
@@ -1206,12 +1122,12 @@ Status DirectSession::SendPRunInputs(const NamedTensorList& inputs,
       return s;
     }
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 Status DirectSession::RecvPRunOutputs(
     const std::vector<string>& output_names,
-    const ExecutorsAndKeys* executors_and_keys, PartialRunState* run_state,
+    const ExecutorsAndKeys* executors_and_keys, RunState* run_state,
     std::vector<Tensor>* outputs) {
   Status s;
   if (!output_names.empty()) {
@@ -1232,32 +1148,33 @@ Status DirectSession::RecvPRunOutputs(
     const string& output_key = it->second;
     Tensor output_tensor;
     bool is_dead;
+    IntraProcessRendezvous* rendez = run_state->rendez;
 
     s = Rendezvous::ParseKey(output_key, &parsed);
     if (s.ok()) {
       // Fetch data from the Rendezvous.
-      s = run_state->rendez->Recv(parsed, Rendezvous::Args(), &output_tensor,
-                                  &is_dead, operation_timeout_in_ms_);
+      s = rendez->Recv(parsed, Rendezvous::Args(), &output_tensor, &is_dead,
+                       operation_timeout_in_ms_);
       if (is_dead && s.ok()) {
         s = errors::InvalidArgument("The tensor returned for ", output_name,
                                     " was not valid.");
       }
     }
     if (!s.ok()) {
-      run_state->rendez->StartAbort(s);
+      rendez->StartAbort(s);
       outputs->clear();
       return s;
     }
 
     (*outputs)[output_offset] = output_tensor;
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 Status DirectSession::CheckFetch(const NamedTensorList& feeds,
                                  const std::vector<string>& fetches,
                                  const ExecutorsAndKeys* executors_and_keys,
-                                 const PartialRunState* run_state) {
+                                 const RunState* run_state) {
   const Graph* graph = executors_and_keys->graph.get();
   const NameNodeMap* name_to_node = &executors_and_keys->name_to_node;
 
@@ -1312,7 +1229,7 @@ Status DirectSession::CheckFetch(const NamedTensorList& feeds,
       }
     }
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 Status DirectSession::CreateExecutors(
@@ -1370,15 +1287,9 @@ Status DirectSession::CreateExecutors(
           ? &options_.config.experimental().session_metadata()
           : nullptr;
   func_info->proc_flr.reset(new ProcessFunctionLibraryRuntime(
-      device_mgr_.get(), options_.env, &options_.config, graph_def_version,
+      device_mgr_.get(), options_.env, graph_def_version,
       func_info->flib_def.get(), optimizer_opts, thread_pools_[0].first,
-      /*parent=*/nullptr, session_metadata,
-      Rendezvous::Factory{[](const int64_t, const DeviceMgr* device_mgr,
-                             tsl::core::RefCountPtr<Rendezvous>* r) {
-        *r = tsl::core::RefCountPtr<Rendezvous>(
-            new IntraProcessRendezvous(device_mgr));
-        return OkStatus();
-      }}));
+      nullptr, nullptr, session_metadata));
 
   GraphOptimizer optimizer(optimizer_opts);
   for (auto iter = graphs.begin(); iter != graphs.end(); ++iter) {
@@ -1401,32 +1312,36 @@ Status DirectSession::CreateExecutors(
     params.session_metadata = session_metadata;
     params.function_library = lib;
     auto opseg = device->op_segment();
-    params.create_kernel =
-        [this, lib, opseg](const std::shared_ptr<const NodeProperties>& props,
-                           OpKernel** kernel) {
-          // NOTE(mrry): We must not share function kernels (implemented
-          // using `CallOp`) between subgraphs, because `CallOp::handle_`
-          // is tied to a particular subgraph. Even if the function itself
-          // is stateful, the `CallOp` that invokes it is not.
-          if (!OpSegment::ShouldOwnKernel(lib, props->node_def.op())) {
-            return lib->CreateKernel(props, kernel);
-          }
-          auto create_fn = [lib, &props](OpKernel** kernel) {
-            return lib->CreateKernel(props, kernel);
-          };
-          // Kernels created for subgraph nodes need to be cached.  On
-          // cache miss, create_fn() is invoked to create a kernel based
-          // on the function library here + global op registry.
-          return opseg->FindOrCreate(session_handle_, props->node_def.name(),
-                                     kernel, create_fn);
-        };
+    params.create_kernel = [this, lib, opseg](const NodeDef& ndef,
+                                              OpKernel** kernel) {
+      // NOTE(mrry): We must not share function kernels (implemented
+      // using `CallOp`) between subgraphs, because `CallOp::handle_`
+      // is tied to a particular subgraph. Even if the function itself
+      // is stateful, the `CallOp` that invokes it is not.
+      if (!OpSegment::ShouldOwnKernel(lib, ndef.op())) {
+        return lib->CreateKernel(ndef, kernel);
+      }
+      auto create_fn = [lib, &ndef](OpKernel** kernel) {
+        return lib->CreateKernel(ndef, kernel);
+      };
+      // Kernels created for subgraph nodes need to be cached.  On
+      // cache miss, create_fn() is invoked to create a kernel based
+      // on the function library here + global op registry.
+      return opseg->FindOrCreate(session_handle_, ndef.name(), kernel,
+                                 create_fn);
+    };
     params.delete_kernel = [lib](OpKernel* kernel) {
       if (kernel && !OpSegment::ShouldOwnKernel(lib, kernel->type_string()))
         delete kernel;
     };
+    params.rendezvous_factory = [](const int64, const DeviceMgr* device_mgr,
+                                   Rendezvous** r) {
+      *r = new IntraProcessRendezvous(device_mgr);
+      return Status::OK();
+    };
 
     optimizer.Optimize(lib, options_.env, device, &partition_graph,
-                       GraphOptimizer::Options());
+                       /*shape_map=*/nullptr);
 
     // TensorFlow Debugger (tfdbg) inserts debug nodes in the graph.
     const DebugOptions& debug_options =
@@ -1439,16 +1354,13 @@ Status DirectSession::CreateExecutors(
     TF_RETURN_IF_ERROR(EnsureMemoryTypes(DeviceType(device->device_type()),
                                          device->name(),
                                          partition_graph.get()));
-
+    // NewLocalExecutor takes ownership of partition_graph.
+    item->graph = partition_graph.get();
     item->executor = nullptr;
     item->device = device;
     auto executor_type = options_.config.experimental().executor_type();
-    TF_RETURN_IF_ERROR(
-        NewExecutor(executor_type, params, *partition_graph, &item->executor));
-    if (!options_.config.experimental().disable_output_partition_graphs() ||
-        options_.config.graph_options().build_cost_model() > 0) {
-      item->graph = std::move(partition_graph);
-    }
+    TF_RETURN_IF_ERROR(NewExecutor(
+        executor_type, params, std::move(partition_graph), &item->executor));
   }
 
   // Cache the mapping from input/output names to graph elements to
@@ -1486,14 +1398,14 @@ Status DirectSession::CreateExecutors(
 
   *out_executors_and_keys = std::move(ek);
   *out_func_info = std::move(func_info);
-  return OkStatus();
+  return Status::OK();
 }
 
 Status DirectSession::GetOrCreateExecutors(
     gtl::ArraySlice<string> inputs, gtl::ArraySlice<string> outputs,
     gtl::ArraySlice<string> target_nodes, ExecutorsAndKeys** executors_and_keys,
     RunStateArgs* run_state_args) {
-  int64_t handle_name_counter_value = -1;
+  int64 handle_name_counter_value = -1;
   if (LogMemory::IsEnabled() || run_state_args->is_partial_run) {
     handle_name_counter_value = handle_name_counter_.fetch_add(1);
   }
@@ -1521,7 +1433,7 @@ Status DirectSession::GetOrCreateExecutors(
     auto it = executors_.find(key);
     if (it != executors_.end()) {
       *executors_and_keys = it->second.get();
-      return OkStatus();
+      return Status::OK();
     }
   }
 
@@ -1554,7 +1466,9 @@ Status DirectSession::GetOrCreateExecutors(
     auto it = executors_.find(sorted_key);
     if (it != executors_.end()) {
       *executors_and_keys = it->second.get();
-      return OkStatus();
+      // Insert this under the original key.
+      executors_.emplace(key, it->second);
+      return Status::OK();
     }
   }
 
@@ -1562,15 +1476,12 @@ Status DirectSession::GetOrCreateExecutors(
   // The executor_lock_ is intentionally released while executors are
   // being created.
   CallableOptions callable_options;
-  callable_options.mutable_feed()->Reserve(inputs_sorted.size());
   for (const string& input : inputs_sorted) {
     callable_options.add_feed(input);
   }
-  callable_options.mutable_fetch()->Reserve(outputs_sorted.size());
   for (const string& output : outputs_sorted) {
     callable_options.add_fetch(output);
   }
-  callable_options.mutable_target()->Reserve(tn_sorted.size());
   for (const string& target : tn_sorted) {
     callable_options.add_target(target);
   }
@@ -1600,7 +1511,7 @@ Status DirectSession::GetOrCreateExecutors(
   executors_.emplace(key, insert_result.first->second);
   *executors_and_keys = insert_result.first->second.get();
 
-  return OkStatus();
+  return Status::OK();
 }
 
 Status DirectSession::CreateGraphs(
@@ -1608,12 +1519,8 @@ Status DirectSession::CreateGraphs(
     std::unordered_map<string, std::unique_ptr<Graph>>* outputs,
     std::unique_ptr<FunctionLibraryDefinition>* flib_def,
     RunStateArgs* run_state_args, DataTypeVector* input_types,
-    DataTypeVector* output_types, int64_t* collective_graph_key) {
+    DataTypeVector* output_types, int64* collective_graph_key) {
   mutex_lock l(graph_state_lock_);
-  if (finalized_) {
-    return errors::FailedPrecondition("Session has been finalized.");
-  }
-
   std::unique_ptr<ClientGraph> client_graph;
 
   std::unique_ptr<GraphExecutionState> temp_exec_state_holder;
@@ -1659,7 +1566,7 @@ Status DirectSession::CreateGraphs(
   // Update our current state based on the execution_state's
   // placements.  If there are any mismatches for a node,
   // we should fail, as this should never happen.
-  for (const auto& placement_pair : current_stateful_placements) {
+  for (auto placement_pair : current_stateful_placements) {
     const string& node_name = placement_pair.first;
     const string& placement = placement_pair.second;
     auto iter = stateful_placements_.find(node_name);
@@ -1694,7 +1601,7 @@ Status DirectSession::CreateGraphs(
     // Just return '1'.
     return 1;
   };
-  popts.flib_def = flib_def->get();
+  popts.flib_def = &client_graph->graph.flib_def();
   popts.control_flow_added = false;
 
   std::unordered_map<string, GraphDef> partitions;
@@ -1723,7 +1630,6 @@ Status DirectSession::CreateGraphs(
   for (auto& partition : partitions) {
     std::unique_ptr<Graph> device_graph(
         new Graph(client_graph->flib_def.get()));
-    device_graph->SetConstructionContext(ConstructionContext::kDirectSession);
     GraphConstructorOptions device_opts;
     // There are internal operations (e.g., send/recv) that we now allow.
     device_opts.allow_internal_ops = true;
@@ -1771,28 +1677,30 @@ Status DirectSession::CreateGraphs(
     const DeviceAttributes& attrs = d->attributes();
     response->emplace_back(attrs);
   }
-  return OkStatus();
+  return ::tensorflow::Status::OK();
 }
 
 ::tensorflow::Status DirectSession::Reset(
     const std::vector<string>& containers) {
   device_mgr_->ClearContainers(containers);
-  return OkStatus();
+  return ::tensorflow::Status::OK();
 }
 
 ::tensorflow::Status DirectSession::Close() {
   cancellation_manager_->StartCancel();
   {
     mutex_lock l(closed_lock_);
-    if (closed_) return OkStatus();
+    if (closed_) return ::tensorflow::Status::OK();
     closed_ = true;
   }
   if (factory_ != nullptr) factory_->Deregister(this);
-  return OkStatus();
+  return ::tensorflow::Status::OK();
 }
 
-DirectSession::RunState::RunState(int64_t step_id,
-                                  const std::vector<Device*>* devices)
+DirectSession::RunState::RunState(
+    const std::vector<string>& pending_input_names,
+    const std::vector<string>& pending_output_names, int64 step_id,
+    const std::vector<Device*>* devices)
     : step_container(step_id, [devices, step_id](const string& name) {
         for (auto d : *devices) {
           if (!d->resource_manager()->Cleanup(name).ok()) {
@@ -1801,13 +1709,7 @@ DirectSession::RunState::RunState(int64_t step_id,
           ScopedAllocatorMgr* sam = d->GetScopedAllocatorMgr();
           if (sam) sam->Cleanup(step_id);
         }
-      }) {}
-
-DirectSession::PartialRunState::PartialRunState(
-    const std::vector<string>& pending_input_names,
-    const std::vector<string>& pending_output_names, int64_t step_id,
-    const std::vector<Device*>* devices)
-    : RunState(step_id, devices) {
+      }) {
   // Initially all the feeds and fetches are pending.
   for (auto& name : pending_input_names) {
     pending_inputs[name] = false;
@@ -1817,14 +1719,21 @@ DirectSession::PartialRunState::PartialRunState(
   }
 }
 
-DirectSession::PartialRunState::~PartialRunState() {
+DirectSession::RunState::RunState(int64 step_id,
+                                  const std::vector<Device*>* devices)
+    : RunState({}, {}, step_id, devices) {}
+
+DirectSession::RunState::~RunState() {
   if (rendez != nullptr) {
-    rendez->StartAbort(errors::Cancelled("PRun cancellation"));
-    executors_done.WaitForNotification();
+    if (!executors_done.HasBeenNotified()) {
+      rendez->StartAbort(errors::Cancelled("PRun cancellation"));
+      executors_done.WaitForNotification();
+    }
+    rendez->Unref();
   }
 }
 
-bool DirectSession::PartialRunState::PendingDone() const {
+bool DirectSession::RunState::PendingDone() const {
   for (const auto& it : pending_inputs) {
     if (!it.second) return false;
   }
@@ -1834,37 +1743,38 @@ bool DirectSession::PartialRunState::PendingDone() const {
   return true;
 }
 
-void DirectSession::WaitForNotification(Notification* n, RunState* run_state,
+void DirectSession::WaitForNotification(RunState* run_state,
                                         CancellationManager* cm,
-                                        int64_t timeout_in_ms) {
-  const Status status = WaitForNotification(n, timeout_in_ms);
+                                        int64 timeout_in_ms) {
+  const Status status =
+      WaitForNotification(&run_state->executors_done, timeout_in_ms);
   if (!status.ok()) {
     {
-      mutex_lock l(run_state->mu);
+      mutex_lock l(run_state->mu_);
       run_state->status.Update(status);
     }
     cm->StartCancel();
     // We must wait for the executors to complete, because they have borrowed
     // references to `cm` and other per-step state. After this notification, it
     // is safe to clean up the step.
-    n->WaitForNotification();
+    run_state->executors_done.WaitForNotification();
   }
 }
 
 ::tensorflow::Status DirectSession::WaitForNotification(
-    Notification* notification, int64_t timeout_in_ms) {
+    Notification* notification, int64 timeout_in_ms) {
   if (timeout_in_ms > 0) {
-    const int64_t timeout_in_us = timeout_in_ms * 1000;
+    const int64 timeout_in_us = timeout_in_ms * 1000;
     const bool notified =
         WaitForNotificationWithTimeout(notification, timeout_in_us);
     if (!notified) {
-      return Status(absl::StatusCode::kDeadlineExceeded,
+      return Status(error::DEADLINE_EXCEEDED,
                     "Timed out waiting for notification");
     }
   } else {
     notification->WaitForNotification();
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 Status DirectSession::MakeCallable(const CallableOptions& callable_options,
@@ -1882,7 +1792,7 @@ Status DirectSession::MakeCallable(const CallableOptions& callable_options,
     *out_handle = next_callable_handle_++;
     callables_[*out_handle] = {std::move(ek), std::move(func_info)};
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 class DirectSession::RunCallableCallFrame : public CallFrameInterface {
@@ -1903,13 +1813,16 @@ class DirectSession::RunCallableCallFrame : public CallFrameInterface {
     return executors_and_keys_->output_types.size();
   }
 
-  Status GetArg(int index, const Tensor** val) override {
-    if (TF_PREDICT_FALSE(index > feed_tensors_->size())) {
+  Status GetArg(int index, Tensor* val) const override {
+    if (index > feed_tensors_->size()) {
       return errors::Internal("Args index out of bounds: ", index);
+    } else if (executors_and_keys_->input_types[index] == DT_RESOURCE) {
+      TF_RETURN_IF_ERROR(
+          session_->ResourceHandleToInputTensor((*feed_tensors_)[index], val));
     } else {
-      *val = &(*feed_tensors_)[index];
+      *val = (*feed_tensors_)[index];
     }
-    return OkStatus();
+    return Status::OK();
   }
 
   Status SetRetval(int index, const Tensor& val) override {
@@ -1917,7 +1830,7 @@ class DirectSession::RunCallableCallFrame : public CallFrameInterface {
       return errors::Internal("RetVal index out of bounds: ", index);
     }
     (*fetch_tensors_)[index] = val;
-    return OkStatus();
+    return Status::OK();
   }
 
  private:
@@ -1944,7 +1857,7 @@ class DirectSession::RunCallableCallFrame : public CallFrameInterface {
 
   // Check if we already have an executor for these arguments.
   std::shared_ptr<ExecutorsAndKeys> executors_and_keys;
-  const int64_t step_id = step_id_counter_.fetch_add(1);
+  const int64 step_id = step_id_counter_.fetch_add(1);
 
   {
     tf_shared_lock l(callables_lock_);
@@ -1980,37 +1893,16 @@ class DirectSession::RunCallableCallFrame : public CallFrameInterface {
   }
 
   size_t input_size = 0;
-  bool any_resource_feeds = false;
   for (auto& tensor : feed_tensors) {
     input_size += tensor.AllocatedBytes();
-    any_resource_feeds = any_resource_feeds || tensor.dtype() == DT_RESOURCE;
   }
   metrics::RecordGraphInputTensors(input_size);
 
-  std::unique_ptr<std::vector<Tensor>> converted_feed_tensors;
-  const std::vector<Tensor>* actual_feed_tensors;
-
-  if (TF_PREDICT_FALSE(any_resource_feeds)) {
-    converted_feed_tensors = std::make_unique<std::vector<Tensor>>();
-    converted_feed_tensors->reserve(feed_tensors.size());
-    for (const Tensor& t : feed_tensors) {
-      if (t.dtype() == DT_RESOURCE) {
-        converted_feed_tensors->emplace_back();
-        Tensor* tensor_from_handle = &converted_feed_tensors->back();
-        TF_RETURN_IF_ERROR(ResourceHandleToInputTensor(t, tensor_from_handle));
-      } else {
-        converted_feed_tensors->emplace_back(t);
-      }
-    }
-    actual_feed_tensors = converted_feed_tensors.get();
-  } else {
-    actual_feed_tensors = &feed_tensors;
-  }
-
   // A specialized CallFrame implementation that takes advantage of the
   // optimized RunCallable interface.
-  RunCallableCallFrame call_frame(this, executors_and_keys.get(),
-                                  actual_feed_tensors, fetch_tensors);
+
+  RunCallableCallFrame call_frame(this, executors_and_keys.get(), &feed_tensors,
+                                  fetch_tensors);
 
   if (LogMemory::IsEnabled()) {
     LogMemory::RecordStep(step_id, run_state_args.handle);
@@ -2028,7 +1920,7 @@ class DirectSession::RunCallableCallFrame : public CallFrameInterface {
     metrics::RecordGraphOutputTensors(output_size);
   }
 
-  return OkStatus();
+  return Status::OK();
 }
 
 ::tensorflow::Status DirectSession::ReleaseCallable(CallableHandle handle) {
@@ -2037,21 +1929,7 @@ class DirectSession::RunCallableCallFrame : public CallFrameInterface {
     return errors::InvalidArgument("No such callable handle: ", handle);
   }
   callables_.erase(handle);
-  return OkStatus();
-}
-
-Status DirectSession::Finalize() {
-  mutex_lock l(graph_state_lock_);
-  if (finalized_) {
-    return errors::FailedPrecondition("Session already finalized.");
-  }
-  if (!graph_created_) {
-    return errors::FailedPrecondition("Session not yet created.");
-  }
-  execution_state_.reset();
-  flib_def_.reset();
-  finalized_ = true;
-  return OkStatus();
+  return Status::OK();
 }
 
 DirectSession::Callable::~Callable() {

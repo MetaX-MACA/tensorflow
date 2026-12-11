@@ -18,13 +18,12 @@ limitations under the License.
 
 #include <memory>
 #include <string>
-#include <utility>
 #include <vector>
 
-#include "tensorflow/compiler/xla/printer.h"
 #include "tensorflow/compiler/xla/shape_layout.h"
 #include "tensorflow/compiler/xla/types.h"
 #include "tensorflow/compiler/xla/xla_data.pb.h"
+#include "tensorflow/core/platform/types.h"
 
 namespace xla {
 
@@ -49,10 +48,10 @@ class ComputationLayout {
   }
 
   // Returns the layout of a particular parameter.
-  const ShapeLayout& parameter_layout(int64_t param_no) const {
+  const ShapeLayout& parameter_layout(int64 param_no) const {
     return parameter_layouts_[param_no];
   }
-  ShapeLayout* mutable_parameter_layout(int64_t param_no) {
+  ShapeLayout* mutable_parameter_layout(int64 param_no) {
     return &parameter_layouts_[param_no];
   }
 
@@ -70,7 +69,7 @@ class ComputationLayout {
 
   // Returns the shape of the particular parameter or result of the computation
   // with layout.
-  const Shape& parameter_shape(int64_t param_no) const {
+  const Shape& parameter_shape(int64 param_no) const {
     return parameter_layouts_[param_no].shape();
   }
   const Shape& result_shape() const { return result_layout_.shape(); }
@@ -78,33 +77,15 @@ class ComputationLayout {
   // Sets layouts of all parameters and the result to the default layout.
   void SetToDefaultLayout();
 
-  void SetToDefaultLayoutIfEmpty();
-
   // Returns true if all layouts (parameters and result) have been set.
   bool LayoutIsSet() const;
 
-  // Prints a string representation of this object.
-  void Print(Printer* printer) const;
-
   // Returns a string representation of this object.
-  std::string ToString() const;
+  string ToString() const;
 
   // Create a ProgramShape proto based on the parameter and result shapes held
   // within this object.
   ProgramShape ComputeProgramShape() const;
-
-  bool operator==(const ComputationLayout& other) const;
-  bool operator!=(const ComputationLayout& other) const;
-
-  template <typename H>
-  friend H AbslHashValue(H h, const ComputationLayout& computation_layout) {
-    h = H::combine(std::move(h), computation_layout.result_layout_.shape());
-    for (const auto& parameter_layout : computation_layout.parameter_layouts_) {
-      h = H::combine(std::move(h), parameter_layout.shape());
-    }
-    h = H::combine(std::move(h), computation_layout.parameter_layouts_.size());
-    return h;
-  }
 
  private:
   std::vector<ShapeLayout> parameter_layouts_;

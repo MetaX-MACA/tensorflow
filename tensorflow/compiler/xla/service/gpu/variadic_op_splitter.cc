@@ -1,5 +1,3 @@
-// 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
-
 /* Copyright 2018 The TensorFlow Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -20,27 +18,31 @@ limitations under the License.
 #include <vector>
 
 #include "absl/types/span.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_computation.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_instruction.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_module.h"
+#include "tensorflow/compiler/xla/service/hlo_computation.h"
+#include "tensorflow/compiler/xla/service/hlo_instruction.h"
+#include "tensorflow/compiler/xla/service/hlo_module.h"
 #include "tensorflow/compiler/xla/statusor.h"
 #include "tensorflow/compiler/xla/util.h"
-#include "tensorflow/tsl/platform/errors.h"
+#include "tensorflow/core/lib/core/errors.h"
 
 namespace xla {
 namespace gpu {
 
 namespace {
+// The parameter space on the GPU device is limited. We pick an arbitrary low
+// constant here to try to prevent exceeding this parameter space. For a proper
+// fix, we would have to take into account which parameters share a buffer, and
+// how big these buffers are.
+constexpr int32 kMaxParameters = 128;
 
-
-StatusOr<bool> SplitConcatenate(HloInstruction* concat, HloComputation* comp, const int kMaxParameters) {
+StatusOr<bool> SplitConcatenate(HloInstruction* concat, HloComputation* comp) {
   auto operands = concat->operands();
   std::vector<HloInstruction*> operands_to_split(operands.begin(),
                                                  operands.end());
   while (operands_to_split.size() > 1) {
     std::vector<HloInstruction*> new_operands;
     absl::Span<HloInstruction*> operands_span(operands_to_split);
-    for (int64_t offset = 0; offset < operands_to_split.size();
+    for (int64 offset = 0; offset < operands_to_split.size();
          offset += kMaxParameters) {
       // Check if there is a remainder of operands that does not completely fill
       // one "batch" of exactly 'kMaxParameters' operands. If there are only
@@ -54,8 +56,8 @@ StatusOr<bool> SplitConcatenate(HloInstruction* concat, HloComputation* comp, co
                             operands_to_split.end());
       } else {
         Shape new_shape = concat->shape();
-        int64_t concat_dimension_size = 0;
-        for (int64_t i = 0;
+        int64 concat_dimension_size = 0;
+        for (int64 i = 0;
              i < kMaxParameters && offset + i < operands_to_split.size(); ++i) {
           concat_dimension_size +=
               operands_to_split[i + offset]->shape().dimensions(
@@ -74,8 +76,7 @@ StatusOr<bool> SplitConcatenate(HloInstruction* concat, HloComputation* comp, co
   return true;
 }
 
-std::vector<HloInstruction*> GetRelevantVariadicOps(HloComputation* comp,
-                                                    const int kMaxParameters) {
+std::vector<HloInstruction*> GetRelevantVariadicOps(HloComputation* comp) {
   std::vector<HloInstruction*> ops;
   for (HloInstruction* instr : comp->instructions()) {
     if (instr->opcode() == HloOpcode::kConcatenate &&
@@ -88,38 +89,16 @@ std::vector<HloInstruction*> GetRelevantVariadicOps(HloComputation* comp,
 
 }  // namespace
 
-StatusOr<bool> VariadicOpSplitter::Run(
-    HloModule* module,
-    const absl::flat_hash_set<absl::string_view>& execution_threads) {
+StatusOr<bool> VariadicOpSplitter::Run(HloModule* module) {
   bool changed = false;
-  for (HloComputation* comp :
-       module->MakeNonfusionComputations(execution_threads)) {
-    for (HloInstruction* op :
-         GetRelevantVariadicOps(comp, concatSplitMaxParameters)) {
+  for (HloComputation* comp : module->MakeNonfusionComputations()) {
+    for (HloInstruction* op : GetRelevantVariadicOps(comp)) {
       // TODO(b/112613927): Handle also other ops than concatenate.
-      TF_ASSIGN_OR_RETURN(bool result,
-                          SplitConcatenate(op, comp, concatSplitMaxParameters));
+      TF_ASSIGN_OR_RETURN(bool result, SplitConcatenate(op, comp));
       changed |= result;
     }
   }
   return changed;
-}
-
-VariadicOpSplitter::VariadicOpSplitter() : HloModulePass() {
-  // The parameter space on the GPU device is limited. We pick an arbitrary low
-  // constant here to try to prevent exceeding this parameter space. For a
-  // proper fix, we would have to take into account which parameters share a
-  // buffer, and how big these buffers are.
-  if (auto num = std::getenv("MCTF_CONCAT_SPLIT_MAX_PARAMETERS");
-      num && num[0]) {
-    concatSplitMaxParameters = atoi(num);
-    VLOG(0) << "MCTF_CONCAT_SPLIT_MAX_PARAMETERS is set to: "
-            << concatSplitMaxParameters;
-  } else {
-    // Metax: Loading kernel arg from const memory generates excessive LDU
-    // instructions, resulting in poor performance (nv default: 128)
-    concatSplitMaxParameters = 16;
-  }
 }
 
 }  // namespace gpu

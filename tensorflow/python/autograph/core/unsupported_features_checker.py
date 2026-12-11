@@ -14,9 +14,11 @@
 # ==============================================================================
 """Checkers for detecting unsupported Python features."""
 
-import gast
+from __future__ import absolute_import
+from __future__ import division
+from __future__ import print_function
 
-from tensorflow.python.autograph.pyct import errors
+import gast
 
 
 class UnsupportedFeaturesChecker(gast.NodeVisitor):
@@ -28,29 +30,16 @@ class UnsupportedFeaturesChecker(gast.NodeVisitor):
   def visit_Attribute(self, node):
     if (node.attr is not None
         and node.attr.startswith('__') and not node.attr.endswith('__')):
-      raise errors.UnsupportedLanguageElementError(
-          'mangled names are not yet supported')
-    self.generic_visit(node)
-
-  def visit_For(self, node):
-    if node.orelse:
-      raise errors.UnsupportedLanguageElementError(
-          'for/else statement not yet supported')
-    self.generic_visit(node)
-
-  def visit_While(self, node):
-    if node.orelse:
-      raise errors.UnsupportedLanguageElementError(
-          'while/else statement not yet supported')
-    self.generic_visit(node)
+      raise NotImplementedError(
+          'Mangled names are not yet supported by AutoGraph')
 
   # These checks could potentially be replaced with inspect.isgeneratorfunction
   # to avoid a getsource/parse/ast-walk round trip.
   def visit_Yield(self, node):
-    raise errors.UnsupportedLanguageElementError('generators are not supported')
+    raise NotImplementedError('Generators are not supported by AutoGraph')
 
   def visit_YieldFrom(self, node):
-    raise errors.UnsupportedLanguageElementError('generators are not supported')
+    raise NotImplementedError('Generators are not supported by AutoGraph')
 
 
 def verify(node):

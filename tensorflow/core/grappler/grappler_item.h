@@ -18,7 +18,6 @@ limitations under the License.
 
 #include <memory>
 #include <string>
-#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -55,7 +54,7 @@ struct GrapplerItem {
   // Initialization op(s).
   std::vector<string> init_ops;
   // Expected initialization time in seconds, or 0 if unknown
-  int64_t expected_init_time = 0;
+  int64 expected_init_time = 0;
 
   // Save/restore ops (if any)
   string save_op;
@@ -106,13 +105,13 @@ struct GrapplerItem {
 
   const std::unordered_set<string>& devices() const;
   // Adds a device to a set of available devices, only if it's a valid fully
-  // defined device name. Returns `OkStatus()` if successfully added a device,
+  // defined device name. Returns `Status::OK()` if successfully added a device,
   // and an error otherwise.
   Status AddDevice(const string& device);
   // Adds all valid devices from the other Grappler item to the device set.
   Status AddDevices(const GrapplerItem& other);
   // Adds all valid devices from the nodes of the graph to the device set.
-  // Returns `OkStatus()` if all device annotations found in a graph are valid
+  // Returns `Status::OK()` if all device annotations found in a graph are valid
   // fully defined device names, and an error otherwise.
   Status InferDevicesFromGraph();
   // Clears a set of available devices.
@@ -133,7 +132,16 @@ struct GrapplerItem {
   OptimizationOptions optimization_options_;
 };
 
-GrapplerItem::OptimizationOptions CreateOptOptionsForEager();
+// Return the transitive fanin of a set of terminal nodes.
+std::vector<const NodeDef*> ComputeTransitiveFanin(
+    const GraphDef& graph, const std::vector<string>& terminal_nodes);
+
+// Return the transitive fanin of a set of terminal nodes. Sets 'ill_formed' to
+// true if one of the node is missing in the graph, or some node inputs don't
+// exist.
+std::vector<const NodeDef*> ComputeTransitiveFanin(
+    const GraphDef& graph, const std::vector<string>& terminal_nodes,
+    bool* ill_formed);
 
 }  // end namespace grappler
 }  // end namespace tensorflow

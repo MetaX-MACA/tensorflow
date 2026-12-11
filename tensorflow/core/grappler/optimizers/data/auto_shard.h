@@ -16,17 +16,15 @@ limitations under the License.
 #ifndef TENSORFLOW_CORE_GRAPPLER_OPTIMIZERS_DATA_AUTO_SHARD_H_
 #define TENSORFLOW_CORE_GRAPPLER_OPTIMIZERS_DATA_AUTO_SHARD_H_
 
-#include <string>
-#include <vector>
-
-#include "tensorflow/core/framework/dataset_options.pb.h"
-#include "tensorflow/core/framework/node_def.pb.h"
-#include "tensorflow/core/grappler/mutable_graph_view.h"
 #include "tensorflow/core/grappler/optimizers/data/optimizer_base.h"
 
 namespace tensorflow {
 namespace grappler {
 
+// AutoShard takes a Dataset graph and tries to insert a shard node
+// automatically before a ReaderDataset (e.g. a CSVDataset or a TFRecordDataset)
+// such that the dataset is sharded without any modifications to the original
+// dataset-based input pipeline.
 class AutoShard : public TFDataOptimizerBase {
  public:
   AutoShard() = default;
@@ -43,19 +41,13 @@ class AutoShard : public TFDataOptimizerBase {
                                  GraphDef* output,
                                  OptimizationStats* stats) override;
 
- private:
-  int64_t num_workers_;
-  int64_t num_replicas_;
-  int64_t index_;
-  tensorflow::data::AutoShardPolicy auto_shard_policy_;
-};
+  void Feedback(Cluster* cluster, const GrapplerItem& item,
+                const GraphDef& optimize_output, double result) override {}
 
-// For testing only
-namespace internal {
-bool IsEligibleRewriteBatchSize(const NodeDef& sink_node,
-                                const MutableGraphView& graph,
-                                std::vector<std::string>* ineligible_reason);
-}
+ private:
+  int64 num_workers_;
+  int64 index_;
+};
 
 }  // namespace grappler
 }  // namespace tensorflow

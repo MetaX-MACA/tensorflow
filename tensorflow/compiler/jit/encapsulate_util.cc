@@ -26,9 +26,10 @@ limitations under the License.
 #include "tensorflow/compiler/tf2xla/tf2xla_util.h"
 #include "tensorflow/core/framework/node_def_util.h"
 #include "tensorflow/core/graph/node_builder.h"
-#include "tensorflow/core/protobuf/error_codes.pb.h"
+#include "tensorflow/core/lib/core/error_codes.pb.h"
+#include "tensorflow/stream_executor/lib/statusor.h"
 
-using tsl::StatusOr;
+using stream_executor::port::StatusOr;
 
 namespace tensorflow {
 
@@ -36,10 +37,10 @@ namespace {
 
 // Returns string attribute value for the node if the attribute is present,
 // otherwise returns empty optional value.
-std::optional<string> GetStringAttr(const Node& n, const string& attr_name) {
+absl::optional<string> GetStringAttr(const Node& n, const string& attr_name) {
   auto attr = n.attrs().Find(attr_name);
   if (!attr) {
-    return std::nullopt;
+    return absl::nullopt;
   } else {
     return attr->s();
   }
@@ -57,7 +58,7 @@ Status AppendToListAttr(Node* n, const string& attr_name, const string& value) {
   n->ClearAttr(attr_name);
   attr_value.push_back(value);
   n->AddAttr(attr_name, attr_value);
-  return OkStatus();
+  return Status::OK();
 }
 
 // Replaces attribute value.
@@ -104,7 +105,7 @@ Status PreprocessControlEdgesBetweenOutsideCompilations(
   for (auto e : edges_to_remove) {
     g->RemoveEdge(e);
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 // Step 2 for `PreprocessEdgesBetweenOutsideCompilations`. See comments of
@@ -138,7 +139,7 @@ Status PreprocessDataEdgesBetweenOutsideCompilations(
   // Remove the edge from host to outside compilation. Add a placeholder as
   // outside compilation node input.
   std::map<std::pair<string, int>, Node*> placeholders;
-  for (int i = 0, end = edges.size(); i < end; i++) {
+  for (int i = 0; i < edges.size(); i++) {
     Node* dst = g->FindNodeId(edges[i].dst_node_id);
     const Edge* e;
     TF_RETURN_IF_ERROR(dst->input_edge(edges[i].dst_input, &e));
@@ -167,7 +168,9 @@ Status PreprocessDataEdgesBetweenOutsideCompilations(
                                src_output);
       NodeDef placeholder_def;
       TF_RETURN_IF_ERROR(placeholder_builder.Finalize(&placeholder_def));
-      TF_ASSIGN_OR_RETURN(placeholder_node, g->AddNode(placeholder_def));
+      Status s;
+      placeholder_node = g->AddNode(placeholder_def, &s);
+      TF_RETURN_IF_ERROR(s);
       placeholders[placeholder_index] = placeholder_node;
     } else {
       placeholder_node = iter->second;
@@ -182,13 +185,13 @@ Status PreprocessDataEdgesBetweenOutsideCompilations(
     // Other edge in `edges` might have `e->dst()` as src or dst
     // node. Before removing `e->dst()`, replace those edges with
     // corresponding edges for `dst_replace_node`.
-    for (int j = i + 1, end = edges.size(); j < end; j++) {
+    for (int j = i + 1; j < edges.size(); j++) {
       if (edges[j].dst_node_id == edges[i].dst_node_id) {
         edges[j].dst_node_id = dst_replace_node->id();
       }
     }
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 // Step 1 for `PostprocessEdgesBetweenOutsideCompilations`. See comments of
@@ -235,7 +238,7 @@ Status PostprocessDataEdgesBetweenOutsideCompilations(
       g->AddControlEdge(original_node, e->dst());
       g->RemoveEdge(e);
     }
-    for (int i = 0, end = data_edges.size(); i < end; i++) {
+    for (int i = 0; i < data_edges.size(); i++) {
       Node* dst = data_edges[i].dst;
       NodeDef new_def = dst->def();
       int dst_input = data_edges[i].dst_input;
@@ -250,7 +253,7 @@ Status PostprocessDataEdgesBetweenOutsideCompilations(
 
       // Other edges might have `dst` as dst node. Update those edges with
       // `replace_node`.
-      for (int j = i + 1, end = data_edges.size(); j < end; j++) {
+      for (int j = i + 1; j < data_edges.size(); j++) {
         if (data_edges[j].dst == dst) {
           data_edges[j].dst = replace_node;
         }
@@ -264,7 +267,7 @@ Status PostprocessDataEdgesBetweenOutsideCompilations(
     // Remove placeholder node.
     g->RemoveNode(n);
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 // Step 2 for `PostprocessEdgesBetweenOutsideCompilations`. See comments of
@@ -297,7 +300,7 @@ Status PostprocessControlEdgesBetweenOutsideCompilations(
       }
     }
   }
-  return OkStatus();
+  return Status::OK();
 }
 }  // namespace
 
@@ -337,13 +340,13 @@ Status PerformStaticShapeInferenceBeforeEncapsulation(Graph* g) {
     n->AddAttr(kXlaInferredShapesAttrName, output_shapes);
   }
 
-  return OkStatus();
+  return Status::OK();
 }
 
 StatusOr<std::unique_ptr<absl::flat_hash_map<string, std::vector<string>>>>
 OutsideCompilationClusterDependencies(
     const Graph* g, const string& outside_compilation_attr_name) {
-  auto cluster_deps = std::make_unique<
+  auto cluster_deps = absl::make_unique<
       absl::flat_hash_map<string, absl::flat_hash_set<string>>>();
 
   for (const Edge* e : g->edges()) {
@@ -366,7 +369,7 @@ OutsideCompilationClusterDependencies(
   }
 
   auto cluster_deps_ordered =
-      std::make_unique<absl::flat_hash_map<string, std::vector<string>>>();
+      absl::make_unique<absl::flat_hash_map<string, std::vector<string>>>();
 
   for (auto it = cluster_deps->begin(); it != cluster_deps->end(); it++) {
     std::vector<string> ordered_deps(it->second.begin(), it->second.end());
@@ -400,7 +403,7 @@ Status PreprocessEdgesBetweenOutsideCompilations(
       g, outside_compilation_attr_name));
   TF_RETURN_IF_ERROR(PreprocessDataEdgesBetweenOutsideCompilations(
       g, outside_compilation_attr_name));
-  return OkStatus();
+  return Status::OK();
 }
 
 Status PostprocessEdgesBetweenOutsideCompilations(
@@ -409,7 +412,7 @@ Status PostprocessEdgesBetweenOutsideCompilations(
       g, outside_compilation_attr_name));
   TF_RETURN_IF_ERROR(PostprocessControlEdgesBetweenOutsideCompilations(
       g, outside_compilation_attr_name));
-  return OkStatus();
+  return Status::OK();
 }
 
 }  // namespace tensorflow

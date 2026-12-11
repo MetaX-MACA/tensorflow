@@ -25,11 +25,11 @@ limitations under the License.
 #include "tensorflow/compiler/xla/client/local_client.h"
 #include "tensorflow/compiler/xla/client/xla_builder.h"
 #include "tensorflow/compiler/xla/client/xla_computation.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_computation.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_instruction.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_module.h"
 #include "tensorflow/compiler/xla/literal.h"
 #include "tensorflow/compiler/xla/reference_util.h"
+#include "tensorflow/compiler/xla/service/hlo_computation.h"
+#include "tensorflow/compiler/xla/service/hlo_instruction.h"
+#include "tensorflow/compiler/xla/service/hlo_module.h"
 #include "tensorflow/compiler/xla/shape_util.h"
 #include "tensorflow/compiler/xla/statusor.h"
 #include "tensorflow/compiler/xla/test.h"
@@ -39,19 +39,23 @@ limitations under the License.
 #include "tensorflow/compiler/xla/tests/literal_test_util.h"
 #include "tensorflow/compiler/xla/tests/test_macros.h"
 #include "tensorflow/compiler/xla/tests/test_utils.h"
-#include "tensorflow/compiler/xla/types.h"
 #include "tensorflow/compiler/xla/util.h"
 #include "tensorflow/compiler/xla/xla_data.pb.h"
-#include "tensorflow/tsl/lib/math/math_util.h"
-#include "tensorflow/tsl/platform/logging.h"
-#include "tensorflow/tsl/platform/test.h"
+#include "tensorflow/core/lib/math/math_util.h"
+#include "tensorflow/core/platform/logging.h"
+#include "tensorflow/core/platform/test.h"
+#include "tensorflow/core/platform/types.h"
 
 namespace xla {
 namespace {
 
-class BatchNormalizationTest : public ClientLibraryTestBase {
+class BatchNormalizationTest
+    : public ClientLibraryTestBase,
+      public ::testing::WithParamInterface<bool /*use_cudnn_batchnorm*/> {
  protected:
   BatchNormalizationTest() : input_array_(kSamples, kZ, kY, kX) {
+    mutable_debug_options()->set_xla_gpu_use_cudnn_batchnorm(GetParam());
+
     Array2D<float> pz({
         // z0 z1
         {-1.0f, 4.1f},  // p0
@@ -66,26 +70,37 @@ class BatchNormalizationTest : public ClientLibraryTestBase {
     CHECK_EQ(kY, input_array_.width());
   }
 
-  XlaOp CheckShape(XlaBuilder* b, const XlaOp operand,
+  XlaOp CheckShape(XlaBuilder* b, const XlaOp& operand,
                    const Shape& expected_shape) const {
-    Shape actual_shape = b->GetShape(operand).value();
+    Shape actual_shape = b->GetShape(operand).ConsumeValueOrDie();
     CHECK(ShapeUtil::Equal(expected_shape, actual_shape))
         << "want " << ShapeUtil::HumanString(expected_shape) << " got "
         << ShapeUtil::HumanString(actual_shape);
     return operand;
   }
 
-  static constexpr int64_t kSamples = 3;
-  static constexpr int64_t kX = 1;
-  static constexpr int64_t kY = 1;
-  static constexpr int64_t kZ = 2;
+  static constexpr int64 kSamples = 3;
+  static constexpr int64 kX = 1;
+  static constexpr int64 kY = 1;
+  static constexpr int64 kZ = 2;
 
   Array4D<float> input_array_;
   Literal input_literal_;
   const ErrorSpec error_spec_{0.001, 0.001};
 };
 
-XLA_TEST_F(BatchNormalizationTest, SubtractInZ) {
+// If testing the GPU backend, run the tests twice, with and without cudnn
+// batchnorm.  Otherwise, just run the tests once -- the value of this flag
+// doesn't matter.
+#ifdef XLA_TEST_BACKEND_GPU
+INSTANTIATE_TEST_CASE_P(BatchNormalizationTestInstance, BatchNormalizationTest,
+                        ::testing::Bool());
+#else
+INSTANTIATE_TEST_CASE_P(BatchNormalizationTestInstance, BatchNormalizationTest,
+                        ::testing::Values(false));
+#endif
+
+XLA_TEST_P(BatchNormalizationTest, SubtractInZ) {
   XlaBuilder builder("subtract_in_z_one_sample");
   auto x = ConstantLiteral(&builder, input_literal_);
   auto y = ConstantR1<float>(&builder, {3.14, 4.25});
@@ -101,12 +116,12 @@ XLA_TEST_F(BatchNormalizationTest, SubtractInZ) {
   ComputeAndCompareR4<float>(&builder, expected, {}, error_spec_);
 }
 
-XLA_TEST_F(BatchNormalizationTest, SquareTesseractElementwise) {
+XLA_TEST_P(BatchNormalizationTest, SquareTesseractElementwise) {
   XlaBuilder builder("square_tesseract_elementwise");
   auto x = ConstantLiteral(&builder, input_literal_);
   Square(x);
 
-  using tsl::MathUtil;
+  using tensorflow::MathUtil;
 
   Array4D<float> expected(kSamples, kZ, kY, kX);
   Array2D<float> expected_pz({
@@ -118,7 +133,7 @@ XLA_TEST_F(BatchNormalizationTest, SquareTesseractElementwise) {
   ComputeAndCompareR4<float>(&builder, expected, {}, error_spec_);
 }
 
-XLA_TEST_F(BatchNormalizationTest, SumToZ) {
+XLA_TEST_P(BatchNormalizationTest, SumToZ) {
   XlaBuilder builder("sum_to_z");
   auto input_activations = ConstantLiteral(&builder, input_literal_);
   XlaComputation add = CreateScalarAddComputation(F32, &builder);
@@ -129,7 +144,7 @@ XLA_TEST_F(BatchNormalizationTest, SumToZ) {
   ComputeAndCompareR1<float>(&builder, expected, {}, error_spec_);
 }
 
-XLA_TEST_F(BatchNormalizationTest, SquareAndReduce) {
+XLA_TEST_P(BatchNormalizationTest, SquareAndReduce) {
   XlaBuilder builder("square_and_reduce");
   auto input_activations = ConstantLiteral(&builder, input_literal_);
   auto set_means = ConstantR1<float>(&builder, {2.f, 4.2f});
@@ -143,7 +158,7 @@ XLA_TEST_F(BatchNormalizationTest, SquareAndReduce) {
   ComputeAndCompareR1<float>(&builder, expected, {}, error_spec_);
 }
 
-XLA_TEST_F(BatchNormalizationTest, VarianceToStddev) {
+XLA_TEST_P(BatchNormalizationTest, VarianceToStddev) {
   XlaBuilder builder("variance_to_stddev");
   auto variance = ConstantR1<float>(&builder, {6.f, .02f});
   Sqrt(variance);
@@ -154,7 +169,7 @@ XLA_TEST_F(BatchNormalizationTest, VarianceToStddev) {
 
 // Compare against a forward batch normalization example in the NN spec
 // reference.
-XLA_TEST_F(BatchNormalizationTest, SpecComparisonForward) {
+XLA_TEST_P(BatchNormalizationTest, SpecComparisonForward) {
   XlaBuilder builder("batch_normalize_per_spec");
   auto input_activations =
       CheckShape(&builder, ConstantLiteral(&builder, input_literal_),
@@ -169,8 +184,8 @@ XLA_TEST_F(BatchNormalizationTest, SpecComparisonForward) {
       Reduce(input_activations, ConstantR0<float>(&builder, 0.0f), add,
              /*dimensions_to_reduce=*/{0, 2, 3}),
       TwoElementVectorF32);
-  auto input_shape = builder.GetShape(input_activations).value();
-  auto sum_shape = builder.GetShape(sum).value();
+  auto input_shape = builder.GetShape(input_activations).ConsumeValueOrDie();
+  auto sum_shape = builder.GetShape(sum).ConsumeValueOrDie();
   auto count =
       ConstantR0<float>(&builder, ShapeUtil::ElementsIn(input_shape) /
                                       ShapeUtil::ElementsIn(sum_shape));
@@ -213,7 +228,7 @@ XLA_TEST_F(BatchNormalizationTest, SpecComparisonForward) {
   ComputeAndCompareR4<float>(&builder, expected, {}, error_spec_);
 }
 
-XLA_TEST_F(BatchNormalizationTest, BasicTraining) {
+XLA_TEST_P(BatchNormalizationTest, BasicTraining) {
   const int kFeatureIndex = 3;
   XlaBuilder builder(TestName());
 
@@ -236,37 +251,7 @@ XLA_TEST_F(BatchNormalizationTest, BasicTraining) {
   ComputeAndCompareTuple(&builder, expected, {}, ErrorSpec(0.1));
 }
 
-XLA_TEST_F(BatchNormalizationTest, BasicTraining_fp16) {
-  const int kFeatureIndex = 3;
-  XlaBuilder builder(TestName());
-  Array4D<Eigen::half> input = {{{{1.f, 2.f}}, {{3.f, 4.f}}},
-                                {{{5.f, 6.f}}, {{7.f, 8.f}}}};
-  auto operand = ConstantR4FromArray4D<Eigen::half>(&builder, input);
-
-  auto scale = ConstantR1<float>(&builder, {2.0f, 3.0f});
-
-  auto offset = ConstantR1<float>(&builder, {1.0f, 2.0f});
-
-  auto input_f32 = ConvertElementType(operand, F32);
-
-  auto output = BatchNormTraining(input_f32, scale, offset,
-                                  /*epsilon=*/0.001, kFeatureIndex);
-
-  auto converted = ConvertElementType(GetTupleElement(output, 0), F16);
-  Tuple(&builder,
-        {converted, GetTupleElement(output, 1), GetTupleElement(output, 2)});
-
-  Array4D<Eigen::half> out = {{{{-1.6f, -2.0f}}, {{0.1f, 0.6f}}},
-                              {{{1.9f, 3.3f}}, {{3.7f, 6.0f}}}};
-
-  auto expected = LiteralUtil::MakeTupleFromSlices(
-      {LiteralUtil::CreateFromArray(out), LiteralUtil::CreateR1<float>({4, 5}),
-       LiteralUtil::CreateR1<float>({5, 5})});
-
-  ComputeAndCompareTuple(&builder, expected, {}, ErrorSpec(0.1));
-}
-
-XLA_TEST_F(BatchNormalizationTest, BasicTrainingOnDimension2) {
+XLA_TEST_P(BatchNormalizationTest, BasicTrainingOnDimension2) {
   const int kFeatureIndex = 2;
   XlaBuilder builder(TestName());
 
@@ -290,37 +275,7 @@ XLA_TEST_F(BatchNormalizationTest, BasicTrainingOnDimension2) {
   ComputeAndCompareTuple(&builder, expected, {}, ErrorSpec(0.1));
 }
 
-XLA_TEST_F(BatchNormalizationTest, BasicTrainingOnDimension2_fp16) {
-  const int kFeatureIndex = 2;
-  XlaBuilder builder(TestName());
-  Array4D<Eigen::half> input = {{{{1.f}, {2.f}}, {{3.f}, {4.f}}},
-                                {{{5.f}, {6.f}}, {{7.f}, {8.f}}}};
-  auto operand = ConstantR4FromArray4D<Eigen::half>(&builder, input);
-
-  auto scale = ConstantR1<float>(&builder, {2.0f, 3.0f});
-
-  auto offset = ConstantR1<float>(&builder, {1.0f, 2.0f});
-
-  auto input_f32 = ConvertElementType(operand, F32);
-
-  auto output = BatchNormTraining(input_f32, scale, offset,
-                                  /*epsilon=*/0.001, kFeatureIndex);
-
-  auto converted = ConvertElementType(GetTupleElement(output, 0), F16);
-  Tuple(&builder,
-        {converted, GetTupleElement(output, 1), GetTupleElement(output, 2)});
-
-  Array4D<Eigen::half> out = {{{{-1.6f}, {-2.0f}}, {{0.1f}, {0.6f}}},
-                              {{{1.9f}, {3.3f}}, {{3.7f}, {6.0f}}}};
-
-  auto expected = LiteralUtil::MakeTupleFromSlices(
-      {LiteralUtil::CreateFromArray(out), LiteralUtil::CreateR1<float>({4, 5}),
-       LiteralUtil::CreateR1<float>({5, 5})});
-
-  ComputeAndCompareTuple(&builder, expected, {}, ErrorSpec(0.1));
-}
-
-XLA_TEST_F(BatchNormalizationTest, TrainingWithFeatureOnLowDimension) {
+XLA_TEST_P(BatchNormalizationTest, TrainingWithFeatureOnLowDimension) {
   // Use 0 dimension as feature, tests layout analyzer.
   const int kFeatureIndex = 0;
   XlaBuilder builder(TestName());
@@ -351,7 +306,7 @@ XLA_TEST_F(BatchNormalizationTest, TrainingWithFeatureOnLowDimension) {
                          ErrorSpec(0.1));
 }
 
-XLA_TEST_F(BatchNormalizationTest, LargeEpsilonTest) {
+XLA_TEST_P(BatchNormalizationTest, LargeEpsilonTest) {
   // Test the correctness of choosing a large epsilon value.
   const int kFeatureIndex = 2;
   XlaBuilder builder(TestName());
@@ -384,7 +339,7 @@ XLA_TEST_F(BatchNormalizationTest, LargeEpsilonTest) {
                          ErrorSpec(0.1));
 }
 
-XLA_TEST_F(BatchNormalizationTest, BatchNormGradBasic) {
+XLA_TEST_P(BatchNormalizationTest, BatchNormGradBasic) {
   const int kFeatureIndex = 2;
   XlaBuilder builder(TestName());
 
@@ -413,48 +368,12 @@ XLA_TEST_F(BatchNormalizationTest, BatchNormGradBasic) {
   ComputeAndCompareTuple(&builder, expected, {}, ErrorSpec(0.1));
 }
 
-XLA_TEST_F(BatchNormalizationTest, BatchNormGradBasic_fp16) {
-  const int kFeatureIndex = 2;
-  XlaBuilder builder(TestName());
-  auto operand = ConstantR4FromArray4D<Eigen::half>(
-      &builder,
-      Array4D<Eigen::half>(2, 2, 2, 1, static_cast<Eigen::half>(0.0f)));
-
-  auto operand_f32 = ConvertElementType(operand, F32);
-
-  auto scale = ConstantR1<float>(&builder, {1.0f, 1.0f});
-
-  auto mean = ConstantR1<float>(&builder, {0.0f, 0.0f});
-
-  auto var = ConstantR1<float>(&builder, {1.0f, 1.0f});
-
-  auto grad_output = ConstantR4FromArray4D<Eigen::half>(
-      &builder,
-      {{{{1.f}, {2.f}}, {{3.f}, {4.f}}}, {{{5.f}, {6.f}}, {{7.f}, {8.f}}}});
-
-  auto grad_output_f32 = ConvertElementType(grad_output, F32);
-
-  auto output = BatchNormGrad(operand_f32, scale, mean, var, grad_output_f32,
-                              /*epsilon=*/0.001, kFeatureIndex);
-
-  auto converted_output = ConvertElementType(GetTupleElement(output, 0), F16);
-  Tuple(&builder, {converted_output, GetTupleElement(output, 1),
-                   GetTupleElement(output, 2)});
-
-  Array4D<Eigen::half> out = {{{{-3.f}, {-3.f}}, {{-1.f}, {-1.f}}},
-                              {{{1.f}, {1.f}}, {{3.f}, {3.f}}}};
-  auto expected = LiteralUtil::MakeTupleFromSlices(
-      {LiteralUtil::CreateFromArray(out), LiteralUtil::CreateR1<float>({0, 0}),
-       LiteralUtil::CreateR1<float>({16, 20})});
-
-  ComputeAndCompareTuple(&builder, expected, {}, ErrorSpec(0.1));
-}
-
 struct BatchNormTestParam {
-  std::vector<int64_t> bounds;
-  int64_t feature_index;
+  std::vector<int64> bounds;
+  int64 feature_index;
   float random_value_mean;
   float random_value_var;
+  bool use_cudnn_batchnorm;
 
   friend ::std::ostream& operator<<(::std::ostream& os,
                                     const BatchNormTestParam& p) {
@@ -462,6 +381,12 @@ struct BatchNormTestParam {
     os << "feature_index=" << p.feature_index << ", ";
     os << "random_value_mean=" << p.random_value_mean << ", ";
     os << "random_value_var=" << p.random_value_var;
+
+    // Don't print use_cudnn_batchnorm when it's false, because most backends
+    // never set it to true.
+    if (p.use_cudnn_batchnorm) {
+      os << ", use_cudnn_batchnorm=true";
+    }
     return os;
   }
 };
@@ -469,16 +394,28 @@ struct BatchNormTestParam {
 // Tests to test the fused operation of BatchNorm.
 class BatchNormTestManySizes
     : public ClientLibraryTestBase,
-      public ::testing::WithParamInterface<BatchNormTestParam> {};
+      public ::testing::WithParamInterface<BatchNormTestParam> {
+ public:
+  BatchNormTestManySizes() {
+    mutable_debug_options()->set_xla_gpu_use_cudnn_batchnorm(
+        GetParam().use_cudnn_batchnorm);
+  }
+};
 
 std::vector<BatchNormTestParam> BuildBatchNormTestParams() {
   std::vector<BatchNormTestParam> params;
 
-  auto add_testcase = [&](std::vector<int64_t> bounds, int64_t feature_index,
+  auto add_testcase = [&](std::vector<int64> bounds, int64 feature_index,
                           float random_value_mean, float random_value_var) {
     BatchNormTestParam p{bounds, feature_index, random_value_mean,
-                         random_value_var};
+                         random_value_var, /*use_cudnn_batchnorm=*/false};
     params.push_back(p);
+
+    // If testing the GPU backend, also run with cudnn batchnorm enabled.
+#ifdef XLA_TEST_BACKEND_GPU
+    p.use_cudnn_batchnorm = true;
+    params.push_back(p);
+#endif
   };
 
   add_testcase({2, 2, 2, 2}, 0, 100.2f, 200.0f);
@@ -512,22 +449,22 @@ INSTANTIATE_TEST_CASE_P(BatchNormTest_Instantiation, BatchNormTestManySizes,
 XLA_TEST_P(BatchNormTestManySizes, RandomizedTrainingTests) {
   float epsilon = 0.001;
   XlaBuilder builder(TestName());
-  const std::vector<int64_t>& bounds = GetParam().bounds;
+  const std::vector<int64>& bounds = GetParam().bounds;
   Array4D<float> input_array(bounds[0], bounds[1], bounds[2], bounds[3]);
   input_array.FillRandom(GetParam().random_value_var,
                          GetParam().random_value_mean);
 
-  const int64_t feature_index = GetParam().feature_index;
-  const int64_t num_elements_per_feature =
+  const int64 feature_index = GetParam().feature_index;
+  const int64 num_elements_per_feature =
       Product(bounds) / bounds[feature_index];
-  const int64_t feature_bound = bounds[feature_index];
+  const int64 feature_bound = bounds[feature_index];
   std::vector<float> offset(feature_bound, 1);
   std::vector<float> scale(feature_bound, 2);
 
   auto input_squared =
       ReferenceUtil::MapArray4D(input_array, [](float a) { return a * a; });
-  std::vector<int64_t> reduce_dims;
-  for (int64_t i = 0; i < static_cast<int64_t>(bounds.size()); ++i) {
+  std::vector<int64> reduce_dims;
+  for (int64 i = 0; i < static_cast<int64>(bounds.size()); ++i) {
     if (i != feature_index) {
       reduce_dims.push_back(i);
     }
@@ -543,22 +480,22 @@ XLA_TEST_P(BatchNormTestManySizes, RandomizedTrainingTests) {
 
   std::vector<float> mean(feature_bound);
 
-  for (int64_t i = 0; i < feature_bound; ++i) {
+  for (int64 i = 0; i < feature_bound; ++i) {
     mean[i] = sum[i] / num_elements_per_feature;
   }
 
   std::vector<float> mean_square(feature_bound);
-  for (int64_t i = 0; i < feature_bound; ++i) {
+  for (int64 i = 0; i < feature_bound; ++i) {
     mean_square[i] = mean[i] * mean[i];
   }
 
   std::vector<float> square_mean(feature_bound);
-  for (int64_t i = 0; i < feature_bound; ++i) {
+  for (int64 i = 0; i < feature_bound; ++i) {
     square_mean[i] = sum_squared[i] / num_elements_per_feature;
   }
 
   std::vector<float> var(feature_bound);
-  for (int64_t i = 0; i < feature_bound; ++i) {
+  for (int64 i = 0; i < feature_bound; ++i) {
     var[i] = square_mean[i] - mean_square[i];
   }
 
@@ -591,11 +528,11 @@ XLA_TEST_P(BatchNormTestManySizes, RandomizedTrainingTests) {
        LiteralUtil::CreateR1<float>(var)});
 
   std::unique_ptr<GlobalData> input_data =
-      client_->TransferToServer(input_literal).value();
+      client_->TransferToServer(input_literal).ConsumeValueOrDie();
   std::unique_ptr<GlobalData> scale_data =
-      client_->TransferToServer(scale_literal).value();
+      client_->TransferToServer(scale_literal).ConsumeValueOrDie();
   std::unique_ptr<GlobalData> offset_data =
-      client_->TransferToServer(offset_literal).value();
+      client_->TransferToServer(offset_literal).ConsumeValueOrDie();
 
   BatchNormTraining(input_activations, scale_activations, offset_activations,
                     epsilon, feature_index);
@@ -613,22 +550,22 @@ XLA_TEST_P(BatchNormTestManySizes, RandomizedTrainingTests) {
 XLA_TEST_P(BatchNormTestManySizes, RandomizedInferencingTests) {
   float epsilon = 0.001;
   XlaBuilder builder(TestName());
-  const std::vector<int64_t>& bounds = GetParam().bounds;
+  const std::vector<int64>& bounds = GetParam().bounds;
   Array4D<float> input_array(bounds[0], bounds[1], bounds[2], bounds[3]);
   input_array.FillRandom(GetParam().random_value_var,
                          GetParam().random_value_mean);
 
-  const int64_t feature_index = GetParam().feature_index;
-  const int64_t num_elements_per_feature =
+  const int64 feature_index = GetParam().feature_index;
+  const int64 num_elements_per_feature =
       Product(bounds) / bounds[feature_index];
-  const int64_t feature_bound = bounds[feature_index];
+  const int64 feature_bound = bounds[feature_index];
   std::vector<float> offset(feature_bound, 1);
   std::vector<float> scale(feature_bound, 2);
 
   auto input_squared =
       ReferenceUtil::MapArray4D(input_array, [](float a) { return a * a; });
-  std::vector<int64_t> reduce_dims;
-  for (int64_t i = 0; i < static_cast<int64_t>(bounds.size()); ++i) {
+  std::vector<int64> reduce_dims;
+  for (int64 i = 0; i < static_cast<int64>(bounds.size()); ++i) {
     if (i != feature_index) {
       reduce_dims.push_back(i);
     }
@@ -644,22 +581,22 @@ XLA_TEST_P(BatchNormTestManySizes, RandomizedInferencingTests) {
 
   std::vector<float> mean(feature_bound);
 
-  for (int64_t i = 0; i < feature_bound; ++i) {
+  for (int64 i = 0; i < feature_bound; ++i) {
     mean[i] = sum[i] / num_elements_per_feature;
   }
 
   std::vector<float> mean_square(feature_bound);
-  for (int64_t i = 0; i < feature_bound; ++i) {
+  for (int64 i = 0; i < feature_bound; ++i) {
     mean_square[i] = mean[i] * mean[i];
   }
 
   std::vector<float> square_mean(feature_bound);
-  for (int64_t i = 0; i < feature_bound; ++i) {
+  for (int64 i = 0; i < feature_bound; ++i) {
     square_mean[i] = sum_squared[i] / num_elements_per_feature;
   }
 
   std::vector<float> var(feature_bound);
-  for (int64_t i = 0; i < feature_bound; ++i) {
+  for (int64 i = 0; i < feature_bound; ++i) {
     var[i] = square_mean[i] - mean_square[i];
   }
 
@@ -692,15 +629,15 @@ XLA_TEST_P(BatchNormTestManySizes, RandomizedInferencingTests) {
   Array4D<float> expected = normalized;
 
   std::unique_ptr<GlobalData> input_data =
-      client_->TransferToServer(input_literal).value();
+      client_->TransferToServer(input_literal).ConsumeValueOrDie();
   std::unique_ptr<GlobalData> scale_data =
-      client_->TransferToServer(scale_literal).value();
+      client_->TransferToServer(scale_literal).ConsumeValueOrDie();
   std::unique_ptr<GlobalData> offset_data =
-      client_->TransferToServer(offset_literal).value();
+      client_->TransferToServer(offset_literal).ConsumeValueOrDie();
   std::unique_ptr<GlobalData> mean_data =
-      client_->TransferToServer(mean_literal).value();
+      client_->TransferToServer(mean_literal).ConsumeValueOrDie();
   std::unique_ptr<GlobalData> variance_data =
-      client_->TransferToServer(var_literal).value();
+      client_->TransferToServer(var_literal).ConsumeValueOrDie();
 
   BatchNormInference(input_activations, scale_activations, offset_activations,
                      mean_activations, variance_activations, epsilon,
@@ -721,7 +658,7 @@ XLA_TEST_P(BatchNormTestManySizes, RandomizedInferencingTests) {
 XLA_TEST_P(BatchNormTestManySizes, RandomizedGradTests) {
   float epsilon = 0.001;
   XlaBuilder builder(TestName());
-  const std::vector<int64_t>& bounds = GetParam().bounds;
+  const std::vector<int64>& bounds = GetParam().bounds;
   Array4D<float> input_array(bounds[0], bounds[1], bounds[2], bounds[3]);
   input_array.FillRandom(GetParam().random_value_var,
                          GetParam().random_value_mean);
@@ -730,16 +667,16 @@ XLA_TEST_P(BatchNormTestManySizes, RandomizedGradTests) {
   grad_output_array.FillRandom(GetParam().random_value_var,
                                GetParam().random_value_mean);
 
-  const int64_t feature_index = GetParam().feature_index;
-  const int64_t num_elements_per_feature =
+  const int64 feature_index = GetParam().feature_index;
+  const int64 num_elements_per_feature =
       Product(bounds) / bounds[feature_index];
-  const int64_t feature_bound = bounds[feature_index];
+  const int64 feature_bound = bounds[feature_index];
   std::vector<float> scale(feature_bound, 2);
 
   auto input_squared =
       ReferenceUtil::MapArray4D(input_array, [](float a) { return a * a; });
-  std::vector<int64_t> reduce_dims;
-  for (int64_t i = 0; i < static_cast<int64_t>(bounds.size()); ++i) {
+  std::vector<int64> reduce_dims;
+  for (int64 i = 0; i < static_cast<int64>(bounds.size()); ++i) {
     if (i != feature_index) {
       reduce_dims.push_back(i);
     }
@@ -755,7 +692,7 @@ XLA_TEST_P(BatchNormTestManySizes, RandomizedGradTests) {
 
   std::vector<float> mean(feature_bound);
 
-  for (int64_t i = 0; i < feature_bound; ++i) {
+  for (int64 i = 0; i < feature_bound; ++i) {
     if (num_elements_per_feature > 0) {
       mean[i] = sum[i] / num_elements_per_feature;
     } else {
@@ -764,12 +701,12 @@ XLA_TEST_P(BatchNormTestManySizes, RandomizedGradTests) {
   }
 
   std::vector<float> mean_square(feature_bound);
-  for (int64_t i = 0; i < feature_bound; ++i) {
+  for (int64 i = 0; i < feature_bound; ++i) {
     mean_square[i] = mean[i] * mean[i];
   }
 
   std::vector<float> square_mean(feature_bound);
-  for (int64_t i = 0; i < feature_bound; ++i) {
+  for (int64 i = 0; i < feature_bound; ++i) {
     if (num_elements_per_feature > 0) {
       square_mean[i] = sum_squared[i] / num_elements_per_feature;
     } else {
@@ -778,7 +715,7 @@ XLA_TEST_P(BatchNormTestManySizes, RandomizedGradTests) {
   }
 
   std::vector<float> var(feature_bound);
-  for (int64_t i = 0; i < feature_bound; ++i) {
+  for (int64 i = 0; i < feature_bound; ++i) {
     var[i] = square_mean[i] - mean_square[i];
   }
 
@@ -877,15 +814,15 @@ XLA_TEST_P(BatchNormTestManySizes, RandomizedGradTests) {
       Parameter(&builder, 4, grad_output_literal.shape(), "grad_output");
 
   std::unique_ptr<GlobalData> input_data =
-      client_->TransferToServer(input_literal).value();
+      client_->TransferToServer(input_literal).ConsumeValueOrDie();
   std::unique_ptr<GlobalData> scale_data =
-      client_->TransferToServer(scale_literal).value();
+      client_->TransferToServer(scale_literal).ConsumeValueOrDie();
   std::unique_ptr<GlobalData> mean_data =
-      client_->TransferToServer(mean_literal).value();
+      client_->TransferToServer(mean_literal).ConsumeValueOrDie();
   std::unique_ptr<GlobalData> var_data =
-      client_->TransferToServer(var_literal).value();
+      client_->TransferToServer(var_literal).ConsumeValueOrDie();
   std::unique_ptr<GlobalData> grad_output_data =
-      client_->TransferToServer(grad_output_literal).value();
+      client_->TransferToServer(grad_output_literal).ConsumeValueOrDie();
 
   BatchNormGrad(input_parameter, scale_parameter, mean_parameter, var_parameter,
                 grad_output_parameter, epsilon, feature_index);

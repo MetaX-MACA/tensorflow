@@ -29,120 +29,34 @@ Arguments  | Type    | Semantics
 ---------- | ------- | -------------------------
 `operands` | `XlaOp` | variadic number of tokens
 
-## AllGather
-
-See also
-[`XlaBuilder::AllGather`](https://www.tensorflow.org/code/tensorflow/compiler/xla/client/xla_builder.h).
-
-Performs concatenation across replicas.
-
-<b> `AllGather(operand, all_gather_dim, shard_count, replica_group_ids,
-channel_id)` </b>
-
-| Arguments        | Type                 | Semantics                   |
-| ---------------- | -------------------- | --------------------------- |
-| `operand`        | `XlaOp`              | Array to concatenate across |
-:                  :                      : replicas.                   :
-| `all_gather_dim` | `int64`              | Concatenation dimension.    |
-| `replica_groups` | vector of vectors of | Groups between which the    |
-:                  : `int64`              : concatenation is performed. :
-| `channel_id`     | optional `int64`     | Optional channel ID for     |
-:                  :                      : cross-module communication. :
-
--   `replica_groups` is a list of replica groups between which the concatenation
-    is performed (replica id for the current replica can be retrieved using
-    [`ReplicaId`](#replicaid)). The order of replicas in each group determines
-    the order in which their inputs are located in the result. `replica_groups`
-    must either be empty (in which case all replicas belong to a single group,
-    ordered from `0` to `N - 1`), or contain the same number of elements as the
-    number of replicas. For example, `replica_groups = {0, 2}, {1, 3}` performs
-    concatenation between the replicas `0` and `2`, and `1` and `3`.
--   `shard_count` is the size of each replica group. We need this in cases where
-    `replica_groups` are empty.
--   `channel_id` is used for cross-module communication: only `all-gather`
-    operations with the same `channel_id` can communicate to each other.
-
-The output shape is the input shape with the `all_gather_dim` made `shard_count`
-times larger. For example, if there are two replicas and the operand has the
-value `[1.0, 2.5]` and `[3.0, 5.25]` respectively on the two replicas, then the
-output value from this op where `all_gather_dim` is `0` will be `[1.0, 2.5, 3.0,
-5.25]` on both replicas.
-
-## AllReduce
-
-See also
-[`XlaBuilder::AllReduce`](https://www.tensorflow.org/code/tensorflow/compiler/xla/client/xla_builder.h).
-
-Performs a custom computation across replicas.
-
-<b> `AllReduce(operand, computation, replica_group_ids, channel_id)` </b>
-
-| Arguments        | Type                 | Semantics                         |
-| ---------------- | -------------------- | --------------------------------- |
-| `operand`        | `XlaOp`              | Array or a non-empty tuple of     |
-:                  :                      : arrays to reduce across replicas. :
-| `computation`    | `XlaComputation`     | Reduction computation             |
-| `replica_groups` | vector of vectors of | Groups between which the          |
-:                  : `int64`              : reductions are performed          :
-| `channel_id`     | optional `int64`     | Optional channel ID for           |
-:                  :                      : cross-module communication        :
-
--   When `operand` is a tuple of arrays, the all-reduce is performed on each
-    element of the tuple.
--   `replica_groups` is a list of replica groups between which the reduction is
-    performed (replica id for the current replica can be retrieved using
-    [`ReplicaId`](#replicaid)). `replica_groups` must either be empty (in which
-    case all replicas belong to a single group), or contain the same number of
-    elements as the number of replicas. For example, `replica_groups = {0, 2},
-    {1, 3}` performs reduction between the replicas `0` and `2`, and `1` and
-    `3`.
--   `channel_id` is used for cross-module communication: only `all-reduce`
-    operations with the same `channel_id` can communicate to each other.
-
-The output shape is the same as the input shape. For example, if there are two
-replicas and the operand has the value `[1.0, 2.5]` and `[3.0, 5.25]`
-respectively on the two replicas, then the output value from this op and
-summation computation will be `[4.0, 7.75]` on both replicas. If the input is a
-tuple, the output is a tuple as well.
-
-Computing the result of `AllReduce` requires having one input from each replica,
-so if one replica executes a `AllReduce` node more times than another, then the
-former replica will wait forever. Since the replicas are all running the same
-program, there are not a lot of ways for that to happen, but it is possible when
-a while loop's condition depends on data from infeed and the data that is infed
-causes the while loop to iterate more times on one replica than another.
-
 ## AllToAll
 
 See also
 [`XlaBuilder::AllToAll`](https://www.tensorflow.org/code/tensorflow/compiler/xla/client/xla_builder.h).
 
-AllToAll is a collective operation that sends data from all cores to all cores.
+Alltoall is a collective operation that sends data from all cores to all cores.
 It has two phases:
 
-1.  The scatter phase. On each core, the operand is split into `split_count`
-    number of blocks along the `split_dimensions`, and the blocks are scattered
-    to all cores, e.g., the ith block is send to the ith core.
-2.  The gather phase. Each core concatenates the received blocks along the
-    `concat_dimension`.
+1.  the scatter phase. On each core, the operand is split into `split_count`
+number of blocks along the `split_dimensions`, and the blocks are scattered
+to all cores, e.g., the ith block is send to the ith core.
+2.  the gather phase. Each core concatenates the received blocks along the
+`concat_dimension`.
 
 The participating cores can be configured by:
 
--   `replica_groups`: each ReplicaGroup contains a list of replica id
-    participating in the computation (replica id for the current replica can be
-    retrieved using [`ReplicaId`](#replicaid)). AllToAll will be applied within
-    subgroups in the specified order. For example, `replica_groups = {{1,2,3},
-    {4,5,0}}` means that an AllToAll will be applied within replicas `{1, 2,
-    3}`, and in the gather phase, and the received blocks will be concatenated
-    in the same order of 1, 2, 3. Then, another AllToAll will be applied within
-    replicas 4, 5, 0, and the concatenation order is also 4, 5, 0. If
-    `replica_groups` is empty, all replicas belong to one group, in the
-    concatenation order of their appearance.
+-   `replica_groups`: each ReplicaGroup contains a list of replica id. If empty,
+all replicas belong to one group in the order of 0 - (n-1). Alltoall will be
+applied within subgroups in the specified order. For example, replica
+groups = {{1,2,3},{4,5,0}} means, an Alltoall will be applied within replica
+1, 2, 3, and in the gather phase, the received blocks will be concatenated
+in the order of 1, 2, 3; another Alltoall will be applied within replica 4,
+5, 0, and the concatenation order is 4, 5, 0.
 
 Prerequisites:
 
--   The dimension size of the operand on the `split_dimension` is divisible by
-`split_count`.
+-   The dimension size of the operand on the split_dimension is divisible by
+split_count.
 -   The operand's shape is not tuple.
 
 <b> `AllToAll(operand, split_dimension, concat_dimension, split_count,
@@ -183,9 +97,9 @@ AllToAll(x, /*split_dimension=*/1, /*concat_dimension=*/0, /*split_count=*/4);
 </div>
 
 In this example, there are 4 cores participating the Alltoall. On each core, the
-operand is split into 4 parts along dimension 1, so each part has shape
+operand is split into 4 parts along dimension 0, so each part has shape
 f32[4,4]. The 4 parts are scattered to all cores. Then each core concatenates
-the received parts along dimension 0, in the order or core 0-4. So the output on
+the received parts along dimension 1, in the order or core 0-4. So the output on
 each core has shape f32[16,4].
 
 ## BatchNormGrad
@@ -221,18 +135,15 @@ respect to `operand`, `offset` and `scale` across all the other dimensions. The
 `feature_index` must be a valid index for the feature dimension in `operand`.
 
 The three gradients are defined by the following formulas (assuming a
-4-dimensional array as `operand` and with feature dimension index `l`, batch
+4-dimensional array as `operand` and with feature dimension index $$l$$, batch
 size `m` and spatial sizes `w` and `h`):
 
 \\[ \begin{split} c_l&=
 \frac{1}{mwh}\sum_{i=1}^m\sum_{j=1}^w\sum_{k=1}^h
 \left( \nabla y_{ijkl} \frac{x_{ijkl} - \mu_l}{\sigma^2_l+\epsilon} \right)
 \\\\
-d_l&=
-\frac{1}{mwh}\sum_{i=1}^m\sum_{j=1}^w\sum_{k=1}^h \nabla y_{ijkl}
-\\\\
 \nabla x_{ijkl} &= \frac{\gamma_{l}}{\sqrt{\sigma^2_{l}+\epsilon}}
-\left( \nabla y_{ijkl} - d_l - c_l (x_{ijkl} - \mu_{l})
+\left( \nabla y_{ijkl} - \mathrm{mean}(\nabla y) - c_l (x_{ijkl} - \mu_{l})
 \right)
 \\\\
 \nabla \gamma_l &= \sum_{i=1}^m\sum_{j=1}^w\sum_{k=1}^h \left( \nabla y_{ijkl}
@@ -348,11 +259,10 @@ See also
 [`XlaBuilder::BitcastConvertType`](https://www.tensorflow.org/code/tensorflow/compiler/xla/client/xla_builder.h).
 
 Similar to a `tf.bitcast` in TensorFlow, performs an element-wise bitcast
-operation from a data shape to a target shape. The input and output size must
-match: e.g. `s32` elements become `f32` elements via bitcast routine, and one
-`s32` element will become four `s8` elements. Bitcast is implemented as a
-low-level cast, so machines with different floating-point representations will
-give different results.
+operation from a data shape to a target shape. The dimensions must match, and
+the conversion is an element-wise one; e.g. `s32` elements become `f32` elements
+via bitcast routine. Bitcast is implemented as a low-level cast, so machines
+with different floating-point representations will give different results.
 
 <b> `BitcastConvertType(operand, new_element_type)` </b>
 
@@ -361,42 +271,9 @@ Arguments          | Type            | Semantics
 `operand`          | `XlaOp`         | array of type T with dims D
 `new_element_type` | `PrimitiveType` | type U
 
-The dimensions of the operand and the target shape must match, apart from the
-last dimension which will change by the ratio of the primitive size before and
-after the conversion.
-
-The source and destination element types must not be tuples.
-
-### Bitcast-converting to primitive type of different width
-
-`BitcastConvert` HLO instruction supports the case where the size of the output
-element type `T'` is not equal to the size of the input element `T`. As the
-whole operation is conceptually a bitcast and does not change the underlying
-bytes, the shape of the output element has to change. For `B = sizeof(T), B' =
-sizeof(T')`, there are two possible cases.
-
-First, when `B > B'`, the output shape gets a new minor-most dimension of size
-`B/B'`. For example:
-
-```
-  f16[10,2]{1,0} %output = f16[10,2]{1,0} bitcast-convert(f32[10]{0} %input)
-```
-
-The rule remains the same for effective scalars:
-
-```
-  f16[2]{0} %output = f16[2]{0} bitcast-convert(f32[] %input)
-```
-
-Alternatively, for `B' > B` the instruction requires the last logical dimension
-of the input shape to be equal to `B'/B`, and this dimension is dropped during
-the conversion:
-
-```
-  f32[10]{0} %output = f32[10]{0} bitcast-convert(f16[10,2]{1,0} %input)
-```
-
-Note that conversions between different bitwidths are not elementwise.
+The dimensions of the operand and the target shape must match. The bit-width of
+the source and destination element types must be equal. The source
+and destination element types must not be tuples.
 
 ## Broadcast
 
@@ -451,7 +328,7 @@ The `operand` is broadcast to the shape described by `out_dim_size`.
 `broadcast_dimensions` maps the dimensions of `operand` to the dimensions of the
 target shape, i.e. the i'th dimension of the operand is mapped to the
 broadcast_dimension\[i\]'th dimension of the output shape. The dimensions of
-`operand` must have size 1 or be the same size as the dimension in the output
+`operand` must have size 1 or be the same size as the dimension in in the output
 shape they are mapped to. The remaining dimensions are filled with dimensions of
 size 1. Degenerate-dimension broadcasting then broadcasts along these degenerate
 dimensions to reach the output shape. The semantics are described in detail on
@@ -469,7 +346,7 @@ Invokes a computation with the given arguments.
 | Arguments     | Type                   | Semantics                           |
 | ------------- | ---------------------- | ----------------------------------- |
 | `computation` | `XlaComputation`       | computation of type `T_0, T_1, ..., |
-:               :                        : T_{N-1} -> S` with N parameters of  :
+:               :                        : T_N -> S` with N parameters of      :
 :               :                        : arbitrary type                      :
 | `args`        | sequence of N `XlaOp`s | N arguments of arbitrary type       |
 
@@ -694,44 +571,36 @@ See also
 <b> `Conditional(pred, true_operand, true_computation, false_operand,
 false_computation)` </b>
 
-<!-- mdformat off(disable mdformat for proper MathJax formatting) -->
-
 Arguments           | Type             | Semantics
-------------------- | ---------------- | ------------------------------------
+------------------- | ---------------- | --------------------------------------
 `pred`              | `XlaOp`          | Scalar of type `PRED`
-`true_operand`      | `XlaOp`          | Argument of type \\(T_0\\)
-`true_computation`  | `XlaComputation` | XlaComputation of type \\(T_0 \to S\\)
-`false_operand`     | `XlaOp`          | Argument of type \\(T_1\\)
-`false_computation` | `XlaComputation` | XlaComputation of type \\(T_1 \to S\\)
+`true_operand`      | `XlaOp`          | Argument of type $$ T_0 $$
+`true_computation`  | `XlaComputation` | XlaComputation of type $$ T_0 \to S$$
+`false_operand`     | `XlaOp`          | Argument of type $$ T_1 $$
+`false_computation` | `XlaComputation` | XlaComputation of type $$ T_1 \to S $$
 
 Executes `true_computation` if `pred` is `true`, `false_computation` if `pred`
 is `false`, and returns the result.
 
-The `true_computation` must take in a single argument of type \\(T_0\\) and will
+The `true_computation` must take in a single argument of type $$ T_0 $$ and will
 be invoked with `true_operand` which must be of the same type. The
-`false_computation` must take in a single argument of type \\(T_1\\) and will be
+`false_computation` must take in a single argument of type $$ T_1 $$ and will be
 invoked with `false_operand` which must be of the same type. The type of the
 returned value of `true_computation` and `false_computation` must be the same.
-
-<!-- mdformat on -->
 
 Note that only one of `true_computation` and `false_computation` will be
 executed depending on the value of `pred`.
 
 <b> `Conditional(branch_index, branch_computations, branch_operands)` </b>
 
-<!-- mdformat off(disable mdformat for proper MathJax formatting) -->
-
 | Arguments             | Type                  | Semantics                    |
 | --------------------- | --------------------- | ---------------------------- |
 | `branch_index`        | `XlaOp`               | Scalar of type `S32`         |
-| `branch_computations` | sequence of N         | XlaComputations of type \\(  |
+| `branch_computations` | sequence of N         | XlaComputations of type $$   |
 :                       : `XlaComputation`      : T_0 \to S , T_1 \to S , ..., :
-:                       :                       : T_{N-1} \to S \\)            :
-| `branch_operands`     | sequence of N `XlaOp` | Arguments of type \\( T_0 ,  |
-:                       :                       : T_1 , ..., T_{N-1} \\)       :
-
-<!-- mdformat on -->
+:                       :                       : T_{N-1} \to S $$             :
+| `branch_operands`     | sequence of N `XlaOp` | Arguments of type $$ T_0 ,   |
+:                       :                       : T_1 , ..., T_{N-1} $$        :
 
 Executes `branch_computations[branch_index]`, and returns the result. If
 `branch_index` is an `S32` which is < 0 or >= N, then `branch_computations[N-1]`
@@ -849,12 +718,17 @@ input feature dimension, and the filter would be reshaped from
 `[filter_height, filter_width, 1, in_channels * channel_multiplier]`. For more
 details, see `tf.nn.depthwise_conv2d`.
 
-The `batch_group_count` (default value 1) argument can be used for grouped
+The `batch_group_count` (default value 1) argument can be used for depthwise
 filters during backpropagation. `batch_group_count` needs to be a divisor of the
 size of the `lhs` (input) batch dimension. If `batch_group_count` is greater
-than 1, it means that the output batch dimension should be of size `input batch
-/ batch_group_count`. The `batch_group_count` must be a divisor of the output
-feature size.
+than 1, it means that the output batch dimension should be of size
+`batch_group_size` where `batch_group_size = input batch / batch_group_count`.
+For convolutions with `batch_group_count` greater than 1, the input batch size
+must evenly divide into batch_group_size and output feature size, which implies
+that the output feature size must be equal to batch_group_count. Conceptually,
+this can be achieved by performing the usual convolution, and then scraping
+`batch_group_size` number of elements on the diagonal of the matrix formed by
+output batch and output feature.
 
 The output shape has these dimensions, in this order:
 
@@ -863,16 +737,6 @@ The output shape has these dimensions, in this order:
 *   `z`: Same size as `output-z` on the kernel (`rhs`).
 *   `spatial_dims`: One value for each valid placement of the convolutional
     window.
-
-<div style="width:95%; margin:-5px; margin-bottom:-60px; margin-top:-20px;">
-<img style="width:100%" src="./images/batch_group_counts.svg">
-</div>
-
-The figure above shows how `batch_group_count` field works. Effectively, we
-slice each lhs batch into `batch_group_count` groups, and do the same for the
-output features. Then, for each of these groups we do pairwise convolutions and
-concatenate the output along the output feature dimension. The operational
-semantics of all the other dimensions (feature and spatial) remain the same.
 
 The valid placements of the convolutional window are determined by the strides
 and the size of the base area after padding.
@@ -897,15 +761,15 @@ Here is pseudo-code for a 2d convolution with padding and striding:
 
 ```
 for (b, oz, oy, ox) {  // output coordinates
-  value = 0;
-  for (iz, ky, kx) {  // kernel coordinates and input z
-    iy = oy*stride_y + ky - pad_low_y;
-    ix = ox*stride_x + kx - pad_low_x;
-    if ((iy, ix) inside the base area considered without padding) {
-      value += input(b, iz, iy, ix) * kernel(oz, iz, ky, kx);
-    }
-  }
-  output(b, oz, oy, ox) = value;
+value = 0;
+for (iz, ky, kx) {  // kernel coordinates and input z
+iy = oy*stride_y + ky - pad_low_y;
+ix = ox*stride_x + kx - pad_low_x;
+if ((iy, ix) inside the base area considered without padding) {
+value += input(b, iz, iy, ix) * kernel(oz, iz, ky, kx);
+}
+}
+output(b, oz, oy, ox) = value;
 }
 ```
 
@@ -945,7 +809,38 @@ then b == f32[3]{0.0, 1.0, 2.0}
 
 ## CrossReplicaSum
 
-Performs `AllReduce` with a summation computation.
+See also
+[`XlaBuilder::CrossReplicaSum`](https://www.tensorflow.org/code/tensorflow/compiler/xla/client/xla_builder.h).
+
+Computes a sum across replicas.
+
+<b> `CrossReplicaSum(operand)` </b>
+
+Arguments | Type    | Semantics
+--------- | ------- | -----------------------------
+`operand` | `XlaOp` | Array to sum across replicas.
+| `replica_group_ids`    | `int64` vector | Group ID for each replica.      |
+
+The output shape is the same as the input shape. For example, if there are two
+replicas and the operand has the value `(1.0, 2.5)` and `(3.0, 5.25)`
+respectively on the two replicas, then the output value from this op will be
+`(4.0, 7.75)` on both replicas.
+
+`replica_group_ids` identifies the group ID of each replica. The group ID must
+either be empty (all replicas belong to a single group), or contain the same
+number of elements as the number of replicas. For example, if
+`replica_group_ids` = {0, 1, 2, 3, 0, 1, 2, 3} has eight replicas, there are
+four subgroups of replica IDs: {0, 4}, {1, 5}, {2, 6}, and {3, 7}. The size of
+each subgroup *must* be identical, so, for example, using:
+`replica_group_ids` = {0, 1, 2, 0} for four replicas is invalid.
+
+Computing the result of CrossReplicaSum requires having one input from each
+replica, so if one replica executes a CrossReplicaSum node more times than
+another, then the former replica will wait forever. Since the replicas are all
+running the same program, there are not a lot of ways for that to happen, but it
+is possible when a while loop's condition depends on data from infeed and the
+data that is infed causes the while loop to iterate more times on one replica
+than another.
 
 ## CustomCall
 
@@ -985,19 +880,19 @@ Here is an example of an implementation of `myfunc`:
 
 ```
 extern "C" void myfunc(void* out, void** in) {
-  float (&x)[2] = *static_cast<float(*)[2]>(in[0]);
-  float (&y)[2][3] = *static_cast<float(*)[2][3]>(in[1]);
-  EXPECT_EQ(1, x[0]);
-  EXPECT_EQ(2, x[1]);
-  EXPECT_EQ(10, y[0][0]);
-  EXPECT_EQ(20, y[0][1]);
-  EXPECT_EQ(30, y[0][2]);
-  EXPECT_EQ(40, y[1][0]);
-  EXPECT_EQ(50, y[1][1]);
-  EXPECT_EQ(60, y[1][2]);
-  float (&z)[3][3] = *static_cast<float(*)[3][3]>(out);
-  z[0][0] = x[1] + y[1][0];
-  // ...
+float (&x)[2] = *static_cast<float(*)[2]>(in[0]);
+float (&y)[2][3] = *static_cast<float(*)[2][3]>(in[1]);
+EXPECT_EQ(1, x[0]);
+EXPECT_EQ(2, x[1]);
+EXPECT_EQ(10, y[0][0]);
+EXPECT_EQ(20, y[0][1]);
+EXPECT_EQ(30, y[0][2]);
+EXPECT_EQ(40, y[1][0]);
+EXPECT_EQ(50, y[1][1]);
+EXPECT_EQ(60, y[1][2]);
+float (&z)[3][3] = *static_cast<float(*)[3][3]>(out);
+z[0][0] = x[1] + y[1][0];
+// ...
 }
 ```
 
@@ -1048,7 +943,7 @@ Arguments           | Type                  | Semantics
 ------------------- | --------------------- | ---------------
 `lhs`               | `XlaOp`               | array of type T
 `rhs`               | `XlaOp`               | array of type T
-`dimension_numbers` | `DotDimensionNumbers` | contracting and batch dimension numbers
+`dimension_numbers` | `DotDimensionNumbers` | array of type T
 
 As Dot, but allows contracting and batch dimension numbers to be specified for
 both the 'lhs' and 'rhs'.
@@ -1064,7 +959,7 @@ DotGeneral performs the sum of products over contracting dimensions specified
 in 'dimension_numbers'.
 
 Associated contracting dimension numbers from the 'lhs' and 'rhs' do not need
-to be the same but must have the same dimension sizes.
+to be the same and but must have the same dimension sizes.
 
 Example with contracting dimension numbers:
 
@@ -1321,10 +1216,7 @@ floating-point types.
 
 Where `Op` is one of `Eq` (equal-to), `Ne` (not equal-to), `Ge`
 (greater-or-equal-than), `Gt` (greater-than), `Le` (less-or-equal-than), `Lt`
-(less-than). Another set of operators, EqTotalOrder, NeTotalOrder, GeTotalOrder,
-GtTotalOrder, LeTotalOrder, and LtTotalOrder, provide the same functionalities,
-except that they additionally support a total order over the floating point
-numbers, by enforcing -NaN < -Inf < -Finite < -0 < +0 < +Finite < +Inf < +NaN.
+(less-than).
 
 Arguments | Type    | Semantics
 --------- | ------- | ----------------------------------------
@@ -1365,9 +1257,6 @@ XlaBuilder supports these element-wise unary functions:
 
 <b>`Floor(operand)`</b> Element-wise floor `x -> ⌊x⌋`.
 
-<b>`Imag(operand)`</b> Element-wise imaginary part of a complex (or real)
-shape. `x -> imag(x)`. If the operand is a floating point type, returns 0.
-
 <b>`IsFinite(operand)`</b> Tests whether each element of `operand` is finite,
 i.e., is not positive or negative infinity, and is not `NaN`. Returns an array
 of `PRED` values with the same shape as the input, where each element is `true`
@@ -1377,19 +1266,10 @@ if and only if the corresponding input element is finite.
 
 <b>`LogicalNot(operand)`</b> Element-wise logical not `x -> !(x)`.
 
-<b>`Logistic(operand)`</b> Element-wise logistic function computation `x ->
-logistic(x)`.
-
 <b>`PopulationCount(operand)`</b> Computes the number of bits set in each
 element of `operand`.
 
 <b>`Neg(operand)`</b> Element-wise negation `x -> -x`.
-
-<b>`Real(operand)`</b> Element-wise real part of a complex (or real) shape.
-`x -> real(x)`. If the operand is a floating point type, returns the same value.
-
-<b>`Rsqrt(operand)`</b> Element-wise reciprocal of square root operation
-`x -> 1.0 / sqrt(x)`.
 
 <b>`Sign(operand)`</b> Element-wise sign operation `x -> sgn(x)` where
 
@@ -1397,17 +1277,8 @@ $$\text{sgn}(x) = \begin{cases} -1 & x < 0\\ -0 & x = -0\\ NaN & x = NaN\\ +0 & 
 
 using the comparison operator of the element type of `operand`.
 
-<b>`Sqrt(operand)`</b> Element-wise square root operation `x -> sqrt(x)`.
-
-<b>`Cbrt(operand)`</b> Element-wise cubic root operation `x -> cbrt(x)`.
-
-<b>`Tan(operand)`</b> Element-wise tangent `x -> tan(x)`.
-
 <b>`Tanh(operand)`</b> Element-wise hyperbolic tangent `x -> tanh(x)`.
 
-<b>`Round(operand)`</b> Element-wise rounding, ties away from zero.
-
-<b>`RoundNearestEven(operand)`</b> Element-wise rounding, ties to nearest even.
 
 Arguments | Type    | Semantics
 --------- | ------- | ---------------------------
@@ -1420,7 +1291,8 @@ array with the same shape. It is allowed for `operand` to be a scalar (rank 0).
 
 The XLA FFT operation implements the forward and inverse Fourier Transforms for
 real and complex inputs/outputs. Multidimensional FFTs on up to 3 axes are
-supported.
+supported, except on TPU, where only a single axis is supported (please file a
+github issue if you require higher order).
 
 See also
 [`XlaBuilder::Fft`](https://www.tensorflow.org/code/tensorflow/compiler/xla/client/xla_builder.h).
@@ -1510,9 +1382,6 @@ For a more intuitive description, see the "Informal Description" section below.
 | `indices_are_sorted`   | `bool`              | Whether the indices are       |
 :                        :                     : guaranteed to be sorted by    :
 :                        :                     : the caller.                   :
-| `unique_indices`       | `bool`              | Whether the indices are       |
-:                        :                     : guaranteed to be unique by    :
-:                        :                     : the caller.                   :
 
 For convenience, we label dimensions in the output array not in `offset_dims`
 as `batch_dims`.
@@ -1520,7 +1389,7 @@ as `batch_dims`.
 The output is an array of rank `batch_dims.size` + `offset_dims.size`.
 
 The `operand.rank` must equal the sum of `offset_dims.size` and
-`collapsed_slice_dims.size`. Also, `slice_sizes.size` has to be equal to
+`collapsed_slice_dims`. Also, `slice_sizes.size` has to be equal to
 `operand.rank`.
 
 If `index_vector_dim` is equal to `start_indices.rank` we implicitly consider
@@ -1572,20 +1441,14 @@ calculated as follows:
 4.  `In` is `O`<sub>`in`</sub> + `S`<sub>`in`</sub> where + is element-wise
     addition.
 
-`remapped_offset_dims` is a monotonic function with domain [`0`,
-`offset_dims.size`) and range [`0`, `operand.rank`) \ `collapsed_slice_dims`. So
-if, e.g., `offset_dims.size` is `4`, `operand.rank` is `6` and
-`collapsed_slice_dims` is {`0`, `2`} then `remapped_offset_dims` is {`0`→`1`,
-`1`→`3`, `2`→`4`, `3`→`5`}.
+`remapped_offset_dims` is a monotonic function with domain [`0`, `offset.size`)
+and range [`0`, `operand.rank`) \ `collapsed_slice_dims`. So if, e.g.,
+`offset.size` is `4`, `operand.rank` is `6` and `collapsed_slice_dims` is {`0`,
+`2`} then `remapped_offset_dims` is {`0`→`1`, `1`→`3`, `2`→`4`, `3`→`5`}.
 
 If `indices_are_sorted` is set to true then XLA can assume that `start_indices`
 are sorted (in ascending `start_index_map` order) by the user. If they are not
 then the semantics is implementation defined.
-
-If `unique_indices` is set to true then XLA can assume that all element
-scattered to are unique. So XLA could use non-atomic operations. If
-`unique_indices` is set to true and the indices being scattered to are not
-unique then the semantics is implementation defined.
 
 ### Informal Description and Examples
 
@@ -1684,8 +1547,8 @@ the formal description) and "Offset Mapping" (`remapped_offset_dims` in the
 formal description) into [`X`,`0`] and [`0`,`O`<sub>`0`</sub>] respectively,
 adding up to [`X`,`O`<sub>`0`</sub>]. In other words, the output index
 [`G`<sub>`0`</sub>,`G`<sub>`1`</sub>,`O`<sub>`0`</sub>] maps to the input index
-[`GatherIndices`[`G`<sub>`0`</sub>,`G`<sub>`1`</sub>,`0`],`O`<sub>`0`</sub>]
-which gives us the semantics for `tf.gather_nd`.
+[`GatherIndices`[`G`<sub>`0`</sub>,`G`<sub>`1`</sub>,`0`],`X`] which gives us
+the semantics for `tf.gather_nd`.
 
 `slice_sizes` for this case is `[1,11]`.  Intuitively this means that every
 index `X` in the gather indices array picks an entire row and the result is the
@@ -1706,48 +1569,6 @@ array shaped.
 | `operand`   | `XlaOp` | n dimensional input array                           |
 | `dimension` | `int64` | A value in the interval `[0, n)` that specifies the |
 :             :         : dimension                                           :
-
-## SetDimensionSize
-
-See also
-[`XlaBuilder::SetDimensionSize`](https://www.tensorflow.org/code/tensorflow/compiler/xla/client/xla_builder.h).
-
-Sets the dynamic size of XlaOp's given dimension. The operand must be
-array shaped.
-
-<b> `SetDimensionSize(operand, size, dimension)` </b>
-
-| Arguments   | Type    | Semantics                                           |
-| ----------- | ------- | --------------------------------------------------- |
-| `operand`   | `XlaOp` | n dimensional input array.                          |
-| `size`      | `XlaOp` | int32 representing the runtime dynamic size.        |
-| `dimension` | `int64` | A value in the interval `[0, n)` that specifies the |
-:             :         : dimension.                                          :
-
-Pass through the operand as result, with dynamic dimension tracked by the
-compiler.
-
-Padded values will be ignored by downstream reduction ops.
-
-```
-let v: f32[10] = f32[10]{1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
-let five: s32 = 5;
-let six: s32 = 6;
-
-// Setting dynamic dimension size doesn't change the upper bound of the static
-// shape.
-let padded_v_five: f32[10] = set_dimension_size(v, five, /*dimension=*/0);
-let padded_v_six: f32[10] = set_dimension_size(v, six, /*dimension=*/0);
-
-// sum == 1 + 2 + 3 + 4 + 5
-let sum:f32[] = reduce_sum(padded_v_five);
-// product == 1 * 2 * 3 * 4 * 5
-let product:f32[] = reduce_product(padded_v_five);
-
-// Changing padding size will yield different result.
-// sum == 1 + 2 + 3 + 4 + 5 + 6
-let sum:f32[] = reduce_sum(padded_v_six);
-```
 
 ## GetTupleElement
 
@@ -1793,11 +1614,11 @@ dependency between the while loops.
 
 ```
 result1 = while (condition, init = init_value) {
-  Infeed(shape)
+Infeed(shape)
 }
 
 result2 = while (condition, init = result1) {
-  Infeed(shape)
+Infeed(shape)
 }
 ```
 
@@ -1811,39 +1632,19 @@ Infeed of the device.
 
 ## Iota
 
-See also
-[`XlaBuilder::Iota`](https://www.tensorflow.org/code/tensorflow/compiler/xla/client/xla_builder.h).
-
-<b> `Iota(shape, iota_dimension)` </b>
+<b> `Iota()` </b>
 
 Builds a constant literal on device rather than a potentially large host
-transfer. Creates an array that has specified shape and holds values starting at
-zero and incrementing by one along the specified dimension. For floating-point
-types, the produced array is equivalent to `ConvertElementType(Iota(...))` where
-the `Iota` is of integral type and the conversion is to the floating-point type.
+transfer. Creates a rank 1 array of values starting at zero and incrementing by
+one. For floating-point types, the produced array is equivalent to
+`ConvertElementType(Iota(...))` where the `Iota` is of integral type and the
+conversion is to the floating-point type.
 
-Arguments        | Type    | Semantics
----------------- | ------- | --------------------------------------
-`shape`          | `Shape` | Shape of the array created by `Iota()`
-`iota_dimension` | `int64` | The dimension to increment along.
-
-For example, `Iota(s32[4, 8], 0)` returns
-
-```
-  [[0, 0, 0, 0, 0, 0, 0, 0 ],
-   [1, 1, 1, 1, 1, 1, 1, 1 ],
-   [2, 2, 2, 2, 2, 2, 2, 2 ],
-   [3, 3, 3, 3, 3, 3, 3, 3 ]]
-```
-
-`Iota(s32[4, 8], 1)` returns
-
-```
-  [[0, 1, 2, 3, 4, 5, 6, 7 ],
-   [0, 1, 2, 3, 4, 5, 6, 7 ],
-   [0, 1, 2, 3, 4, 5, 6, 7 ],
-   [0, 1, 2, 3, 4, 5, 6, 7 ]]
-```
+Arguments        | Type            | Semantics
+---------------- | --------------- | ------------------------------------
+`type`           | `PrimitiveType` | type U
+`size`           | `int64`         | The number of elements in the array.
+`iota_dimension` | `int64`         | The dimension to increment along.
 
 ## Map
 
@@ -1873,13 +1674,6 @@ with S.
 For example: `Map(op1, op2, op3, computation, par1)` maps `elem_out <-
 computation(elem1, elem2, elem3, par1)` at each (multi-dimensional) index in the
 input arrays to produce the output array.
-
-## OptimizationBarrier
-
-Blocks any optimization pass from moving computations across the barrier.
-
-Ensures that all inputs are evaluated before any operators that depend on the
-barrier's outputs.
 
 ## Pad
 
@@ -1944,7 +1738,7 @@ XlaOp for the received data.
 The client API of `Recv` operation represents synchronous communication.
 However, the instruction is internally decomposed into 2 HLO instructions
 (`Recv` and `RecvDone`) to enable asynchronous data transfers. See also
-[`HloInstruction::CreateRecv` and `HloInstruction::CreateRecvDone`](https://www.tensorflow.org/code/tensorflow/compiler/xla/hlo/ir/hlo_instruction.h).
+[`HloInstruction::CreateRecv` and `HloInstruction::CreateRecvDone`](https://www.tensorflow.org/code/tensorflow/compiler/xla/service/hlo_instruction.h).
 
 <b>`Recv(const Shape& shape, int64 channel_id)`</b>
 
@@ -1968,44 +1762,43 @@ Applies a reduction function to one or more arrays in parallel.
 
 <b> `Reduce(operands..., init_values..., computation, dimensions)` </b>
 
-| Arguments     | Type                  | Semantics                        |
-| ------------- | --------------------- | -------------------------------- |
-| `operands`    | Sequence of N `XlaOp` | N arrays of types `T_0, ...,     |
-:               :                       : T_{N-1}`.                        :
-| `init_values` | Sequence of N `XlaOp` | N scalars of types `T_0, ...,    |
-:               :                       : T_{N-1}`.                        :
-| `computation` | `XlaComputation`      | computation of type `T_0, ...,   |
-:               :                       : T_{N-1}, T_0, ..., T_{N-1} ->`   :
-:               :                       : `Collate(T_0, ..., T_{N-1})`.    :
-| `dimensions`  | `int64` array         | unordered array of dimensions to |
-:               :                       : reduce.                          :
+| Arguments     | Type                  | Semantics                            |
+| ------------- | --------------------- | ------------------------------------ |
+| `operands`    | Sequence of N `XlaOp` | N arrays of types `T_0, ..., T_N`.   |
+| `init_values` | Sequence of N `XlaOp` | N scalars of types `T_0, ..., T_N`.  |
+| `computation` | `XlaComputation`      | computation of type `T_0, ..., T_N, T_0, ..., T_N ->` `Collate(T_0, ..., T_N)`. |
+| `dimensions`  | `int64` array         | unordered array of dimensions to reduce. |
 
 Where:
 
-*   N is required to be greater or equal to 1.
-*   The computation has to be "roughly" associative (see below).
-*   All input arrays must have the same dimensions.
-*   All initial values have to form an identity under `computation`.
-*   If `N = 1`, `Collate(T)` is `T`.
-*   If `N > 1`, `Collate(T_0, ..., T_{N-1})` is a tuple of `N` elements of type
-    `T`.
+* N is required to be greater or equal to 1.
+* All input arrays must have the same dimensions.
+* If `N = 1`, `Collate(T)` is `T`.
+* If `N > 1`, `Collate(T_0, ..., T_N)` is a tuple of `N` elements of type `T`.
+
+The output of the op is `Collate(Q_0, ..., Q_N)` where `Q_i` is an array of type
+`T_i`, the dimensions of which are described below.
 
 This operation reduces one or more dimensions of each input array into scalars.
-The rank of each returned array is `rank(operand) - len(dimensions)`. The output
-of the op is `Collate(Q_0, ..., Q_N)` where `Q_i` is an array of type `T_i`, the
-dimensions of which are described below.
+The rank of each returned array is `rank(operand) - len(dimensions)`. The
+initial value used for every reduction is `init_value`, and it may be inserted
+anywhere during computation by the back-end. In most cases, `init_value` is an
+identity of the reduction function (for example, `0` for addition). The applied
+`computation` is always passed the `init_value` on the left-hand side.
 
-Different backends are allowed to reassociate the reduction computation.  This
-can lead to numerical differences, as some reduction functions like addition are
-not associative for floats.
+The evaluation order of the reduction function is arbitrary and may be
+non-deterministic. Therefore, the reduction function should not be overly
+sensitive to reassociation.
+
+Some reduction functions like addition are not strictly associative for floats.
 However, if the range of the data is limited, floating-point addition is close
-enough to being associative for most practical uses.
+enough to being associative for most practical uses. It is possible to conceive
+of some completely non-associative reductions, however, and these will produce
+incorrect or unpredictable results in XLA.
 
-### Examples
-
-When reducing across one dimension in a single 1D array with values `[10, 11,
-12, 13]`, with reduction function `f` (this is `computation`) then that could be
-computed as
+As an example, when reducing across one dimension in a single 1D array with
+values `[10, 11, 12, 13]`, with reduction function `f` (this is `computation`)
+then that could be computed as
 
 `f(10, f(11, f(12, f(init_value, 13)))`
 
@@ -2158,88 +1951,33 @@ must have a non-negative number of mantissa bits.  The number of exponent or
 mantissa bits may exceed the corresponding value for type `T`; the corresponding
 portion of the conversion is then simply a no-op.
 
-## ReduceScatter
-
-See also
-[`XlaBuilder::ReduceScatter`](https://www.tensorflow.org/code/tensorflow/compiler/xla/client/xla_builder.h).
-
-ReduceScatter is a collective operation that effectively does an AllReduce and
-then scatters the result by splitting it into `shard_count` blocks along the
-`scatter_dimension` and replica `i` in the replica group receives the `ith`
-shard.
-
-<b> `ReduceScatter(operand, computation, scatter_dim, shard_count,
-replica_group_ids, channel_id)` </b>
-
-| Arguments           | Type                 | Semantics                     |
-| ------------------- | -------------------- | ----------------------------- |
-| `operand`           | `XlaOp`              | Array or a non-empty tuple of |
-:                     :                      : arrays to reduce across       :
-:                     :                      : replicas.                     :
-| `computation`       | `XlaComputation`     | Reduction computation         |
-| `scatter_dimension` | `int64`              | Dimension to scatter.         |
-| `shard_count`       | `int64`              | Number of blocks to split     |
-:                     :                      : `scatter_dimension`           :
-| `replica_groups`    | vector of vectors of | Groups between which the      |
-:                     : `int64`              : reductions are performed      :
-| `channel_id`        | optional `int64`     | Optional channel ID for       |
-:                     :                      : cross-module communication    :
-
--   When `operand` is a tuple of arrays, the reduce-scatter is performed on each
-    element of the tuple.
--   `replica_groups` is a list of replica groups between which the reduction is
-    performed (replica id for the current replica can be retrieved using
-    [`ReplicaId`](#replicaid)). The order of replicas in each group determines
-    the order in which the all-reduce result will be scattered. `replica_groups`
-    must either be empty (in which case all replicas belong to a single group),
-    or contain the same number of elements as the number of replicas. When there
-    are more than one replica groups, they all must be of the same size. For
-    example, `replica_groups = {0, 2}, {1, 3}` performs reduction between the
-    replicas `0` and `2`, and `1` and `3` and then scatters the result.
--   `shard_count` is the size of each replica group. We need this in cases where
-    `replica_groups` are empty. If `replica_groups` is not empty, `shard_count`
-    must be equal to the size of each replica group.
--   `channel_id` is used for cross-module communication: only `reduce-scatter`
-    operations with the same `channel_id` can communicate with each other.
-
-The output shape is the input shape with the `scatter_dimension` made
-`shard_count` times smaller. For example, if there are two replicas and the
-operand has the value `[1.0, 2.25]` and `[3.0, 5.25]` respectively on the two
-replicas, then the output value from this op where `scatter_dim` is `0` will be
-`[4.0]` for the first replica and `[7.5]` for the second replica.
-
 ## ReduceWindow
 
 See also
 [`XlaBuilder::ReduceWindow`](https://www.tensorflow.org/code/tensorflow/compiler/xla/client/xla_builder.h).
 
-Applies a reduction function to all elements in each window of a sequence of N
-multi-dimensional arrays, producing a single or a tuple of N multi-dimensional
-arrays as output. Each output array has the same number of elements as the
-number of valid positions of the window. A pooling layer can be expressed as a
-`ReduceWindow`. Similar to [`Reduce`](#reduce), the applied `computation` is
-always passed the `init_values` on the left-hand side.
+Applies a reduction function to all elements in each window of the input
+multi-dimensional array, producing an output multi-dimensional array with the
+same number of elements as the number of valid positions of the window. A
+pooling layer can be expressed as a `ReduceWindow`. Similar to
+[`Reduce`](#reduce), the applied `computation` is always passed the `init_value`
+on the left-hand side.
 
-<b> `ReduceWindow(operands..., init_values..., computation, window_dimensions,
+<b> `ReduceWindow(operand, init_value, computation, window_dimensions,
 window_strides, padding)` </b>
 
 | Arguments           | Type                | Semantics                        |
 | ------------------- | ------------------- | -------------------------------- |
-| `operands`          | `N XlaOps`          | A sequence of N                  |
-:                     :                     : multi-dimensional arrays of      :
-:                     :                     : types `T_0,..., T_{N-1}`, each   :
-:                     :                     : representing the base area on    :
-:                     :                     : which the window is placed.      :
-| `init_values`       | `N XlaOps`          | The N starting values for the    |
-:                     :                     : reduction, one for each of the N :
-:                     :                     : operands. See [Reduce](#reduce)  :
+| `operand`           | `XlaOp`             | N dimensional array containing   |
+:                     :                     : elements of type T. This is the  :
+:                     :                     : base area on which the window is :
+:                     :                     : placed.                          :
+| `init_value`        | `XlaOp`             | Starting value for the           |
+:                     :                     : reduction. See [Reduce](#reduce) :
 :                     :                     : for details.                     :
-| `computation`       | `XlaComputation`    | Reduction function of type `T_0, |
-:                     :                     : ..., T_{N-1}, T_0, ..., T_{N-1}  :
-:                     :                     : -> Collate(T_0, ..., T_{N-1})`,  :
-:                     :                     : to apply to elements in each     :
-:                     :                     : window of all the input          :
-:                     :                     : operands.                        :
+| `computation`       | `XlaComputation`    | Reduction function of type `T, T |
+:                     :                     : -> T`, to apply to all elements  :
+:                     :                     : in each window                   :
 | `window_dimensions` | `ArraySlice<int64>` | array of integers for window     |
 :                     :                     : dimension values                 :
 | `window_strides`    | `ArraySlice<int64>` | array of integers for window     |
@@ -2253,16 +1991,8 @@ window_strides, padding)` </b>
 :                     :                     : as to have the same output shape :
 :                     :                     : as input if the stride is 1, or  :
 :                     :                     : Padding\:\:kValid, which uses no :
-:                     :                     : padding and "stops" the window   :
-:                     :                     : once it no longer fits)          :
-
-Where:
-
-*   N is required to be greater or equal to 1.
-*   All input arrays must have the same dimensions.
-*   If `N = 1`, `Collate(T)` is `T`.
-*   If `N > 1`, `Collate(T_0, ..., T_{N-1})` is a tuple of `N` elements of type
-    `(T0,...T{N-1})`.
+:                     :                     : no padding and "stops" the       :
+:                     :                     : window once it no longer fits)   :
 
 Below code and figure shows an example of using `ReduceWindow`. Input is a
 matrix of size [4x6] and both window_dimensions and window_stride_dimensions are
@@ -2276,7 +2006,7 @@ XlaComputation max;
   auto y = builder.Parameter(0, ShapeUtil::MakeShape(F32, {}), "y");
   auto x = builder.Parameter(1, ShapeUtil::MakeShape(F32, {}), "x");
   builder.Max(y, x);
-  max = builder.Build().value();
+  max = builder.Build().ConsumeValueOrDie();
 }
 
 // Create a ReduceWindow computation with the max reduction computation.
@@ -2484,73 +2214,28 @@ implementation-defined.
 :           :                         : limit of interval                 :
 | `shape`   | `Shape`                 | Output shape of type T            |
 
-## RngBitGenerator
-
-Generates an output with a given shape filled with uniform random bits using the
-specified algorithm (or backend default) and returns an updated state (with the
-same shape as initial state) and the generated random data.
-
-Initial state is the initial state of the current random number generation. It
-and the required shape and valid values are dependent on the algorithm used.
-
-The output is guaranteed to be a deterministic function of the initial state but
-it is *not* guaranteed to be deterministic between backends and different
-compiler versions.
-
-<b>`RngBitGenerator(algorithm, key, shape)`</b>
-
-Arguments       | Type              | Semantics
---------------- | ----------------- | -------------------------------------
-`algorithm`     | `RandomAlgorithm` | PRNG algorithm to be used.
-`initial_state` | `XlaOp`           | Initial state for the PRNG algorithm.
-`shape`         | `Shape`           | Output shape for generated data.
-
-Available values for `algorithm`:
-
--   `rng_default`: Backend specific algorithm with backend specific shape
-    requirements.
-
--   `rng_three_fry`: ThreeFry counter-based PRNG algorithm. The `initial_state`
-    shape is `u64[2]` with arbitrary values.
-    [Salmon et al. SC 2011. Parallel random numbers: as easy as 1, 2, 3.](http://www.thesalmons.org/john/random123/papers/random123sc11.pdf)
-
--   `rng_philox`: Philox algorithm to generate random numbers in parallel. The
-    `initial_state` shape is `u64[3]` with arbitrary values.
-    [Salmon et al. SC 2011. Parallel random numbers: as easy as 1, 2, 3.](http://www.thesalmons.org/john/random123/papers/random123sc11.pdf)
-
 ## Scatter
 
-The XLA scatter operation generates a sequence of results which are the values
-of the input array `operands`, with several slices (at indices specified by
-`scatter_indices`) updated with the sequence of values in `updates` using
-`update_computation`.
+The XLA scatter operation generates a result which is the value of the input
+array `operand`, with several slices (at indices specified by `scatter_indices`)
+updated with the values in `updates` using `update_computation`.
 
 See also
 [`XlaBuilder::Scatter`](https://www.tensorflow.org/code/tensorflow/compiler/xla/client/xla_builder.h).
 
-<b> `scatter(operands..., scatter_indices, updates..., update_computation,
-index_vector_dim, update_window_dims, inserted_window_dims,
-scatter_dims_to_operand_dims)` </b>
+<b> `scatter(operand, scatter_indices, updates, update_computation, index_vector_dim, update_window_dims, inserted_window_dims, scatter_dims_to_operand_dims)` </b>
 
-Arguments                      | Type                  | Semantics
------------------------------- | --------------------- | ---------
-`operands`                     | Sequence of N `XlaOp` | N arrays of types `T_0, ..., T_N` to be scattered into.
-`scatter_indices`              | `XlaOp`               | Array containing the starting indices of the slices that must be scattered to.
-`updates`                      | Sequence of N `XlaOp` | N arrays of types `T_0, ..., T_N`. `updates[i]` contains the values that must be used for scattering `operands[i]`.
-`update_computation`           | `XlaComputation`      | Computation to be used for combining the existing values in the input array and the updates during scatter. This computation should be of type `T_0, ..., T_N, T_0, ..., T_N -> Collate(T_0, ..., T_N)`.
-`index_vector_dim`             | `int64`               | The dimension in `scatter_indices` that contains the starting indices.
-`update_window_dims`           | `ArraySlice<int64>`   | The set of dimensions in `updates` shape that are *window dimensions*.
-`inserted_window_dims`         | `ArraySlice<int64>`   | The set of *window dimensions* that must be inserted into `updates` shape.
-`scatter_dims_to_operand_dims` | `ArraySlice<int64>`   | A dimensions map from the scatter indices to the operand index space. This array is interpreted as mapping `i` to `scatter_dims_to_operand_dims[i]` . It has to be one-to-one and total.
-`indices_are_sorted`           | `bool`                | Whether the indices are guaranteed to be sorted by the caller.
-
-Where:
-
-* N is required to be greater or equal to 1.
-* `operands`[`0`], ..., `operands`[`N-1`] must all have the same dimensions.
-* `updates`[`0`], ..., `updates`[`N-1`] must all have the same dimensions.
-* If `N = 1`, `Collate(T)` is `T`.
-* If `N > 1`, `Collate(T_0, ..., T_N)` is a tuple of `N` elements of type `T`.
+Arguments                      | Type                | Semantics
+------------------------------ | ------------------- | ---------
+`operand`                      | `XlaOp`             | Array to be scattered into.
+`scatter_indices`              | `XlaOp`             | Array containing the starting indices of the slices that must be scattered to.
+`updates`                      | `XlaOp`             | Array containing the values that must be used for scattering.
+`update_computation`           | `XlaComputation`    | Computation to be used for combining the existing values in the input array and the updates during scatter. This computation should be of type `(T, T) -> T`.
+`index_vector_dim`             | `int64`             | The dimension in `scatter_indices` that contains the starting indices.
+`update_window_dims`           | `ArraySlice<int64>` | The set of dimensions in `updates` shape that are _window dimensions_.
+`inserted_window_dims`         | `ArraySlice<int64>` | The set of _window dimensions_ that must be inserted into `updates` shape.
+`scatter_dims_to_operand_dims` | `ArraySlice<int64>` | A dimensions map from the scatter indices to the operand index space. This array is interpreted as mapping `i` to `scatter_dims_to_operand_dims[i]` . It has to be one-to-one and total.
+`indices_are_sorted`           | `bool`              | Whether the indices are guaranteed to be sorted by the caller.
 
 If `index_vector_dim` is equal to `scatter_indices.rank` we implicitly consider
 `scatter_indices` to have a trailing `1` dimension.
@@ -2561,11 +2246,10 @@ order.
 
 The arguments of scatter should follow these constraints:
 
--   Each `updates` array must be of rank `update_window_dims.size +
+-   `updates` array must be of rank `update_window_dims.size +
     scatter_indices.rank - 1`.
 
--   Bounds of dimension `i` in each `updates` array must conform to the
-    following:
+-   Bounds of dimension `i` in `updates` must conform to the following:
 
     -   If `i` is present in `update_window_dims` (i.e. equal to
         `update_window_dims`[`k`] for some `k`), then the bound of dimension `i`
@@ -2591,12 +2275,11 @@ The arguments of scatter should follow these constraints:
     `inserted_window_dims.size`.
 
 -   `scatter_dims_to_operand_dims.size` must be equal to
-    `scatter_indices.shape.dims`[`index_vector_dim`], and its values must be in
-    the range `[0, operand.rank)`.
+    `scatter_indices`[`index_vector_dim`], and its values must be in the range
+    `[0, operand.rank)`.
 
-For a given index `U` in each `updates` array, the corresponding index `I` in
-the corresponding `operands` array into which this update has to be applied is
-computed as follows:
+For a given index `U` in the `updates` array, the corresponding index `I` in the
+`operand` array into which this update has to be applied is computed as follows:
 
 1.  Let `G` = { `U`[`k`] for `k` in `update_scatter_dims` }. Use `G` to look up
     an index vector `S` in the `scatter_indices` array such that `S`[`i`] =
@@ -2607,9 +2290,9 @@ computed as follows:
     1.  `S`<sub>`in`</sub>[`scatter_dims_to_operand_dims`[`k`]] = `S`[`k`] if
         `k` < `scatter_dims_to_operand_dims.size`.
     2.  `S`<sub>`in`</sub>[`_`] = `0` otherwise.
-3.  Create an index `W`<sub>`in`</sub> into each `operands` array by scattering
-    the indices at `update_window_dims` in `U` according to
-    `inserted_window_dims`. More formally:
+3.  Create an index `W`<sub>`in`</sub> into `operand` by scattering the indices
+    at `update_window_dims` in `U` according to `inserted_window_dims`. More
+    formally:
     1.  `W`<sub>`in`</sub>[`window_dims_to_operand_dims`(`k`)] = `U`[`k`] if `k`
         is in `update_window_dims`, where `window_dims_to_operand_dims` is the
         monotonic function with domain [`0`, `update_window_dims.size`) and
@@ -2623,17 +2306,15 @@ computed as follows:
 
 In summary, the scatter operation can be defined as follows.
 
--   Initialize `output` with `operands`, i.e. for all indices `J`, for all
-    indices `O` in the `operands`[`J`] array: \
-    `output`[`J`][`O`] = `operands`[`J`][`O`]
--   For every index `U` in the `updates`[`J`] array and the corresponding index
-    `O` in the `operand`[`J`] array, if `O` is a valid index for `output`: \
-    `(output`[`0`][`O`], ..., `output`[`N-1`][`O`])
-    =`update_computation`(`output`[`0`][`O`], ...,
-    ,`output`[`N-1`][`O`],`updates`[`0`][`U`], ...,`updates`[`N-1`][`U`])
+-   Initialize `output` with `operand`, i.e. for all indices `O` in the
+    `operand` array: \
+    `output`[`O`] = `operand`[`O`]
+-   For every index `U` in the `updates` array and the corresponding index `O`
+    in the `operand` array, if `O` is a valid index for `output`: \
+    `output`[`O`] = `update_computation`(`output`[`O`], `updates`[`U`])
 
 The order in which updates are applied is non-deterministic. So, when multiple
-indices in `updates` refer to the same index in `operands`, the corresponding
+indices in `updates` refer to the same index in `operand`, the corresponding
 value in `output` will be non-deterministic.
 
 Note that the first parameter that is passed into the `update_computation` will
@@ -2800,7 +2481,7 @@ that shares the same channel handle. Does not return any data.
 Similar to the `Recv` operation, the client API of `Send` operation represents
 synchronous communication, and is internally decomposed into 2 HLO instructions
 (`Send` and `SendDone`) to enable asynchronous data transfers. See also
-[`HloInstruction::CreateSend` and `HloInstruction::CreateSendDone`](https://www.tensorflow.org/code/tensorflow/compiler/xla/hlo/ir/hlo_instruction.h).
+[`HloInstruction::CreateSend` and `HloInstruction::CreateSendDone`](https://www.tensorflow.org/code/tensorflow/compiler/xla/service/hlo_instruction.h).
 
 <b>`Send(HloInstruction operand, int64 channel_id)`</b>
 
@@ -2847,7 +2528,7 @@ rank as the input and contains the values inside a bounding box within the input
 array where the dimensions and indices of the bounding box are given as
 arguments to the slice operation.
 
-<b> `Slice(operand, start_indices, limit_indices, strides)` </b>
+<b> `Slice(operand, start_indices, limit_indices)` </b>
 
 | Arguments       | Type                | Semantics                            |
 | --------------- | ------------------- | ------------------------------------ |
@@ -2946,9 +2627,8 @@ tuple `([1, 3], [50, 42], [1.1, -3.0])`.
 
 If `is_stable` is set to true, the sort is guaranteed to be stable, that is, if
 there are elements which are considered to be equal by the comparator, the
-relative order of the equal values is preserved. Two elements `e1` and `e2` are
-equal if and only if `comparator(e1, e2) = comparator(e2, e1) = false`. By
-default, `is_stable` is set to false.
+relative order of the equal values is preserved. By default, `is_stable` is set
+to false.
 
 ## Transpose
 

@@ -21,12 +21,13 @@ limitations under the License.
 
 namespace tensorflow {
 namespace jit {
+using xla::StatusOr;
 
 void DeviceSet::Insert(DeviceId device_id) {
   int word_index = device_id.id() / kWordSize;
   int bit_index = device_id.id() % kWordSize;
-  const int storage_size = storage_.size();
-  if (word_index >= storage_size) {
+
+  if (word_index >= storage_.size()) {
     storage_.resize(word_index + 1, 0);
   }
 
@@ -38,7 +39,7 @@ void DeviceSet::UnionWith(const DeviceSet& other) {
     storage_.resize(other.storage_.size(), 0);
   }
 
-  for (int i = 0, end = other.storage_.size(); i < end; i++) {
+  for (int i = 0; i < other.storage_.size(); i++) {
     storage_[i] |= other.storage_[i];
   }
 }
@@ -47,7 +48,7 @@ bool DeviceSet::IsEmpty() const {
   return absl::c_all_of(storage_, [&](uint64 val) { return val == 0; });
 }
 
-StatusOr<DeviceId> DeviceInfoCache::GetIdFor(absl::string_view name) {
+xla::StatusOr<DeviceId> DeviceInfoCache::GetIdFor(absl::string_view name) {
   TF_RET_CHECK(!name.empty());
 
   auto it = name_to_id_.find(name);
@@ -57,7 +58,7 @@ StatusOr<DeviceId> DeviceInfoCache::GetIdFor(absl::string_view name) {
 
   int new_id = names_.size();
   names_.push_back(string(name));
-  id_to_device_type_.push_back(std::make_unique<DeviceType>(""));
+  id_to_device_type_.push_back(absl::make_unique<DeviceType>(""));
   DeviceType* device_type = id_to_device_type_.back().get();
   TF_RETURN_IF_ERROR(DeviceNameToDeviceType(names_.back(), device_type));
 
@@ -93,10 +94,10 @@ Status DeviceNameToDeviceType(const string& device, DeviceType* device_type) {
     return errors::Internal("Malformed assigned device '", device, "'");
   }
   *device_type = DeviceType(parsed.type);
-  return OkStatus();
+  return Status::OK();
 }
 
-StatusOr<std::optional<jit::DeviceId>> PickDeviceForXlaImpl(
+xla::StatusOr<absl::optional<jit::DeviceId>> PickDeviceForXlaImpl(
     const jit::DeviceInfoCache& device_info_cache,
     const jit::DeviceSet& devices, bool allow_mixing_unknown_and_cpu,
     bool failure_to_pick_is_error) {
@@ -105,13 +106,13 @@ StatusOr<std::optional<jit::DeviceId>> PickDeviceForXlaImpl(
     if (failure_to_pick_is_error) {           \
       return failing_status;                  \
     } else {                                  \
-      return {std::nullopt};                  \
+      return {absl::nullopt};                 \
     }                                         \
   } while (false)
 
-  std::optional<jit::DeviceId> maybe_gpu_device;
-  std::optional<jit::DeviceId> maybe_cpu_device;
-  std::optional<jit::DeviceId> maybe_unknown_device;
+  absl::optional<jit::DeviceId> maybe_gpu_device;
+  absl::optional<jit::DeviceId> maybe_cpu_device;
+  absl::optional<jit::DeviceId> maybe_unknown_device;
 
   bool multiple_cpu_devices = false;
   bool multiple_gpu_devices = false;
@@ -121,7 +122,7 @@ StatusOr<std::optional<jit::DeviceId>> PickDeviceForXlaImpl(
   // compatible, update d1 with a more specific one.
   // TODO(sanjoy): Cache DeviceNameUtils::ParsedName inside device_info_cache.
   const auto is_multiple_devices =
-      [&](const jit::DeviceId& d0, std::optional<jit::DeviceId>* d1) -> bool {
+      [&](const jit::DeviceId& d0, absl::optional<jit::DeviceId>* d1) -> bool {
     const absl::string_view name0 = device_info_cache.GetNameFor(d0);
     const absl::string_view name1 = device_info_cache.GetNameFor(d1->value());
 
@@ -214,17 +215,17 @@ StatusOr<std::optional<jit::DeviceId>> PickDeviceForXlaImpl(
 #undef FAILED_TO_PICK_DEVICE
 }
 
-StatusOr<jit::DeviceId> PickDeviceForXla(
+xla::StatusOr<jit::DeviceId> PickDeviceForXla(
     const jit::DeviceInfoCache& device_info_cache,
     const jit::DeviceSet& devices, bool allow_mixing_unknown_and_cpu) {
-  TF_ASSIGN_OR_RETURN(std::optional<jit::DeviceId> device_id,
+  TF_ASSIGN_OR_RETURN(absl::optional<jit::DeviceId> device_id,
                       PickDeviceForXlaImpl(device_info_cache, devices,
                                            allow_mixing_unknown_and_cpu,
                                            /*failure_to_pick_is_error=*/true));
   return *device_id;
 }
 
-StatusOr<std::optional<jit::DeviceId>> MaybePickDeviceForXla(
+xla::StatusOr<absl::optional<jit::DeviceId>> MaybePickDeviceForXla(
     const jit::DeviceInfoCache& device_info_cache,
     const jit::DeviceSet& devices, bool allow_mixing_unknown_and_cpu) {
   return PickDeviceForXlaImpl(device_info_cache, devices,

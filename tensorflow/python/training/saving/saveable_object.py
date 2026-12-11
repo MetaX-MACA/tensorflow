@@ -13,9 +13,12 @@
 # limitations under the License.
 # ==============================================================================
 """Types for specifying saving and loading behavior."""
+from __future__ import absolute_import
+from __future__ import division
+from __future__ import print_function
 
 
-class SaveSpec:
+class SaveSpec(object):
   """Class used to describe tensor slices that need to be saved."""
 
   def __init__(self, tensor, slice_spec, name, dtype=None, device=None):
@@ -23,7 +26,6 @@ class SaveSpec:
 
     Args:
       tensor: the tensor to save or callable that produces a tensor to save.
-        If the value is `None`, the `SaveSpec` is ignored.
       slice_spec: the slice to be saved. See `Variable.SaveSliceInfo`.
       name: the name to save the tensor under.
       dtype: The data type of the Tensor. Required if `tensor` is callable.
@@ -43,17 +45,14 @@ class SaveSpec:
       self.device = device
     else:
       self.dtype = tensor.dtype
-      if device is not None:
-        self.device = device
-      else:
-        self.device = tensor.device
+      self.device = tensor.device
 
   @property
   def tensor(self):
     return self._tensor() if callable(self._tensor) else self._tensor
 
 
-class SaveableObject:
+class SaveableObject(object):
   """Base class for saving and restoring saveable objects."""
 
   def __init__(self, op, specs, name):
@@ -69,6 +68,11 @@ class SaveableObject:
     self.op = op
     self.specs = specs
     self.name = name
+
+  @property
+  def optional_restore(self):
+    """A hint to restore assertions that this object is optional."""
+    return False  # Default to required
 
   @property
   def device(self):

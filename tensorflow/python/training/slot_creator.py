@@ -15,9 +15,9 @@
 
 """Standard functions for creating slots.
 
-A slot is a `Variable` created with the same first m-dimension as a primary
-variable or `Tensor`. A slot is always scoped in the namespace of the primary
-object and typically has the same device and type.
+A slot is a `Variable` created with the same shape as a primary variable or
+`Tensor`. A slot is always scoped in the namespace of the primary object and
+typically has the same device and type.
 
 Slots are typically used as accumulators to track values associated with
 the primary object:
@@ -35,26 +35,20 @@ update_mavg = mavg.assign_sub((mavg - var) * (1 - decay))
 """
 # pylint: disable=g-bad-name
 
-from tensorflow.python.compiler.xla.experimental import xla_sharding
-from tensorflow.python.distribute import distribute_lib
+from __future__ import absolute_import
+from __future__ import division
+from __future__ import print_function
+
+from tensorflow.python.distribute import distribution_strategy_context
+from tensorflow.python.eager import context
 from tensorflow.python.ops import array_ops
-from tensorflow.python.ops import control_flow_ops
 from tensorflow.python.ops import init_ops
-from tensorflow.python.ops import ref_variable
 from tensorflow.python.ops import resource_variable_ops
 from tensorflow.python.ops import variable_scope
-from tensorflow.python.ops import variable_v1
 from tensorflow.python.ops import variables
 
 
-def _create_slot_var(primary,
-                     val,
-                     scope,
-                     validate_shape,
-                     shape,
-                     dtype,
-                     *,
-                     copy_xla_sharding=False):
+def _create_slot_var(primary, val, scope, validate_shape, shape, dtype):
   """Helper function for creating a slot variable."""
 
   # TODO(lukaszkaiser): Consider allowing partitioners to be set in the current
@@ -66,7 +60,7 @@ def _create_slot_var(primary,
   shape = shape if callable(val) else None
   if resource_variable_ops.is_resource_variable(primary):
     use_resource = True
-  elif isinstance(primary, ref_variable.RefVariable):
+  elif isinstance(primary, variables.RefVariable):
     use_resource = False
   else:
     use_resource = None
@@ -91,38 +85,16 @@ def _create_slot_var(primary,
     # remove "'linear//weight' + '/'" and ':0'.
     real_slot_name = slot.name[len(primary.op.name + "/"):-2]
     slice_info = primary._save_slice_info
-    # support slot's shape not same as primary's shape
-    # example: primary's shape = [10, 20, 30], slot's shape =
-    # None, [], [10], [10, 20] or [10, 20, 30] is allowed
-    # slot's shape = None or [10, 20, 30], set slot's slice_info same as primary
-    # slot's shape = [], don't set slot's slice_info
-    # slot's shape = [10] or [10, 20], set slot's slice_info according to ndims
-    n = slot.shape.ndims
-    if n is None or n > 0:
-      slot._set_save_slice_info(
-          variables.Variable.SaveSliceInfo(
-              slice_info.full_name + "/" + real_slot_name,
-              slice_info.full_shape[:n], slice_info.var_offset[:n],
-              slice_info.var_shape[:n]))
+    slot._set_save_slice_info(variables.Variable.SaveSliceInfo(
+        slice_info.full_name + "/" + real_slot_name,
+        slice_info.full_shape[:],
+        slice_info.var_offset[:],
+        slice_info.var_shape[:]))
   # pylint: enable=protected-access
-
-  # Copy XLA sharding attributes from the primary if the slot variable has the
-  # same rank as the primary.
-  def _has_same_rank(primary_shape, slot_shape):
-    return (primary_shape.rank is not None and slot_shape.rank is not None and
-            primary_shape.rank == slot_shape.rank)
-
-  if copy_xla_sharding and _has_same_rank(primary.shape, slot.shape):
-    slot = xla_sharding.copy_sharding(primary, slot, use_sharding_op=False)
   return slot
 
 
-def create_slot(primary,
-                val,
-                name,
-                colocate_with_primary=True,
-                *,
-                copy_xla_sharding=False):
+def create_slot(primary, val, name, colocate_with_primary=True):
   """Create a slot initialized to the given value.
 
   The type of the slot is determined by the given value.
@@ -133,53 +105,31 @@ def create_slot(primary,
     name: Name to use for the slot variable.
     colocate_with_primary: Boolean.  If True the slot is located
       on the same device as `primary`.
-    copy_xla_sharding: Boolean. If True also copies XLA sharding
-      from primary.
 
   Returns:
     A `Variable` object.
   """
   # Scope the slot name in the namespace of the primary variable.
-  # Set primary's name + '/' + name as default name, so the scope name of
+  # Set "primary.op.name + '/' + name" as default name, so the scope name of
   # optimizer can be shared when reuse is True. Meanwhile when reuse is False
   # and the same name has been previously used, the scope name will add '_N'
   # as suffix for unique identifications.
   validate_shape = val.get_shape().is_fully_defined()
-  if isinstance(primary, variables.Variable):
+  if context.executing_eagerly():
     prefix = primary._shared_name  # pylint: disable=protected-access
   else:
     prefix = primary.op.name
   with variable_scope.variable_scope(None, prefix + "/" + name):
     if colocate_with_primary:
-      distribution_strategy = distribute_lib.get_strategy()
+      distribution_strategy = distribution_strategy_context.get_strategy()
       with distribution_strategy.extended.colocate_vars_with(primary):
-        return _create_slot_var(
-            primary,
-            val,
-            "",
-            validate_shape,
-            None,
-            None,
-            copy_xla_sharding=copy_xla_sharding)
+        return _create_slot_var(primary, val, "", validate_shape, None, None)
     else:
-      return _create_slot_var(
-          primary,
-          val,
-          "",
-          validate_shape,
-          None,
-          None,
-          copy_xla_sharding=copy_xla_sharding)
+      return _create_slot_var(primary, val, "", validate_shape, None, None)
 
 
-def create_slot_with_initializer(primary,
-                                 initializer,
-                                 shape,
-                                 dtype,
-                                 name,
-                                 colocate_with_primary=True,
-                                 *,
-                                 copy_xla_sharding=False):
+def create_slot_with_initializer(primary, initializer, shape, dtype, name,
+                                 colocate_with_primary=True):
   """Creates a slot initialized using an `Initializer`.
 
   The type of the slot is determined by the given value.
@@ -192,8 +142,6 @@ def create_slot_with_initializer(primary,
     name: Name to use for the slot variable.
     colocate_with_primary: Boolean.  If True the slot is located
       on the same device as `primary`.
-    copy_xla_sharding: Boolean. If True also copies XLA sharding
-      from primary.
 
   Returns:
     A `Variable` object.
@@ -204,39 +152,22 @@ def create_slot_with_initializer(primary,
   # and the same name has been previously used, the scope name will add '_N'
   # as suffix for unique identifications.
   validate_shape = shape.is_fully_defined()
-  if isinstance(primary, variables.Variable):
+  if context.executing_eagerly():
     prefix = primary._shared_name  # pylint: disable=protected-access
   else:
     prefix = primary.op.name
   with variable_scope.variable_scope(None, prefix + "/" + name):
     if colocate_with_primary:
-      distribution_strategy = distribute_lib.get_strategy()
+      distribution_strategy = distribution_strategy_context.get_strategy()
       with distribution_strategy.extended.colocate_vars_with(primary):
-        return _create_slot_var(
-            primary,
-            initializer,
-            "",
-            validate_shape,
-            shape,
-            dtype,
-            copy_xla_sharding=copy_xla_sharding)
+        return _create_slot_var(primary, initializer, "", validate_shape, shape,
+                                dtype)
     else:
-      return _create_slot_var(
-          primary,
-          initializer,
-          "",
-          validate_shape,
-          shape,
-          dtype,
-          copy_xla_sharding=copy_xla_sharding)
+      return _create_slot_var(primary, initializer, "", validate_shape, shape,
+                              dtype)
 
 
-def create_zeros_slot(primary,
-                      name,
-                      dtype=None,
-                      colocate_with_primary=True,
-                      *,
-                      copy_xla_sharding=False):
+def create_zeros_slot(primary, name, dtype=None, colocate_with_primary=True):
   """Create a slot initialized to 0 with same shape as the primary object.
 
   Args:
@@ -245,8 +176,6 @@ def create_zeros_slot(primary,
     dtype: Type of the slot variable.  Defaults to the type of `primary`.
     colocate_with_primary: Boolean.  If True the slot is located
       on the same device as `primary`.
-    copy_xla_sharding: Boolean. If True also copies XLA sharding
-      from primary.
 
   Returns:
     A `Variable` object.
@@ -257,25 +186,13 @@ def create_zeros_slot(primary,
   if slot_shape.is_fully_defined():
     initializer = init_ops.zeros_initializer()
     return create_slot_with_initializer(
-        primary,
-        initializer,
-        slot_shape,
-        dtype,
-        name,
-        colocate_with_primary=colocate_with_primary,
-        copy_xla_sharding=copy_xla_sharding)
+        primary, initializer, slot_shape, dtype, name,
+        colocate_with_primary=colocate_with_primary)
   else:
     if isinstance(primary, variables.Variable):
-      slot_shape = array_ops.shape(
-          control_flow_ops.cond(
-              variable_v1.is_variable_initialized(primary), primary.read_value,
-              lambda: primary.initial_value))
+      slot_shape = array_ops.shape(primary.initialized_value())
     else:
       slot_shape = array_ops.shape(primary)
     val = array_ops.zeros(slot_shape, dtype=dtype)
-    return create_slot(
-        primary,
-        val,
-        name,
-        colocate_with_primary=colocate_with_primary,
-        copy_xla_sharding=copy_xla_sharding)
+    return create_slot(primary, val, name,
+                       colocate_with_primary=colocate_with_primary)

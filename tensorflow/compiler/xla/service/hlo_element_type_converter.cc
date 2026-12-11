@@ -20,17 +20,17 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include "tensorflow/compiler/xla/hlo/evaluator/hlo_evaluator.h"
-#include "tensorflow/compiler/xla/hlo/ir/dfs_hlo_visitor_with_default.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_computation.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_instruction.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_opcode.h"
 #include "tensorflow/compiler/xla/layout_util.h"
 #include "tensorflow/compiler/xla/literal.h"
+#include "tensorflow/compiler/xla/service/dfs_hlo_visitor_with_default.h"
+#include "tensorflow/compiler/xla/service/hlo_computation.h"
+#include "tensorflow/compiler/xla/service/hlo_evaluator.h"
+#include "tensorflow/compiler/xla/service/hlo_instruction.h"
+#include "tensorflow/compiler/xla/service/hlo_opcode.h"
 #include "tensorflow/compiler/xla/service/hlo_query.h"
 #include "tensorflow/compiler/xla/shape_util.h"
 #include "tensorflow/compiler/xla/types.h"
-#include "tensorflow/tsl/platform/errors.h"
+#include "tensorflow/core/lib/core/errors.h"
 
 namespace xla {
 namespace {
@@ -66,9 +66,7 @@ bool HasOperandType(HloInstruction* hlo, PrimitiveType type) {
 Shape GetConvertedTupleShape(const Shape& shape, PrimitiveType from_type,
                              PrimitiveType to_type) {
   std::vector<Shape> new_tuple_subshapes;
-  const int64_t n = ShapeUtil::TupleElementCount(shape);
-  new_tuple_subshapes.reserve(n);
-  for (int64_t i = 0; i < n; ++i) {
+  for (int64 i = 0; i < ShapeUtil::TupleElementCount(shape); ++i) {
     Shape subshape = ShapeUtil::GetTupleElementShape(shape, i);
     CHECK(!subshape.IsTuple());
     if (subshape.element_type() == from_type) {
@@ -89,7 +87,7 @@ HloInstruction* ConvertTupleElements(HloInstruction* hlo,
   const Shape& shape = hlo->shape();
   HloComputation* computation = hlo->parent();
   std::vector<HloInstruction*> tuple_elements;
-  for (int64_t i = 0; i < ShapeUtil::TupleElementCount(shape); ++i) {
+  for (int64 i = 0; i < ShapeUtil::TupleElementCount(shape); ++i) {
     const Shape& ele_shape = ShapeUtil::GetTupleElementShape(shape, i);
     HloInstruction* element = computation->AddInstruction(
         HloInstruction::CreateGetTupleElement(ele_shape, hlo, i));
@@ -113,9 +111,7 @@ HloElementTypeConverter::HloElementTypeConverter(
 
 // This routine converts the arithmetic operations in the given module that use
 // eliminate_type_ to operations that use replace_with_type_.
-StatusOr<bool> HloElementTypeConverter::Run(
-    HloModule* module,
-    const absl::flat_hash_set<absl::string_view>& execution_threads) {
+StatusOr<bool> HloElementTypeConverter::Run(HloModule* module) {
   XLA_VLOG_LINES(
       3, "HloElementTypeConverter::Run(), before:\n" + module->ToString());
 
@@ -125,7 +121,7 @@ StatusOr<bool> HloElementTypeConverter::Run(
 
   HloCloneContext context(module);
   bool changed = false;
-  for (auto* computation : module->computations(execution_threads)) {
+  for (auto* computation : module->computations()) {
     for (auto* hlo : computation->MakeInstructionPostOrder()) {
       const auto opcode = hlo->opcode();
       // These are ops where it does not make sense to convert them.
@@ -146,12 +142,9 @@ StatusOr<bool> HloElementTypeConverter::Run(
       // These are ops with embedded computations where it suffices to convert
       // the embedded computations instead of converting the ops themselves.
       if (opcode == HloOpcode::kWhile || opcode == HloOpcode::kCall ||
-          opcode == HloOpcode::kAllReduce ||
-          opcode == HloOpcode::kReduceScatter ||
-          opcode == HloOpcode::kAllReduceStart ||
-          opcode == HloOpcode::kFusion || opcode == HloOpcode::kMap ||
-          opcode == HloOpcode::kReduce || opcode == HloOpcode::kReduceWindow ||
-          opcode == HloOpcode::kScatter ||
+          opcode == HloOpcode::kAllReduce || opcode == HloOpcode::kFusion ||
+          opcode == HloOpcode::kMap || opcode == HloOpcode::kReduce ||
+          opcode == HloOpcode::kReduceWindow || opcode == HloOpcode::kScatter ||
           opcode == HloOpcode::kSelectAndScatter ||
           opcode == HloOpcode::kSort || opcode == HloOpcode::kConditional) {
         continue;
@@ -177,9 +170,7 @@ StatusOr<bool> HloElementTypeConverter::Run(
       // First, convert the operands with eliminate_type_ to operands with
       // replace_with_type_.
       std::vector<HloInstruction*> new_operands;
-      const auto& operands = hlo->operands();
-      new_operands.reserve(operands.size());
-      for (HloInstruction* operand : operands) {
+      for (HloInstruction* operand : hlo->operands()) {
         if (operand->shape().element_type() == eliminate_type_) {
           operand = ToElementType(operand, replace_with_type_);
         }

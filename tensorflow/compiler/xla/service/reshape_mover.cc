@@ -36,11 +36,10 @@ limitations under the License.
 
 #include "absl/algorithm/container.h"
 #include "tensorflow/compiler/xla/literal.h"
-#include "tensorflow/compiler/xla/permutation_util.h"
 #include "tensorflow/compiler/xla/shape_util.h"
 #include "tensorflow/compiler/xla/status_macros.h"
 #include "tensorflow/compiler/xla/util.h"
-#include "tensorflow/tsl/platform/errors.h"
+#include "tensorflow/core/lib/core/errors.h"
 
 namespace xla {
 
@@ -81,7 +80,7 @@ bool CanTriviallyChangeShape(const HloInstruction* instruction) {
     return true;
   }
 
-  // A broadcast of scalar can trivially change its shape.
+  // A broadcase of scalar can trivially change its shape.
   if (instruction->opcode() == HloOpcode::kBroadcast &&
       ShapeUtil::IsScalar(instruction->operand(0)->shape())) {
     return true;
@@ -93,7 +92,7 @@ bool CanTriviallyChangeShape(const HloInstruction* instruction) {
 // Returns true iff `instruction` is a reshape/transpose instruction for which
 // a shape change is nontrivial.
 bool IsNontrivialReshape(const HloInstruction* instruction) {
-  return !ShapeUtil::IsEffectiveScalar(instruction->shape()) &&
+  return !ShapeUtil::IsScalar(instruction->shape()) &&
          IsReshapeOrTranspose(instruction) &&
          !CanTriviallyChangeShape(instruction->operand(0));
 }
@@ -152,7 +151,7 @@ HloInstruction* UpdateOperand(const HloInstruction* first_reshape_operand,
       } else {
         CHECK(first_reshape_operand->opcode() == HloOpcode::kTranspose);
         VLOG(5) << "Adding transpose to kConstant operand";
-        std::vector<int64_t> inverse_permutation =
+        std::vector<int64> inverse_permutation =
             InversePermutation(first_reshape_operand->dimensions());
         return computation->AddInstruction(HloInstruction::CreateTranspose(
             new_shape, operand, inverse_permutation));
@@ -216,7 +215,7 @@ StatusOr<bool> PerformSinkReshapeOrTranspose(
     for (const auto& fused_instruction : instruction->fused_instructions()) {
       Shape* shape = fused_instruction->mutable_shape();
       shape->clear_dimensions();
-      for (int64_t i : new_operand_shape.dimensions()) {
+      for (int64 i : new_operand_shape.dimensions()) {
         shape->add_dimensions(i);
       }
       *shape->mutable_layout() = new_operand_shape.layout();
@@ -268,8 +267,10 @@ bool IsReshapeMoveCandidate(HloInstruction* instruction) {
           << instruction->ToString(print_no_metadata);
 
   // Only perform reshape-move for live elementwise instructions with operands.
+  const bool is_dead = instruction->user_count() == 0 &&
+                       instruction != instruction->parent()->root_instruction();
   if (!instruction->IsElementwise() || instruction->operands().empty() ||
-      instruction->IsDead()) {
+      is_dead) {
     return false;
   }
 
@@ -388,11 +389,11 @@ StatusOr<bool> TryReshapeMoveOnCandidates(
 
 }  // namespace
 
-StatusOr<bool> ReshapeMover::Run(
-    HloModule* module,
-    const absl::flat_hash_set<absl::string_view>& execution_threads) {
+StatusOr<bool> ReshapeMover::Run(HloModule* module) {
   bool changed = false;
-  for (auto* comp : module->MakeNonfusionComputations(execution_threads)) {
+  VLOG(2) << "Pre ReshapeMover HLO:";
+  XLA_VLOG_LINES(2, module->ToString());
+  for (auto* comp : module->MakeNonfusionComputations()) {
     HloInstructionSet reshape_candidates;
     for (HloInstruction* instruction : comp->instructions()) {
       if (IsReshapeMoveCandidate(instruction)) {
@@ -403,6 +404,8 @@ StatusOr<bool> ReshapeMover::Run(
                         TryReshapeMoveOnCandidates(&reshape_candidates));
     changed |= did_change;
   }
+  VLOG(2) << "Post ReshapeMover HLO:";
+  XLA_VLOG_LINES(2, module->ToString());
   return changed;
 }
 

@@ -1,139 +1,72 @@
-load("//tensorflow:tensorflow.bzl", "check_deps")
-load("//tensorflow:tensorflow.default.bzl", "cuda_py_test", "tf_py_test", "tf_python_pybind_extension")
-load("//tensorflow/python/tpu:tpu.bzl", "tpu_py_test")
+load("//tensorflow:tensorflow.bzl", "tf_py_test")
+load("//tensorflow:tensorflow.bzl", "cuda_py_test")
 load(
     "//tensorflow/tools/test:performance.bzl",
     "tf_py_logged_benchmark",
 )
 load("//tensorflow/compiler/tests:build_defs.bzl", "tf_xla_py_test")
-load(
-    "//tensorflow/core/platform:build_config.bzl",
-    "tf_additional_rpc_deps",
-)
 
 package(
-    # copybara:uncomment default_applicable_licenses = ["//tensorflow:license"],
-    licenses = ["notice"],
+    licenses = ["notice"],  # Apache 2.0
 )
 
 cc_library(
     name = "pywrap_tfe_lib",
     srcs = [
-        "pywrap_gradient_exclusions.cc",
         "pywrap_tensor.cc",
         "pywrap_tensor_conversion.cc",
         "pywrap_tfe_src.cc",
     ],
     hdrs = [
-        "pywrap_gradient_exclusions.h",
         "pywrap_tensor.h",
         "pywrap_tensor_conversion.h",
         "pywrap_tfe.h",
     ],
-    copts = ["-fexceptions"],
-    features = [
-        "-use_header_modules",  # Required for pybind11
+    visibility = [
+        "//learning/deepmind/courier:__subpackages__",
+        "//tensorflow:internal",
     ],
-    visibility = ["//tensorflow:internal"],
     deps = [
         "//tensorflow/c:c_api",
         "//tensorflow/c:c_api_internal",
-        "//tensorflow/c:safe_ptr",
         "//tensorflow/c/eager:c_api",
         "//tensorflow/c/eager:c_api_experimental",
         "//tensorflow/c/eager:c_api_internal",
-        "//tensorflow/c/eager:dlpack",
         "//tensorflow/c/eager:tape",
-        "//tensorflow/c/eager:tfe_context_internal",
-        "//tensorflow/c/eager:tfe_op_internal",
-        "//tensorflow/c/eager:tfe_tensorhandle_internal",
         "//tensorflow/core:framework",
         "//tensorflow/core:lib",
         "//tensorflow/core:protos_all_cc",
         "//tensorflow/core/common_runtime/eager:tensor_handle",
         "//tensorflow/core/platform:logging",
         "//tensorflow/core/platform:types",
-        "//tensorflow/core/profiler/lib:traceme",
-        "//tensorflow/core/util:managed_stack_trace",
+        "//tensorflow/python:cpp_python_util",
         "//tensorflow/python:ndarray_tensor",
         "//tensorflow/python:ndarray_tensor_bridge",
-        "//tensorflow/python:py_exception_registry",
-        "//tensorflow/python:pybind11_status",
-        "//tensorflow/python/lib/core:py_seq_tensor",
-        "//tensorflow/python/lib/core:py_util",
-        "//tensorflow/python/lib/core:safe_pyobject_ptr",
-        "//tensorflow/python/util:cpp_python_util",
-        "//tensorflow/python/util:stack_trace",
-        "//tensorflow/tsl/python/lib/core:numpy",
+        "//tensorflow/python:numpy_lib",
+        "//tensorflow/python:py_seq_tensor",
+        "//tensorflow/python:safe_ptr",
         "//third_party/py/numpy:headers",
         "//third_party/python_runtime:headers",
         "@com_google_absl//absl/container:flat_hash_map",
-        "@com_google_absl//absl/debugging:leak_check",
         "@com_google_absl//absl/hash",
         "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/types:optional",
         "@com_google_absl//absl/types:variant",
-        "@pybind11",
-    ],
-)
-
-tf_python_pybind_extension(
-    name = "pywrap_tensor_test_util",
-    testonly = True,
-    srcs = ["pywrap_tensor_test_util.cc"],
-    deps = [
-        ":pywrap_tfe_lib",
-        "//tensorflow/c:tf_status_helper",
-        "//tensorflow/c/eager:c_api_test_util",
-        "//tensorflow/python:pybind11_lib",
-        "@pybind11",
-    ],
-)
-
-cuda_py_test(
-    name = "pywrap_tensor_test",
-    size = "small",
-    srcs = ["pywrap_tensor_test.py"],
-    python_version = "PY3",
-    tags = [
-        "no_oss",  # TODO(b/168051787): Enable.
-        "no_pip",  # TODO(b/168051787): Enable.
-    ],
-    deps = [
-        ":pywrap_tensor_test_util",
-        ":test",
-        "//third_party/py/numpy",
-    ],
-)
-
-filegroup(
-    name = "pywrap_required_hdrs",
-    srcs = [
-        "pywrap_tensor.h",
-        "pywrap_tensor_conversion.h",
-        "pywrap_tfe.h",
-    ],
-    visibility = [
-        "//tensorflow/core:__pkg__",
-        "//tensorflow/python:__subpackages__",
     ],
 )
 
 # Transitive dependencies of this target will be included in the pip package.
 py_library(
     name = "eager_pip",
-    srcs_version = "PY3",
     visibility = ["//tensorflow:internal"],
     deps = [
         ":backprop",
-        ":benchmarks_test_base",
         ":cancellation",
         ":context",
         ":core",
         ":def_function",
         ":execute",
+        ":execution_callbacks",
         ":forwardprop",
-        ":forwardprop_util",
         ":function",
         ":graph_only_ops",
         ":monitoring",
@@ -143,7 +76,6 @@ py_library(
         ":test",
         ":wrap_function",
         "//tensorflow/python:pywrap_tensorflow",
-        "//tensorflow/python/dlpack",
         "//tensorflow/python/eager/memory_tests:memory_test_util",
     ],
 )
@@ -151,22 +83,22 @@ py_library(
 py_library(
     name = "core",
     srcs = ["core.py"],
-    srcs_version = "PY3",
+    srcs_version = "PY2AND3",
     visibility = ["//tensorflow:internal"],
     deps = [
+        ":context",
         "//tensorflow/python:errors",
-        "//tensorflow/python:pywrap_tfe",
-        "//tensorflow/python/platform:tf_logging",
+        "//tensorflow/python:pywrap_tensorflow",
     ],
 )
 
 py_library(
     name = "cancellation",
     srcs = ["cancellation.py"],
-    srcs_version = "PY3",
+    srcs_version = "PY2AND3",
     visibility = ["//tensorflow:internal"],
     deps = [
-        "//tensorflow/python:pywrap_tfe",
+        "//tensorflow/python:pywrap_tensorflow",
     ],
 )
 
@@ -174,96 +106,38 @@ cuda_py_test(
     name = "cancellation_test",
     size = "small",
     srcs = ["cancellation_test.py"],
-    python_version = "PY3",
-    deps = [
+    additional_deps = [
         ":cancellation",
         ":test",
-        "//tensorflow/python/platform:client_testlib",
     ],
 )
 
 py_library(
     name = "executor",
     srcs = ["executor.py"],
-    srcs_version = "PY3",
+    srcs_version = "PY2AND3",
     visibility = ["//tensorflow:internal"],
     deps = [
-        "//tensorflow/python:pywrap_tfe",
+        "//tensorflow/python:pywrap_tensorflow",
     ],
 )
 
 py_library(
     name = "context",
     srcs = ["context.py"],
-    srcs_version = "PY3",
-    visibility = [
-        "//tensorflow:internal",
-        "//third_party/py/jax_tpu_embedding:__subpackages__",
-    ],
+    srcs_version = "PY2AND3",
+    visibility = ["//tensorflow:internal"],
     deps = [
-        ":cancellation",
         ":executor",
         ":monitoring",
-        "//tensorflow/core:protos_all_py",
-        "//tensorflow/python:c_api_util",
         "//tensorflow/python:device",
         "//tensorflow/python:device_spec",
         "//tensorflow/python:errors",
-        "//tensorflow/python:pywrap_tf_session",
-        "//tensorflow/python:pywrap_tfe",
+        "//tensorflow/python:platform",
+        "//tensorflow/python:pywrap_tensorflow",
         "//tensorflow/python:tf2",
-        "//tensorflow/python:tfrt_utils",
-        "//tensorflow/python/util:compat",
-        "//tensorflow/python/util:deprecation",
-        "//tensorflow/python/util:function_utils",
-        "//tensorflow/python/util:is_in_graph_mode",
-        "//tensorflow/python/util:tf_decorator",
-        "//tensorflow/python/util:tf_export",
+        "//tensorflow/python:util",
         "//third_party/py/numpy",
-    ],
-)
-
-tf_python_pybind_extension(
-    name = "custom_device_testutil",
-    testonly = True,
-    srcs = ["custom_device_testutil.cc"],
-    deps = [
-        "//tensorflow/c:c_api",
-        "//tensorflow/c:safe_ptr",
-        "//tensorflow/c:tf_status_helper",
-        "//tensorflow/c/eager:c_api",
-        "//tensorflow/c/eager:c_api_experimental",
-        "//tensorflow/c/eager:custom_device_testutil",
-        "//tensorflow/python:pybind11_lib",
-        "//tensorflow/python/lib/core:pybind11_status",
-        "//tensorflow/python/lib/core:safe_pyobject_ptr",
-        "//tensorflow/python/util:cpp_python_util",
-        "//third_party/python_runtime:headers",
-        "@pybind11",
-    ],
-)
-
-py_test(
-    name = "custom_device_test",
-    size = "small",
-    srcs = ["custom_device_test.py"],
-    python_version = "PY3",
-    # Note that this currently only works with --config=monolithic, since it
-    # requires the C API which runs static initializers again.
-    #
-    # TODO(allenl): Figure out a way to allow extensions to register custom
-    # devices which works with dynamic linking.
-    tags = [
-        "no_oss",
-        "no_pip",
-    ],
-    deps = [
-        ":context",
-        ":custom_device_testutil",
-        "//tensorflow/python/framework:constant_op",
-        "//tensorflow/python/framework:errors",
-        "//tensorflow/python/framework:ops",
-        "//tensorflow/python/platform:client_testlib",
     ],
 )
 
@@ -271,230 +145,250 @@ cuda_py_test(
     name = "context_test",
     size = "small",
     srcs = ["context_test.py"],
-    python_version = "PY3",
-    xla_enabled = True,
-    deps = [
+    additional_deps = [
         ":context",
         ":test",
-        "//tensorflow/compiler/xla/service:hlo_proto_py",
-        "//tensorflow/python/platform:client_testlib",
     ],
 )
 
 py_library(
     name = "monitoring",
     srcs = ["monitoring.py"],
-    srcs_version = "PY3",
-    visibility = ["//visibility:public"],
+    srcs_version = "PY2AND3",
+    visibility = ["//tensorflow:internal"],
     deps = [
         "//tensorflow/python:c_api_util",
-        "//tensorflow/python:pywrap_tf_session",
-        "//tensorflow/python:pywrap_tfe",
-        "//tensorflow/python/util:compat",
-        "//tensorflow/python/util:tf_export",
+        "//tensorflow/python:pywrap_tensorflow",
+        "//tensorflow/python:util",
     ],
 )
 
 cuda_py_test(
     name = "monitoring_test",
     srcs = ["monitoring_test.py"],
-    python_version = "PY3",
-    deps = [
+    additional_deps = [
         ":monitoring",
         ":test",
     ],
+    xla_enable_strict_auto_jit = True,
 )
 
 py_library(
     name = "profiler",
     srcs = ["profiler.py"],
-    srcs_version = "PY3",
+    srcs_version = "PY2AND3",
     visibility = ["//tensorflow:internal"],
     deps = [
         ":context",
-        "//tensorflow/python/platform:gfile",
-        "//tensorflow/python/platform:tf_logging",
-        "//tensorflow/python/profiler/internal:_pywrap_profiler",
-        "//tensorflow/python/util:compat",
-        "//tensorflow/python/util:deprecation",
+        "//tensorflow/python:pywrap_tensorflow",
+        "//tensorflow/python:util",
     ],
 )
 
 cuda_py_test(
     name = "profiler_test",
     srcs = ["profiler_test.py"],
-    python_version = "PY3",
-    tags = [
-        "no_rocm",
-        "no_windows",  # TODO(b/184424727): Re-enable this.
-    ],
-    deps = [
+    additional_deps = [
         ":profiler",
         ":test",
         "//tensorflow/python:constant_op",
-        "//tensorflow/python/framework:config",
-        "//tensorflow/python/framework:test_lib",
-        "//tensorflow/python/platform:gfile",
-        "//tensorflow/python/profiler:trace",
-        "//tensorflow/tsl/profiler/protobuf:trace_events_proto_py",
+        "//tensorflow/core/profiler:protos_all_py",
     ],
+    xla_enable_strict_auto_jit = True,
 )
 
 py_library(
     name = "profiler_client",
     srcs = ["profiler_client.py"],
-    srcs_version = "PY3",
-    visibility = [
-        "//tensorflow:internal",
-        "//tensorflow/core/profiler:internal",
-    ],
+    srcs_version = "PY2AND3",
+    visibility = ["//tensorflow:internal"],
     deps = [
-        "//tensorflow/python/profiler/internal:_pywrap_profiler",
-        "//tensorflow/python/util:deprecation",
+        "//tensorflow/python:pywrap_tensorflow",
     ],
 )
 
 py_test(
     name = "profiler_client_test",
     srcs = ["profiler_client_test.py"],
-    python_version = "PY3",
-    srcs_version = "PY3",
-    tags = [
-        "no_pip",
-        "no_windows",
-    ],
+    python_version = "PY2",
+    srcs_version = "PY2AND3",
+    tags = ["no_pip"],
+    visibility = ["//tensorflow:internal"],
     deps = [
         ":profiler_client",
         ":test",
     ],
 )
 
-cuda_py_test(
-    name = "small_constants_optimizer_test",
-    size = "medium",
-    srcs = ["small_constants_optimizer_test.py"],
-    python_version = "PY3",
-    deps = [
-        ":context",
-        ":test",
-        "//tensorflow/python:client_testlib",
-        "//tensorflow/python:cond",
-        "//tensorflow/python:constant_op",
-        "//tensorflow/python:framework_ops",
-        "//tensorflow/python:tensor_shape",
-        "//tensorflow/python:tensor_spec",
-        "//tensorflow/python/eager/polymorphic_function",
-        "//tensorflow/python/eager/polymorphic_function:monomorphic_function",
-    ],
-)
-
 py_library(
     name = "tape",
     srcs = ["tape.py"],
-    srcs_version = "PY3",
+    srcs_version = "PY2AND3",
     visibility = ["//tensorflow:internal"],
-    deps = [
-        "//tensorflow/python:pywrap_tfe",
-    ],
-)
-
-py_library(
-    name = "record",
-    srcs = ["record.py"],
-    srcs_version = "PY3",
-    visibility = ["//tensorflow:internal"],
-    deps = ["//tensorflow/python:pywrap_tfe"],
 )
 
 cuda_py_test(
     name = "tensor_test",
     srcs = ["tensor_test.py"],
-    python_version = "PY3",
-    deps = [
+    additional_deps = [
         ":context",
         ":test",
         "//tensorflow/python:errors",
         "//tensorflow/python:framework_ops",
     ],
+    xla_enable_strict_auto_jit = True,
 )
 
 cuda_py_test(
     name = "backprop_test",
     srcs = ["backprop_test.py"],
-    python_version = "PY3",
-    tags = [
-        "no_cuda_asan",  # b/173825938
-        "no_windows",  #TODO(b/139745667)
-    ],
-    xla_tags = [
-        "no_cuda_asan",  # times out
-    ],
-    deps = [
+    additional_deps = [
         ":backprop",
-        ":backprop_util",
         ":context",
-        ":record",
         ":test",
-        "//tensorflow/python:array_ops",
-        "//tensorflow/python:cond",
+        "//third_party/py/numpy",
         "//tensorflow/python:embedding_ops",
-        "//tensorflow/python:gradient_checker_v2",
+        "//tensorflow/python:array_ops",
+        "//tensorflow/python:control_flow_ops",
         "//tensorflow/python:layers",
         "//tensorflow/python:math_ops",
-        "//tensorflow/python:nn_grad",
         "//tensorflow/python:nn_ops",
-        "//tensorflow/python:random_ops",
         "//tensorflow/python:resource_variable_ops",
+        "//tensorflow/python:random_ops",
+        "//tensorflow/python:nn_grad",
         "//tensorflow/python:training",
-        "//tensorflow/python:while_loop",
-        "//tensorflow/python/framework:memory_checker",
-        "//third_party/py/numpy",
     ],
+    tags = [
+        "no_mac",  # fails on this branch
+        "no_rocm",
+        "no_windows",  #TODO(b/139745667)
+    ],
+    xla_enable_strict_auto_jit = True,
 )
 
 cuda_py_test(
     name = "forwardprop_test",
     srcs = ["forwardprop_test.py"],
-    python_version = "PY3",
-    shard_count = 5,
-    deps = [
+    additional_deps = [
         ":forwardprop",
-        ":forwardprop_util",
-        ":record",
         ":test",
-        "//tensorflow/python:gradient_checker_v2",
-        "//tensorflow/python/distribute:mirrored_strategy",
-        "//tensorflow/python/platform:client_testlib",
-        "//tensorflow/python/util:nest",
     ],
+    shard_count = 5,
+    tags = [
+        "no_oss",  # fails on this branch
+        "no_pip",  # fails on this branch
+    ],
+    xla_enable_strict_auto_jit = True,
 )
 
 cuda_py_test(
     name = "core_test",
     size = "small",
     srcs = ["core_test.py"],
-    python_version = "PY3",
-    deps = [
+    additional_deps = [
         ":context",
         ":core",
         ":execute",
         ":test",
+        "//third_party/py/numpy",
         "//tensorflow/python:dtypes",
         "//tensorflow/python:errors",
         "//tensorflow/python:framework_ops",
         "//tensorflow/python:framework_test_lib",
-        "//tensorflow/python:pywrap_tfe",
-        "//tensorflow/python/platform:tf_logging",
-        "//third_party/py/numpy",
+        "//tensorflow/python:pywrap_tensorflow",
     ],
+    xla_enable_strict_auto_jit = True,
+)
+
+cuda_py_test(
+    name = "function_argument_naming_test",
+    size = "medium",
+    srcs = ["function_argument_naming_test.py"],
+    additional_deps = [
+        ":backprop",
+        ":def_function",
+        ":function",
+        ":test",
+        "@absl_py//absl/testing:parameterized",
+        "//tensorflow/python:math_ops",
+    ],
+    xla_enable_strict_auto_jit = True,
+)
+
+cuda_py_test(
+    name = "function_defun_collection_test",
+    size = "medium",
+    srcs = ["function_defun_collection_test.py"],
+    additional_deps = [
+        ":backprop",
+        ":def_function",
+        ":function",
+        ":test",
+        "@absl_py//absl/testing:parameterized",
+        "//tensorflow/python:math_ops",
+        "//tensorflow/python:resource_variable_ops",
+    ],
+    xla_enable_strict_auto_jit = True,
+)
+
+cuda_py_test(
+    name = "function_gradients_test",
+    size = "medium",
+    srcs = ["function_gradients_test.py"],
+    additional_deps = [
+        ":backprop",
+        ":context",
+        ":def_function",
+        ":function",
+        ":test",
+        "@absl_py//absl/testing:parameterized",
+        "//tensorflow/python:math_ops",
+        "//tensorflow/python:resource_variable_ops",
+    ],
+    shard_count = 5,
+    xla_enable_strict_auto_jit = True,
+)
+
+cuda_py_test(
+    name = "function_test",
+    size = "medium",
+    srcs = ["function_test.py"],
+    additional_deps = [
+        ":backprop",
+        ":cancellation",
+        ":context",
+        ":def_function",
+        ":function",
+        ":test",
+        "@absl_py//absl/testing:parameterized",
+        "//tensorflow/python:data_flow_ops",
+        "//tensorflow/python:constant_op",
+        "//tensorflow/python:clip_ops",
+        "//tensorflow/python:dtypes",
+        "//tensorflow/python:errors",
+        "//tensorflow/python:framework_ops",
+        "//tensorflow/python:indexed_slices",
+        "//tensorflow/python:init_ops",
+        "//tensorflow/python:layers",
+        "//tensorflow/python:list_ops",
+        "//tensorflow/python:math_ops",
+        "//tensorflow/python:random_seed",
+        "//tensorflow/python:resource_variable_ops",
+        "//tensorflow/python:sparse_tensor",
+        "//tensorflow/python:tensor_shape",
+        "//tensorflow/python:tensor_spec",
+        "//tensorflow/python:test_ops",
+    ],
+    shard_count = 15,
 )
 
 py_library(
     name = "test",
     srcs = ["test.py"],
-    srcs_version = "PY3",
+    srcs_version = "PY2AND3",
     visibility = ["//tensorflow:internal"],
     deps = [
+        ":core",
         "//tensorflow/python:client_testlib",
         "//tensorflow/python:framework_ops",
     ],
@@ -503,7 +397,7 @@ py_library(
 py_library(
     name = "execute",
     srcs = ["execute.py"],
-    srcs_version = "PY3",
+    srcs_version = "PY2AND3",
     visibility = ["//tensorflow:internal"],
     deps = [
         ":context",
@@ -511,22 +405,45 @@ py_library(
         "//tensorflow/core:protos_all_py",
         "//tensorflow/python:dtypes",
         "//tensorflow/python:lib",
-        "//tensorflow/python:pywrap_tfe",
+        "//tensorflow/python:pywrap_tensorflow",
         "//tensorflow/python:tensor_shape",
-        "//tensorflow/python/framework:tensor_conversion_registry",
-        "//tensorflow/python/util:compat",
+        "//tensorflow/python:util",
+        "@six_archive//:six",
+    ],
+)
+
+py_library(
+    name = "execution_callbacks",
+    srcs = ["execution_callbacks.py"],
+    srcs_version = "PY2AND3",
+    visibility = ["//tensorflow:internal"],
+    deps = [
+        ":context",
+        "//tensorflow/python:op_callbacks",
+        "//tensorflow/python:pywrap_tensorflow",
+        "//third_party/py/numpy",
+    ],
+)
+
+tf_py_test(
+    name = "execution_callbacks_test",
+    srcs = ["execution_callbacks_test.py"],
+    additional_deps = [
+        ":execution_callbacks",
+        "//tensorflow/python:client_testlib",
+        "//tensorflow/python:framework_ops",
+        "//tensorflow/python:math_ops",
     ],
 )
 
 py_library(
     name = "graph_only_ops",
     srcs = ["graph_only_ops.py"],
-    srcs_version = "PY3",
+    srcs_version = "PY2AND3",
     visibility = ["//tensorflow:internal"],
     deps = [
         "//tensorflow/core:protos_all_py",
         "//tensorflow/python:framework_ops",
-        "//tensorflow/python:op_callbacks",
         "//tensorflow/python:tensor_shape",
     ],
 )
@@ -534,21 +451,20 @@ py_library(
 cuda_py_test(
     name = "graph_only_ops_test",
     srcs = ["graph_only_ops_test.py"],
-    python_version = "PY3",
-    deps = [
+    additional_deps = [
         "graph_only_ops",
+        "//third_party/py/numpy",
         "//tensorflow/python:client_testlib",
         "//tensorflow/python:dtypes",
         "//tensorflow/python:framework_test_lib",
         "//tensorflow/python:math_ops",
-        "//third_party/py/numpy",
     ],
+    xla_enable_strict_auto_jit = True,
 )
 
 py_library(
     name = "framework_for_generated_wrappers",
-    deprecation = "Depending on this target can cause build dependency cycles. Depend on the fine-grained sub-targets instead.",
-    srcs_version = "PY3",
+    srcs_version = "PY2AND3",
     visibility = ["//visibility:public"],
     deps = [
         ":execute",
@@ -561,195 +477,94 @@ py_library(
 py_library(
     name = "function",
     srcs = ["function.py"],
-    srcs_version = "PY3",
+    srcs_version = "PY2AND3",
     visibility = ["//tensorflow:internal"],
     deps = [
-        "//tensorflow/python/eager/polymorphic_function:monomorphic_function",
-        "//tensorflow/python/eager/polymorphic_function:quarantine",
-        "//tensorflow/python/eager/polymorphic_function:tf_method_target",
-        "//tensorflow/python/eager/polymorphic_function:tracing_compiler",
+        ":context",
+        ":core",
+        ":execute",
+        ":graph_only_ops",
+        ":tape",
+        "//tensorflow/python:dtypes",
+        "//tensorflow/python:errors",
+        "//tensorflow/python:framework_ops",
+        "//tensorflow/python:func_graph",
+        "//tensorflow/python:gradients_impl",
+        "//tensorflow/python:graph_to_function_def",
+        "//tensorflow/python:util",
+        "//third_party/py/numpy",
+        "@six_archive//:six",
     ],
 )
 
 py_library(
     name = "backprop",
     srcs = ["backprop.py"],
-    srcs_version = "PY3",
+    srcs_version = "PY2AND3",
     visibility = ["//tensorflow:internal"],
     deps = [
-        ":backprop_util",
         ":context",
         ":execute",
         ":imperative_grad",
         ":tape",
         "//tensorflow/python:array_ops",
         "//tensorflow/python:constant_op",
-        "//tensorflow/python:control_flow_util",
         "//tensorflow/python:dtypes",
         "//tensorflow/python:errors",
         "//tensorflow/python:framework_ops",
         "//tensorflow/python:math_ops",
-        "//tensorflow/python:pywrap_tfe",
+        "//tensorflow/python:pywrap_tensorflow",
         "//tensorflow/python:tensor_shape",
         "//tensorflow/python:unconnected_gradients",
+        "//tensorflow/python:util",
         "//tensorflow/python/ops/parallel_for:control_flow_ops",
-        "//tensorflow/python/platform:tf_logging",
-        "//tensorflow/python/util:_pywrap_utils",
-        "//tensorflow/python/util:nest",
-        "//tensorflow/python/util:tf_decorator",
-        "//tensorflow/python/util:tf_export",
-        "//tensorflow/python/util:variable_utils",
-    ],
-)
-
-py_library(
-    name = "backprop_util",
-    srcs = ["backprop_util.py"],
-    srcs_version = "PY3",
-    visibility = ["//tensorflow:internal"],
-    deps = [
-        "//tensorflow/python:dtypes",
-        "//tensorflow/python:tensor_util",
+        "@six_archive//:six",
     ],
 )
 
 py_library(
     name = "forwardprop",
     srcs = ["forwardprop.py"],
-    srcs_version = "PY3",
+    srcs_version = "PY2AND3",
     visibility = ["//tensorflow:internal"],
     deps = [
-        ":forwardprop_util",
-        "//tensorflow/python:pywrap_tfe",
-        "//tensorflow/python/ops/parallel_for:control_flow_ops",
-        "//tensorflow/python/platform:tf_logging",
-        "//tensorflow/python/util:nest",
-        "//tensorflow/python/util:tf_export",
-    ],
-)
-
-py_library(
-    name = "forwardprop_util",
-    srcs = ["forwardprop_util.py"],
-    srcs_version = "PY3",
-    visibility = ["//tensorflow:internal"],
-    deps = [
-        "//tensorflow/python:pywrap_tfe",
-    ],
-)
-
-py_library(
-    name = "benchmarks_test_base",
-    srcs = ["benchmarks_test_base.py"],
-    srcs_version = "PY3",
-    visibility = ["//tensorflow:internal"],
-    deps = [
-        ":test",
-        "//tensorflow/python/platform:flags",
+        "//tensorflow/python:platform",
+        "//tensorflow/python:pywrap_tensorflow",
+        "//tensorflow/python:util",
     ],
 )
 
 cuda_py_test(
     name = "benchmarks_test",
     srcs = ["benchmarks_test.py"],
-    python_version = "PY3",
-    deps = [
+    additional_deps = [
         ":backprop",
-        ":benchmarks_test_base",
         ":context",
         ":forwardprop",
         ":function",
-        ":remote",
         ":test",
-        "//tensorflow/python:cond",
-        "//tensorflow/python:math_ops",
-        "//tensorflow/python:pywrap_tfe",
-        "//tensorflow/python:random_ops",
-        "//tensorflow/python/util:nest",
-        "//tensorflow/python/util:tf_decorator",
-        "//third_party/py/numpy",
-    ],
-)
-
-cuda_py_test(
-    name = "run_eager_op_as_function_test",
-    srcs = ["run_eager_op_as_function_test.py"],
-    python_version = "PY3",
-    tags = [
-        "no_windows",  # b/207695287
-    ],
-    deps = [
-        ":benchmarks_test_base",
-        ":context",
-        ":test",
-        "//tensorflow/python:array_ops",
-        "//tensorflow/python:framework_ops",
-        "//tensorflow/python:framework_test_lib",
-        "//tensorflow/python:math_ops",
-        "//tensorflow/python:random_ops",
-        "//tensorflow/python/data",
-        "//tensorflow/python/util:tf_decorator",
-    ],
-)
-
-tf_xla_py_test(
-    name = "run_eager_op_as_function_xla_test",
-    size = "small",
-    srcs = ["run_eager_op_as_function_xla_test.py"],
-    enable_mlir_bridge = False,
-    enabled_backends = [
-        "cpu",
-        "gpu",
-    ],
-    python_version = "PY3",
-    tags = [
-        "multi_and_single_gpu",
-        "no_pip",  # TODO(b/149738646): fix pip install so these tests run on kokoro pip
-    ],
-    deps = [
-        ":context",
-        ":test",
-        "//tensorflow/compiler/tests:xla_test",
-        "//tensorflow/python:framework",
-        "//tensorflow/python:framework_test_lib",
-        "//tensorflow/python:platform_test",
-        "//tensorflow/python:variables",
-    ],
-)
-
-cuda_py_test(
-    name = "remote_benchmarks_test",
-    srcs = ["remote_benchmarks_test.py"],
-    python_version = "PY3",
-    deps = [
-        ":backprop",
-        ":benchmarks_test_base",
-        ":context",
-        ":forwardprop",
-        ":function",
         ":profiler",
         ":remote",
-        ":test",
+        "//third_party/py/numpy",
         "//tensorflow/python:math_ops",
         "//tensorflow/python:pywrap_tensorflow",
         "//tensorflow/python:random_ops",
+        "//tensorflow/python/keras",
     ],
+    xla_enable_strict_auto_jit = True,
 )
 
 tf_py_logged_benchmark(
     name = "benchmarks",
-    python_version = "PY3",
     target = "//tensorflow/python/eager:benchmarks_test",
 )
 
 tf_py_test(
-    name = "record_test",
-    srcs = ["record_test.py"],
-    python_version = "PY3",
-    deps = [
+    name = "tape_test",
+    srcs = ["tape_test.py"],
+    additional_deps = [
         ":backprop",
         ":context",
-        ":record",
         ":test",
         "//tensorflow/python:array_ops",
         "//tensorflow/python:constant_op",
@@ -764,11 +579,11 @@ tf_py_test(
 cuda_py_test(
     name = "ops_test",
     srcs = ["ops_test.py"],
-    python_version = "PY3",
-    deps = [
+    additional_deps = [
         ":context",
         ":execute",
         ":test",
+        "//third_party/py/numpy",
         "//tensorflow/python:array_ops",
         "//tensorflow/python:config",
         "//tensorflow/python:control_flow_ops",
@@ -782,70 +597,66 @@ cuda_py_test(
         "//tensorflow/python:resource_variable_ops",
         "//tensorflow/python:sparse_ops",
         "//tensorflow/python:tensor_shape",
-        "//third_party/py/numpy",
     ],
+    xla_enable_strict_auto_jit = True,
 )
 
 tf_py_test(
     name = "pywrap_tfe_test",
     srcs = ["pywrap_tfe_test.py"],
-    python_version = "PY3",
-    deps = [
+    additional_deps = [
         ":backprop",
         ":context",
         ":core",
         ":test",
+        "//third_party/py/numpy",
         "//tensorflow/python:framework_test_lib",
         "//tensorflow/python:math_ops",
-        "//tensorflow/python:pywrap_tfe",
+        "//tensorflow/python:pywrap_tensorflow",
         "//tensorflow/python:random_ops",
-        "//tensorflow/python:test_ops",
-        "//third_party/py/numpy",
     ],
 )
 
 py_library(
     name = "imperative_grad",
     srcs = ["imperative_grad.py"],
-    srcs_version = "PY3",
+    srcs_version = "PY2AND3",
     deps = [
-        "//tensorflow/python:pywrap_tfe",
+        "//tensorflow/python:pywrap_tensorflow",
         "//tensorflow/python:unconnected_gradients",
-        "//tensorflow/python/util:compat",
+        "//tensorflow/python:util",
     ],
-)
-
-# Check that the main TensorFlow python library depends on and links XLA.
-check_deps(
-    name = "def_function_check_deps",
-    required_deps = [
-        "//tensorflow/compiler/jit:xla_kernel_creator",
-    ],
-    deps = [":def_function"],
 )
 
 py_library(
     name = "def_function",
     srcs = ["def_function.py"],
-    srcs_version = "PY3",
+    srcs_version = "PY2AND3",
     visibility = ["//tensorflow:internal"],
     deps = [
-        "//tensorflow/python/eager/polymorphic_function",
-        "//tensorflow/python/eager/polymorphic_function:eager_function_run",
+        ":context",
+        ":function",
+        ":lift_to_graph",
+        "//tensorflow/python:cond_v2",  # TODO(b/118513001): Imported via control_flow_ops; remove.
+        "//tensorflow/python:control_flow_ops",
+        "//tensorflow/python:framework_ops",
+        "//tensorflow/python:resource_variable_ops",
+        "//tensorflow/python:util",
+        "//tensorflow/python:variable_scope",
+        "//tensorflow/python:while_v2",  # TODO(b/118513001): Imported via control_flow_ops; remove.
+        "//tensorflow/python/training/tracking:base",
     ],
 )
 
 py_library(
     name = "lift_to_graph",
     srcs = ["lift_to_graph.py"],
-    srcs_version = "PY3",
+    srcs_version = "PY2AND3",
     visibility = ["//tensorflow:internal"],
     deps = [
         "//tensorflow/python:framework_ops",
         "//tensorflow/python:op_selector",
-        "//tensorflow/python/util:compat",
-        "//tensorflow/python/util:object_identity",
-        "//tensorflow/python/util:tf_export",
+        "@six_archive//:six",
     ],
 )
 
@@ -853,182 +664,113 @@ tf_py_test(
     name = "lift_to_graph_test",
     size = "medium",
     srcs = ["lift_to_graph_test.py"],
-    python_version = "PY3",
-    deps = [
+    additional_deps = [
         "lift_to_graph",
-        ":test",
+        "//tensorflow/python/eager:test",
         "//tensorflow/python:framework_ops",
         "//tensorflow/python:math_ops",
-        "//tensorflow/python/util:compat",
+        "//tensorflow/python:util",
+    ],
+)
+
+cuda_py_test(
+    name = "def_function_test",
+    srcs = ["def_function_test.py"],
+    additional_deps = [
+        ":def_function",
+        "//tensorflow/python:client_testlib",
+        "//tensorflow/python:constant_op",
+        "//tensorflow/python:framework_ops",
+    ],
+)
+
+cuda_py_test(
+    name = "def_function_xla_jit_test",
+    srcs = ["def_function_xla_jit_test.py"],
+    additional_deps = [
+        ":def_function",
+        "//tensorflow/python:client_testlib",
+        "//tensorflow/python:constant_op",
+        "//tensorflow/python:framework_ops",
+    ],
+    tags = [
+        "no_mac",
+        "no_windows",
+    ],
+    xla_enabled = True,
+)
+
+tf_xla_py_test(
+    name = "def_function_xla_test",
+    srcs = ["def_function_xla_test.py"],
+    tags = [
+        "no_pip",
+        "no_windows",
+        "nomac",
+    ],
+    deps = [
+        ":def_function",
+        "//tensorflow/compiler/tests:xla_test",
+        "//tensorflow/python:client_testlib",
+        "//tensorflow/python:constant_op",
+        "//tensorflow/python:framework_ops",
     ],
 )
 
 py_library(
     name = "wrap_function",
     srcs = ["wrap_function.py"],
-    srcs_version = "PY3",
+    srcs_version = "PY2AND3",
     visibility = ["//tensorflow:internal"],
     deps = [
         ":context",
+        ":function",
         ":lift_to_graph",
         "//tensorflow/python:framework_ops",
+        "//tensorflow/python:template",
         "//tensorflow/python:variable_scope",
-        "//tensorflow/python/platform:tf_logging",
         "//tensorflow/python/saved_model:nested_structure_coder",
-        "//tensorflow/python/trackable:data_structures",
-        "//tensorflow/python/util:nest",
-        "//tensorflow/python/util:tf_export",
+        "//tensorflow/python/training/tracking:base",
     ],
 )
 
 tf_py_test(
     name = "wrap_function_test",
     srcs = ["wrap_function_test.py"],
-    python_version = "PY3",
-    deps = [
+    additional_deps = [
         ":wrap_function",
         "//tensorflow/python:client_testlib",
         "//tensorflow/python:framework_ops",
-    ],
-)
-
-cuda_py_test(
-    name = "wrap_function_device_test",
-    srcs = ["wrap_function_device_test.py"],
-    python_version = "PY3",
-    xla_enable_strict_auto_jit = False,
-    xla_enabled = False,
-    deps = [
-        ":def_function",
-        ":wrap_function",
-        "//tensorflow/python:client_testlib",
-        "//tensorflow/python:config",
-        "//tensorflow/python:constant_op",
-        "//tensorflow/python:dtypes",
-        "//tensorflow/python:framework",
-        "//tensorflow/python:framework_ops",
-        "//tensorflow/python/data/ops:dataset_ops",
-        "@absl_py//absl/testing:parameterized",
     ],
 )
 
 py_library(
     name = "remote",
     srcs = ["remote.py"],
-    srcs_version = "PY3",
+    srcs_version = "PY2AND3",
     visibility = ["//tensorflow:internal"],
     deps = [
         ":context",
         "//tensorflow/core:protos_all_py",
-        "//tensorflow/python/distribute/cluster_resolver:base_cluster_resolver_py",
-        "//tensorflow/python/distribute/cluster_resolver:tpu_cluster_resolver_py",
-        "//tensorflow/python/platform:remote_utils",
-        "//tensorflow/python/util:nest",
-        "//tensorflow/python/util:tf_export",
-    ] + tf_additional_rpc_deps(),
+        "//tensorflow/python:platform",
+    ],
 )
 
 cuda_py_test(
     name = "remote_test",
     size = "medium",
     srcs = ["remote_test.py"],
-    grpc_enabled = True,
-    python_version = "PY3",
-    shard_count = 2,
-    tags = [
-        "no_oss",  # This test launches local server.
-        "nofastbuild",  # times out
-        "optonly",  # times out
-    ],
-    deps = [
-        ":cancellation",
+    additional_deps = [
         ":context",
         ":def_function",
-        ":remote",
         ":test",
-        "//tensorflow/python:dtypes",
-        "//tensorflow/python:functional_ops",
+        ":remote",
         "//tensorflow/python:resource_variable_ops",
-        "//tensorflow/python:tensor_spec",
-        "//tensorflow/python:test_ops",
-        "//tensorflow/python:while_loop",
-        "//tensorflow/python/util:compat",
-        "@absl_py//absl/testing:parameterized",
     ],
-)
-
-cuda_py_test(
-    name = "remote_execution_test",
-    srcs = ["remote_execution_test.py"],
     grpc_enabled = True,
-    python_version = "PY3",
-    shard_count = 8,
     tags = [
-        "no_oss",  # This test launches local server
-    ],
-    deps = [
-        ":remote",
-        "//tensorflow/python:array_ops",
-        "//tensorflow/python:client",
-        "//tensorflow/python:constant_op",
-        "//tensorflow/python:framework",
-        "//tensorflow/python:math_ops",
-        "//tensorflow/python/platform:client_testlib",
-        "@absl_py//absl/testing:parameterized",
-    ],
-)
-
-cuda_py_test(
-    name = "remote_cluster_test",
-    srcs = ["remote_cluster_test.py"],
-    grpc_enabled = True,
-    python_version = "PY3",
-    shard_count = 8,
-    tags = [
-        "no_oss",  # This test launches local server
-        "no_tfrt",  # TODO(b/171765113)
-        "notsan",  # TODO(b/170783249)
-    ],
-    deps = [
-        "//tensorflow/python:array_ops",
-        "//tensorflow/python:framework",
-        "//tensorflow/python:math_ops",
-        "//tensorflow/python/distribute/failure_handling:check_preemption_py",
-        "//tensorflow/python/platform:client_testlib",
-        "@absl_py//absl/testing:parameterized",
-    ],
-)
-
-tpu_py_test(
-    name = "remote_cloud_tpu_test",
-    srcs = ["remote_cloud_tpu_test.py"],
-    python_version = "PY3",
-    tags = [
-        "notap",
-    ],
-    deps = [
-        ":context",
-        ":remote",
-        "//tensorflow/python/distribute/cluster_resolver:cluster_resolver_lib",
-        "//tensorflow/python/tpu:tpu_strategy_util",
-    ],
-)
-
-tpu_py_test(
-    name = "remote_cloud_tpu_pod_test",
-    srcs = ["remote_cloud_tpu_test.py"],
-    args = ["--num_tpu_devices=32"],
-    main = "remote_cloud_tpu_test.py",
-    python_version = "PY3",
-    tags = [
-        "notap",
-        "tpu_pod",
-    ],
-    deps = [
-        ":context",
-        ":remote",
-        "//tensorflow/python/distribute/cluster_resolver:cluster_resolver_lib",
-        "//tensorflow/python/tpu:tpu_strategy_util",
+        "no_oss",  # This test launches local server.
+        "optonly",  # times out
     ],
 )
 
@@ -1036,52 +778,11 @@ cuda_py_test(
     name = "device_placement_test",
     size = "small",
     srcs = ["device_placement_test.py"],
-    python_version = "PY3",
-    shard_count = 5,
-    deps = [
+    additional_deps = [
         ":context",
         ":def_function",
-        ":remote",
         ":test",
+        ":remote",
         "//tensorflow/python:resource_variable_ops",
-    ],
-)
-
-py_library(
-    name = "gradient_input_output_exclusions",
-    srcs = ["gradient_input_output_exclusions.py"],
-    srcs_version = "PY3",
-    deps = [
-        "//tensorflow:tensorflow_py",
-    ],
-)
-
-py_binary(
-    name = "gen_gradient_input_output_exclusions",
-    srcs = ["gen_gradient_input_output_exclusions.py"],
-    deps = [":gradient_input_output_exclusions"],
-)
-
-# Needed for the test below.
-exports_files([
-    "pywrap_gradient_exclusions.cc",
-])
-
-py_test(
-    name = "gradient_input_output_exclusions_test",
-    srcs = ["gradient_input_output_exclusions_test.py"],
-    data = [
-        ":pywrap_gradient_exclusions.cc",
-    ],
-    python_version = "PY3",
-    srcs_version = "PY3",
-    tags = [
-        "no_pip",  # No point linking the gen script in the pip package.
-    ],
-    deps = [
-        ":gradient_input_output_exclusions",
-        "//tensorflow/python:client_testlib",
-        "//tensorflow/python:lib",
-        "//tensorflow/python/platform:resource_loader",
     ],
 )

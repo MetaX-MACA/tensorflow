@@ -26,7 +26,6 @@ limitations under the License.
 #include "tensorflow/core/distributed_runtime/rpc/grpc_remote_master.h"
 #include "tensorflow/core/framework/attr_value.pb.h"
 #include "tensorflow/core/framework/node_def.pb.h"
-#include "tensorflow/core/framework/tensor.pb.h"
 #include "tensorflow/core/lib/core/errors.h"
 #include "tensorflow/core/lib/strings/str_util.h"
 #include "tensorflow/core/platform/mutex.h"
@@ -58,12 +57,10 @@ Status GrpcSession::Create(const SessionOptions& options,
         NewHostPortGrpcChannel(options.target.substr(kSchemePrefixLength),
                                &options.config.rpc_options(), &master_channel));
     master.reset(NewGrpcMaster(master_channel));
-  } else {
-    session->is_local_ = true;
   }
   session->SetRemoteMaster(std::move(master));
   *out_session = std::move(session);
-  return OkStatus();
+  return Status::OK();
 }
 
 namespace {
@@ -96,8 +93,7 @@ void ReEncodeConsts(GraphDef* gdef) {
 }
 }  // namespace
 
-void GrpcSession::SetHandleAndGraphVersion(string handle,
-                                           int64_t graph_version) {
+void GrpcSession::SetHandleAndGraphVersion(string handle, int64 graph_version) {
   mutex_lock l(mu_);
   handle_ = std::move(handle);
   current_graph_version_ = graph_version;
@@ -109,7 +105,7 @@ Status GrpcSession::Handle(string* out_handle) {
     return errors::InvalidArgument("A session is not created yet....");
   }
   *out_handle = handle_;
-  return OkStatus();
+  return Status::OK();
 }
 
 Status GrpcSession::CreateImpl(CallOptions* call_options, GraphDef graph) {
@@ -230,7 +226,7 @@ Status GrpcSession::RunHelper(
   // Build an index from fetch tensor name to first index in
   // output_tensor_names.
   std::unordered_map<string, int> output_name_to_offset;
-  for (int i = 0, end = output_tensor_names.size(); i < end; ++i) {
+  for (int i = 0; i < output_tensor_names.size(); ++i) {
     const string& name = output_tensor_names[i];
     if (output_name_to_offset.insert(std::make_pair(name, i)).second) {
       req->add_fetch(name);
@@ -245,8 +241,8 @@ Status GrpcSession::RunHelper(
   TF_RETURN_IF_ERROR(RunProto(&call_options, req.get(), resp.get()));
 
   // Look for an extended error returned in the response body.
-  if (resp->status_code() != absl::StatusCode::kOk) {
-    return resp->status();
+  if (resp->status_code() != error::Code::OK) {
+    return Status(resp->status_code(), resp->status_error_message());
   }
 
   if (!output_tensor_names.empty()) {
@@ -268,7 +264,7 @@ Status GrpcSession::RunHelper(
   // In the unlikely event that output_tensor_names contains duplicates, fill in
   // the duplicate values.
   if (output_name_to_offset.size() != output_tensor_names.size()) {
-    for (int i = 0, end = output_tensor_names.size(); i < end; ++i) {
+    for (int i = 0; i < output_tensor_names.size(); ++i) {
       const string& name = output_tensor_names[i];
       int offset = output_name_to_offset[name];
       if (offset != i) {
@@ -281,7 +277,7 @@ Status GrpcSession::RunHelper(
     run_metadata->Swap(resp->mutable_metadata());
   }
 
-  return OkStatus();
+  return Status::OK();
 }
 
 Status GrpcSession::Run(const RunOptions& run_options,
@@ -331,11 +327,11 @@ Status GrpcSession::PRunSetup(const std::vector<string>& input_names,
   for (const string& target : target_nodes) {
     req.add_target(target);
   }
-  if (!is_local_) req.set_request_id(GetUniqueRequestId());
+  req.set_request_id(GetUniqueRequestId());
   call_options.SetTimeout(options_.config.operation_timeout_in_ms());
   TF_RETURN_IF_ERROR(master_->PartialRunSetup(&call_options, &req, &resp));
   *handle = resp.partial_run_handle();
-  return OkStatus();
+  return Status::OK();
 }
 
 Status GrpcSession::PRun(const string& handle,
@@ -353,7 +349,7 @@ Status GrpcSession::Close() {
   {
     mutex_lock l(mu_);
     if (handle_.empty()) {
-      return OkStatus();
+      return Status::OK();
     }
     req.set_session_handle(handle_);
     handle_.clear();
@@ -398,7 +394,7 @@ Status GrpcSession::ListDevices(std::vector<DeviceAttributes>* response) {
   for (const auto& device_attr : resp.remote_device()) {
     response->emplace_back(device_attr);
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 void GrpcSession::SetRemoteMaster(std::unique_ptr<MasterInterface> master) {
@@ -414,7 +410,6 @@ Status GrpcSession::Reset(const SessionOptions& options,
                              /*rpc_options=*/nullptr, &master_channel));
   auto master = NewGrpcMaster(master_channel);
   ResetRequest req;
-  req.mutable_container()->Reserve(containers.size());
   for (const auto& c : containers) req.add_container(c);
   ResetResponse resp;
   CallOptions call_options;
@@ -429,13 +424,13 @@ Status GrpcSession::MakeCallable(const CallableOptions& callable_options,
   MakeCallableRequest req;
   TF_RETURN_IF_ERROR(Handle(req.mutable_session_handle()));
   *req.mutable_options() = callable_options;
-  if (!is_local_) req.set_request_id(GetUniqueRequestId());
+  req.set_request_id(GetUniqueRequestId());
   MakeCallableResponse resp;
   CallOptions call_options;
   call_options.SetTimeout(options_.config.operation_timeout_in_ms());
   TF_RETURN_IF_ERROR(master_->MakeCallable(&call_options, &req, &resp));
   *out_handle = resp.handle();
-  return OkStatus();
+  return Status::OK();
 }
 
 Status GrpcSession::RunCallable(CallableHandle handle,
@@ -445,7 +440,7 @@ Status GrpcSession::RunCallable(CallableHandle handle,
   RunCallableRequest req;
   TF_RETURN_IF_ERROR(Handle(req.mutable_session_handle()));
   req.set_handle(handle);
-  if (!is_local_) req.set_request_id(GetUniqueRequestId());
+  req.set_request_id(GetUniqueRequestId());
   for (const Tensor& feed : feed_tensors) {
     feed.AsProtoTensorContent(req.mutable_feed()->Add());
   }
@@ -462,7 +457,7 @@ Status GrpcSession::RunCallable(CallableHandle handle,
     }
     fetch_tensors->push_back(std::move(fetch_tensor));
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 Status GrpcSession::ReleaseCallable(CallableHandle handle) {
@@ -486,7 +481,7 @@ class GrpcSessionFactory : public SessionFactory {
     std::unique_ptr<GrpcSession> session;
     TF_RETURN_IF_ERROR(GrpcSession::Create(options, &session));
     *out_session = session.release();
-    return OkStatus();
+    return Status::OK();
   }
 
   // Invokes the session specific static method to reset containers.

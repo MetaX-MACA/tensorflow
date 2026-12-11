@@ -12,16 +12,11 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
-#include <stdint.h>
-
-#include <initializer_list>
-#include <tuple>
-#include <vector>
-
 #include <gtest/gtest.h>
-#include "flatbuffers/flatbuffers.h"  // from @flatbuffers
+#include "tensorflow/lite/interpreter.h"
+#include "tensorflow/lite/kernels/register.h"
 #include "tensorflow/lite/kernels/test_util.h"
-#include "tensorflow/lite/schema/schema_generated.h"
+#include "tensorflow/lite/model.h"
 
 namespace tflite {
 namespace {
@@ -143,7 +138,7 @@ TEST_P(ArgMinMaxOpTest, GetMaxArgFloat) {
   ArgMaxOpModel model({1, 1, 1, 4}, TensorType_FLOAT32, 3, AxisType(),
                       ConstantAxis(), OutputType());
   model.PopulateTensor<float>(model.input(), {0.1, 0.9, 0.7, 0.3});
-  ASSERT_EQ(model.Invoke(), kTfLiteOk);
+  model.Invoke();
 
   ValidateOutput(model, {1});
   EXPECT_THAT(model.GetOutputShape(), ElementsAreArray({1, 1, 1}));
@@ -153,7 +148,7 @@ TEST_P(ArgMinMaxOpTest, GetMaxArgUInt8) {
   ArgMaxOpModel model({1, 1, 1, 4}, TensorType_UINT8, 3, AxisType(),
                       ConstantAxis(), OutputType());
   model.PopulateTensor<uint8_t>(model.input(), {1, 9, 7, 3});
-  ASSERT_EQ(model.Invoke(), kTfLiteOk);
+  model.Invoke();
 
   ValidateOutput(model, {1});
   EXPECT_THAT(model.GetOutputShape(), ElementsAreArray({1, 1, 1}));
@@ -163,7 +158,7 @@ TEST_P(ArgMinMaxOpTest, GetMaxArgInt8) {
   ArgMaxOpModel model({1, 1, 1, 4}, TensorType_INT8, 3, AxisType(),
                       ConstantAxis(), OutputType());
   model.PopulateTensor<int8_t>(model.input(), {-1, -9, 7, 3});
-  ASSERT_EQ(model.Invoke(), kTfLiteOk);
+  model.Invoke();
 
   ValidateOutput(model, {2});
   EXPECT_THAT(model.GetOutputShape(), ElementsAreArray({1, 1, 1}));
@@ -173,19 +168,9 @@ TEST_P(ArgMinMaxOpTest, GetMaxArgInt) {
   ArgMaxOpModel model({1, 1, 1, 4}, TensorType_INT32, 3, AxisType(),
                       ConstantAxis(), OutputType());
   model.PopulateTensor<int>(model.input(), {1, 9, 7, 3});
-  ASSERT_EQ(model.Invoke(), kTfLiteOk);
+  model.Invoke();
 
   ValidateOutput(model, {1});
-  EXPECT_THAT(model.GetOutputShape(), ElementsAreArray({1, 1, 1}));
-}
-
-TEST_P(ArgMinMaxOpTest, GetMaxArgBool) {
-  ArgMaxOpModel model({1, 1, 1, 4}, TensorType_BOOL, 3, AxisType(),
-                      ConstantAxis(), OutputType());
-  model.PopulateTensor<bool>(model.input(), {true, false, false, false});
-  ASSERT_EQ(model.Invoke(), kTfLiteOk);
-
-  ValidateOutput(model, {0});
   EXPECT_THAT(model.GetOutputShape(), ElementsAreArray({1, 1, 1}));
 }
 
@@ -193,7 +178,7 @@ TEST_P(ArgMinMaxOpTest, GetMaxArgMulDimensions) {
   ArgMaxOpModel model({1, 1, 2, 4}, TensorType_INT32, 3, AxisType(),
                       ConstantAxis(), OutputType());
   model.PopulateTensor<int>(model.input(), {1, 2, 7, 8, 1, 9, 7, 3});
-  ASSERT_EQ(model.Invoke(), kTfLiteOk);
+  model.Invoke();
 
   ValidateOutput(model, {3, 1});
   EXPECT_THAT(model.GetOutputShape(), ElementsAreArray({1, 1, 2}));
@@ -203,7 +188,7 @@ TEST_P(ArgMinMaxOpTest, GetMaxArgNegativeAxis) {
   ArgMaxOpModel model({1, 1, 2, 4}, TensorType_INT32, -2, AxisType(),
                       ConstantAxis(), OutputType());
   model.PopulateTensor<int>(model.input(), {1, 2, 7, 8, 1, 9, 7, 3});
-  ASSERT_EQ(model.Invoke(), kTfLiteOk);
+  model.Invoke();
 
   ValidateOutput(model, {0, 1, 0, 0});
   EXPECT_THAT(model.GetOutputShape(), ElementsAreArray({1, 1, 4}));
@@ -213,30 +198,17 @@ TEST_P(ArgMinMaxOpTest, GetMaxArgOutput64) {
   ArgMaxOpModel model({1, 1, 2, 4}, TensorType_INT32, 3, AxisType(),
                       ConstantAxis(), OutputType());
   model.PopulateTensor<int>(model.input(), {10, 2, 7, 8, 1, 9, 7, 3});
-  ASSERT_EQ(model.Invoke(), kTfLiteOk);
+  model.Invoke();
 
   ValidateOutput(model, {0, 1});
   EXPECT_THAT(model.GetOutputShape(), ElementsAreArray({1, 1, 2}));
-}
-
-TEST_P(ArgMinMaxOpTest, GetMaxArgFloatLastAxis) {
-  std::vector<float> input{0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0};
-  for (int i = 1; i < 10; ++i) {
-    ArgMaxOpModel model({i}, TensorType_FLOAT32, 0, AxisType(), ConstantAxis(),
-                        OutputType());
-    model.PopulateTensor<float>(
-        model.input(), std::vector<float>(input.begin(), input.begin() + i));
-    ASSERT_EQ(model.Invoke(), kTfLiteOk);
-
-    ValidateOutput(model, {i - 1});
-  }
 }
 
 TEST_P(ArgMinMaxOpTest, GetMinArgFloat) {
   ArgMinOpModel model({1, 1, 1, 4}, TensorType_FLOAT32, 3, AxisType(),
                       ConstantAxis(), OutputType());
   model.PopulateTensor<float>(model.input(), {0.1, 0.9, 0.7, 0.3});
-  ASSERT_EQ(model.Invoke(), kTfLiteOk);
+  model.Invoke();
 
   ValidateOutput(model, {0});
   EXPECT_THAT(model.GetOutputShape(), ElementsAreArray({1, 1, 1}));
@@ -246,19 +218,9 @@ TEST_P(ArgMinMaxOpTest, GetMinArgInt) {
   ArgMinOpModel model({1, 1, 1, 4}, TensorType_INT32, 3, AxisType(),
                       ConstantAxis(), OutputType());
   model.PopulateTensor<int>(model.input(), {1, 9, 7, 3});
-  ASSERT_EQ(model.Invoke(), kTfLiteOk);
+  model.Invoke();
 
   ValidateOutput(model, {0});
-  EXPECT_THAT(model.GetOutputShape(), ElementsAreArray({1, 1, 1}));
-}
-
-TEST_P(ArgMinMaxOpTest, GetMinArgBool) {
-  ArgMinOpModel model({1, 1, 1, 4}, TensorType_BOOL, 3, AxisType(),
-                      ConstantAxis(), OutputType());
-  model.PopulateTensor<bool>(model.input(), {true, false, true, true});
-  ASSERT_EQ(model.Invoke(), kTfLiteOk);
-
-  ValidateOutput(model, {1});
   EXPECT_THAT(model.GetOutputShape(), ElementsAreArray({1, 1, 1}));
 }
 
@@ -266,7 +228,7 @@ TEST_P(ArgMinMaxOpTest, GetMinArgMulDimensions) {
   ArgMinOpModel model({1, 1, 2, 4}, TensorType_INT32, 3, AxisType(),
                       ConstantAxis(), OutputType());
   model.PopulateTensor<int>(model.input(), {1, 2, 7, 8, 1, 9, 7, 3});
-  ASSERT_EQ(model.Invoke(), kTfLiteOk);
+  model.Invoke();
 
   ValidateOutput(model, {0, 0});
   EXPECT_THAT(model.GetOutputShape(), ElementsAreArray({1, 1, 2}));
@@ -276,7 +238,7 @@ TEST_P(ArgMinMaxOpTest, GetMinArgNegativeAxis) {
   ArgMinOpModel model({1, 1, 2, 4}, TensorType_INT32, -2, AxisType(),
                       ConstantAxis(), OutputType());
   model.PopulateTensor<int>(model.input(), {1, 2, 7, 8, 1, 9, 7, 3});
-  ASSERT_EQ(model.Invoke(), kTfLiteOk);
+  model.Invoke();
 
   ValidateOutput(model, {0, 0, 0, 1});
   EXPECT_THAT(model.GetOutputShape(), ElementsAreArray({1, 1, 4}));
@@ -286,63 +248,10 @@ TEST_P(ArgMinMaxOpTest, GetMinArgOutput64) {
   ArgMinOpModel model({1, 1, 2, 4}, TensorType_INT32, 3, AxisType(),
                       ConstantAxis(), OutputType());
   model.PopulateTensor<int>(model.input(), {10, 2, 7, 8, 1, 9, 7, 3});
-  ASSERT_EQ(model.Invoke(), kTfLiteOk);
+  model.Invoke();
 
   ValidateOutput(model, {1, 0});
   EXPECT_THAT(model.GetOutputShape(), ElementsAreArray({1, 1, 2}));
-}
-
-TEST_P(ArgMinMaxOpTest, GetMinArgFloatLastAxis) {
-  std::vector<float> input{1.0, 0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2, 0.1};
-  for (int i = 1; i < 10; ++i) {
-    ArgMinOpModel model({i}, TensorType_FLOAT32, 0, AxisType(), ConstantAxis(),
-                        OutputType());
-    model.PopulateTensor<float>(
-        model.input(), std::vector<float>(input.begin(), input.begin() + i));
-    ASSERT_EQ(model.Invoke(), kTfLiteOk);
-
-    ValidateOutput(model, {i - 1});
-  }
-}
-
-TEST_P(ArgMinMaxOpTest, GetMaxArgInt8LastAxis) {
-  // Vector size for int8 is 16 elements, so 35 covers two SIMD widths
-  // Plus extras for testing
-  constexpr int INPUT_SIZE = 35;
-  std::vector<int8_t> input;
-  input.reserve(INPUT_SIZE);
-  for (int i = 0; i < INPUT_SIZE; i++) {
-    input.push_back(INPUT_SIZE - i);
-  }
-  for (int i = 1; i < INPUT_SIZE; ++i) {
-    ArgMinOpModel model({i}, TensorType_INT8, 0, AxisType(), ConstantAxis(),
-                        OutputType());
-    model.PopulateTensor<int8_t>(
-        model.input(), std::vector<int8_t>(input.begin(), input.begin() + i));
-    ASSERT_EQ(model.Invoke(), kTfLiteOk);
-
-    ValidateOutput(model, {i - 1});
-  }
-}
-
-TEST_P(ArgMinMaxOpTest, GetMaxArgUInt8LastAxis) {
-  // Vector size for int8 is 16 elements, so 35 covers two SIMD widths
-  // Plus extras for testing
-  constexpr int INPUT_SIZE = 35;
-  std::vector<uint8_t> input;
-  input.reserve(INPUT_SIZE);
-  for (unsigned int i = 0; i < INPUT_SIZE; i++) {
-    input.push_back(INPUT_SIZE - i);
-  }
-  for (int i = 1; i < INPUT_SIZE; ++i) {
-    ArgMinOpModel model({i}, TensorType_UINT8, 0, AxisType(), ConstantAxis(),
-                        OutputType());
-    model.PopulateTensor<uint8_t>(
-        model.input(), std::vector<uint8_t>(input.begin(), input.begin() + i));
-    ASSERT_EQ(model.Invoke(), kTfLiteOk);
-
-    ValidateOutput(model, {i - 1});
-  }
 }
 
 }  // namespace

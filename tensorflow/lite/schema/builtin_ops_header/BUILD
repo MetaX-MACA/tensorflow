@@ -1,9 +1,8 @@
 package(
-    # copybara:uncomment default_applicable_licenses = ["//tensorflow:license"],
     default_visibility = [
         "//visibility:public",
     ],
-    licenses = ["notice"],
+    licenses = ["notice"],  # Apache 2.0
 )
 
 cc_library(
@@ -28,7 +27,7 @@ cc_test(
     srcs = ["generator_test.cc"],
     deps = [
         ":generator",
-        "@com_google_googletest//:gtest_main",
+        "@com_google_googletest//:gtest",
     ],
 )
 
@@ -40,6 +39,6 @@ cc_test(
     ],
     deps = [
         ":generator",
-        "@com_google_googletest//:gtest_main",
+        "@com_google_googletest//:gtest",
     ],
 )

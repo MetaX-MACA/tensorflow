@@ -24,30 +24,20 @@ limitations under the License.
 #include "tensorflow/core/lib/strings/strcat.h"
 #include "tensorflow/core/platform/logging.h"
 #include "tensorflow/core/platform/mutex.h"
-#include "tensorflow/python/lib/core/safe_pyobject_ptr.h"
+#include "tensorflow/python/lib/core/safe_ptr.h"
 
 namespace tensorflow {
 namespace swig {
 
-namespace {
-string PyObjectToString(PyObject* o);
-}  // namespace
-
-std::unordered_map<string, PyObject*>* RegisteredPyObjectMap() {
+std::unordered_map<string, PyObject*>* PythonTypesMap() {
   static auto* m = new std::unordered_map<string, PyObject*>();
   return m;
 }
 
-PyObject* GetRegisteredPyObject(const string& name) {
-  const auto* m = RegisteredPyObjectMap();
-  auto it = m->find(name);
-  if (it == m->end()) {
-    PyErr_SetString(PyExc_TypeError,
-                    tensorflow::strings::StrCat("No object with name ", name,
-                                                " has been registered.")
-                        .c_str());
-    return nullptr;
-  }
+PyObject* GetRegisteredType(const string& key) {
+  auto* m = PythonTypesMap();
+  auto it = m->find(key);
+  if (it == m->end()) return nullptr;
   return it->second;
 }
 
@@ -59,41 +49,34 @@ PyObject* RegisterType(PyObject* type_name, PyObject* type) {
                         .c_str());
     return nullptr;
   }
-  return RegisterPyObject(type_name, type);
-}
 
-PyObject* RegisterPyObject(PyObject* name, PyObject* value) {
   string key;
-  if (PyBytes_Check(name)) {
-    key = PyBytes_AsString(name);
+  if (PyBytes_Check(type_name)) {
+    key = PyBytes_AsString(type_name);
+  }
 #if PY_MAJOR_VERSION >= 3
-  } else if (PyUnicode_Check(name)) {
-    key = PyUnicode_AsUTF8(name);
+  if (PyUnicode_Check(type_name)) {
+    key = PyUnicode_AsUTF8(type_name);
+  }
 #endif
-  } else {
+
+  if (PythonTypesMap()->find(key) != PythonTypesMap()->end()) {
     PyErr_SetString(PyExc_TypeError, tensorflow::strings::StrCat(
-                                         "Expected name to be a str, got",
-                                         PyObjectToString(name))
+                                         "Type already registered for ", key)
                                          .c_str());
     return nullptr;
   }
 
-  auto* m = RegisteredPyObjectMap();
-  if (m->find(key) != m->end()) {
-    PyErr_SetString(PyExc_TypeError, tensorflow::strings::StrCat(
-                                         "Value already registered for ", key)
-                                         .c_str());
-    return nullptr;
-  }
-
-  Py_INCREF(value);
-  m->emplace(key, value);
+  Py_INCREF(type);
+  PythonTypesMap()->emplace(key, type);
 
   Py_RETURN_NONE;
 }
 
 namespace {
 const int kMaxItemsInCache = 1024;
+
+bool WarnedThatSetIsNotSequence = false;
 
 bool IsString(PyObject* o) {
   return PyBytes_Check(o) ||
@@ -206,14 +189,14 @@ class CachedTypeCheck {
   std::function<int(PyObject*)> ternary_predicate_;
   mutex type_to_sequence_map_mu_;
   std::unordered_map<PyTypeObject*, bool> type_to_sequence_map_
-      TF_GUARDED_BY(type_to_sequence_map_mu_);
+      GUARDED_BY(type_to_sequence_map_mu_);
 };
 
 // Returns 1 if 'obj' is an instance of 'type_name'
 // Returns 0 otherwise.
 // Returns -1 if an error occurred (e.g., if 'type_name' is not registered.)
 int IsInstanceOfRegisteredType(PyObject* obj, const char* type_name) {
-  PyObject* type_obj = GetRegisteredPyObject(type_name);
+  PyObject* type_obj = GetRegisteredType(type_name);
   if (TF_PREDICT_FALSE(type_obj == nullptr)) {
     PyErr_SetString(PyExc_RuntimeError,
                     tensorflow::strings::StrCat(
@@ -238,32 +221,12 @@ int IsMappingHelper(PyObject* o) {
   return check_cache->CachedLookup(o);
 }
 
-// Returns 1 if `o` is considered a mutable mapping for the purposes of
-// Flatten(). Returns 0 otherwise. Returns -1 if an error occurred.
-int IsMutableMappingHelper(PyObject* o) {
-  static auto* const check_cache = new CachedTypeCheck([](PyObject* to_check) {
-    return IsInstanceOfRegisteredType(to_check, "MutableMapping");
-  });
-  if (PyDict_Check(o)) return true;
-  return check_cache->CachedLookup(o);
-}
-
 // Returns 1 if `o` is considered a mapping view for the purposes of Flatten().
 // Returns 0 otherwise.
 // Returns -1 if an error occurred.
 int IsMappingViewHelper(PyObject* o) {
   static auto* const check_cache = new CachedTypeCheck([](PyObject* to_check) {
     return IsInstanceOfRegisteredType(to_check, "MappingView");
-  });
-  return check_cache->CachedLookup(o);
-}
-
-// Returns 1 if `o` is considered an object proxy
-// Returns 0 otherwise.
-// Returns -1 if an error occurred.
-int IsObjectProxy(PyObject* o) {
-  static auto* const check_cache = new CachedTypeCheck([](PyObject* to_check) {
-    return IsInstanceOfRegisteredType(to_check, "ObjectProxy");
   });
   return check_cache->CachedLookup(o);
 }
@@ -304,42 +267,12 @@ int IsTensorHelper(PyObject* o) {
   return check_cache->CachedLookup(o);
 }
 
-// Returns 1 if `o` is a TensorSpec.
-// Returns 0 otherwise.
-// Returns -1 if an error occurred.
-int IsTensorSpecHelper(PyObject* o) {
-  static auto* const check_cache = new CachedTypeCheck([](PyObject* to_check) {
-    return IsInstanceOfRegisteredType(to_check, "TensorSpec");
-  });
-  return check_cache->CachedLookup(o);
-}
-
-// Returns 1 if `o` is an EagerTensor.
-// Returns 0 otherwise.
-// Returns -1 if an error occurred.
-int IsEagerTensorHelper(PyObject* o) {
-  static auto* const check_cache = new CachedTypeCheck([](PyObject* to_check) {
-    return IsInstanceOfRegisteredType(to_check, "EagerTensor");
-  });
-  return check_cache->CachedLookup(o);
-}
-
 // Returns 1 if `o` is a ResourceVariable.
 // Returns 0 otherwise.
 // Returns -1 if an error occurred.
 int IsResourceVariableHelper(PyObject* o) {
   static auto* const check_cache = new CachedTypeCheck([](PyObject* to_check) {
     return IsInstanceOfRegisteredType(to_check, "ResourceVariable");
-  });
-  return check_cache->CachedLookup(o);
-}
-
-// Returns 1 if `o` is a OwnedIterator.
-// Returns 0 otherwise.
-// Returns -1 if an error occurred.
-int IsOwnedIteratorHelper(PyObject* o) {
-  static auto* const check_cache = new CachedTypeCheck([](PyObject* to_check) {
-    return IsInstanceOfRegisteredType(to_check, "OwnedIterator");
   });
   return check_cache->CachedLookup(o);
 }
@@ -357,12 +290,17 @@ int IsVariableHelper(PyObject* o) {
 // Returns 1 if `o` is considered a sequence for the purposes of Flatten().
 // Returns 0 otherwise.
 // Returns -1 if an error occurred.
-int IsNestedHelper(PyObject* o) {
+int IsSequenceHelper(PyObject* o) {
   // We treat dicts and other mappings as special cases of sequences.
   if (IsMappingHelper(o)) return true;
   if (IsMappingViewHelper(o)) return true;
   if (IsAttrsHelper(o)) return true;
-
+  if (PySet_Check(o) && !WarnedThatSetIsNotSequence) {
+    LOG(WARNING) << "Sets are not currently considered sequences, "
+                    "but this may change in the future, "
+                    "so consider avoiding using them.";
+    WarnedThatSetIsNotSequence = true;
+  }
   static auto* const check_cache = new CachedTypeCheck([](PyObject* to_check) {
     int is_instance = IsInstanceOfRegisteredType(to_check, "Sequence");
 
@@ -370,16 +308,6 @@ int IsNestedHelper(PyObject* o) {
     if (is_instance == -1) return -1;
 
     return static_cast<int>(is_instance != 0 && !IsString(to_check));
-  });
-  return check_cache->CachedLookup(o);
-}
-
-// Returns 1 if `o`'s class has a `__tf_dispatch__` attribute.
-// Returns 0 otherwise.
-int IsDispatchableHelper(PyObject* o) {
-  static auto* const check_cache = new CachedTypeCheck([](PyObject* to_check) {
-    return PyObject_HasAttrString(
-        reinterpret_cast<PyObject*>(to_check->ob_type), "__tf_dispatch__");
   });
   return check_cache->CachedLookup(o);
 }
@@ -479,7 +407,7 @@ class SequenceValueIterator : public ValueIterator {
  public:
   explicit SequenceValueIterator(PyObject* iterable)
       : seq_(PySequence_Fast(iterable, "")),
-        size_(seq_.get() ? PySequence_Fast_GET_SIZE(seq_.get()) : 0),
+        size_(PySequence_Fast_GET_SIZE(seq_.get())),
         index_(0) {}
 
   Safe_PyObjectPtr next() override {
@@ -488,10 +416,8 @@ class SequenceValueIterator : public ValueIterator {
       // PySequence_Fast_GET_ITEM returns a borrowed reference.
       PyObject* elem = PySequence_Fast_GET_ITEM(seq_.get(), index_);
       ++index_;
-      if (elem) {
-        Py_INCREF(elem);
-        result.reset(elem);
-      }
+      Py_INCREF(elem);
+      result.reset(elem);
     }
 
     return result;
@@ -555,8 +481,7 @@ class AttrsValueIterator : public ValueIterator {
 };
 
 bool IsSparseTensorValueType(PyObject* o) {
-  PyObject* sparse_tensor_value_type =
-      GetRegisteredPyObject("SparseTensorValue");
+  PyObject* sparse_tensor_value_type = GetRegisteredType("SparseTensorValue");
   if (TF_PREDICT_FALSE(sparse_tensor_value_type == nullptr)) {
     return false;
   }
@@ -570,45 +495,40 @@ bool IsSparseTensorValueType(PyObject* o) {
 // Returns -1 if an error occurred.
 bool IsCompositeTensorHelper(PyObject* o) {
   static auto* const check_cache = new CachedTypeCheck([](PyObject* to_check) {
-    // TODO(b/246438937): Remove the ResourceVariable test.
-    return IsInstanceOfRegisteredType(to_check, "CompositeTensor") &&
-           !IsResourceVariable(to_check);
+    return IsInstanceOfRegisteredType(to_check, "CompositeTensor");
   });
   return check_cache->CachedLookup(o);
 }
 
-// Returns 1 if `o` is an instance of TypeSpec, but is not TensorSpec or
-// VariableSpec.
+// Returns 1 if `o` is an instance of TypeSpec, but is not TensorSpec.
 // Returns 0 otherwise.
 // Returns -1 if an error occurred.
 bool IsTypeSpecHelper(PyObject* o) {
   static auto* const check_cache = new CachedTypeCheck([](PyObject* to_check) {
     int is_type_spec = IsInstanceOfRegisteredType(to_check, "TypeSpec");
-    // TODO(b/246438937): Remove the VariableSpec special case.
-    int is_dense_spec = (IsInstanceOfRegisteredType(to_check, "TensorSpec") ||
-                         IsInstanceOfRegisteredType(to_check, "VariableSpec"));
-    if ((is_type_spec == -1) || (is_dense_spec == -1)) return -1;
-    return static_cast<int>(is_type_spec && !is_dense_spec);
+    int is_tensor_spec = IsInstanceOfRegisteredType(to_check, "TensorSpec");
+    if ((is_type_spec == -1) || (is_tensor_spec == -1)) return -1;
+    return static_cast<int>(is_type_spec && !is_tensor_spec);
   });
   return check_cache->CachedLookup(o);
 }
 
 // Returns 1 if `o` is a (non-string) sequence or CompositeTensor or
-// (non-TensorSpec and non-VariableSpec) TypeSpec.
+// (non-TensorSpec) TypeSpec.
 // Returns 0 otherwise.
 // Returns -1 if an error occurred.
-int IsNestedOrCompositeHelper(PyObject* o) {
-  int is_nested = IsNestedHelper(o);
+int IsSequenceOrCompositeHelper(PyObject* o) {
+  int is_sequence = IsSequenceHelper(o);
   int is_composite = IsCompositeTensorHelper(o);
   int is_type_spec = IsTypeSpecHelper(o);
-  if ((is_nested == -1) || (is_composite == -1) || (is_type_spec == -1)) {
+  if ((is_sequence == -1) || (is_composite == -1) || (is_type_spec == -1)) {
     return -1;
   }
-  return is_nested || is_composite || is_type_spec;
+  return is_sequence || is_composite || is_type_spec;
 }
 
-int IsNestedForDataHelper(PyObject* o) {
-  return IsNestedHelper(o) == 1 && !PyList_Check(o) &&
+int IsSequenceForDataHelper(PyObject* o) {
+  return IsSequenceHelper(o) == 1 && !PyList_Check(o) &&
          !IsSparseTensorValueType(o);
 }
 
@@ -670,12 +590,12 @@ ValueIteratorPtr GetValueIteratorForComposite(PyObject* nested) {
 
 bool FlattenHelper(
     PyObject* nested, PyObject* list,
-    const std::function<int(PyObject*)>& is_nested_helper,
+    const std::function<int(PyObject*)>& is_sequence_helper,
     const std::function<ValueIteratorPtr(PyObject*)>& value_iterator_getter) {
   // if nested is not a sequence, append itself and exit
-  int is_nested = is_nested_helper(nested);
-  if (is_nested == -1) return false;
-  if (!is_nested) {
+  int is_seq = is_sequence_helper(nested);
+  if (is_seq == -1) return false;
+  if (!is_seq) {
     return PyList_Append(list, nested) != -1;
   }
 
@@ -686,7 +606,7 @@ bool FlattenHelper(
     if (Py_EnterRecursiveCall(" in flatten")) {
       return false;
     }
-    const bool success = FlattenHelper(item.get(), list, is_nested_helper,
+    const bool success = FlattenHelper(item.get(), list, is_sequence_helper,
                                        value_iterator_getter);
     Py_LeaveRecursiveCall();
     if (!success) {
@@ -734,18 +654,18 @@ void SetDifferentKeysError(PyObject* dict1, PyObject* dict2, string* error_msg,
 // the error to be raised should be TypeError.
 bool AssertSameStructureHelper(
     PyObject* o1, PyObject* o2, bool check_types, string* error_msg,
-    bool* is_type_error, const std::function<int(PyObject*)>& is_nested_helper,
+    bool* is_type_error,
+    const std::function<int(PyObject*)>& is_sequence_helper,
     const std::function<ValueIteratorPtr(PyObject*)>& value_iterator_getter,
     bool check_composite_tensor_type_spec) {
   DCHECK(error_msg);
   DCHECK(is_type_error);
-  const bool is_nested1 = is_nested_helper(o1);
-  const bool is_nested2 = is_nested_helper(o2);
+  const bool is_seq1 = is_sequence_helper(o1);
+  const bool is_seq2 = is_sequence_helper(o2);
   if (PyErr_Occurred()) return false;
-  if (is_nested1 != is_nested2) {
-    string seq_str = is_nested1 ? PyObjectToString(o1) : PyObjectToString(o2);
-    string non_seq_str =
-        is_nested1 ? PyObjectToString(o2) : PyObjectToString(o1);
+  if (is_seq1 != is_seq2) {
+    string seq_str = is_seq1 ? PyObjectToString(o1) : PyObjectToString(o2);
+    string non_seq_str = is_seq1 ? PyObjectToString(o2) : PyObjectToString(o1);
     *is_type_error = false;
     *error_msg = tensorflow::strings::StrCat(
         "Substructure \"", seq_str, "\" is a sequence, while substructure \"",
@@ -756,29 +676,17 @@ bool AssertSameStructureHelper(
   // Got to objects that are considered non-sequences. Note that in tf.data
   // use case lists and sparse_tensors are not considered sequences. So finished
   // checking, structures are the same.
-  if (!is_nested1) return true;
+  if (!is_seq1) return true;
 
   if (check_types) {
-    // Treat wrapped tuples as tuples.
-    tensorflow::Safe_PyObjectPtr o1_wrapped;
-    if (IsObjectProxy(o1)) {
-      o1_wrapped.reset(PyObject_GetAttrString(o1, "__wrapped__"));
-      o1 = o1_wrapped.get();
-    }
-    tensorflow::Safe_PyObjectPtr o2_wrapped;
-    if (IsObjectProxy(o2)) {
-      o2_wrapped.reset(PyObject_GetAttrString(o2, "__wrapped__"));
-      o2 = o2_wrapped.get();
-    }
-
     const PyTypeObject* type1 = o1->ob_type;
     const PyTypeObject* type2 = o2->ob_type;
 
     // We treat two different namedtuples with identical name and fields
     // as having the same type.
-    const PyObject* o1_tuple = IsNamedtuple(o1, false);
+    const PyObject* o1_tuple = IsNamedtuple(o1, true);
     if (o1_tuple == nullptr) return false;
-    const PyObject* o2_tuple = IsNamedtuple(o2, false);
+    const PyObject* o2_tuple = IsNamedtuple(o2, true);
     if (o2_tuple == nullptr) {
       Py_DECREF(o1_tuple);
       return false;
@@ -812,8 +720,8 @@ bool AssertSameStructureHelper(
                && !(IsMappingHelper(o1) && IsMappingHelper(o2))
                /* For CompositeTensor & TypeSpec, we check below. */
                && !(check_composite_tensor_type_spec &&
-                    (IsCompositeTensor(o1) || IsTypeSpec(o1)) &&
-                    (IsCompositeTensor(o2) || IsTypeSpec(o2)))) {
+                    (IsCompositeTensor(o1) || IsCompositeTensor(o2)) &&
+                    (IsTypeSpec(o1) || IsTypeSpec(o2)))) {
       *is_type_error = true;
       *error_msg = tensorflow::strings::StrCat(
           "The two namedtuples don't have the same sequence type. "
@@ -876,25 +784,17 @@ bool AssertSameStructureHelper(
     }
 
     // Two composite tensors are considered to have the same structure if
-    // they share a type spec that is a supertype of both of them. We do *not*
-    // use is_subtype_of, since that would prevent us from e.g. using a
-    // cond statement where the two sides have different shapes.
-
-    // TODO(b/206014848): We have to explicitly remove the names.
-    Safe_PyObjectPtr owned_nameless_type_spec_1(
-        PyObject_CallMethod(type_spec_1, "_without_tensor_names", nullptr));
-    Safe_PyObjectPtr owned_nameless_type_spec_2(
-        PyObject_CallMethod(type_spec_2, "_without_tensor_names", nullptr));
-    // TODO(b/222123181): Reconsider most_specific_common_supertype usage.
-    static char compatible_type[] = "most_specific_common_supertype";
-    static char argspec[] = "([O])";
-    Safe_PyObjectPtr struct_compatible(
-        PyObject_CallMethod(owned_nameless_type_spec_1.get(), compatible_type,
-                            argspec, owned_nameless_type_spec_2.get()));
-    if (PyErr_Occurred()) {
-      return false;
-    }
-    if (struct_compatible.get() == Py_None) {
+    // there is some type spec that is compatible with both of them.  Thus,
+    // we use most_specific_compatible_type(), and check if it raises an
+    // exception.  We do *not* use is_compatible_with, since that would
+    // prevent us from e.g. using a cond statement where the two sides have
+    // different shapes.
+    static char compatible_type[] = "most_specific_compatible_type";
+    static char argspec[] = "(O)";
+    Safe_PyObjectPtr struct_compatible(PyObject_CallMethod(
+        type_spec_1, compatible_type, argspec, type_spec_2));
+    if (PyErr_Occurred() || struct_compatible == nullptr) {
+      PyErr_Clear();
       *is_type_error = false;
       *error_msg = tensorflow::strings::StrCat(
           "Incompatible CompositeTensor TypeSpecs: ",
@@ -918,7 +818,7 @@ bool AssertSameStructureHelper(
       }
       bool no_internal_errors = AssertSameStructureHelper(
           v1.get(), v2.get(), check_types, error_msg, is_type_error,
-          is_nested_helper, value_iterator_getter,
+          is_sequence_helper, value_iterator_getter,
           check_composite_tensor_type_spec);
       Py_LeaveRecursiveCall();
       if (!no_internal_errors) return false;
@@ -939,30 +839,16 @@ bool AssertSameStructureHelper(
 
 }  // namespace
 
-bool IsNested(PyObject* o) { return IsNestedHelper(o) == 1; }
+bool IsSequence(PyObject* o) { return IsSequenceHelper(o) == 1; }
 bool IsMapping(PyObject* o) { return IsMappingHelper(o) == 1; }
-bool IsMutableMapping(PyObject* o) { return IsMutableMappingHelper(o) == 1; }
 bool IsMappingView(PyObject* o) { return IsMappingViewHelper(o) == 1; }
 bool IsAttrs(PyObject* o) { return IsAttrsHelper(o) == 1; }
 bool IsTensor(PyObject* o) { return IsTensorHelper(o) == 1; }
-bool IsTensorSpec(PyObject* o) { return IsTensorSpecHelper(o) == 1; }
-bool IsEagerTensorSlow(PyObject* o) { return IsEagerTensorHelper(o) == 1; }
 bool IsResourceVariable(PyObject* o) {
   return IsResourceVariableHelper(o) == 1;
 }
-bool IsOwnedIterator(PyObject* o) { return IsOwnedIteratorHelper(o) == 1; }
 bool IsVariable(PyObject* o) { return IsVariableHelper(o) == 1; }
 bool IsIndexedSlices(PyObject* o) { return IsIndexedSlicesHelper(o) == 1; }
-bool IsDispatchable(PyObject* o) { return IsDispatchableHelper(o) == 1; }
-
-bool IsTuple(PyObject* o) {
-  tensorflow::Safe_PyObjectPtr wrapped;
-  if (IsObjectProxy(o)) {
-    wrapped.reset(PyObject_GetAttrString(o, "__wrapped__"));
-    o = wrapped.get();
-  }
-  return PyTuple_Check(o);
-}
 
 // Work around a writable-strings warning with Python 2's PyMapping_Keys macro,
 // and while we're at it give them consistent behavior by making sure the
@@ -988,11 +874,11 @@ PyObject* MappingKeys(PyObject* o) {
 
 PyObject* Flatten(PyObject* nested, bool expand_composites) {
   PyObject* list = PyList_New(0);
-  const std::function<int(PyObject*)>& is_nested_helper =
-      expand_composites ? IsNestedOrCompositeHelper : IsNestedHelper;
+  const std::function<int(PyObject*)>& is_sequence_helper =
+      expand_composites ? IsSequenceOrCompositeHelper : IsSequenceHelper;
   const std::function<ValueIteratorPtr(PyObject*)>& get_value_iterator =
       expand_composites ? GetValueIteratorForComposite : GetValueIterator;
-  if (FlattenHelper(nested, list, is_nested_helper, get_value_iterator)) {
+  if (FlattenHelper(nested, list, is_sequence_helper, get_value_iterator)) {
     return list;
   } else {
     Py_DECREF(list);
@@ -1000,19 +886,19 @@ PyObject* Flatten(PyObject* nested, bool expand_composites) {
   }
 }
 
-bool IsNestedOrComposite(PyObject* o) {
-  return IsNestedOrCompositeHelper(o) == 1;
+bool IsSequenceOrComposite(PyObject* o) {
+  return IsSequenceOrCompositeHelper(o) == 1;
 }
 
 bool IsCompositeTensor(PyObject* o) { return IsCompositeTensorHelper(o) == 1; }
 
 bool IsTypeSpec(PyObject* o) { return IsTypeSpecHelper(o) == 1; }
 
-bool IsNestedForData(PyObject* o) { return IsNestedForDataHelper(o) == 1; }
+bool IsSequenceForData(PyObject* o) { return IsSequenceForDataHelper(o) == 1; }
 
 PyObject* FlattenForData(PyObject* nested) {
   PyObject* list = PyList_New(0);
-  if (FlattenHelper(nested, list, IsNestedForDataHelper,
+  if (FlattenHelper(nested, list, IsSequenceForDataHelper,
                     GetValueIteratorForData)) {
     return list;
   } else {
@@ -1022,15 +908,6 @@ PyObject* FlattenForData(PyObject* nested) {
 }
 
 PyObject* IsNamedtuple(PyObject* o, bool strict) {
-  // Some low-level CPython calls do not work with wrapt.ObjectProxy, so they
-  // require some unwrapping if we want to treat them like the objects they're
-  // wrapping.
-  tensorflow::Safe_PyObjectPtr o_wrapped;
-  if (IsObjectProxy(o)) {
-    o_wrapped.reset(PyObject_GetAttrString(o, "__wrapped__"));
-    o = o_wrapped.get();
-  }
-
   // Must be subclass of tuple
   if (!PyTuple_Check(o)) {
     Py_RETURN_FALSE;
@@ -1104,15 +981,15 @@ PyObject* SameNamedtuples(PyObject* o1, PyObject* o2) {
 
 PyObject* AssertSameStructure(PyObject* o1, PyObject* o2, bool check_types,
                               bool expand_composites) {
-  const std::function<int(PyObject*)>& is_nested_helper =
-      expand_composites ? IsNestedOrCompositeHelper : IsNestedHelper;
+  const std::function<int(PyObject*)>& is_sequence_helper =
+      expand_composites ? IsSequenceOrCompositeHelper : IsSequenceHelper;
   const std::function<ValueIteratorPtr(PyObject*)>& get_value_iterator =
       expand_composites ? GetValueIteratorForComposite : GetValueIterator;
   const bool check_composite_tensor_type_spec = expand_composites;
   string error_msg;
   bool is_type_error = false;
   AssertSameStructureHelper(o1, o2, check_types, &error_msg, &is_type_error,
-                            is_nested_helper, get_value_iterator,
+                            is_sequence_helper, get_value_iterator,
                             check_composite_tensor_type_spec);
   if (PyErr_Occurred()) {
     // Don't hide Python exceptions while checking (e.g. errors fetching keys
@@ -1137,7 +1014,7 @@ PyObject* AssertSameStructureForData(PyObject* o1, PyObject* o2,
   string error_msg;
   bool is_type_error = false;
   AssertSameStructureHelper(o1, o2, check_types, &error_msg, &is_type_error,
-                            IsNestedForDataHelper, GetValueIterator, false);
+                            IsSequenceForDataHelper, GetValueIterator, false);
   if (PyErr_Occurred()) {
     // Don't hide Python exceptions while checking (e.g. errors fetching keys
     // from custom mappings).

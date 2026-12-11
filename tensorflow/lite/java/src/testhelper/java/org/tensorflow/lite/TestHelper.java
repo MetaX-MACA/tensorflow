@@ -62,7 +62,7 @@ public class TestHelper {
    */
   public static String getInputDataType(Interpreter interpreter, int index) {
     if (interpreter != null && interpreter.wrapper != null) {
-      return DataTypeUtils.toStringName(interpreter.wrapper.getInputTensor(index).dataType());
+      return interpreter.wrapper.getInputTensor(index).dataType().toStringName();
     } else {
       throw new IllegalArgumentException(
           "Interpreter has not initialized;" + " Failed to get input data type.");
@@ -81,7 +81,7 @@ public class TestHelper {
    */
   public static String getOutputDataType(Interpreter interpreter, int index) {
     if (interpreter != null && interpreter.wrapper != null) {
-      return DataTypeUtils.toStringName(interpreter.wrapper.getOutputTensor(index).dataType());
+      return interpreter.wrapper.getOutputTensor(index).dataType().toStringName();
     } else {
       throw new IllegalArgumentException(
           "Interpreter has not initialized;" + " Failed to get output data type.");

@@ -20,7 +20,6 @@ limitations under the License.
 
 #include <cstdint>
 #include <string>
-#include <variant>
 #include <vector>
 
 #include <gmock/gmock.h>
@@ -46,19 +45,18 @@ struct ProgramDesc {
 };
 
 struct Handler : public DeserializationHandler {
-  absl::Status OnShader(absl::Span<const char> shader_src) final {
+  Status OnShader(absl::Span<const char> shader_src) final {
     shaders.push_back(std::string(shader_src.data(), shader_src.size()));
-    return absl::OkStatus();
+    return OkStatus();
   }
 
-  absl::Status OnProgram(const std::vector<Variable>& parameters,
-                         const std::vector<Object>& objects,
-                         const uint3& workgroup_size,
-                         const uint3& num_workgroups,
-                         size_t shader_index) final {
+  Status OnProgram(const std::vector<Variable>& parameters,
+                   const std::vector<Object>& objects,
+                   const uint3& workgroup_size, const uint3& num_workgroups,
+                   size_t shader_index) final {
     programs.push_back(
         {parameters, objects, workgroup_size, num_workgroups, shader_index});
-    return absl::OkStatus();
+    return OkStatus();
   }
 
   void OnOptions(const CompiledModelOptions& o) final { options = o; }
@@ -70,21 +68,21 @@ struct Handler : public DeserializationHandler {
 
 struct ParameterComparator {
   bool operator()(int32_t value) const {
-    return value == std::get<int32_t>(a.value);
+    return value == absl::get<int32_t>(a.value);
   }
 
   bool operator()(const int2& value) const {
-    auto v = std::get<int2>(a.value);
+    auto v = absl::get<int2>(a.value);
     return value.x == v.x && value.y == v.y;
   }
 
   bool operator()(const int4& value) const {
-    auto v = std::get<int4>(a.value);
+    auto v = absl::get<int4>(a.value);
     return value.x == v.x && value.y == v.y && value.z == v.z && value.w == v.w;
   }
 
   bool operator()(const std::vector<int2>& value) const {
-    auto v = std::get<std::vector<int2>>(a.value);
+    auto v = absl::get<std::vector<int2>>(a.value);
     if (v.size() != value.size()) {
       return false;
     }
@@ -97,30 +95,30 @@ struct ParameterComparator {
   }
 
   bool operator()(uint32_t value) const {
-    return value == std::get<uint32_t>(a.value);
+    return value == absl::get<uint32_t>(a.value);
   }
 
   bool operator()(const uint4& value) const {
-    auto v = std::get<uint4>(a.value);
+    auto v = absl::get<uint4>(a.value);
     return value.x == v.x && value.y == v.y && value.z == v.z && value.w == v.w;
   }
 
   bool operator()(float value) const {
-    return value == std::get<float>(a.value);
+    return value == absl::get<float>(a.value);
   }
 
   bool operator()(float2 value) const {
-    auto v = std::get<float2>(a.value);
+    auto v = absl::get<float2>(a.value);
     return value.x == v.x && value.y == v.y;
   }
 
   bool operator()(const float4& value) const {
-    auto v = std::get<float4>(a.value);
+    auto v = absl::get<float4>(a.value);
     return value.x == v.x && value.y == v.y && value.z == v.z && value.w == v.w;
   }
 
   bool operator()(const std::vector<float4>& value) const {
-    auto v = std::get<std::vector<float4>>(a.value);
+    auto v = absl::get<std::vector<float4>>(a.value);
     if (v.size() != value.size()) {
       return false;
     }
@@ -136,15 +134,15 @@ struct ParameterComparator {
 };
 
 bool Eq(const Variable& a, const Variable& b) {
-  return a.name == b.name && std::visit(ParameterComparator{a}, b.value);
+  return a.name == b.name && absl::visit(ParameterComparator{a}, b.value);
 }
 
 struct ObjectComparator {
   bool operator()(const ObjectData& data) const {
-    return std::get<ObjectData>(a.object) == data;
+    return absl::get<ObjectData>(a.object) == data;
   }
   bool operator()(const ObjectRef& ref) const {
-    return std::get<ObjectRef>(a.object) == ref;
+    return absl::get<ObjectRef>(a.object) == ref;
   }
 
   Object a;
@@ -152,7 +150,7 @@ struct ObjectComparator {
 
 bool Eq(const Object& a, const Object& b) {
   return a.access == b.access && a.binding == b.binding &&
-         std::visit(ObjectComparator{a}, b.object);
+         absl::visit(ObjectComparator{a}, b.object);
 }
 
 TEST(Smoke, Read) {
@@ -178,7 +176,7 @@ TEST(Smoke, Read) {
   std::vector<Object> objects;
   objects.push_back(MakeReadonlyBuffer(std::vector<float>{1, 2, 3, 4}));
   objects.push_back(Object{AccessType::WRITE, DataType::FLOAT32,
-                           ObjectType::TEXTURE, 5, uint3(1, 2, 3), 100u});
+                           ObjectType::TEXTURE, 5, uint3(1, 2, 3), 100});
   objects.push_back(Object{AccessType::READ_WRITE, DataType::INT8,
                            ObjectType::BUFFER, 6, uint2(2, 1),
                            std::vector<uint8_t>{7, 9}});

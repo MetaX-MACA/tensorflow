@@ -19,7 +19,6 @@ limitations under the License.
 #include <array>
 #include <vector>
 
-#include "absl/strings/string_view.h"
 #include "tensorflow/core/framework/tensor.h"
 #include "tensorflow/core/lib/gtl/array_slice.h"
 #include "tensorflow/core/lib/gtl/inlined_vector.h"
@@ -98,18 +97,18 @@ enum FilterTensorFormat {
 
 // Parse tensor format from the given string.
 // Return true if the parsing succeeds, and false if it fails.
-bool FormatFromString(absl::string_view format_str, TensorFormat* format);
+bool FormatFromString(const string& format_str, TensorFormat* format);
 
 // Parse tensor format from the given string.
 // Return true if the parsing succeeds, and false if it fails.
-bool FilterFormatFromString(absl::string_view format_str,
+bool FilterFormatFromString(const string& format_str,
                             FilterTensorFormat* format);
 
 // Convert a tensor format into string.
-std::string ToString(TensorFormat format);
+string ToString(TensorFormat format);
 
 // Convert a filter tensor format into string.
-std::string ToString(FilterTensorFormat format);
+string ToString(FilterTensorFormat format);
 
 // Returns the number of spatial dims of a tensor of rank 'num_dims' and tensor
 // format 'format'.
@@ -421,9 +420,9 @@ inline int32 GetTensorDimIndex(TensorFormat format, char dimension) {
 
 inline int32 GetTensorDimIndex(TensorFormat format, char dimension,
                                int num_total_dims) {
-  int32_t index = (GetTensorSpatialDims(num_total_dims, format) == 3)
-                      ? GetTensorDimIndex<3>(format, dimension)
-                      : GetTensorDimIndex<2>(format, dimension);
+  int32 index = (GetTensorSpatialDims(num_total_dims, format) == 3)
+                    ? GetTensorDimIndex<3>(format, dimension)
+                    : GetTensorDimIndex<2>(format, dimension);
   CHECK(index >= 0 && index < num_total_dims)  // Crash OK.
       << "Invalid index from the dimension: " << index << ", " << format << ", "
       << dimension;
@@ -465,39 +464,39 @@ T GetTensorDim(const std::vector<T>& attributes, TensorFormat format,
 
 // Return the size of the specified 'dimension' within 'tensor_shape'
 // according to 'tensor_format'.
-inline int64_t GetTensorDim(const TensorShape& tensor_shape,
-                            TensorFormat tensor_format, char dimension) {
-  return GetTensorDim(gtl::ArraySlice<int64_t>(tensor_shape.dim_sizes()),
+inline int64 GetTensorDim(const TensorShape& tensor_shape,
+                          TensorFormat tensor_format, char dimension) {
+  return GetTensorDim(gtl::ArraySlice<int64>(tensor_shape.dim_sizes()),
                       tensor_format, dimension);
 }
 
 // Return the size of the specified 'dimension' within 'tensor_shape'
 // according to 'tensor_filter_format'.
-inline int64_t GetFilterDim(const TensorShape& tensor_shape,
-                            FilterTensorFormat tensor_filter_format,
-                            char dimension) {
-  return GetFilterDim(gtl::ArraySlice<int64_t>(tensor_shape.dim_sizes()),
+inline int64 GetFilterDim(const TensorShape& tensor_shape,
+                          FilterTensorFormat tensor_filter_format,
+                          char dimension) {
+  return GetFilterDim(gtl::ArraySlice<int64>(tensor_shape.dim_sizes()),
                       tensor_filter_format, dimension);
 }
 
 // Return the size of the specified 'dimension' of 'tensor' according to
 // 'tensor_format'.
-inline int64_t GetTensorDim(const Tensor& tensor, TensorFormat tensor_format,
-                            char dimension) {
+inline int64 GetTensorDim(const Tensor& tensor, TensorFormat tensor_format,
+                          char dimension) {
   return GetTensorDim(tensor.shape(), tensor_format, dimension);
 }
 
 // Return the size of the specified 'dimension' of 'tensor' according to
 // 'filter_tensor_format'.
-inline int64_t GetFilterDim(const Tensor& tensor,
-                            FilterTensorFormat filter_tensor_format,
-                            char dimension) {
+inline int64 GetFilterDim(const Tensor& tensor,
+                          FilterTensorFormat filter_tensor_format,
+                          char dimension) {
   return GetFilterDim(tensor.shape(), filter_tensor_format, dimension);
 }
 
 inline void GetExplicitPaddingForDim(
-    const std::vector<int64_t>& explicit_paddings, TensorFormat tensor_format,
-    char dimension, int64_t* padding_before, int64_t* padding_after) {
+    const std::vector<int64>& explicit_paddings, TensorFormat tensor_format,
+    char dimension, int64* padding_before, int64* padding_after) {
   int index =
       GetTensorDimIndex(tensor_format, dimension, explicit_paddings.size() / 2);
   *padding_before = explicit_paddings[2 * index];
@@ -505,13 +504,13 @@ inline void GetExplicitPaddingForDim(
 }
 
 // Return the string that specifies the data format for convnet operations.
-std::string GetConvnetDataFormatAttrString();
-std::string GetConvnet3dDataFormatAttrString();
+string GetConvnetDataFormatAttrString();
+string GetConvnet3dDataFormatAttrString();
 
 // Return the string that specifies the filter format for convnet operations.
-std::string GetConvnetFilterFormatAttrString();
-std::string GetConvnet3dFilterFormatAttrString();
-std::string GetConvnetDataFormat2D3DAttrString();
+string GetConvnetFilterFormatAttrString();
+string GetConvnet3dFilterFormatAttrString();
+string GetConvnetDataFormat2D3DAttrString();
 
 // Returns a tensor shape for the specified format and dimension sizes.
 // Works for both 2D and 3D operations. The output shapes are as follows:
@@ -519,11 +518,10 @@ std::string GetConvnetDataFormat2D3DAttrString();
 // FORMAT_NCHW:        (N, C, spatial); rank = spatial.size() + 2
 // FORMAT_NCHW_VECT_C: (N, C, spatial, InnerC); rank = spatial.size() + 3
 // FORMAT_NHWC_VECT_W: (N, spatial, C, InnerW); rank = spatial.size() + 3
-inline Status ShapeFromFormatWithStatus(TensorFormat format, int64_t N,
-                                        gtl::ArraySlice<int64_t> spatial,
-                                        int64_t C, TensorShape* shape) {
+inline TensorShape ShapeFromFormat(TensorFormat format, int64 N,
+                                   gtl::ArraySlice<int64> spatial, int64 C) {
   const int dims = GetTensorDimsFromSpatialDims(spatial.size(), format);
-  gtl::InlinedVector<int64_t, 6> dim_sizes(dims);
+  gtl::InlinedVector<int64, 6> dim_sizes(dims);
   dim_sizes[GetTensorBatchDimIndex(dims, format)] = N;
   for (int dim = 0; static_cast<size_t>(dim) < spatial.size(); dim++) {
     auto dim_size = spatial[dim];
@@ -546,15 +544,7 @@ inline Status ShapeFromFormatWithStatus(TensorFormat format, int64_t N,
     dim_sizes[GetTensorInnerFeatureDimIndex(dims, format)] = 4;
   }
   dim_sizes[feature_index] = C;
-  return TensorShapeUtils::MakeShape(dim_sizes, shape);
-}
-
-inline TensorShape ShapeFromFormat(TensorFormat format, int64_t N,
-                                   gtl::ArraySlice<int64_t> spatial,
-                                   int64_t C) {
-  TensorShape shape;
-  TF_CHECK_OK(ShapeFromFormatWithStatus(format, N, spatial, C, &shape));
-  return shape;
+  return TensorShape(dim_sizes);
 }
 
 // Return a tensor shape of the specified 'format', and dimensions.
@@ -562,10 +552,10 @@ inline TensorShape ShapeFromFormat(TensorFormat format, int64_t N,
 // the output TensorShape has spatial.size() + 3 dimensions, otherwise
 // it has spatial.size() + 2 dimensions.
 inline TensorShape ShapeFromFilterTensorFormat(FilterTensorFormat format,
-                                               gtl::ArraySlice<int64_t> spatial,
-                                               int64_t I, int64_t O) {
+                                               gtl::ArraySlice<int64> spatial,
+                                               int64 I, int64 O) {
   const int dims = GetFilterTensorDimsFromSpatialDims(spatial.size(), format);
-  gtl::InlinedVector<int64_t, 6> dim_sizes(dims);
+  gtl::InlinedVector<int64, 6> dim_sizes(dims);
   dim_sizes[GetFilterTensorOutputChannelsDimIndex(dims, format)] = O;
   for (int dim = 0; static_cast<size_t>(dim) < spatial.size(); dim++) {
     dim_sizes[GetFilterTensorSpatialDimIndex(dims, format, dim)] = spatial[dim];
@@ -582,63 +572,42 @@ inline TensorShape ShapeFromFilterTensorFormat(FilterTensorFormat format,
 }
 
 // Return a tensor shape of the specified 'format', and dimensions.
-inline Status ShapeFromFormatWithStatus(TensorFormat format, int64_t N,
-                                        int64_t H, int64_t W, int64_t C,
-                                        TensorShape* shape) {
-  return ShapeFromFormatWithStatus(format, N, {H, W}, C, shape);
-}
-
-// Return a tensor shape of the specified 'format', and dimensions.
-inline TensorShape ShapeFromFormat(TensorFormat format, int64_t N, int64_t H,
-                              int64_t W, int64_t C) {
-  TensorShape shape;
-  TF_CHECK_OK(ShapeFromFormatWithStatus(format, N, {H, W}, C, &shape));
-  return shape;
+inline TensorShape ShapeFromFormat(TensorFormat format, int64 N, int64 H,
+                                   int64 W, int64 C) {
+  return ShapeFromFormat(format, N, {H, W}, C);
 }
 
 // Return a filter tensor shape of the specified 'format', and dimensions.
 inline TensorShape ShapeFromFilterTensorFormat(FilterTensorFormat format,
-                                               int64_t H, int64_t W, int64_t I,
-                                               int64_t O) {
+                                               int64 H, int64 W, int64 I,
+                                               int64 O) {
   return ShapeFromFilterTensorFormat(format, {H, W}, I, O);
 }
 
 // Returns a copy of the specified tensor 'src_shape' converted from
 // 'src_format' to 'dst_format'.
-inline Status ShapeFromFormatWithStatus(TensorFormat dst_format,
-                                        const TensorShape& src_shape,
-                                        TensorFormat src_format,
-                                        TensorShape* shape) {
+inline TensorShape ShapeFromFormat(TensorFormat dst_format,
+                                   const TensorShape& src_shape,
+                                   TensorFormat src_format) {
   if (src_format == dst_format) {
-    *shape = src_shape;
-    return OkStatus();
+    return src_shape;
   }
 
-  const int64_t batch = GetTensorDim(src_shape, src_format, 'N');
-  const int64_t channels = GetTensorDim(src_shape, src_format, 'C') *
-                           (src_format == FORMAT_NCHW_VECT_C ? 4 : 1);
+  const int64 batch = GetTensorDim(src_shape, src_format, 'N');
+  const int64 channels = GetTensorDim(src_shape, src_format, 'C') *
+                         (src_format == FORMAT_NCHW_VECT_C ? 4 : 1);
   const int num_src_spatial_dims =
       GetTensorSpatialDims(src_shape.dims(), src_format);
-  std::vector<int64_t> spatial_dims(num_src_spatial_dims);
+  std::vector<int64> spatial_dims(num_src_spatial_dims);
   for (int spatial_dim = 0; spatial_dim < num_src_spatial_dims; ++spatial_dim) {
-    spatial_dims[spatial_dim] = gtl::ArraySlice<int64_t>(
-        src_shape.dim_sizes())[GetTensorSpatialDimIndex(
-        src_shape.dims(), src_format, spatial_dim)];
+    spatial_dims[spatial_dim] =
+        gtl::ArraySlice<int64>(src_shape.dim_sizes())[GetTensorSpatialDimIndex(
+            src_shape.dims(), src_format, spatial_dim)];
   }
   if (src_format == FORMAT_NHWC_VECT_W) {
     spatial_dims[num_src_spatial_dims - 1] *= 4;
   }
-  return ShapeFromFormatWithStatus(dst_format, batch, {spatial_dims}, channels,
-                                   shape);
-}
-
-inline TensorShape ShapeFromFormat(TensorFormat dst_format,
-                                   const TensorShape& src_shape,
-                                   TensorFormat src_format) {
-  TensorShape shape;
-  TF_CHECK_OK(
-      ShapeFromFormatWithStatus(dst_format, src_shape, src_format, &shape));
-  return shape;
+  return ShapeFromFormat(dst_format, batch, {spatial_dims}, channels);
 }
 
 // Returns a copy of the specified filter tensor 'src_shape' converted from
@@ -650,9 +619,8 @@ inline TensorShape ShapeFromFilterFormat(FilterTensorFormat dst_filter_format,
     return src_shape;
   }
 
-  const int64_t output_channels =
-      GetFilterDim(src_shape, src_filter_format, 'O');
-  const int64_t input_channels =
+  const int64 output_channels = GetFilterDim(src_shape, src_filter_format, 'O');
+  const int64 input_channels =
       GetFilterDim(src_shape, src_filter_format, 'I') *
       (src_filter_format == FORMAT_OIHW_VECT_I ? 4 : 1);
 

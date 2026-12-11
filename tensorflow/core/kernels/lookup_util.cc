@@ -15,36 +15,28 @@ limitations under the License.
 
 #include "tensorflow/core/kernels/lookup_util.h"
 
-#include "tensorflow/core/framework/function_handle_cache.h"
-#include "tensorflow/core/framework/lookup_interface.h"
-#include "tensorflow/core/framework/op_requires.h"
 #include "tensorflow/core/framework/tensor.h"
 #include "tensorflow/core/framework/tensor_shape.h"
-#include "tensorflow/core/graph/graph_def_builder.h"
 #include "tensorflow/core/lib/core/errors.h"
 #include "tensorflow/core/lib/io/inputbuffer.h"
-#include "tensorflow/core/platform/refcount.h"
 
 namespace tensorflow {
 namespace lookup {
 namespace {
-
-using InitializerSerializer =
-    ::tensorflow::lookup::InitializableLookupTable::InitializerSerializer;
 
 static const int kInputBufferSize = 1 * 1024 * 1024; /* bytes */
 static const int kLineNumber = -1;
 static const int kWholeLine = -2;
 
 Status GetNumLinesInTextFile(Env* env, const string& vocab_file,
-                             int64_t* num_lines) {
+                             int64* num_lines) {
   std::unique_ptr<RandomAccessFile> file;
   TF_RETURN_IF_ERROR(env->NewRandomAccessFile(vocab_file, &file));
 
   io::InputBuffer input_buffer(file.get(), kInputBufferSize);
   string line;
   Status s = input_buffer.ReadLine(&line);
-  int64_t next_id = 0;
+  int64 next_id = 0;
   while (s.ok()) {
     next_id++;
     s = input_buffer.ReadLine(&line);
@@ -53,7 +45,7 @@ Status GetNumLinesInTextFile(Env* env, const string& vocab_file,
     return s;
   }
   *num_lines = next_id;
-  return OkStatus();
+  return Status::OK();
 }
 
 // Iterator that reads a text file. Each iteration process one line, it parses
@@ -80,9 +72,9 @@ class TextFileLineIterator
   // - Index -1 means the line number stored in int64.
   // - Index >= 0 represent index (starting at zero) of the split line based on
   //   delimiter.
-  Status Init(const string& filename, int64_t vocab_size, char delimiter,
-              DataType key_dtype, int64_t key_index, DataType value_dtype,
-              int64_t value_index, int64_t offset, Env* env) {
+  Status Init(const string& filename, int64 vocab_size, char delimiter,
+              DataType key_dtype, int64 key_index, DataType value_dtype,
+              int64 value_index, Env* env) {
     filename_ = filename;
     vocab_size_ = vocab_size;
     delimiter_ = delimiter;
@@ -98,7 +90,6 @@ class TextFileLineIterator
     input_buffer_.reset(new io::InputBuffer(file_.get(), kInputBufferSize));
     valid_ = true;
     next_id_ = 0;
-    offset_ = offset;
     ignore_split_ = std::max(key_index_, value_index_) < 0;
     Next();
     return status_;
@@ -139,18 +130,15 @@ class TextFileLineIterator
     std::vector<string> tokens;
     if (!ignore_split_) {
       tokens = str_util::Split(line, delimiter_);
-      const auto expected_size =
-          static_cast<size_t>(std::max(key_index_, value_index_) + 1);
-      if (tokens.size() < expected_size) {
+      if (std::max(key_index_, value_index_) >= tokens.size()) {
         status_ = errors::InvalidArgument(
             "Invalid number of columns in ", filename_, " line ", next_id_,
-            " (", line, ") : expected at least ", expected_size, " got ",
-            tokens.size());
+            " (", line, ") : expected ", std::max(key_index_, value_index_),
+            " got ", tokens.size());
         valid_ = false;
         return;
       }
     }
-
     status_ = SetValue(line, tokens, key_index_, &key_);
     if (!status_.ok()) {
       valid_ = false;
@@ -173,15 +161,15 @@ class TextFileLineIterator
 
   Status status() const override { return status_; }
 
-  int64_t total_size() const override {
+  int64 total_size() const override {
     if (vocab_size_ == -1) {
-      int64_t new_size = -1;
+      int64 new_size = -1;
       Status status = GetNumLinesInTextFile(env_, filename_, &new_size);
       if (!status.ok()) {
         LOG(WARNING) << "Unable to get line count: " << status;
         new_size = -1;
       }
-      *const_cast<int64_t*>(&vocab_size_) = new_size;
+      *const_cast<int64*>(&vocab_size_) = new_size;
     }
     return vocab_size_;
   }
@@ -190,12 +178,11 @@ class TextFileLineIterator
   Tensor key_;
   Tensor value_;
   bool valid_;  // true if the iterator points to an existing range.
-  int64_t key_index_;
-  int64_t value_index_;
+  int64 key_index_;
+  int64 value_index_;
   Env* env_;
-  int64_t next_id_;
-  int64_t offset_;
-  int64_t vocab_size_;
+  int64 next_id_;
+  int64 vocab_size_;
   string filename_;
   char delimiter_;
   Status status_;
@@ -206,31 +193,31 @@ class TextFileLineIterator
   // Set the corresponding value from line or tokens based on 'index' into the
   // tensor 't'. The value is transformed to the given data type 'dtype'.
   Status SetValue(const string& line, const std::vector<string>& tokens,
-                  int64_t index, Tensor* tensor) {
+                  int64 index, Tensor* tensor) {
     if (index == kLineNumber) {
-      tensor->flat<int64_t>()(0) = next_id_ + offset_;
-      return OkStatus();
+      tensor->flat<int64>()(0) = next_id_;
+      return Status::OK();
     }
     const string& token = (index == kWholeLine) ? line : tokens[index];
     const DataType& dtype = tensor->dtype();
     switch (dtype) {
       case DT_INT32: {
-        int32_t value;
+        int32 value;
         if (!strings::safe_strto32(token.c_str(), &value)) {
           valid_ = false;
           return errors::InvalidArgument("Field ", token, " in line ", next_id_,
                                          " is not a valid int32.");
         }
-        tensor->flat<int32>()(0) = value + offset_;
+        tensor->flat<int32>()(0) = value;
       } break;
       case DT_INT64: {
-        int64_t value;
+        int64 value;
         if (!strings::safe_strto64(token.c_str(), &value)) {
           valid_ = false;
           return errors::InvalidArgument("Field ", token, " in line ", next_id_,
                                          " is not a valid int64.");
         }
-        tensor->flat<int64_t>()(0) = value;
+        tensor->flat<int64>()(0) = value;
       } break;
       case DT_FLOAT: {
         float value;
@@ -258,13 +245,13 @@ class TextFileLineIterator
         return errors::InvalidArgument("Data type ", DataTypeString(dtype),
                                        " not supported.");
     }
-    return OkStatus();
+    return Status::OK();
   }
 
   TF_DISALLOW_COPY_AND_ASSIGN(TextFileLineIterator);
 };
 
-Status GetTableHandle(StringPiece input_name, OpKernelContext* ctx,
+Status GetTableHandle(const string& input_name, OpKernelContext* ctx,
                       string* container, string* table_handle) {
   {
     mutex* mu;
@@ -281,40 +268,30 @@ Status GetTableHandle(StringPiece input_name, OpKernelContext* ctx,
     *container = h(0);
     *table_handle = h(1);
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 }  // namespace
 
-Status GetResourceLookupTable(StringPiece input_name, OpKernelContext* ctx,
-                              LookupInterface** table) {
-  const Tensor* handle_tensor;
-  TF_RETURN_IF_ERROR(ctx->input(input_name, &handle_tensor));
-  const ResourceHandle& handle = handle_tensor->scalar<ResourceHandle>()();
-  return LookupResource(ctx, handle, table);
-}
-
-Status GetReferenceLookupTable(StringPiece input_name, OpKernelContext* ctx,
-                               LookupInterface** table) {
+Status GetLookupTable(const string& input_name, OpKernelContext* ctx,
+                      LookupInterface** table) {
   string container;
   string table_handle;
-  TF_RETURN_IF_ERROR(
-      GetTableHandle(input_name, ctx, &container, &table_handle));
-  return ctx->resource_manager()->Lookup(container, table_handle, table);
-}
-
-Status GetLookupTable(StringPiece input_name, OpKernelContext* ctx,
-                      LookupInterface** table) {
   DataType handle_dtype;
   TF_RETURN_IF_ERROR(ctx->input_dtype(input_name, &handle_dtype));
   if (handle_dtype == DT_RESOURCE) {
-    return GetResourceLookupTable(input_name, ctx, table);
+    ResourceHandle handle;
+    TF_RETURN_IF_ERROR(HandleFromInput(ctx, input_name, &handle));
+    return LookupResource(ctx, handle, table);
   } else {
-    return GetReferenceLookupTable(input_name, ctx, table);
+    TF_RETURN_IF_ERROR(
+        GetTableHandle(input_name, ctx, &container, &table_handle));
+    return ctx->resource_manager()->Lookup(container, table_handle, table);
   }
 }
 
-Status GetInitializableLookupTable(StringPiece input_name, OpKernelContext* ctx,
+Status GetInitializableLookupTable(const string& input_name,
+                                   OpKernelContext* ctx,
                                    InitializableLookupTable** table) {
   LookupInterface* lookup_table;
   DataType handle_dtype;
@@ -343,7 +320,7 @@ Status GetInitializableLookupTable(StringPiece input_name, OpKernelContext* ctx,
                                      " is not initializable");
     }
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 Status CheckTableDataTypes(const LookupInterface& table, DataType key_dtype,
@@ -355,24 +332,14 @@ Status CheckTableDataTypes(const LookupInterface& table, DataType key_dtype,
         DataTypeString(table.key_dtype()), "-",
         DataTypeString(table.value_dtype()), " for table ", table_name);
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 // Helper function to initialize an InitializableLookupTable from a text file.
-Status InitializeTableFromTextFile(const string& filename, int64_t vocab_size,
-                                   char delimiter, int32_t key_index,
-                                   int32_t value_index, int64_t offset,
-                                   Env* env, InitializableLookupTable* table) {
-  return InitializeTableFromTextFile(filename, vocab_size, delimiter, key_index,
-                                     value_index, offset, env,
-                                     /*serializer=*/nullptr, table);
-}
-
-Status InitializeTableFromTextFile(
-    const string& filename, int64_t vocab_size, char delimiter,
-    int32_t key_index, int32_t value_index, int64_t offset, Env* env,
-    std::unique_ptr<InitializableLookupTable::InitializerSerializer> serializer,
-    InitializableLookupTable* table) {
+Status InitializeTableFromTextFile(const string& filename, int64 vocab_size,
+                                   char delimiter, int32 key_index,
+                                   int32 value_index, Env* env,
+                                   InitializableLookupTable* table) {
   if (key_index == kLineNumber && table->key_dtype() != DT_INT64) {
     return errors::InvalidArgument(
         "Key index for line number requires table key dtype of int64, got ",
@@ -391,27 +358,24 @@ Status InitializeTableFromTextFile(
         "Value index for line number requires table value dtype of int64, got ",
         DataTypeString(table->value_dtype()));
   }
-  if (value_index == kWholeLine && !DataTypeIsInteger(value_dtype) &&
-      value_dtype != DT_STRING) {
+  if (value_index == kWholeLine && value_dtype != DT_STRING) {
     return errors::InvalidArgument(
-        "Value index for whole line requires table value dtype of integer or "
-        "string, got ",
+        "Value index for whole line requires table value dtype of string, got ",
         DataTypeString(table->value_dtype()));
   }
 
   TextFileLineIterator iter;
   TF_RETURN_IF_ERROR(iter.Init(filename, vocab_size, delimiter, key_dtype,
-                               key_index, value_dtype, value_index, offset,
-                               env));
+                               key_index, value_dtype, value_index, env));
   // For initialization from files, ignore if the table is already
   // initialized. The table shared name should contain the filename to
   // avoid trying to initialize the same table from the same file at the same
   // time.
-  Status s = table->Initialize(iter, std::move(serializer));
+  Status s = table->Initialize(iter);
   if (errors::IsFailedPrecondition(s) && table->is_initialized()) {
     LOG(INFO) << "Table trying to initialize from file " << filename
               << " is already initialized.";
-    return OkStatus();
+    return Status::OK();
   }
   return s;
 }

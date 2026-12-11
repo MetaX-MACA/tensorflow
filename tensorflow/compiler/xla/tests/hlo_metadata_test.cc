@@ -22,8 +22,6 @@ limitations under the License.
 namespace xla {
 namespace {
 
-using ::testing::StrEq;
-
 class HloMetadataTest : public LocalClientTestBase {
  protected:
   HloMetadataTest() {
@@ -48,19 +46,17 @@ TEST_F(HloMetadataTest, MetadataPropagation) {
 
   Shape argument_layout = ShapeUtil::MakeShape(F32, {});
   TF_ASSERT_OK_AND_ASSIGN(
-      auto executables,
-      local_client_->Compile(builder.Build().value(),
+      std::unique_ptr<LocalExecutable> executable,
+      local_client_->Compile(builder.Build().ValueOrDie(),
                              {&argument_layout, &argument_layout},
                              ExecutableBuildOptions()));
 
-  auto instruction = executables[0]
-                         ->executable()
+  auto instruction = executable->executable()
                          ->module()
                          .entry_computation()
                          ->root_instruction();
-  EXPECT_THAT(instruction->metadata().op_type(), StrEq("add"));
-  EXPECT_THAT(instruction->metadata().op_name(), StrEq("my_sum_op"));
-  EXPECT_NE(instruction->metadata().logical_creation_pass_id(), 0);
+  EXPECT_EQ("add", instruction->metadata().op_type());
+  EXPECT_EQ("my_sum_op", instruction->metadata().op_name());
 }
 
 TEST_F(HloMetadataTest, MetadataClearing) {
@@ -71,19 +67,21 @@ TEST_F(HloMetadataTest, MetadataClearing) {
   BuildAddComputation(&builder);
 
   Shape argument_layout = ShapeUtil::MakeShape(F32, {});
-  TF_ASSERT_OK_AND_ASSIGN(
-      auto executables,
-      local_client_->Compile(builder.Build().value(),
-                             {&argument_layout, &argument_layout},
-                             ExecutableBuildOptions()));
+  auto executable_status = local_client_->Compile(
+      builder.Build().ValueOrDie(), {&argument_layout, &argument_layout},
+      ExecutableBuildOptions());
+  ASSERT_IS_OK(executable_status);
 
-  auto instruction = executables[0]
-                         ->executable()
+  std::unique_ptr<LocalExecutable> executable =
+      executable_status.ConsumeValueOrDie();
+
+  auto instruction = executable->executable()
                          ->module()
                          .entry_computation()
                          ->root_instruction();
-  EXPECT_THAT(instruction->metadata().op_type(), StrEq(""));
-  EXPECT_THAT(instruction->metadata().op_name(), StrEq(""));
+  // We expect these to be empty (no metadata set).
+  EXPECT_EQ("", instruction->metadata().op_type());
+  EXPECT_EQ("", instruction->metadata().op_name());
 }
 
 }  // namespace

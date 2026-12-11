@@ -48,7 +48,6 @@ limitations under the License.
 #include "tensorflow/core/lib/strings/str_util.h"
 #include "tensorflow/core/platform/macros.h"
 #include "tensorflow/core/platform/mutex.h"
-#include "tensorflow/core/platform/regexp.h"
 #include "tensorflow/core/platform/types.h"
 #include "tensorflow/core/protobuf/cluster.pb.h"
 #include "tensorflow/core/protobuf/master.pb.h"
@@ -59,7 +58,7 @@ limitations under the License.
 namespace tensorflow {
 
 namespace {
-constexpr char kGrpcPrefixRegex[] = "^grpc.*://";
+const char* const kGrpcProtocol = "grpc://";
 }  // namespace
 
 Master::Master(MasterEnv* env, double session_gc_seconds)
@@ -67,11 +66,10 @@ Master::Master(MasterEnv* env, double session_gc_seconds)
       last_1000_steps_(1000),
       step_count_(0),
       session_gc_seconds_(session_gc_seconds),
-      recent_request_ids_(10000, env_->experimental_num_shards) {
+      recent_request_ids_(10000) {
   // Right now, a master service must be co-located with a device.
   // Otherwise, fetches do not work.
   CHECK(!env->local_devices.empty());
-  DCHECK_GT(env_->experimental_num_shards, 0);
 
   if (session_gc_seconds_ > 0.0) {
     gc_thread_ = env_->env->StartThread(ThreadOptions(), "TF_master_GC",
@@ -100,11 +98,10 @@ void Master::GC() {
       break;
     }
     std::vector<string> handles;
-    const int64_t num_micros =
-        static_cast<int64_t>(session_gc_seconds_ * 1000000);
+    const int64 num_micros = static_cast<int64>(session_gc_seconds_ * 1000000);
     for (const auto& entry : sessions_) {
-      int64_t lat = entry.second->last_access_time_usec();
-      if (static_cast<int64_t>(env->NowMicros()) - lat > num_micros) {
+      int64 lat = entry.second->last_access_time_usec();
+      if (static_cast<int64>(env->NowMicros()) - lat > num_micros) {
         handles.push_back(entry.first);
         auto* sess = entry.second;
         SchedClosure([this, sess]() {
@@ -143,7 +140,7 @@ class DeviceFinder {
     finder.Start();
     TF_RETURN_IF_ERROR(finder.Wait());
     finder.GetRemoteDevices(env->local_devices, out_remote);
-    return OkStatus();
+    return Status::OK();
   }
 
   static void GetRemoteWorkers(
@@ -236,8 +233,6 @@ class DeviceFinder {
   }
 
   void Start() {
-    LOG(INFO) << "Scanning workers for devices: " << targets_.size()
-              << " total workers";
     {
       mutex_lock l(mu_);
       num_pending_ = targets_.size();
@@ -246,14 +241,13 @@ class DeviceFinder {
       }
     }
     // Talk to all workers to get the list of available devices.
+    using std::placeholders::_1;
+    using std::placeholders::_2;
     for (size_t i = 0; i < targets_.size(); ++i) {
       // TODO(mrry): Propagate a timeout here, since `this->WhenFound()` may
       // never be called.
-      NewRemoteDevices(
-          env_->env, worker_cache_, targets_[i],
-          [this, i](const Status& s, std::vector<Device*>* devices) {
-            WhenFound(i, s, devices);
-          });
+      NewRemoteDevices(env_->env, worker_cache_, targets_[i],
+                       std::bind(&ME::WhenFound, this, i, _1, _2));
     }
   }
 
@@ -304,14 +298,14 @@ class DeviceFinder {
   std::vector<DeviceNameUtils::ParsedName> filters_;
 
   mutex mu_;
-  int num_pending_ TF_GUARDED_BY(mu_);
+  int num_pending_ GUARDED_BY(mu_);
   condition_variable pending_zero_;
-  std::vector<Device*> found_ TF_GUARDED_BY(mu_);
+  std::vector<Device*> found_ GUARDED_BY(mu_);
   // List of targets to be contacted by this DeviceFinder. The
   // respective `bool` in `seen_targets_` indicates whether we have
   // heard from this target or not.
   std::vector<string> targets_;
-  std::vector<bool> seen_targets_ TF_GUARDED_BY(mu_);
+  std::vector<bool> seen_targets_ GUARDED_BY(mu_);
   Status status_;
 
   void WhenFound(int target_index, const Status& s,
@@ -363,6 +357,8 @@ void Master::CreateSession(const CreateSessionRequest* req,
   SchedClosure([this, req, resp, done]() {
     Status status;
     WorkerCacheFactoryOptions worker_cache_factory_options;
+    string grpc_protocol("grpc");
+    worker_cache_factory_options.protocol = &grpc_protocol;
     auto call_done = gtl::MakeCleanup([&status, &done] { done(status); });
     status = ValidateExternalGraphDefSyntax(req->graph_def());
     if (!status.ok()) return;
@@ -378,23 +374,28 @@ void Master::CreateSession(const CreateSessionRequest* req,
     std::unique_ptr<std::vector<std::unique_ptr<Device>>> remote_devices(
         new std::vector<std::unique_ptr<Device>>());
 
-    const ClusterDef& cluster_def = req->config().cluster_def();
-    if (!cluster_def.job().empty()) {
-      worker_cache_factory_options.cluster_def = &cluster_def;
-      // If the target starts with gRPC protocol prefix, remove the prefix
-      string normalized_string(req->target());
-      RE2::Replace(&normalized_string, kGrpcPrefixRegex, "");
+    if (req->config().has_cluster_def()) {
+      worker_cache_factory_options.cluster_def = &req->config().cluster_def();
 
       // Set the server_def's job_name and task_index fields.
-      for (auto&& job : cluster_def.job()) {
+      string normalized_string;
+      string grpc_protocol(kGrpcProtocol);
+      if (req->target().compare(0, grpc_protocol.length(), grpc_protocol) ==
+          0) {
+        normalized_string =
+            req->target().substr(grpc_protocol.length(), string::npos);
+      } else {
+        normalized_string = req->target();
+      }
+      for (auto&& job : req->config().cluster_def().job()) {
         for (auto&& task : job.tasks()) {
           if (task.second == normalized_string) {
             if (worker_cache_factory_options.job_name != nullptr) {
               status = errors::InvalidArgument(
                   "Found multiple matching tasks that correspond to "
                   "to the master. Master target: '",
-                  req->target(),
-                  "'. ClusterDef: ", cluster_def.ShortDebugString());
+                  req->target(), "'. ClusterDef: ",
+                  req->config().cluster_def().ShortDebugString());
               LOG(ERROR) << status;
               return;
             }
@@ -413,7 +414,7 @@ void Master::CreateSession(const CreateSessionRequest* req,
           }
         }
       }
-      worker_cache_factory_options.rpc_options = &req->config().rpc_options();
+
       // Create the worker cache from the computed server_def.
       status = env_->worker_cache_factory(worker_cache_factory_options,
                                           &worker_cache);
@@ -462,11 +463,7 @@ void Master::CreateSession(const CreateSessionRequest* req,
                                        << "CPU:0 device?";
 
     SessionOptions options;
-    options.target = req->target();
     options.config = req->config();
-    // Disable optimizations for static graph to allow calls to Session::Extend.
-    options.config.mutable_experimental()
-        ->set_disable_optimize_for_static_graph(true);
 
     std::vector<string> filtered_worker_list;
     DeviceFinder::GetRemoteWorkers(req->config().device_filters(), env_,
@@ -479,7 +476,7 @@ void Master::CreateSession(const CreateSessionRequest* req,
     GraphDef* gdef =
         const_cast<CreateSessionRequest*>(req)->mutable_graph_def();
 
-    status = session->Create(std::move(*gdef), cluster_def);
+    status = session->Create(std::move(*gdef), worker_cache_factory_options);
     if (!status.ok()) {
       session->Close().IgnoreError();
       session->Unref();
@@ -692,11 +689,13 @@ void Master::MakeCallable(const MakeCallableRequest* req,
     return;
   }
 
-  SchedClosure([session, req, resp, done = std::move(done)]() {
-    Status s = session->MakeCallable(*req, resp);
-    session->Unref();
-    done(s);
-  });
+  SchedClosure(std::bind(
+      [session, req, resp](MyClosure done) {
+        Status s = session->MakeCallable(*req, resp);
+        session->Unref();
+        done(s);
+      },
+      std::move(done)));
 }
 
 void Master::RunCallable(CallOptions* opts, const RunCallableRequest* req,
@@ -713,11 +712,13 @@ void Master::RunCallable(CallOptions* opts, const RunCallableRequest* req,
     return;
   }
 
-  SchedClosure([session, opts, req, resp, done = std::move(done)]() {
-    Status s = session->RunCallable(opts, *req, resp);
-    session->Unref();
-    done(s);
-  });
+  SchedClosure(std::bind(
+      [session, opts, req, resp](MyClosure done) {
+        Status s = session->RunCallable(opts, *req, resp);
+        session->Unref();
+        done(s);
+      },
+      std::move(done)));
 }
 
 void Master::ReleaseCallable(const ReleaseCallableRequest* req,
@@ -728,11 +729,13 @@ void Master::ReleaseCallable(const ReleaseCallableRequest* req,
     return;
   }
 
-  SchedClosure([session, req, resp, done = std::move(done)]() {
-    Status s = session->ReleaseCallable(*req, resp);
-    session->Unref();
-    done(s);
-  });
+  SchedClosure(std::bind(
+      [session, req, resp](MyClosure done) {
+        Status s = session->ReleaseCallable(*req, resp);
+        session->Unref();
+        done(s);
+      },
+      std::move(done)));
 }
 
 }  // end namespace tensorflow

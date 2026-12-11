@@ -15,24 +15,25 @@ limitations under the License.
 
 #include "tensorflow/compiler/xla/service/cpu/ir_emission_utils.h"
 
-#include "tensorflow/compiler/xla/hlo/ir/hlo_module.h"
 #include "tensorflow/compiler/xla/layout_util.h"
 #include "tensorflow/compiler/xla/service/cpu/cpu_runtime.h"
+#include "tensorflow/compiler/xla/service/hlo_module.h"
 #include "tensorflow/compiler/xla/shape_util.h"
 #include "tensorflow/compiler/xla/window_util.h"
 
 namespace xla {
 namespace cpu {
 
-int64_t GetMinimumAlignmentForArray(
+int64 GetMinimumAlignmentForArray(
     const Shape& shape, const TargetMachineFeatures& target_machine_features) {
-  CHECK(LayoutUtil::IsDenseArray(shape));
+  CHECK(shape.IsArray());
+  CHECK(!LayoutUtil::HasLayout(shape) || LayoutUtil::IsDense(shape.layout()));
 
   // We don't require a layout to be set on `shape`.  This only works on CPU
   // because we don't pad our tensors or otherwise have complicated data tiling
   // schemes.
 
-  int64_t allocation_size_bytes =
+  int64 allocation_size_bytes =
       ShapeUtil::ElementsIn(shape) *
       ShapeUtil::ByteSizeOfPrimitiveType(shape.element_type());
   return target_machine_features.minimum_alignment_for_allocation(
@@ -81,13 +82,14 @@ bool PotentiallyImplementedAsEigenConvolution(
 
   const ConvolutionDimensionNumbers& dnums =
       convolution.convolution_dimension_numbers();
-  // Only 1D through 3D convolutions are supported at the moment.
-  const int64_t num_spatial_dims = dnums.output_spatial_dimensions_size();
-  if (num_spatial_dims < 1 || num_spatial_dims > 3) {
+  // Only 1D and 2D convolutions are supported at the moment.
+  // TODO(b/32897908): add an optimized implementation for 3D convolution.
+  const int64 num_spatial_dims = dnums.output_spatial_dimensions_size();
+  if (num_spatial_dims > 2) {
     return false;
   }
 
-  for (int64_t i = 0; i < num_spatial_dims; ++i) {
+  for (int64 i = 0; i < num_spatial_dims; ++i) {
     if (dnums.input_spatial_dimensions(i) != i + 1) {
       return false;
     }

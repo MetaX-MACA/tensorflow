@@ -12,9 +12,6 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
-
-#define EIGEN_USE_THREADS
-
 #include "tensorflow/core/kernels/data/optional_ops.h"
 
 #include "tensorflow/core/common_runtime/dma_helper.h"
@@ -50,7 +47,7 @@ static Status OptionalDeviceCopy(
   } else {
     *to = from;
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 #define REGISTER_OPTIONAL_COPY(DIRECTION)               \
@@ -102,14 +99,14 @@ void OptionalGetValueOp::Compute(OpKernelContext* ctx) {
   OP_REQUIRES_OK(ctx, ctx->input("optional", &optional_input));
   OP_REQUIRES(ctx, TensorShapeUtils::IsScalar(optional_input->shape()),
               errors::InvalidArgument(
-                  "Input to OptionalGetValue must be a scalar tensor "
+                  "Input to OptionalHasValue must be a scalar tensor "
                   "containing an OptionalVariant object."));
   const OptionalVariant* optional =
       optional_input->scalar<Variant>()().get<OptionalVariant>();
   OP_REQUIRES(
       ctx, optional != nullptr,
       errors::InvalidArgument(
-          "Input to OptionalGetValue must be an OptionalVariant object."));
+          "Input to OptionalHasValue must be an OptionalVariant object."));
   OP_REQUIRES(
       ctx, optional->has_value(),
       errors::InvalidArgument("The given optional does not have a value."));
@@ -144,7 +141,7 @@ Status WriteOptionalWithValueToOutput(OpKernelContext* ctx, int output_index,
   TF_RETURN_IF_ERROR(ctx->allocate_output(output_index, TensorShape({}),
                                           &variant_t, cpu_alloc));
   variant_t->scalar<Variant>()() = v;
-  return OkStatus();
+  return Status::OK();
 }
 
 Status WriteOptionalNoneToOutput(OpKernelContext* ctx, int output_index) {
@@ -155,7 +152,7 @@ Status WriteOptionalNoneToOutput(OpKernelContext* ctx, int output_index) {
   TF_RETURN_IF_ERROR(ctx->allocate_output(output_index, TensorShape({}),
                                           &variant_t, cpu_alloc));
   variant_t->scalar<Variant>()() = v;
-  return OkStatus();
+  return Status::OK();
 }
 
 namespace {

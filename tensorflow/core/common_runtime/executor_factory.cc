@@ -48,7 +48,7 @@ void ExecutorFactory::Register(const string& executor_type,
 
 namespace {
 const string RegisteredFactoriesErrorMessageLocked()
-    TF_SHARED_LOCKS_REQUIRED(executor_factory_lock) {
+    SHARED_LOCKS_REQUIRED(executor_factory_lock) {
   std::vector<string> factory_types;
   for (const auto& executor_factory : *executor_factories()) {
     factory_types.push_back(executor_factory.first);
@@ -70,11 +70,12 @@ Status ExecutorFactory::GetFactory(const string& executor_type,
   }
 
   *out_factory = iter->second;
-  return OkStatus();
+  return Status::OK();
 }
 
 Status NewExecutor(const string& executor_type,
-                   const LocalExecutorParams& params, const Graph& graph,
+                   const LocalExecutorParams& params,
+                   std::unique_ptr<const Graph> graph,
                    std::unique_ptr<Executor>* out_executor) {
   ExecutorFactory* factory = nullptr;
   TF_RETURN_IF_ERROR(ExecutorFactory::GetFactory(executor_type, &factory));

@@ -20,9 +20,6 @@ limitations under the License.
 namespace tensorflow {
 namespace fuzzing {
 
-// Don't generate tensors that are too large as we don't test that branch here
-constexpr size_t kMaxSize = 1024;
-
 class FuzzOneHot : public FuzzSession {
   void BuildGraph(const Scope& scope) override {
     auto input =
@@ -36,27 +33,22 @@ class FuzzOneHot : public FuzzSession {
   }
 
   void FuzzImpl(const uint8_t* data, size_t size) override {
-    int64_t input_size;
-    int32_t depth;
+    int64 input_size;
+    int32 depth;
     uint8 on, off;
     const uint8_t* input_data;
 
     if (size > 3) {
-      // Since we only care about the one hot decoding and not about the size of
-      // the tensor, limit `size` to at most `kMaxSize`.
-      if (size > kMaxSize) {
-        size = kMaxSize;
-      }
       depth = static_cast<int32>(data[0]);
       on = data[1];
       off = data[2];
-      input_size = static_cast<int64_t>(size - 3);
+      input_size = static_cast<int64>(size - 3);
       input_data = data + 3;
     } else {
       depth = 1;
       on = 1;
       off = 0;
-      input_size = static_cast<int64_t>(size);
+      input_size = static_cast<int64>(size);
       input_data = data;
     }
 

@@ -19,7 +19,7 @@ limitations under the License.
 #include "absl/types/span.h"
 #include "tensorflow/compiler/xla/client/xla_builder.h"
 #include "tensorflow/compiler/xla/client/xla_computation.h"
-#include "tensorflow/core/platform/statusor.h"
+#include "tensorflow/compiler/xla/statusor.h"
 
 namespace tensorflow {
 
@@ -36,7 +36,11 @@ xla::XlaOp PrependZerosInMajorDims(xla::XlaOp x,
 // Returns a integer scalar constant of 'type' with 'value'.
 // If 'type' is complex, returns a real value with zero imaginary component.
 xla::XlaOp IntegerLiteral(xla::XlaBuilder* builder, xla::PrimitiveType type,
-                          int64_t value);
+                          int64 value);
+
+// Returns the concatenation of `xs` and `ys`.
+std::vector<int64> ConcatVectors(absl::Span<const int64> xs,
+                                 absl::Span<const int64> ys);
 
 }  // namespace tensorflow
 

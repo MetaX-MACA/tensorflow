@@ -13,35 +13,26 @@
 # limitations under the License.
 # ==============================================================================
 """Tests for `tf.data.Dataset.from_tensor_slices()."""
-import collections
+from __future__ import absolute_import
+from __future__ import division
+from __future__ import print_function
 
-from absl.testing import parameterized
 import numpy as np
 
-from tensorflow.python.data.experimental.ops import random_access
-from tensorflow.python.data.kernel_tests import checkpoint_test_base
 from tensorflow.python.data.kernel_tests import test_base
 from tensorflow.python.data.ops import dataset_ops
-from tensorflow.python.data.ops import options as options_lib
-from tensorflow.python.framework import combinations
 from tensorflow.python.framework import dtypes
 from tensorflow.python.framework import errors
 from tensorflow.python.framework import sparse_tensor
 from tensorflow.python.framework import tensor_shape
+from tensorflow.python.framework import test_util
 from tensorflow.python.ops.ragged import ragged_factory_ops
 from tensorflow.python.platform import test
 
 
-class FromTensorSlicesTest(test_base.DatasetTestBase, parameterized.TestCase):
+@test_util.run_all_in_graph_and_eager_modes
+class FromTensorSlicesTest(test_base.DatasetTestBase):
 
-  @combinations.generate(test_base.default_test_combinations())
-  def testFromTensorSlicesEmptyComponent(self):
-    components = ()
-
-    with self.assertRaises(ValueError):
-      dataset_ops.Dataset.from_tensor_slices(components)
-
-  @combinations.generate(test_base.default_test_combinations())
   def testFromTensorSlices(self):
     """Test a dataset that represents the slices from a tuple of tensors."""
     components = (
@@ -64,25 +55,12 @@ class FromTensorSlicesTest(test_base.DatasetTestBase, parameterized.TestCase):
     with self.assertRaises(errors.OutOfRangeError):
       results = self.evaluate(get_next())
 
-  @combinations.generate(test_base.default_test_combinations())
   def testFromTensorSlicesDataset(self):
     dss = [dataset_ops.Dataset.range(10) for _ in range(10)]
     ds = dataset_ops.Dataset.from_tensor_slices(dss)
     ds = ds.flat_map(lambda x: x)
     self.assertDatasetProduces(ds, expected_output=list(range(10)) * 10)
 
-  @combinations.generate(test_base.default_test_combinations())
-  def testFromTensorSlicesDatasetOfOrderedDict(self):
-    dss = [dataset_ops.Dataset.range(10).map(
-        lambda x: collections.OrderedDict([("x", x)])) for _ in range(10)]
-    ds = dataset_ops.Dataset.from_tensor_slices(dss)
-    ds = ds.flat_map(lambda x: x)
-    self.assertDatasetProduces(
-        ds,
-        expected_output=[collections.OrderedDict([("x", x)])
-                         for x in list(range(10)) * 10])
-
-  @combinations.generate(test_base.default_test_combinations())
   def testFromTensorSlicesDatasetInFunction(self):
     dss = [dataset_ops.Dataset.range(10) for _ in range(10)]
     ds = dataset_ops.Dataset.from_tensors(dss)
@@ -90,7 +68,6 @@ class FromTensorSlicesTest(test_base.DatasetTestBase, parameterized.TestCase):
     ds = ds.flat_map(lambda x: x)
     self.assertDatasetProduces(ds, expected_output=list(range(10)) * 10)
 
-  @combinations.generate(test_base.default_test_combinations())
   def testFromTensorSlicesSparse(self):
     """Test a dataset that represents the slices from a tuple of tensors."""
     components = (sparse_tensor.SparseTensorValue(
@@ -136,7 +113,6 @@ class FromTensorSlicesTest(test_base.DatasetTestBase, parameterized.TestCase):
     ]
     self.assertDatasetProduces(dataset, expected_output=expected)
 
-  @combinations.generate(test_base.default_test_combinations())
   def testFromTensorSlicesMixed(self):
     """Test a dataset that represents the slices from a tuple of tensors."""
     components = (np.tile(np.array([[1], [2], [3]]), 20),
@@ -192,7 +168,6 @@ class FromTensorSlicesTest(test_base.DatasetTestBase, parameterized.TestCase):
     with self.assertRaises(errors.OutOfRangeError):
       self.evaluate(get_next())
 
-  @combinations.generate(test_base.default_test_combinations())
   def testFromTensorSlicesWithDict(self):
     components = {"foo": [1, 2, 3], "bar": [[4.0], [5.0], [6.0]]}
     dataset = dataset_ops.Dataset.from_tensor_slices(components)
@@ -212,7 +187,6 @@ class FromTensorSlicesTest(test_base.DatasetTestBase, parameterized.TestCase):
     with self.assertRaises(errors.OutOfRangeError):
       self.evaluate(get_next())
 
-  @combinations.generate(test_base.default_test_combinations())
   def testFromTensorSlicesRagged(self):
     components = (
         ragged_factory_ops.constant_value([[[0]], [[1]], [[2]]]),
@@ -227,7 +201,6 @@ class FromTensorSlicesTest(test_base.DatasetTestBase, parameterized.TestCase):
                  ragged_factory_ops.constant_value([[5]]))]
     self.assertDatasetProduces(dataset, expected_output=expected)
 
-  @combinations.generate(test_base.default_test_combinations())
   def testFromTensorSlicesMixedRagged(self):
     components = (np.tile(np.array([[1], [2], [3]]),
                           20), np.tile(np.array([[12], [13], [14]]),
@@ -282,7 +255,6 @@ class FromTensorSlicesTest(test_base.DatasetTestBase, parameterized.TestCase):
     with self.assertRaises(errors.OutOfRangeError):
       self.evaluate(get_next())
 
-  @combinations.generate(test_base.default_test_combinations())
   def testFromTensorSlicesWithUintDtypes(self):
     components = (
         np.tile(np.array([[0], [1]], dtype=np.uint8), 2),
@@ -297,111 +269,6 @@ class FromTensorSlicesTest(test_base.DatasetTestBase, parameterized.TestCase):
     self.assertEqual(expected_types,
                      dataset_ops.get_legacy_output_types(dataset))
     self.assertDatasetProduces(dataset, expected_output)
-
-
-class FromTensorSlicesRandomAccessTest(test_base.DatasetTestBase,
-                                       parameterized.TestCase):
-
-  @combinations.generate(test_base.default_test_combinations())
-  def testInvalidIndex(self):
-    dataset = dataset_ops.Dataset.from_tensor_slices([1, 2, 3])
-    with self.assertRaises(errors.OutOfRangeError):
-      self.evaluate(random_access.at(dataset, -1))
-    with self.assertRaises(errors.OutOfRangeError):
-      self.evaluate(random_access.at(dataset, 3))
-
-  @combinations.generate(test_base.default_test_combinations())
-  def testOneDimensionalArray(self):
-    tensor = [1, 2, 3]
-    dataset = dataset_ops.Dataset.from_tensor_slices(tensor)
-    for i in range(len(tensor)):
-      results = self.evaluate(random_access.at(dataset, i))
-      self.assertAllEqual(tensor[i], results)
-
-  @combinations.generate(test_base.default_test_combinations())
-  def testTwoDimensionalArray(self):
-    tensor = [[1, 2], [3, 4]]
-    dataset = dataset_ops.Dataset.from_tensor_slices(tensor)
-    for i in range(2):
-      results = self.evaluate(random_access.at(dataset, i))
-      self.assertAllEqual(tensor[i], results)
-
-  @combinations.generate(test_base.default_test_combinations())
-  def testMultipleComponents(self):
-    dataset = dataset_ops.Dataset.from_tensor_slices(([1, 2], [3, 4], [5, 6]))
-    self.assertEqual((1, 3, 5), self.evaluate(random_access.at(dataset, 0)))
-    self.assertEqual((2, 4, 6), self.evaluate(random_access.at(dataset, 1)))
-
-  @combinations.generate(test_base.default_test_combinations())
-  def testDictionary(self):
-    dataset = dataset_ops.Dataset.from_tensor_slices({"a": [1, 2], "b": [3, 4]})
-    self.assertEqual({
-        "a": 1,
-        "b": 3
-    }, self.evaluate(random_access.at(dataset, 0)))
-    self.assertEqual({
-        "a": 2,
-        "b": 4
-    }, self.evaluate(random_access.at(dataset, 1)))
-
-  @combinations.generate(test_base.default_test_combinations())
-  def testNumpy(self):
-    components = (
-        np.tile(np.array([[0], [1]], dtype=np.uint8), 2),
-        np.tile(np.array([[2], [256]], dtype=np.uint16), 2),
-        np.tile(np.array([[4], [65536]], dtype=np.uint32), 2),
-        np.tile(np.array([[8], [4294967296]], dtype=np.uint64), 2),
-    )
-    expected_output = [tuple([c[i] for c in components]) for i in range(2)]
-
-    dataset = dataset_ops.Dataset.from_tensor_slices(components)
-    for i in range(2):
-      result = self.evaluate(random_access.at(dataset, i))
-      self.assertAllEqual(expected_output[i], result)
-
-  @combinations.generate(test_base.default_test_combinations())
-  def testName(self):
-    dataset = dataset_ops.Dataset.from_tensor_slices([42],
-                                                     name="from_tensor_slices")
-    self.assertDatasetProduces(dataset, [42])
-
-
-class FromTensorSlicesCheckpointTest(checkpoint_test_base.CheckpointTestBase,
-                                     parameterized.TestCase):
-
-  def _build_tensor_slices_dataset(self, components, options=None):
-    dataset = dataset_ops.Dataset.from_tensor_slices(components)
-    if options:
-      dataset = dataset.with_options(options)
-    return dataset
-
-  @combinations.generate(
-      combinations.times(
-          test_base.default_test_combinations(),
-          checkpoint_test_base.default_test_combinations(),
-          combinations.combine(symbolic_checkpoint=[False, True])))
-  def test(self, verify_fn, symbolic_checkpoint):
-    # Equal length components
-    components = (np.tile(np.array([[1], [2], [3], [4]]),
-                          20), np.tile(np.array([[12], [13], [14], [15]]),
-                                       22), np.array([37.0, 38.0, 39.0, 40.0]))
-    options = options_lib.Options()
-    options.experimental_symbolic_checkpoint = symbolic_checkpoint
-    verify_fn(
-        self,
-        lambda: self._build_tensor_slices_dataset(components, options),
-        num_outputs=4)
-
-  @combinations.generate(
-      combinations.times(test_base.default_test_combinations(),
-                         checkpoint_test_base.default_test_combinations()))
-  def testDict(self, verify_fn):
-    dict_components = {"foo": [1, 2, 3], "bar": [[4.0], [5.0], [6.0]]}
-
-    verify_fn(
-        self,
-        lambda: self._build_tensor_slices_dataset(dict_components),
-        num_outputs=3)
 
 
 if __name__ == "__main__":

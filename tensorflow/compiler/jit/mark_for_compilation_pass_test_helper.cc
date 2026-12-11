@@ -14,11 +14,6 @@ limitations under the License.
 ==============================================================================*/
 
 #include "tensorflow/compiler/jit/mark_for_compilation_pass_test_helper.h"
-
-#include <memory>
-#include <vector>
-
-#include "tensorflow/compiler/jit/cluster_scoping_pass.h"
 #include "tensorflow/core/common_runtime/device_factory.h"
 #include "tensorflow/core/lib/gtl/cleanup.h"
 #include "tensorflow/core/public/session_options.h"
@@ -41,11 +36,6 @@ namespace tensorflow {
         ->mutable_optimizer_options()
         ->set_global_jit_level(OptimizerOptions::ON_2);
   }
-  if (!options.session_name.empty()) {
-    session_options.config.mutable_experimental()
-        ->mutable_session_metadata()
-        ->set_name(options.session_name);
-  }
 
   // Call AddDevices to register the XLA devices.
   //
@@ -58,17 +48,10 @@ namespace tensorflow {
   opt_options.graph = graph;
   opt_options.session_options = &session_options;
   opt_options.flib_def = flib_def;
-
-  if (options.enable_cluster_scoping) {
-    ClusterScopingPass cluster_scoping_pass;
-    TF_RETURN_IF_ERROR(cluster_scoping_pass.Run(opt_options));
-  }
-
-  MarkForCompilationPass mark_for_compilation_pass;
-  return mark_for_compilation_pass.RunForTest(
+  MarkForCompilationPass pass;
+  return pass.RunForTest(
       opt_options,
-      /*disable_deadness_analysis=*/options.disable_deadness_analysis,
-      /*deterministic_cluster_names=*/options.deterministic_cluster_names);
+      /*disable_deadness_analysis=*/options.disable_deadness_analysis);
 }
 
 /*static*/ Status MarkForCompilationPassTestHelper::MarkForCompilation(

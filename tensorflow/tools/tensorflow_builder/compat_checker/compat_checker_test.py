@@ -15,6 +15,10 @@
 # ==============================================================================
 """Tests for version compatibility checker for TensorFlow Builder."""
 
+from __future__ import absolute_import
+from __future__ import division
+from __future__ import print_function
+
 import os
 
 import unittest
@@ -84,7 +88,7 @@ class CompatCheckerTest(unittest.TestCase):
     # Make sure no warning or error messages are recorded.
     self.assertFalse(len(self.compat_checker.error_msg))
     # Make sure total # of successes match total # of configs.
-    cnt = len(list(USER_CONFIG_IN_RANGE.keys()))
+    cnt = len(USER_CONFIG_IN_RANGE.keys())
     self.assertEqual(len(self.compat_checker.successes), cnt)
 
   def testWithUserConfigNotInRange(self):
@@ -102,7 +106,7 @@ class CompatCheckerTest(unittest.TestCase):
     err_msg_list = self.compat_checker.failures
     self.assertTrue(len(err_msg_list))
     # Make sure total # of failures match total # of configs.
-    cnt = len(list(USER_CONFIG_NOT_IN_RANGE.keys()))
+    cnt = len(USER_CONFIG_NOT_IN_RANGE.keys())
     self.assertEqual(len(err_msg_list), cnt)
 
   def testWithUserConfigMissing(self):

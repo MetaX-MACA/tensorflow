@@ -15,9 +15,8 @@ limitations under the License.
 
 #include "tensorflow/compiler/xla/service/call_graph.h"
 
-#include "absl/container/flat_hash_set.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_computation.h"
 #include "tensorflow/compiler/xla/literal.h"
+#include "tensorflow/compiler/xla/service/hlo_computation.h"
 #include "tensorflow/compiler/xla/shape_util.h"
 #include "tensorflow/compiler/xla/status_macros.h"
 #include "tensorflow/compiler/xla/test.h"
@@ -25,7 +24,7 @@ limitations under the License.
 #include "tensorflow/compiler/xla/tests/hlo_test_base.h"
 #include "tensorflow/compiler/xla/util.h"
 #include "tensorflow/compiler/xla/xla_data.pb.h"
-#include "tensorflow/tsl/lib/core/status_test_util.h"
+#include "tensorflow/core/lib/core/status_test_util.h"
 
 namespace xla {
 namespace {
@@ -48,12 +47,12 @@ class CallGraphTest : public HloTestBase {
   // Build and return a computation which takes a scalar and maps (kMap) the
   // given computation to the value 'callsites' number of times.
   std::unique_ptr<HloComputation> MakeMappingComputation(
-      HloComputation* map_computation, int64_t callsites) {
+      HloComputation* map_computation, int64 callsites) {
     HloComputation::Builder builder(TestName() + ".MappingComputation");
     HloInstruction* param0 = builder.AddInstruction(
         HloInstruction::CreateParameter(0, kScalarShape, "param0"));
     HloInstruction* last_value = param0;
-    for (int64_t i = 0; i < callsites; ++i) {
+    for (int64 i = 0; i < callsites; ++i) {
       last_value = builder.AddInstruction(HloInstruction::CreateMap(
           kScalarShape, {last_value}, map_computation));
     }
@@ -63,13 +62,13 @@ class CallGraphTest : public HloTestBase {
   // Build and return a computation which takes a scalar and calls (kCall) the
   // given computation with value 'callsites' number of times.
   std::unique_ptr<HloComputation> MakeCallingComputation(
-      HloComputation* callee_computation, int64_t callsites,
-      const std::string& suffix = ".CallingComputation") {
+      HloComputation* callee_computation, int64 callsites,
+      const string& suffix = ".CallingComputation") {
     HloComputation::Builder builder(TestName() + suffix);
     HloInstruction* param0 = builder.AddInstruction(
         HloInstruction::CreateParameter(0, kScalarShape, "param0"));
     HloInstruction* last_value = param0;
-    for (int64_t i = 0; i < callsites; ++i) {
+    for (int64 i = 0; i < callsites; ++i) {
       last_value = builder.AddInstruction(HloInstruction::CreateCall(
           kScalarShape, {last_value}, callee_computation));
     }
@@ -109,7 +108,7 @@ TEST_F(CallGraphTest, SingletonComputation) {
   EXPECT_TRUE(node.callees().empty());
   EXPECT_TRUE(node.caller_callsites().empty());
   EXPECT_TRUE(node.callers().empty());
-  EXPECT_EQ(CallContext::kControlFlow, node.context());
+  EXPECT_EQ(CallContext::kSequential, node.context());
 }
 
 TEST_F(CallGraphTest, UnreachableComputation) {
@@ -127,13 +126,13 @@ TEST_F(CallGraphTest, UnreachableComputation) {
   const CallGraphNode& entry_node = call_graph->GetNode(entry_computation);
   EXPECT_EQ(entry_node.depth(), 0);
   EXPECT_EQ(entry_computation, entry_node.computation());
-  EXPECT_EQ(CallContext::kControlFlow, entry_node.context());
+  EXPECT_EQ(CallContext::kSequential, entry_node.context());
 
   const CallGraphNode& unreachable_node =
       call_graph->GetNode(unreachable_computation);
   EXPECT_EQ(unreachable_node.depth(), 0);
   EXPECT_EQ(unreachable_computation, unreachable_node.computation());
-  EXPECT_EQ(CallContext::kControlFlow, unreachable_node.context());
+  EXPECT_EQ(CallContext::kSequential, unreachable_node.context());
 }
 
 TEST_F(CallGraphTest, ParallelComputation) {
@@ -151,21 +150,19 @@ TEST_F(CallGraphTest, ParallelComputation) {
   const CallGraphNode& entry_node = call_graph->GetNode(entry_computation);
   EXPECT_EQ(entry_computation, entry_node.computation());
   EXPECT_EQ(entry_node.depth(), 0);
-  EXPECT_EQ(CallContext::kControlFlow, entry_node.context());
+  EXPECT_EQ(CallContext::kSequential, entry_node.context());
   EXPECT_EQ(5, entry_node.callsites().size());
   EXPECT_EQ(1, entry_node.callees().size());
   EXPECT_TRUE(entry_node.caller_callsites().empty());
-  EXPECT_TRUE(call_graph->GetComputationCallers(entry_computation).empty());
   EXPECT_TRUE(entry_node.callers().empty());
 
   const CallGraphNode& map_node = call_graph->GetNode(map_computation);
   EXPECT_EQ(map_computation, map_node.computation());
   EXPECT_EQ(map_node.depth(), 1);
-  EXPECT_EQ(CallContext::kEmbedded, map_node.context());
+  EXPECT_EQ(CallContext::kParallel, map_node.context());
   EXPECT_TRUE(map_node.callsites().empty());
   EXPECT_TRUE(map_node.callees().empty());
   EXPECT_EQ(5, map_node.caller_callsites().size());
-  EXPECT_EQ(5, call_graph->GetComputationCallers(map_computation).size());
   EXPECT_EQ(1, map_node.callers().size());
 }
 
@@ -187,20 +184,18 @@ TEST_F(CallGraphTest, SequentialComputations) {
 
   const CallGraphNode& entry_node = call_graph->GetNode(entry_computation);
   EXPECT_EQ(entry_computation, entry_node.computation());
-  EXPECT_EQ(CallContext::kControlFlow, entry_node.context());
+  EXPECT_EQ(CallContext::kSequential, entry_node.context());
   EXPECT_EQ(3, entry_node.callsites().size());
   EXPECT_EQ(1, entry_node.callees().size());
   EXPECT_TRUE(entry_node.caller_callsites().empty());
-  EXPECT_TRUE(call_graph->GetComputationCallers(entry_computation).empty());
   EXPECT_TRUE(entry_node.callers().empty());
 
   const CallGraphNode& called_node = call_graph->GetNode(called_computation);
   EXPECT_EQ(called_computation, called_node.computation());
-  EXPECT_EQ(CallContext::kControlFlow, called_node.context());
+  EXPECT_EQ(CallContext::kSequential, called_node.context());
   EXPECT_TRUE(called_node.callsites().empty());
   EXPECT_TRUE(called_node.callees().empty());
   EXPECT_EQ(3, called_node.caller_callsites().size());
-  EXPECT_EQ(3, call_graph->GetComputationCallers(called_computation).size());
   EXPECT_EQ(1, called_node.callers().size());
 }
 
@@ -234,14 +229,14 @@ TEST_F(CallGraphTest, ContextBothComputations) {
   EXPECT_EQ(call, call_callsite.instruction());
   EXPECT_THAT(call_callsite.called_computations(),
               UnorderedElementsAre(subcomputation));
-  EXPECT_EQ(CallContext::kControlFlow, call_callsite.context());
+  EXPECT_EQ(CallContext::kSequential, call_callsite.context());
   EXPECT_EQ(entry_node.GetCallSite(call), &call_callsite);
 
   const CallSite& map_callsite = entry_node.callsites()[1];
   EXPECT_EQ(map, map_callsite.instruction());
   EXPECT_THAT(map_callsite.called_computations(),
               UnorderedElementsAre(subcomputation));
-  EXPECT_EQ(CallContext::kEmbedded, map_callsite.context());
+  EXPECT_EQ(CallContext::kParallel, map_callsite.context());
   EXPECT_EQ(entry_node.GetCallSite(map), &map_callsite);
 
   const CallGraphNode& sub_node = call_graph->GetNode(subcomputation);
@@ -284,7 +279,7 @@ TEST_F(CallGraphTest, ComputationWithConditional) {
   EXPECT_EQ(conditional, conditional_callsite.instruction());
   EXPECT_THAT(conditional_callsite.called_computations(),
               UnorderedElementsAre(true_computation, false_computation));
-  EXPECT_EQ(CallContext::kControlFlow, conditional_callsite.context());
+  EXPECT_EQ(CallContext::kSequential, conditional_callsite.context());
   EXPECT_EQ(entry_node.GetCallSite(conditional), &conditional_callsite);
 
   const CallGraphNode& true_node = call_graph->GetNode(true_computation);
@@ -363,10 +358,11 @@ TEST_F(CallGraphTest, ComplexGraph) {
   // Entry computation has one while instruction calling two computations
   // (cond_computation and a_computation).
   ASSERT_EQ(1, entry_node.callsites().size());
-  auto called_computations = entry_node.callsites()[0].called_computations();
+  const std::vector<HloComputation*>& called_computations =
+      entry_node.callsites()[0].called_computations();
   EXPECT_THAT(called_computations,
               UnorderedElementsAre(cond_computation, a_computation));
-  EXPECT_EQ(CallContext::kControlFlow, entry_node.context());
+  EXPECT_EQ(CallContext::kSequential, entry_node.context());
 
   EXPECT_TRUE(c_node.callsites().empty());
   EXPECT_THAT(c_node.callers(),
@@ -378,12 +374,12 @@ TEST_F(CallGraphTest, ComplexGraph) {
   std::vector<const HloComputation*> visited;
   TF_ASSERT_OK(call_graph->VisitNodes([&visited](const CallGraphNode& node) {
     visited.push_back(node.computation());
-    return OkStatus();
+    return Status::OK();
   }));
   EXPECT_EQ(visited.size(), 5);
   // All values in visited should be unique.
   EXPECT_EQ(
-      absl::flat_hash_set<const HloComputation*>(visited.begin(), visited.end())
+      std::unordered_set<const HloComputation*>(visited.begin(), visited.end())
           .size(),
       5);
 
@@ -512,7 +508,7 @@ TEST_F(CallGraphTest, VisitSingletonComputation) {
   std::vector<HloComputation*> visited;
   TF_ASSERT_OK(call_graph->VisitNodes([&visited](const CallGraphNode& node) {
     visited.push_back(node.computation());
-    return OkStatus();
+    return Status::OK();
   }));
   EXPECT_THAT(visited, UnorderedElementsAre(computation));
 }
@@ -532,7 +528,7 @@ TEST_F(CallGraphTest, VisitUnreachableComputation) {
     TF_ASSERT_OK(call_graph->VisitNodes(
         [&visited](const CallGraphNode& node) {
           visited.push_back(node.computation());
-          return OkStatus();
+          return Status::OK();
         },
         /*visit_unreachable_nodes=*/false));
     EXPECT_EQ(visited.size(), 1);
@@ -545,7 +541,7 @@ TEST_F(CallGraphTest, VisitUnreachableComputation) {
     TF_ASSERT_OK(call_graph->VisitNodes(
         [&visited](const CallGraphNode& node) {
           visited.push_back(node.computation());
-          return OkStatus();
+          return Status::OK();
         },
         /*visit_unreachable_nodes=*/true));
     EXPECT_EQ(visited.size(), 2);
@@ -564,8 +560,9 @@ TEST_F(CallGraphTest, VisitWithError) {
       [](const CallGraphNode&) { return InternalError("Visitation failed"); });
 
   ASSERT_FALSE(status.ok());
-  ASSERT_EQ(status.code(), tsl::error::INTERNAL);
-  ASSERT_THAT(status.message(), ::testing::HasSubstr("Visitation failed"));
+  ASSERT_EQ(status.code(), tensorflow::error::INTERNAL);
+  ASSERT_THAT(status.error_message(),
+              ::testing::HasSubstr("Visitation failed"));
 }
 
 }  // namespace

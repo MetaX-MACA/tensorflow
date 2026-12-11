@@ -14,9 +14,12 @@
 # ==============================================================================
 """Tests for random-number generation ops in the XLA JIT compiler."""
 
+from __future__ import absolute_import
+from __future__ import division
+from __future__ import print_function
+
 import math
 
-from absl.testing import parameterized
 import numpy as np
 
 from tensorflow.compiler.tests import xla_test
@@ -28,7 +31,7 @@ from tensorflow.python.ops.distributions import special_math
 from tensorflow.python.platform import googletest
 
 
-class RandomOpsTest(xla_test.XLATestCase, parameterized.TestCase):
+class RandomOpsTest(xla_test.XLATestCase):
   """Test cases for random-number generating operators."""
 
   def _random_types(self):
@@ -69,36 +72,35 @@ class RandomOpsTest(xla_test.XLATestCase, parameterized.TestCase):
     for dtype in self._random_types() & self.float_types:
       self._testRngIsNotConstant(rng, dtype)
 
-  @parameterized.parameters({
-      'mean': 1.4,
-      'stddev': 1.2
-  }, {
-      'mean': 2.3,
-      'stddev': 2.0
-  })
-  def testRandomNormal(self, mean, stddev):
-    num_elts = 1000000
+  def testRandomNormalMean(self):
     for dtype in self._random_types() & self.float_types:
       with self.session():
         with self.test_scope():
-          normal = random_ops.random_normal([num_elts],
+          normal = random_ops.random_normal([1024],
                                             dtype=dtype,
-                                            mean=mean,
-                                            stddev=stddev)
-          self._checkTruncatedNormalIsInRange(
-              normal,
-              a=normal.dtype.min,
-              b=normal.dtype.max,
-              mu=mean,
-              sigma=stddev,
-              count=num_elts,
-              stat_test=True)
+                                            mean=1.4,
+                                            stddev=1.2)
+          mean = math_ops.reduce_mean(normal)
+          x = self.evaluate(mean)
+          self.assertAllClose(x, 1.4, rtol=1e-1, atol=1e-1)
+
+  def testRandomNormalVariance(self):
+    for dtype in self._random_types() & self.float_types:
+      with self.session():
+        with self.test_scope():
+          normal = random_ops.random_normal([1024],
+                                            dtype=dtype,
+                                            mean=2.3,
+                                            stddev=2.0)
+          variance = math_ops.reduce_variance(normal)
+          x = self.evaluate(variance)
+          self.assertAllClose(x, 4.0, rtol=1e-1, atol=1e-1)
 
   def testRandomUniformIsInRange(self):
     for dtype in self._random_types():
       # TODO (b/112272078): enable bfloat16 for CPU and GPU when the bug is
       # fixed.
-      if (self.device in ['XLA_GPU', 'XLA_CPU'
+      if (self.device in ["XLA_GPU", "XLA_CPU"
                          ]) and (dtype in [dtypes.bfloat16, dtypes.half]):
         continue
       with self.session():
@@ -106,9 +108,8 @@ class RandomOpsTest(xla_test.XLATestCase, parameterized.TestCase):
           x = random_ops.random_uniform(
               shape=[1000], dtype=dtype, minval=-2, maxval=33)
         y = self.evaluate(x)
-        msg = str(y) + str(dtype)
-        self.assertEqual((y >= -2).sum(), 1000, msg)
-        self.assertEqual((y < 33).sum(), 1000, msg)
+        self.assertTrue((y >= -2).sum() == 1000)
+        self.assertTrue((y < 33).sum() == 1000)
 
   def testTruncatedNormalIsNotConstant(self):
 
@@ -148,24 +149,20 @@ class RandomOpsTest(xla_test.XLATestCase, parameterized.TestCase):
     # Burkardt, John. "The Truncated Normal Distribution".
     # Department of Scientific Computing website. Florida State University.
     expected_mean = mu + (normal_pdf(alpha) - normal_pdf(beta)) / z * sigma
-    actual_mean = np.mean(y, dtype=np.float64)
-    if x.dtype == dtypes.bfloat16:
-      atol = rtol = 1e-1
-    else:
-      atol = rtol = 2e-2
-    self.assertAllClose(actual_mean, expected_mean, atol=atol, rtol=rtol)
+    actual_mean = np.mean(y)
+    self.assertAllClose(actual_mean, expected_mean, atol=2e-3, rtol=2e-3)
 
     expected_median = mu + probit(
         (normal_cdf(alpha) + normal_cdf(beta)) / 2.) * sigma
     actual_median = np.median(y)
-    self.assertAllClose(actual_median, expected_median, atol=atol, rtol=rtol)
+    self.assertAllClose(actual_median, expected_median, atol=1e-2)
 
     expected_variance = sigma**2 * (1 + (
         (alpha * normal_pdf(alpha) - beta * normal_pdf(beta)) / z) - (
             (normal_pdf(alpha) - normal_pdf(beta)) / z)**2)
-    actual_variance = np.var(y, dtype=np.float64)
+    actual_variance = np.var(y)
     self.assertAllClose(
-        actual_variance, expected_variance, atol=atol, rtol=rtol)
+        actual_variance, expected_variance, atol=2e-3, rtol=2e-3)
 
   def testTruncatedNormalIsInRange(self):
     count = 10000000
@@ -193,63 +190,15 @@ class RandomOpsTest(xla_test.XLATestCase, parameterized.TestCase):
         self._checkTruncatedNormalIsInRange(
             x, a=a, b=b, mu=mu, sigma=sigma, count=count, stat_test=stat_test)
 
-  def testParameterizedTruncatedNormalBroadcasting(self):
-    for dtype in self._random_types() & {np.float32, np.float64}:
-      with self.session():
-        with self.test_scope():
-          a = -1.
-          b = 1.
-          mu = 0.
-          sigma = 1.
-          count = 10000000
-          x = random_ops.parameterized_truncated_normal(
-              shape=[1, count],
-              dtype=dtype,
-              means=mu,
-              stddevs=sigma,
-              minvals=[a],
-              maxvals=[b])
-        self._checkTruncatedNormalIsInRange(
-            x, a=a, b=b, mu=mu, sigma=sigma, count=count, stat_test=True)
-
-  def testParameterizedTruncatedNormalBatched(self):
-    # TODO(b/112289993): Make this test work with dtype np.float64.
-    for dtype in self._random_types() & {np.float32}:
-      with self.session():
-        with self.test_scope():
-          count = 10000000
-          a = -100.
-          b = 100.
-          mu0 = 0.
-          mu1 = 1.
-          sigma = .1
-          x = random_ops.parameterized_truncated_normal(
-              shape=[2, count],
-              dtype=dtype,
-              means=[mu0, mu1],
-              stddevs=sigma,
-              minvals=[a],
-              maxvals=[b])
-        self._checkTruncatedNormalIsInRange(
-            x[0], a=a, b=b, mu=mu0, sigma=sigma, count=count, stat_test=True)
-        self._checkTruncatedNormalIsInRange(
-            x[1], a=a, b=b, mu=mu1, sigma=sigma, count=count, stat_test=True)
-
-  def testParameterizedTruncatedNormalIsInRangeCenter(self):
+  def testParameterizedTruncatedNormalIsInRange(self):
     count = 10000000
     self._implParameterizedTruncatedNormalIsInRange(
         a=-10, b=20, mu=5, sigma=5, count=count, stat_test=True)
-
-  def testParameterizedTruncatedNormalIsInRangeLeft(self):
-    count = 10000000
     # the region is on the left side of the parent normal distribution
     self._implParameterizedTruncatedNormalIsInRange(
         a=-10, b=-4, mu=0, sigma=1, count=count, stat_test=False)
     self._implParameterizedTruncatedNormalIsInRange(
         a=-np.infty, b=-4, mu=0, sigma=1, count=count, stat_test=False)
-
-  def testParameterizedTruncatedNormalIsInRangeRight(self):
-    count = 10000000
     # the region is on the right side of the parent normal distribution
     self._implParameterizedTruncatedNormalIsInRange(
         a=4, b=10, mu=0, sigma=1, count=count, stat_test=False)
@@ -278,12 +227,6 @@ class RandomOpsTest(xla_test.XLATestCase, parameterized.TestCase):
       # have all the values.
       self.assertAllEqual(len(result.flatten()), len(expected))
       self.assertAllEqual(set(result.flatten()), set(expected))
-
-  def testRandomShuffleInputRank0(self):
-    with self.session():
-      with self.test_scope():
-        shuffle = random_ops.random_shuffle(value=1e20)
-      self.evaluate(shuffle)
 
 
 if __name__ == '__main__':

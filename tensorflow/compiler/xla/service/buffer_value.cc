@@ -16,10 +16,12 @@ limitations under the License.
 #include "tensorflow/compiler/xla/service/buffer_value.h"
 
 #include <iosfwd>
-#include <ostream>
 
-#include "tensorflow/compiler/xla/hlo/ir/hlo_computation.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_instruction.h"
+#include "absl/strings/str_cat.h"
+#include "tensorflow/compiler/xla/service/hlo_computation.h"
+#include "tensorflow/compiler/xla/service/hlo_instruction.h"
+#include "tensorflow/compiler/xla/types.h"
+#include "tensorflow/core/platform/types.h"
 
 namespace xla {
 
@@ -31,6 +33,8 @@ BufferValue::BufferValue(HloInstruction* instruction, const ShapeIndex& index,
   is_tuple_ = shape.IsTuple();
 }
 
+BufferValue::~BufferValue() {}
+
 std::ostream& operator<<(std::ostream& out, const BufferValue& buffer) {
   out << buffer.ToString();
   return out;
@@ -39,9 +43,11 @@ std::ostream& operator<<(std::ostream& out, const BufferValue& buffer) {
 /*static*/ LogicalBufferProto::Location BufferValue::ToLocationProto(
     const HloInstruction& instruction, const ShapeIndex& index) {
   LogicalBufferProto::Location proto;
-  proto.set_instruction_id(instruction.unique_id());
-  absl::c_copy(index, tsl::protobuf::RepeatedFieldBackInserter(
-                          proto.mutable_shape_index()));
+  proto.set_computation_name(instruction.parent()->name());
+  proto.set_instruction_name(instruction.name());
+  for (const int64 index_entry : index) {
+    proto.add_shape_index(index_entry);
+  }
   return proto;
 }
 
@@ -53,7 +59,7 @@ LogicalBufferProto BufferValue::ToProto(const SizeFunction& size_fn) const {
       ToLocationProto(*instruction(), index());
   proto.mutable_defined_at()->Swap(&proto_location);
   if (has_color()) {
-    proto.set_color(color());
+    proto.set_color(color().value());
   }
   return proto;
 }

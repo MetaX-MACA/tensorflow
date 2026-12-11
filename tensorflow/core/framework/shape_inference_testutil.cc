@@ -14,10 +14,6 @@ limitations under the License.
 ==============================================================================*/
 #include "tensorflow/core/framework/shape_inference_testutil.h"
 
-#include <algorithm>
-#include <memory>
-#include <vector>
-
 #include "tensorflow/core/framework/node_def_util.h"
 #include "tensorflow/core/framework/op.h"
 #include "tensorflow/core/lib/gtl/map_util.h"
@@ -64,7 +60,7 @@ Status ShapeInferenceTestutil::InferShapes(ShapeInferenceTestOp op,
     }
   }
   shape_inference::InferenceContext c(
-      op.graph_def_version, op.node_def, op_reg_data->op_def, in_shapes,
+      op.graph_def_version, &op.node_def, op_reg_data->op_def, in_shapes,
       op.input_tensors, {}, std::move(input_resource_handle_shapes_and_types));
   TF_RETURN_IF_ERROR(c.construction_status());
   if (op_reg_data->shape_inference_fn == nullptr) {
@@ -202,7 +198,7 @@ Status ShapeInferenceTestutil::InferShapes(ShapeInferenceTestOp op,
         }
       } else {
         // Parse it as a value.
-        int64_t value = -1;
+        int64 value = -1;
         if (!strings::safe_strto64(expected_dim, &value)) {
           return Unknown(err_prefix, ": the expected dimension value '",
                          expected_dim, "' failed to parse as int64",
@@ -226,7 +222,7 @@ Status ShapeInferenceTestutil::InferShapes(ShapeInferenceTestOp op,
       }
     }
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 // static
@@ -235,7 +231,7 @@ Status ShapeInferenceTestutil::MakeShapeFromString(
     ShapeHandle* output) {
   if (spec == "?") {
     *output = manager->UnknownShape();
-    return OkStatus();
+    return Status::OK();
   }
 
   std::vector<DimensionHandle> dims;
@@ -248,7 +244,7 @@ Status ShapeInferenceTestutil::MakeShapeFromString(
     } else {
       scanner.RestartCapture().Many(strings::Scanner::DIGIT);
       StringPiece match;
-      int64_t dim_size = 0;
+      int64 dim_size = 0;
 
       if (!scanner.GetResult(nullptr, &match) ||
           !strings::safe_strto64(match, &dim_size)) {
@@ -270,7 +266,7 @@ Status ShapeInferenceTestutil::MakeShapeFromString(
   }
   *output = manager->MakeShape(dims);
 
-  return OkStatus();
+  return Status::OK();
 }
 
 }  // namespace shape_inference

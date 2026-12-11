@@ -15,16 +15,17 @@ limitations under the License.
 
 #include "tensorflow/compiler/xla/service/channel_tracker.h"
 
-#include <memory>
-
+#include "absl/memory/memory.h"
 #include "absl/strings/str_cat.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_computation.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_instruction.h"
+#include "tensorflow/compiler/xla/service/hlo_computation.h"
+#include "tensorflow/compiler/xla/service/hlo_instruction.h"
 #include "tensorflow/compiler/xla/status.h"
 #include "tensorflow/compiler/xla/status_macros.h"
 #include "tensorflow/compiler/xla/types.h"
 #include "tensorflow/compiler/xla/util.h"
-#include "tensorflow/tsl/platform/logging.h"
+#include "tensorflow/core/platform/logging.h"
+#include "tensorflow/core/platform/mutex.h"
+#include "tensorflow/core/platform/types.h"
 
 namespace xla {
 
@@ -37,7 +38,7 @@ StatusOr<ChannelHandle> ChannelTracker::NewChannel(
       type != ChannelHandle::DEVICE_TO_HOST) {
     return InvalidArgument("Invalid channel type: %d", type);
   }
-  absl::MutexLock lock(&channel_mutex_);
+  tensorflow::mutex_lock lock(channel_mutex_);
 
   // Create a new channel handle with a unique value.
   ChannelHandle new_handle = AllocateHandle(type);
@@ -53,17 +54,17 @@ StatusOr<ChannelHandle> ChannelTracker::NewChannel(
 }
 
 Status ChannelTracker::RegisterSend(const ChannelHandle& handle) {
-  absl::MutexLock lock(&channel_mutex_);
+  tensorflow::mutex_lock lock(channel_mutex_);
   return RegisterSendInternal(handle);
 }
 
 Status ChannelTracker::RegisterRecv(const ChannelHandle& handle) {
-  absl::MutexLock lock(&channel_mutex_);
+  tensorflow::mutex_lock lock(channel_mutex_);
   return RegisterRecvInternal(handle);
 }
 
 ChannelHandle ChannelTracker::AllocateHandle(ChannelHandle::ChannelType type) {
-  int64_t handle_value = next_channel_++;
+  int64 handle_value = next_channel_++;
   ChannelHandle result;
   result.set_handle(handle_value);
   result.set_type(type);
@@ -89,7 +90,7 @@ Status ChannelTracker::RegisterSendInternal(const ChannelHandle& handle) {
         handle.handle());
   }
   channel.has_sender = true;
-  return OkStatus();
+  return Status::OK();
 }
 
 Status ChannelTracker::RegisterRecvInternal(const ChannelHandle& handle) {
@@ -112,7 +113,7 @@ Status ChannelTracker::RegisterRecvInternal(const ChannelHandle& handle) {
         handle.handle());
   }
   channel.receiver_count += 1;
-  return OkStatus();
+  return Status::OK();
 }
 
 }  // namespace xla

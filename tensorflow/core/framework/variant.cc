@@ -14,14 +14,16 @@ limitations under the License.
 ==============================================================================*/
 
 #include "tensorflow/core/framework/variant.h"
-
 #include "tensorflow/core/framework/tensor.pb.h"
 #include "tensorflow/core/framework/variant_encode_decode.h"
 #include "tensorflow/core/framework/variant_op_registry.h"
+#include "tensorflow/core/framework/variant_tensor_data.h"
+#include "tensorflow/core/lib/core/errors.h"
+#include "tensorflow/core/lib/gtl/map_util.h"
 
 namespace tensorflow {
 
-Variant::~Variant() { ResetMemory(); }
+Variant::~Variant() { clear(); }
 
 bool Variant::Decode(VariantTensorData data) {
   if (!is_empty()) {
@@ -73,7 +75,7 @@ bool DecodeVariant(string* buf, VariantTensorDataProto* value) {
   return value->ParseFromString(*buf);
 }
 
-void EncodeVariantList(const Variant* variant_array, int64_t n,
+void EncodeVariantList(const Variant* variant_array, int64 n,
                        std::unique_ptr<port::StringListEncoder> e) {
   for (int i = 0; i < n; ++i) {
     string s;
@@ -84,7 +86,7 @@ void EncodeVariantList(const Variant* variant_array, int64_t n,
 }
 
 bool DecodeVariantList(std::unique_ptr<port::StringListDecoder> d,
-                       Variant* variant_array, int64_t n) {
+                       Variant* variant_array, int64 n) {
   std::vector<uint32> sizes(n);
   if (!d->ReadSizes(&sizes)) return false;
 

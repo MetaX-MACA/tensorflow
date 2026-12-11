@@ -13,8 +13,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#ifndef TENSORFLOW_THIRD_PARTY_HWLOC_STATIC_COMPONENTS_H_
-#define TENSORFLOW_THIRD_PARTY_HWLOC_STATIC_COMPONENTS_H_
+#ifndef THIRD_PARTY_HWLOC_STATIC_COMPONENTS_H_
+#define THIRD_PARTY_HWLOC_STATIC_COMPONENTS_H_
 
 #include <private/internal-components.h>
 static const struct hwloc_component* hwloc_static_components[] = {
@@ -22,7 +22,7 @@ static const struct hwloc_component* hwloc_static_components[] = {
     &hwloc_xml_component,
     &hwloc_synthetic_component,
     &hwloc_xml_nolibxml_component,
-#ifdef __linux__
+#ifdef __Linux__
     &hwloc_linux_component,
     &hwloc_linuxio_component,
 #endif
@@ -35,4 +35,4 @@ static const struct hwloc_component* hwloc_static_components[] = {
 #endif
     NULL};
 
-#endif  // TENSORFLOW_THIRD_PARTY_HWLOC_STATIC_COMPONENTS_H_
+#endif  // THIRD_PARTY_HWLOC_STATIC_COMPONENTS_H_

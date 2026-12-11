@@ -1,5 +1,3 @@
-// 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
-
 /* Copyright 2015 The TensorFlow Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -18,16 +16,11 @@ limitations under the License.
 #include "tensorflow/core/kernels/cwise_ops_common.h"
 
 namespace tensorflow {
-REGISTER6(UnaryOp, CPU, "Sign", functor::sign, float, double, Eigen::half,
-          bfloat16, complex64, complex128);
-REGISTER4(UnaryOp, CPU, "Sign", functor::sign, int8, int16, int32, int64_t);
+REGISTER7(UnaryOp, CPU, "Sign", functor::sign, float, double, int32, int64,
+          complex64, Eigen::half, complex128);
 #if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
-#if !defined(MLIR_GENERATED_GPU_KERNELS_ENABLED)
-REGISTER4(UnaryOp, GPU, "Sign", functor::sign, float, Eigen::half, double,
-          int64);// complex64, complex128);
-#endif
-
-REGISTER(UnaryOp, GPU, "Sign", functor::sign, bfloat16);
+REGISTER6(UnaryOp, GPU, "Sign", functor::sign, float, Eigen::half, double,
+          int64, complex64, complex128);
 
 // A special GPU kernel for int32.
 // TODO(b/25387198): Also enable int32 in device memory. This kernel
@@ -39,11 +32,15 @@ REGISTER_KERNEL_BUILDER(Name("Sign")
                             .TypeConstraint<int32>("T"),
                         UnaryOp<CPUDevice, functor::sign<int32>>);
 #endif
+
+#ifdef TENSORFLOW_USE_SYCL
+REGISTER3(UnaryOp, SYCL, "Sign", functor::sign, float, double, int64);
 REGISTER_KERNEL_BUILDER(Name("Sign")
-                            .Device(DEVICE_DEFAULT)
+                            .Device(DEVICE_SYCL)
                             .HostMemory("x")
                             .HostMemory("y")
                             .TypeConstraint<int32>("T"),
                         UnaryOp<CPUDevice, functor::sign<int32>>);
+#endif  // TENSORFLOW_USE_SYCL
 
 }  // namespace tensorflow

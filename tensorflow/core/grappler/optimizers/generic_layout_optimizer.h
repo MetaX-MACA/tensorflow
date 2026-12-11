@@ -16,8 +16,6 @@ limitations under the License.
 #ifndef TENSORFLOW_CORE_GRAPPLER_OPTIMIZERS_GENERIC_LAYOUT_OPTIMIZER_H_
 #define TENSORFLOW_CORE_GRAPPLER_OPTIMIZERS_GENERIC_LAYOUT_OPTIMIZER_H_
 
-#include <string>
-
 #include "tensorflow/core/grappler/optimizers/graph_optimizer.h"
 #include "tensorflow/core/protobuf/rewriter_config.pb.h"
 
@@ -27,20 +25,9 @@ namespace grappler {
 // Optimize the data layout for convolutional models.
 class GenericLayoutOptimizer : public GraphOptimizer {
  public:
-  explicit GenericLayoutOptimizer(string enforced_layout = "")
-      : GenericLayoutOptimizer(RewriterConfig::DEFAULT,
-                               RewriterConfig::NO_CONVERSION_ON_CPU,
-                               enforced_layout) {}
-  explicit GenericLayoutOptimizer(RewriterConfig::Toggle opt_level,
-                                  string enforced_layout = "")
-      : GenericLayoutOptimizer(opt_level, RewriterConfig::NO_CONVERSION_ON_CPU,
-                               enforced_layout) {}
-  explicit GenericLayoutOptimizer(RewriterConfig::Toggle opt_level,
-                                  RewriterConfig::CpuLayout layout_conversion,
-                                  string enforced_layout = "")
-      : opt_level_(opt_level),
-        cpu_layout_conversion_(layout_conversion),
-        enforced_layout_(enforced_layout) {}
+  GenericLayoutOptimizer() : GenericLayoutOptimizer(RewriterConfig::DEFAULT) {}
+  explicit GenericLayoutOptimizer(RewriterConfig::Toggle opt_level)
+      : opt_level_(opt_level) {}
   ~GenericLayoutOptimizer() override = default;
 
   string name() const override { return "layout"; };
@@ -50,10 +37,11 @@ class GenericLayoutOptimizer : public GraphOptimizer {
   Status Optimize(Cluster* cluster, const GrapplerItem& item,
                   GraphDef* output) override;
 
+  void Feedback(Cluster* cluster, const GrapplerItem& item,
+                const GraphDef& optimize_output, double result) override;
+
  private:
   RewriterConfig::Toggle opt_level_;
-  RewriterConfig::CpuLayout cpu_layout_conversion_;
-  const string enforced_layout_;
 };
 
 }  // namespace grappler

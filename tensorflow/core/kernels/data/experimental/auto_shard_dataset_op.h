@@ -27,8 +27,6 @@ class AutoShardDatasetOp : public UnaryDatasetOpKernel {
   static constexpr const char* const kInputDataset = "input_dataset";
   static constexpr const char* const kNumWorkers = "num_workers";
   static constexpr const char* const kIndex = "index";
-  static constexpr const char* const kAutoShardPolicy = "auto_shard_policy";
-  static constexpr const char* const kNumReplicas = "num_replicas";
   static constexpr const char* const kOutputTypes = "output_types";
   static constexpr const char* const kOutputShapes = "output_shapes";
 
@@ -39,11 +37,7 @@ class AutoShardDatasetOp : public UnaryDatasetOpKernel {
                    DatasetBase** output) override;
 
  private:
-  static RewriterConfig CreateConfig(int64_t num_workers, int64_t index,
-                                     int64_t auto_shard_policy,
-                                     int64_t num_replicas);
-  int64_t auto_shard_policy_;
-  int64_t num_replicas_;
+  static RewriterConfig CreateConfig(int64 num_workers, int64 index);
 };
 
 }  // namespace experimental

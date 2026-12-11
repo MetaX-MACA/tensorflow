@@ -14,6 +14,10 @@
 # ==============================================================================
 """Tests for ragged_tensor.convert_to_tensor_or_ragged."""
 
+from __future__ import absolute_import
+from __future__ import division
+from __future__ import print_function
+
 from absl.testing import parameterized
 import numpy as np
 
@@ -41,10 +45,8 @@ class RaggedConvertToTensorOrRaggedTensorTest(test_util.TensorFlowTestCase,
       dict(
           pylist=[np.array([1, 2]), np.array([3])],
           preferred_dtype=dtypes.string),
-      dict(pylist=np.array([[1, 2], [3]], dtype=object),
-           preferred_dtype=dtypes.float32),
-      dict(pylist=np.array([[1, 2], [3]], dtype=object),
-           preferred_dtype=dtypes.string),
+      dict(pylist=np.array([[1, 2], [3]]), preferred_dtype=dtypes.float32),
+      dict(pylist=np.array([[1, 2], [3]]), preferred_dtype=dtypes.string),
       dict(
           pylist=[np.array([[1], np.array([2])]), [np.array([3])]],
           preferred_dtype=dtypes.float32),
@@ -80,7 +82,7 @@ class RaggedConvertToTensorOrRaggedTensorTest(test_util.TensorFlowTestCase,
                                    preferred_dtype=None):
     rt = ragged_factory_ops.constant(pylist)
 
-    with self.assertRaisesRegex(ValueError, message):
+    with self.assertRaisesRegexp(ValueError, message):
       ragged_tensor.convert_to_tensor_or_ragged_tensor(rt, dtype,
                                                        preferred_dtype)
 
@@ -137,7 +139,7 @@ class RaggedConvertToTensorOrRaggedTensorTest(test_util.TensorFlowTestCase,
                                         message,
                                         dtype=None,
                                         preferred_dtype=None):
-    with self.assertRaisesRegex(ValueError, message):
+    with self.assertRaisesRegexp(ValueError, message):
       ragged_tensor.convert_to_tensor_or_ragged_tensor(value, dtype,
                                                        preferred_dtype)
 
@@ -173,7 +175,7 @@ class RaggedConvertToTensorOrRaggedTensorTest(test_util.TensorFlowTestCase,
                              dtype=None,
                              preferred_dtype=None):
     tensor = constant_op.constant(pylist)
-    with self.assertRaisesRegex(ValueError, message):
+    with self.assertRaisesRegexp(ValueError, message):
       ragged_tensor.convert_to_tensor_or_ragged_tensor(tensor, dtype,
                                                        preferred_dtype)
 
@@ -223,7 +225,7 @@ class RaggedConvertToTensorOrRaggedTensorTest(test_util.TensorFlowTestCase,
                                  message,
                                  dtype=None,
                                  preferred_dtype=None):
-    with self.assertRaisesRegex(ValueError, message):
+    with self.assertRaisesRegexp(ValueError, message):
       ragged_tensor.convert_to_tensor_or_ragged_tensor(value, dtype,
                                                        preferred_dtype)
 

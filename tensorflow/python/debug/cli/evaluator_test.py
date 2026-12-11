@@ -13,6 +13,10 @@
 # limitations under the License.
 # ==============================================================================
 """Tests for arbitrary expression evaluator."""
+from __future__ import absolute_import
+from __future__ import division
+from __future__ import print_function
+
 import numpy as np
 
 from tensorflow.python.debug.cli import evaluator
@@ -98,14 +102,14 @@ class ParseDebugTensorNameTest(test_util.TensorFlowTestCase):
     self.assertEqual(0, exec_index)
 
   def testParseMalformedDebugTensorName(self):
-    with self.assertRaisesRegex(
+    with self.assertRaisesRegexp(
         ValueError,
         r"The debug tensor name in the to-be-evaluated expression is "
         r"malformed:"):
       evaluator._parse_debug_tensor_name(
           "/job:ps/replica:0/task:2/cpu:0:foo:1:DebugNanCount:1337")
 
-    with self.assertRaisesRegex(
+    with self.assertRaisesRegexp(
         ValueError,
         r"The debug tensor name in the to-be-evaluated expression is "
         r"malformed:"):
@@ -147,7 +151,7 @@ class EvaluatorTest(test_util.TensorFlowTestCase):
       return [np.array([[1.0, 2.0, 3.0]])]
 
     with test.mock.patch.object(
-        dump, "get_tensors", side_effect=fake_get_tensors):
+        dump, "get_tensors", side_effect=fake_get_tensors, autospec=True):
       ev = evaluator.ExpressionEvaluator(dump)
       self.assertEqual(3, ev.evaluate("np.size(`a:0`)"))
 
@@ -164,7 +168,7 @@ class EvaluatorTest(test_util.TensorFlowTestCase):
         return [np.array([[-1.0], [1.0]])]
 
     with test.mock.patch.object(
-        dump, "get_tensors", side_effect=fake_get_tensors):
+        dump, "get_tensors", side_effect=fake_get_tensors, autospec=True):
       ev = evaluator.ExpressionEvaluator(dump)
       self.assertAllClose([[-3.0], [1.0]],
                           ev.evaluate("np.matmul(`a:0`, `b:0`)"))
@@ -178,9 +182,9 @@ class EvaluatorTest(test_util.TensorFlowTestCase):
       raise debug_data.WatchKeyDoesNotExistInDebugDumpDirError()
 
     with test.mock.patch.object(
-        dump, "get_tensors", side_effect=fake_get_tensors):
+        dump, "get_tensors", side_effect=fake_get_tensors, autospec=True):
       ev = evaluator.ExpressionEvaluator(dump)
-      with self.assertRaisesRegex(
+      with self.assertRaisesRegexp(
           ValueError, "Eval failed due to the value of .* being unavailable"):
         ev.evaluate("np.matmul(`a:0`, `b:0`)")
 
@@ -200,9 +204,9 @@ class EvaluatorTest(test_util.TensorFlowTestCase):
         return [np.array(20.0)]
 
     with test.mock.patch.object(
-        dump, "get_tensors", side_effect=fake_get_tensors):
+        dump, "get_tensors", side_effect=fake_get_tensors, autospec=True):
       ev = evaluator.ExpressionEvaluator(dump)
-      with self.assertRaisesRegex(ValueError, r"multiple \(2\) devices"):
+      with self.assertRaisesRegexp(ValueError, r"multiple \(2\) devices"):
         ev.evaluate("`a:0` + `a:0`")
 
       self.assertAllClose(
@@ -220,7 +224,7 @@ class EvaluatorTest(test_util.TensorFlowTestCase):
         return [np.array([[-2.0, 2.0]])]
 
     with test.mock.patch.object(
-        dump, "get_tensors", side_effect=fake_get_tensors):
+        dump, "get_tensors", side_effect=fake_get_tensors, autospec=True):
       ev = evaluator.ExpressionEvaluator(dump)
       self.assertAllClose(
           [[4.0]],
@@ -234,7 +238,7 @@ class EvaluatorTest(test_util.TensorFlowTestCase):
         return [np.array([[-1.0], [1.0]]), np.array([[-2.0], [2.0]])]
 
     with test.mock.patch.object(
-        dump, "get_tensors", side_effect=fake_get_tensors):
+        dump, "get_tensors", side_effect=fake_get_tensors, autospec=True):
       ev = evaluator.ExpressionEvaluator(dump)
       self.assertAllClose(
           [[4.0]], ev.evaluate("np.matmul(`a:0[1]`.T, `a:0[0]`)"))
@@ -248,12 +252,12 @@ class EvaluatorTest(test_util.TensorFlowTestCase):
   def testEvaluateExpressionWithInvalidDebugTensorName(self):
     dump = test.mock.MagicMock()
     ev = evaluator.ExpressionEvaluator(dump)
-    with self.assertRaisesRegex(ValueError,
-                                r".* tensor name .* expression .* malformed"):
+    with self.assertRaisesRegexp(
+        ValueError, r".* tensor name .* expression .* malformed"):
       ev.evaluate("np.matmul(`a`, `b`)")
 
-    with self.assertRaisesRegex(ValueError,
-                                r".* tensor name .* expression .* malformed"):
+    with self.assertRaisesRegexp(
+        ValueError, r".* tensor name .* expression .* malformed"):
       ev.evaluate("np.matmul(`a:0:DebugIdentity:0`, `b:1:DebugNanCount:2`)")
 
     with self.assertRaises(ValueError):

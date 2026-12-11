@@ -17,11 +17,11 @@ limitations under the License.
 
 #include "tensorflow/core/common_runtime/function.h"
 #include "tensorflow/core/common_runtime/input_colocation_exemption_registry.h"
-#include "tensorflow/core/data/captured_function.h"
-#include "tensorflow/core/data/dataset_utils.h"
 #include "tensorflow/core/framework/dataset.h"
 #include "tensorflow/core/framework/partial_tensor_shape.h"
 #include "tensorflow/core/framework/tensor.h"
+#include "tensorflow/core/kernels/data/captured_function.h"
+#include "tensorflow/core/kernels/data/dataset_utils.h"
 #include "tensorflow/core/lib/random/random.h"
 
 namespace tensorflow {
@@ -34,11 +34,7 @@ class ScanDatasetOp : public UnaryDatasetOpKernel {
   explicit ScanDatasetOp(OpKernelConstruction* ctx)
       : UnaryDatasetOpKernel(ctx) {
     FunctionMetadata::Params params;
-    if (ctx->HasAttr("use_default_device")) {
-      OP_REQUIRES_OK(ctx,
-                     ctx->GetAttr("use_default_device", &use_default_device_));
-      params.use_default_device = use_default_device_;
-    }
+    params.is_multi_device_function = true;
     OP_REQUIRES_OK(ctx,
                    FunctionMetadata::Create(ctx, "f", params, &func_metadata_));
     OP_REQUIRES_OK(ctx, ctx->GetAttr("Tstate", &state_types_));
@@ -61,10 +57,9 @@ class ScanDatasetOp : public UnaryDatasetOpKernel {
         ctx, CapturedFunction::Create(ctx, func_metadata_, "other_arguments",
                                       &captured_func));
 
-    *output =
-        new Dataset(ctx, input, std::move(initial_state),
-                    std::move(captured_func), state_types_, output_types_,
-                    output_shapes_, preserve_cardinality_, use_default_device_);
+    *output = new Dataset(ctx, input, std::move(initial_state),
+                          std::move(captured_func), state_types_, output_types_,
+                          output_shapes_, preserve_cardinality_);
   }
 
  private:
@@ -76,7 +71,7 @@ class ScanDatasetOp : public UnaryDatasetOpKernel {
             const DataTypeVector& state_types,
             const DataTypeVector& output_types,
             const std::vector<PartialTensorShape>& output_shapes,
-            bool preserve_cardinality, bool use_default_device)
+            bool preserve_cardinality)
         : DatasetBase(DatasetContext(ctx)),
           input_(input),
           initial_state_(std::move(initial_state)),
@@ -84,8 +79,7 @@ class ScanDatasetOp : public UnaryDatasetOpKernel {
           state_types_(state_types),
           output_types_(output_types),
           output_shapes_(output_shapes),
-          preserve_cardinality_(preserve_cardinality),
-          use_default_device_(use_default_device) {
+          preserve_cardinality_(preserve_cardinality) {
       input_->Ref();
     }
 
@@ -93,7 +87,7 @@ class ScanDatasetOp : public UnaryDatasetOpKernel {
 
     std::unique_ptr<IteratorBase> MakeIteratorInternal(
         const string& prefix) const override {
-      return std::make_unique<Iterator>(
+      return absl::make_unique<Iterator>(
           Iterator::Params{this, strings::StrCat(prefix, "::Scan")});
     }
 
@@ -106,19 +100,7 @@ class ScanDatasetOp : public UnaryDatasetOpKernel {
 
     string DebugString() const override { return "ScanDatasetOp::Dataset"; }
 
-    int64_t CardinalityInternal(CardinalityOptions options) const override {
-      if (preserve_cardinality_) {
-        return input_->Cardinality(options);
-      } else {
-        return kUnknownCardinality;
-      }
-    }
-
-    Status InputDatasets(
-        std::vector<const DatasetBase*>* inputs) const override {
-      inputs->push_back(input_);
-      return OkStatus();
-    }
+    int64 Cardinality() const override { return input_->Cardinality(); }
 
     Status CheckExternalState() const override {
       TF_RETURN_IF_ERROR(captured_func_->CheckExternalState());
@@ -150,18 +132,15 @@ class ScanDatasetOp : public UnaryDatasetOpKernel {
       b->BuildAttrValue(other_arguments_types, &other_arguments_types_attr);
       AttrValue preserve_cardinality_attr;
       b->BuildAttrValue(preserve_cardinality_, &preserve_cardinality_attr);
-      AttrValue use_default_device_attr;
-      b->BuildAttrValue(use_default_device_, &use_default_device_attr);
       TF_RETURN_IF_ERROR(
           b->AddDataset(this, {{0, input_node}},
                         {{1, initial_state_nodes}, {2, other_arguments}},
                         {{"f", f},
                          {"Tstate", state_types},
                          {"Targuments", other_arguments_types_attr},
-                         {"preserve_cardinality", preserve_cardinality_attr},
-                         {"use_default_device", use_default_device_attr}},
+                         {"preserve_cardinality", preserve_cardinality_attr}},
                         output));
-      return OkStatus();
+      return Status::OK();
     }
 
    private:
@@ -171,11 +150,9 @@ class ScanDatasetOp : public UnaryDatasetOpKernel {
           : DatasetIterator<Dataset>(params),
             state_(params.dataset->initial_state_) {}
 
-      bool SymbolicCheckpointCompatible() const override { return true; }
-
       Status Initialize(IteratorContext* ctx) override {
         TF_RETURN_IF_ERROR(
-            dataset()->input_->MakeIterator(ctx, this, prefix(), &input_impl_));
+            dataset()->input_->MakeIterator(ctx, prefix(), &input_impl_));
         return dataset()->captured_func_->Instantiate(
             ctx, &instantiated_captured_func_);
       }
@@ -189,7 +166,7 @@ class ScanDatasetOp : public UnaryDatasetOpKernel {
         TF_RETURN_IF_ERROR(
             input_impl_->GetNext(ctx, &next_element, end_of_sequence));
         if (*end_of_sequence) {
-          return OkStatus();
+          return Status::OK();
         }
 
         std::vector<Tensor> args;
@@ -202,8 +179,8 @@ class ScanDatasetOp : public UnaryDatasetOpKernel {
         state_and_output.reserve(dataset()->state_types_.size() +
                                  output_dtypes().size());
 
-        Status s = instantiated_captured_func_->Run(
-            ctx, std::move(args), &state_and_output, model_node());
+        Status s = instantiated_captured_func_->Run(ctx, std::move(args),
+                                                    &state_and_output);
         DCHECK(state_and_output.size() <=
                dataset()->state_types_.size() + output_dtypes().size());
         if (s.ok()) {
@@ -243,12 +220,13 @@ class ScanDatasetOp : public UnaryDatasetOpKernel {
             // the dataset, we convert `OutOfRange` to `InvalidArgument` as the
             // former may be interpreted by a caller as the end of sequence.
             return errors::InvalidArgument(
-                "Function invocation produced OutOfRangeError: ", s.message());
+                "Function invocation produced OutOfRangeError: ",
+                s.error_message());
           } else {
             // `f` may deliberately raise `errors::OutOfRange` to indicate
             // that we should terminate the iteration early.
             *end_of_sequence = true;
-            return OkStatus();
+            return Status::OK();
           }
         }
         return s;
@@ -261,40 +239,41 @@ class ScanDatasetOp : public UnaryDatasetOpKernel {
                                          /*ratio=*/1);
       }
 
-      Status SaveInternal(SerializationContext* ctx,
-                          IteratorStateWriter* writer) override {
-        TF_RETURN_IF_ERROR(ctx->HandleCheckExternalStateStatus(
-            dataset()->captured_func_->CheckExternalState()));
+      Status SaveInternal(IteratorStateWriter* writer) override {
         mutex_lock l(mu_);
-        TF_RETURN_IF_ERROR(SaveInput(ctx, writer, input_impl_));
-        TF_RETURN_IF_ERROR(
-            writer->WriteScalar(full_name("state_size"), state_.size()));
-        for (int idx = 0; idx < state_.size(); idx++) {
-          TF_RETURN_IF_ERROR(writer->WriteTensor(
-              full_name(strings::StrCat("state[", idx, "]")), state_[idx]));
+        TF_RETURN_IF_ERROR(SaveInput(writer, input_impl_));
+        if (!state_.empty()) {
+          TF_RETURN_IF_ERROR(
+              writer->WriteScalar(full_name("state_size"), state_.size()));
+          for (int idx = 0; idx < state_.size(); idx++) {
+            TF_RETURN_IF_ERROR(writer->WriteTensor(
+                full_name(strings::StrCat("state[", idx, "]")), state_[idx]));
+          }
         }
-        return OkStatus();
+        return Status::OK();
       }
 
       Status RestoreInternal(IteratorContext* ctx,
                              IteratorStateReader* reader) override {
         mutex_lock l(mu_);
         TF_RETURN_IF_ERROR(RestoreInput(ctx, reader, input_impl_));
-        int64_t size;
-        TF_RETURN_IF_ERROR(reader->ReadScalar(full_name("state_size"), &size));
-        state_.resize(size);
-        for (int idx = 0; idx < size; idx++) {
-          TF_RETURN_IF_ERROR(reader->ReadTensor(
-              ctx->flr(), full_name(strings::StrCat("state[", idx, "]")),
-              &state_[idx]));
+        if (reader->Contains(full_name("state_size"))) {
+          int64 size;
+          TF_RETURN_IF_ERROR(
+              reader->ReadScalar(full_name("state_size"), &size));
+          state_.resize(size);
+          for (int idx = 0; idx < size; idx++) {
+            TF_RETURN_IF_ERROR(reader->ReadTensor(
+                full_name(strings::StrCat("state[", idx, "]")), &state_[idx]));
+          }
         }
-        return OkStatus();
+        return Status::OK();
       }
 
      private:
       mutex mu_;
-      std::unique_ptr<IteratorBase> input_impl_ TF_GUARDED_BY(mu_);
-      std::vector<Tensor> state_ TF_GUARDED_BY(mu_);
+      std::unique_ptr<IteratorBase> input_impl_ GUARDED_BY(mu_);
+      std::vector<Tensor> state_ GUARDED_BY(mu_);
       std::unique_ptr<InstantiatedCapturedFunction> instantiated_captured_func_;
     };
 
@@ -305,7 +284,6 @@ class ScanDatasetOp : public UnaryDatasetOpKernel {
     const DataTypeVector output_types_;
     const std::vector<PartialTensorShape> output_shapes_;
     const bool preserve_cardinality_;
-    const bool use_default_device_;
   };
 
   std::shared_ptr<FunctionMetadata> func_metadata_ = nullptr;
@@ -313,7 +291,6 @@ class ScanDatasetOp : public UnaryDatasetOpKernel {
   DataTypeVector output_types_;
   std::vector<PartialTensorShape> output_shapes_;
   bool preserve_cardinality_;
-  bool use_default_device_;
 };
 
 REGISTER_KERNEL_BUILDER(Name("ScanDataset").Device(DEVICE_CPU), ScanDatasetOp);

@@ -26,9 +26,9 @@ class TestServerFactory : public ServerFactory {
     return server_def.protocol() == "test_protocol";
   }
 
-  Status NewServer(const ServerDef& server_def, const Options& options,
+  Status NewServer(const ServerDef& server_def,
                    std::unique_ptr<ServerInterface>* out_server) override {
-    return OkStatus();
+    return Status::OK();
   }
 };
 
@@ -45,11 +45,12 @@ TEST(ServerLibTest, NewServerNoFactoriesAccept) {
   server_def.set_protocol("fake_protocol");
   std::unique_ptr<ServerInterface> server;
   Status s = NewServer(server_def, &server);
-  ASSERT_NE(s, OkStatus());
+  ASSERT_NE(s, Status::OK());
   EXPECT_TRUE(absl::StrContains(
-      s.message(), "No server factory registered for the given ServerDef"));
-  EXPECT_TRUE(
-      absl::StrContains(s.message(), "The available server factories are: ["));
+      s.error_message(),
+      "No server factory registered for the given ServerDef"));
+  EXPECT_TRUE(absl::StrContains(s.error_message(),
+                                "The available server factories are: ["));
 }
 
 }  // namespace tensorflow

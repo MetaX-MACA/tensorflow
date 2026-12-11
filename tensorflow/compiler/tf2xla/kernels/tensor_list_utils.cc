@@ -16,16 +16,14 @@ limitations under the License.
 #include "tensorflow/compiler/tf2xla/kernels/tensor_list_utils.h"
 
 #include "tensorflow/compiler/tf2xla/shape_util.h"
-#include "tensorflow/compiler/xla/client/xla_builder.h"
 #include "tensorflow/compiler/xla/literal_util.h"
 #include "tensorflow/compiler/xla/shape.h"
 #include "tensorflow/compiler/xla/shape_util.h"
 #include "tensorflow/compiler/xla/status_macros.h"
-#include "tensorflow/compiler/xla/util.h"
+#include "tensorflow/compiler/xla/statusor.h"
 #include "tensorflow/compiler/xla/xla_data.pb.h"
 #include "tensorflow/core/framework/tensor_shape.h"
 #include "tensorflow/core/lib/core/errors.h"
-#include "tensorflow/core/platform/statusor.h"
 
 // TensorList is represented by a tuple.
 // - The first part of the tuple is a buffer containing all the tensors,
@@ -34,7 +32,7 @@ limitations under the License.
 //
 // TensorList, as it name suggests, is conceptually a list of tensors. In actual
 // representation of a non-nested TensorList, the buffer shape is
-// [element_shape, tensor_list_size]. We will call tensor_list_size "leading
+// [tensor_list_size, element shape]. We will call tensor_list_size "leading
 // dimension" below. Notice that the leading dimension must be a compile time
 // constant, since it's part of the buffer shape.
 //
@@ -115,7 +113,7 @@ bool IsTensorListInput(XlaOpKernelContext* ctx, int index) {
 Status IsTensorListInitialized(xla::XlaOp list, bool* is_initialized) {
   TF_ASSIGN_OR_RETURN(xla::Shape list_shape, list.builder()->GetShape(list));
   *is_initialized = list_shape.IsTuple();
-  return OkStatus();
+  return Status::OK();
 }
 
 Status IsNestedTensorList(xla::XlaOp list, bool* is_nested_list) {
@@ -126,14 +124,14 @@ Status IsNestedTensorList(xla::XlaOp list, bool* is_nested_list) {
   }
   TF_ASSIGN_OR_RETURN(xla::Shape list_shape, list.builder()->GetShape(list));
   *is_nested_list = (xla::ShapeUtil::TupleElementCount(list_shape) > 2);
-  return OkStatus();
+  return Status::OK();
 }
 
 Status BuildNonNestedTensorList(xla::XlaOp buffer, xla::XlaOp push_index,
                                 xla::XlaOp* output_list) {
   TF_RET_CHECK(buffer.builder());
   *output_list = xla::Tuple(buffer.builder(), {buffer, push_index});
-  return OkStatus();
+  return Status::OK();
 }
 
 Status GetTensorListBufferShape(xla::XlaOp list, xla::Shape* buffer_shape) {
@@ -144,7 +142,7 @@ Status GetTensorListBufferShape(xla::XlaOp list, xla::Shape* buffer_shape) {
   }
   TF_ASSIGN_OR_RETURN(xla::Shape list_shape, list.builder()->GetShape(list));
   *buffer_shape = xla::ShapeUtil::GetTupleElementShape(list_shape, 0);
-  return OkStatus();
+  return Status::OK();
 }
 
 Status GetTensorListBuffer(xla::XlaOp list, xla::XlaOp* buffer) {
@@ -154,7 +152,7 @@ Status GetTensorListBuffer(xla::XlaOp list, xla::XlaOp* buffer) {
     return errors::InvalidArgument("TensorList is not initialized");
   }
   *buffer = xla::GetTupleElement(list, 0);
-  return OkStatus();
+  return Status::OK();
 }
 
 Status GetTensorListPushIndex(xla::XlaOp list, xla::XlaOp* push_index) {
@@ -166,7 +164,7 @@ Status GetTensorListPushIndex(xla::XlaOp list, xla::XlaOp* push_index) {
   TF_ASSIGN_OR_RETURN(xla::Shape list_shape, list.builder()->GetShape(list));
   int tuple_size = xla::ShapeUtil::TupleElementCount(list_shape);
   *push_index = xla::GetTupleElement(list, tuple_size - 1);
-  return OkStatus();
+  return Status::OK();
 }
 
 Status SetTensorListPushIndex(xla::XlaOp list, xla::XlaOp push_index,
@@ -185,69 +183,50 @@ Status SetTensorListPushIndex(xla::XlaOp list, xla::XlaOp push_index,
   }
   result_parts.push_back(push_index);
   *result = xla::Tuple(list.builder(), result_parts);
-  return OkStatus();
+  return Status::OK();
 }
 
 xla::XlaOp BuildUninitializedTensorList(xla::XlaBuilder* b,
-                                        int64_t leading_dimension,
-                                        bool leading_size_is_dynamic,
-                                        xla::XlaOp leading_dim_size) {
+                                        int64 leading_dimension) {
   auto zero =
       xla::ConstantLiteral(b, xla::LiteralUtil::Zero(xla::PrimitiveType::S32));
-  auto broadcast =
-      xla::Broadcast(zero, std::vector<int64_t>{leading_dimension});
-  if (leading_size_is_dynamic) {
-    return xla::SetDimensionSize(broadcast, leading_dim_size, 0);
-  } else {
-    return broadcast;
-  }
+  return xla::Broadcast(zero, std::vector<int64>{leading_dimension});
 }
 
-Status GetLeadingDimForTensorList(xla::XlaOp list, int64_t* leading_dim,
-                                  bool* leading_dim_is_dynamic,
-                                  xla::XlaOp* leading_dim_dynamic_size) {
+Status GetLeadingDimForTensorList(xla::XlaOp list, int64* leading_dim) {
   bool is_initialized;
   TF_RETURN_IF_ERROR(IsTensorListInitialized(list, &is_initialized));
   TF_ASSIGN_OR_RETURN(xla::Shape list_shape, list.builder()->GetShape(list));
   if (is_initialized) {
     auto buffer_shape = xla::ShapeUtil::GetTupleElementShape(list_shape, 0);
-    *leading_dim_is_dynamic = buffer_shape.is_dynamic_dimension(0);
-    auto buffer = xla::GetTupleElement(list, 0);
     *leading_dim = buffer_shape.dimensions(0);
-    *leading_dim_dynamic_size = xla::GetDimensionSize(buffer, 0);
   } else {
-    *leading_dim_is_dynamic = list_shape.is_dynamic_dimension(0);
     *leading_dim = list_shape.dimensions(0);
-    *leading_dim_dynamic_size = xla::GetDimensionSize(list, 0);
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 Status GetTensorListShapeFromElementTensorListShape(
-    const xla::Shape& element_tensor_list_shape, int64_t leading_dim,
-    bool leading_dim_is_dynamic, xla::Shape* tensor_list_shape) {
+    const xla::Shape& element_tensor_list_shape, int64 leading_dim,
+    xla::Shape* tensor_list_shape) {
   std::vector<xla::Shape> shapes;
   int tuple_size = xla::ShapeUtil::TupleElementCount(element_tensor_list_shape);
   for (int i = 0; i < tuple_size; i++) {
     const xla::Shape& shape =
         xla::ShapeUtil::GetTupleElementShape(element_tensor_list_shape, i);
-    std::vector<int64_t> dimensions = xla::SpanToVector(shape.dimensions());
+    std::vector<int64> dimensions = shape.dimensions();
     dimensions.insert(dimensions.begin(), leading_dim);
     shapes.push_back(
         xla::ShapeUtil::MakeShape(shape.element_type(), dimensions));
-    if (leading_dim_is_dynamic) {
-      shapes.back().set_dynamic_dimension(0, true);
-    }
   }
-  shapes.push_back(xla::ShapeUtil::MakeShape(xla::PrimitiveType::S32,
-                                             std::vector<int64_t>{}));
+  shapes.push_back(
+      xla::ShapeUtil::MakeShape(xla::PrimitiveType::S32, std::vector<int64>{}));
   *tensor_list_shape = xla::ShapeUtil::MakeTupleShape(shapes);
-  return OkStatus();
+  return Status::OK();
 }
 
 Status GetTensorListShapeFromElementShape(const xla::Shape& element_shape,
-                                          int64_t leading_dim,
-                                          bool leading_dim_is_dynamic,
+                                          int64 leading_dim,
                                           xla::Shape* tensor_list_shape) {
   if (!element_shape.IsArray()) {
     return errors::InvalidArgument(
@@ -255,99 +234,67 @@ Status GetTensorListShapeFromElementShape(const xla::Shape& element_shape,
         "shape. But element shape is ",
         element_shape.DebugString());
   }
+
   std::vector<xla::Shape> shapes;
-  std::vector<int64_t> dimensions =
-      xla::SpanToVector(element_shape.dimensions());
+  std::vector<int64> dimensions = element_shape.dimensions();
   dimensions.insert(dimensions.begin(), leading_dim);
   shapes.push_back(
       xla::ShapeUtil::MakeShape(element_shape.element_type(), dimensions));
-  shapes.back().set_dynamic_dimension(0, leading_dim_is_dynamic);
-  shapes.push_back(xla::ShapeUtil::MakeShape(xla::PrimitiveType::S32,
-                                             std::vector<int64_t>{}));
+  shapes.push_back(
+      xla::ShapeUtil::MakeShape(xla::PrimitiveType::S32, std::vector<int64>{}));
   *tensor_list_shape = xla::ShapeUtil::MakeTupleShape(shapes);
-  return OkStatus();
+  return Status::OK();
 }
 
-Status CreateZerosTensorListWithShape(
-    xla::XlaBuilder* b, const xla::Shape& list_shape,
-    const std::vector<std::vector<xla::XlaOp>>& dynamic_dims,
-    xla::XlaOp* list) {
+Status CreateZerosTensorListWithShape(xla::XlaBuilder* b,
+                                      const xla::Shape& list_shape,
+                                      xla::XlaOp* list) {
   int tuple_size = xla::ShapeUtil::TupleElementCount(list_shape);
   std::vector<xla::XlaOp> elements;
-  TF_RET_CHECK(dynamic_dims.size() == tuple_size - 1);
-  for (int i = 0; i < tuple_size - 1; i++) {
+  for (int i = 0; i < tuple_size; i++) {
     const xla::Shape& shape =
         xla::ShapeUtil::GetTupleElementShape(list_shape, i);
     xla::XlaOp zero =
         xla::ConstantLiteral(b, xla::LiteralUtil::Zero(shape.element_type()));
     xla::XlaOp zeros = xla::Broadcast(zero, shape.dimensions());
-    TF_RET_CHECK(dynamic_dims[i].size() == shape.dimensions_size());
-    for (int64_t dim = 0; dim < shape.dimensions_size(); ++dim) {
-      zeros = xla::SetDimensionSize(zeros, dynamic_dims[i][dim], dim);
-    }
     elements.push_back(zeros);
   }
-  // List size (last item) has to be S32.
-  TF_RET_CHECK(xla::ShapeUtil::GetTupleElementShape(list_shape, tuple_size - 1)
-                   .element_type() == xla::S32);
-  elements.push_back(xla::ConstantLiteral(b, xla::LiteralUtil::Zero(xla::S32)));
   *list = xla::Tuple(b, elements);
-  return OkStatus();
+  return Status::OK();
 }
 
 Status GetInitializedTensorListForElement(xla::XlaOp list, xla::XlaOp element,
                                           bool element_is_tensor_list,
                                           xla::XlaOp* initialized_list) {
-  int64_t leading_dim;
-  xla::XlaOp leading_dim_dynamic_size;
-  bool leading_dim_is_dynamic;
-  TF_RETURN_IF_ERROR(GetLeadingDimForTensorList(
-      list, &leading_dim, &leading_dim_is_dynamic, &leading_dim_dynamic_size));
+  int64 leading_dim;
+  TF_RETURN_IF_ERROR(GetLeadingDimForTensorList(list, &leading_dim));
 
   xla::XlaBuilder* b = list.builder();
   xla::Shape list_shape;
-  TF_ASSIGN_OR_RETURN(xla::Shape element_shape, b->GetShape(element));
-
   if (element_is_tensor_list) {
+    TF_ASSIGN_OR_RETURN(xla::Shape element_shape, b->GetShape(element));
     TF_RETURN_IF_ERROR(GetTensorListShapeFromElementTensorListShape(
-        element_shape, leading_dim, leading_dim_is_dynamic, &list_shape));
+        element_shape, leading_dim, &list_shape));
   } else {
+    TF_ASSIGN_OR_RETURN(xla::Shape element_shape, b->GetShape(element));
     TF_RETURN_IF_ERROR(GetTensorListShapeFromElementShape(
-        element_shape, leading_dim, leading_dim_is_dynamic, &list_shape));
+        element_shape, leading_dim, &list_shape));
   }
+
   bool is_initialized;
   TF_RETURN_IF_ERROR(IsTensorListInitialized(list, &is_initialized));
   if (is_initialized) {
     // Check shape of initialized list is correct.
     TF_ASSIGN_OR_RETURN(xla::Shape original_list_shape, b->GetShape(list));
-    if (!xla::ShapeUtil::Compatible(original_list_shape, list_shape)) {
+    if (!xla::ShapeUtil::Equal(original_list_shape, list_shape)) {
       return errors::Internal(
           "Invalid TensorList shape: ", original_list_shape.DebugString(),
           ", expected: ", list_shape.DebugString());
     }
     *initialized_list = list;
-    return OkStatus();
+    return Status::OK();
   } else {
-    // Prepare dynamic dimension dimensions for zero tensor list. The dynamic
-    // sizes are created by reading the dynamic dimension size of sub-elements.
-    std::vector<std::vector<xla::XlaOp>> list_dynamic_dims;
-    for (int i = 0; i < list_shape.tuple_shapes_size() - 1; ++i) {
-      std::vector<xla::XlaOp> dynamic_dims;
-      const xla::Shape& shape = list_shape.tuple_shapes(i);
-      dynamic_dims.push_back(leading_dim_dynamic_size);
-      xla::XlaOp sub_element;
-      if (element_is_tensor_list) {
-        sub_element = xla::GetTupleElement(element, i);
-      } else {
-        sub_element = element;
-      }
-      for (int64_t dim = 0; dim < shape.dimensions_size() - 1; ++dim) {
-        dynamic_dims.push_back(xla::GetDimensionSize(sub_element, dim));
-      }
-      list_dynamic_dims.push_back(dynamic_dims);
-    }
-    return CreateZerosTensorListWithShape(b, list_shape, list_dynamic_dims,
-                                          initialized_list);
+    return CreateZerosTensorListWithShape(b, list_shape, initialized_list);
   }
 }
 
@@ -374,8 +321,7 @@ Status ExecuteTensorListPushBack(xla::XlaOp list, xla::XlaOp element,
       const xla::Shape& element_part_shape =
           xla::ShapeUtil::GetTupleElementShape(element_shape, i);
       xla::XlaOp element_part = xla::GetTupleElement(element, i);
-      std::vector<int64_t> element_part_dims =
-          xla::SpanToVector(element_part_shape.dimensions());
+      std::vector<int64> element_part_dims = element_part_shape.dimensions();
       element_part_dims.insert(element_part_dims.begin(), 1);
       element_part = xla::Reshape(element_part, element_part_dims);
 
@@ -391,8 +337,7 @@ Status ExecuteTensorListPushBack(xla::XlaOp list, xla::XlaOp element,
     }
   } else {
     TF_ASSIGN_OR_RETURN(xla::Shape element_shape, b->GetShape(element));
-    std::vector<int64_t> element_dims =
-        xla::SpanToVector(element_shape.dimensions());
+    std::vector<int64> element_dims = element_shape.dimensions();
     element_dims.insert(element_dims.begin(), 1);
     xla::XlaOp update = xla::Reshape(element, element_dims);
 
@@ -410,7 +355,7 @@ Status ExecuteTensorListPushBack(xla::XlaOp list, xla::XlaOp element,
   result_parts.push_back(updated_push_index);
 
   *result = xla::Tuple(b, result_parts);
-  return OkStatus();
+  return Status::OK();
 }
 
 Status ExecuteTensorListPopBack(xla::XlaOp list, xla::XlaOp* list_result,
@@ -439,8 +384,7 @@ Status ExecuteTensorListPopBack(xla::XlaOp list, xla::XlaOp* list_result,
                                           xla::ConstantR0<int32>(b, 0));
     start_indices[0] = push_index;
 
-    std::vector<int64_t> slice_shape =
-        xla::SpanToVector(list_part_shape.dimensions());
+    std::vector<int64> slice_shape = list_part_shape.dimensions();
     slice_shape[0] = 1LL;
 
     xla::XlaOp list_part = xla::GetTupleElement(list, i);
@@ -459,7 +403,7 @@ Status ExecuteTensorListPopBack(xla::XlaOp list, xla::XlaOp* list_result,
     *element_result = element_result_parts[0];
   }
 
-  return OkStatus();
+  return Status::OK();
 }
 
 Status ExecuteTensorListSetItem(xla::XlaOp list, xla::XlaOp index,
@@ -478,8 +422,7 @@ Status ExecuteTensorListSetItem(xla::XlaOp list, xla::XlaOp index,
 
   xla::XlaBuilder* b = list.builder();
   TF_ASSIGN_OR_RETURN(xla::Shape element_shape, b->GetShape(element));
-  std::vector<int64_t> element_dims =
-      xla::SpanToVector(element_shape.dimensions());
+  std::vector<int64> element_dims = element_shape.dimensions();
   element_dims.insert(element_dims.begin(), 1);
   xla::XlaOp update = xla::Reshape(element, element_dims);
 
@@ -495,7 +438,7 @@ Status ExecuteTensorListSetItem(xla::XlaOp list, xla::XlaOp index,
   result_parts.push_back(updated_list_part);
   result_parts.push_back(xla::GetTupleElement(list, 1));
   *result = xla::Tuple(b, result_parts);
-  return OkStatus();
+  return Status::OK();
 }
 
 Status ExecuteTensorListGetItem(xla::XlaOp list, xla::XlaOp index,
@@ -520,24 +463,15 @@ Status ExecuteTensorListGetItem(xla::XlaOp list, xla::XlaOp index,
                                         xla::ConstantR0<int32>(b, 0));
   start_indices[0] = index;
 
-  std::vector<int64_t> slice_shape =
-      xla::SpanToVector(buffer_shape.dimensions());
+  std::vector<int64> slice_shape = buffer_shape.dimensions();
   slice_shape[0] = 1LL;
 
   xla::XlaOp list_part = xla::GetTupleElement(list, 0);
   xla::XlaOp read = xla::DynamicSlice(list_part, start_indices, slice_shape);
-  // Propagate dynamic dimensions from buffer to the sliced buffer, except for
-  // leading dimension (which is always static 1).
-  for (int64_t i = 1; i < buffer_shape.dimensions_size(); ++i) {
-    if (buffer_shape.is_dynamic_dimension(i)) {
-      auto buffer = xla::GetTupleElement(list, 0);
-      auto gds = xla::GetDimensionSize(buffer, i);
-      read = xla::SetDimensionSize(read, gds, i);
-    }
-  }
+
   slice_shape.erase(slice_shape.begin());
   *result = xla::Reshape(read, slice_shape);
-  return OkStatus();
+  return Status::OK();
 }
 
 Status ExecuteTensorListFromTensor(int push_index, xla::XlaOp tensor,
@@ -554,7 +488,7 @@ Status ExecuteTensorListFromTensor(int push_index, xla::XlaOp tensor,
   std::vector<xla::XlaOp> result_parts{tensor,
                                        xla::ConstantR0<int32>(b, push_index)};
   *result = xla::Tuple(b, result_parts);
-  return OkStatus();
+  return Status::OK();
 }
 
 }  // namespace tensorflow

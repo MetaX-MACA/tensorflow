@@ -13,37 +13,38 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "tensorflow/compiler/xla/hlo/ir/hlo_input_output_alias_config.h"
+#include "tensorflow/compiler/xla/service/hlo_input_output_alias_config.h"
 
 #include <memory>
 #include <string>
 
 #include "absl/algorithm/container.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_computation.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_instruction.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_opcode.h"
+#include "tensorflow/compiler/xla/service/hlo_computation.h"
 #include "tensorflow/compiler/xla/service/hlo_dce.h"
+#include "tensorflow/compiler/xla/service/hlo_instruction.h"
 #include "tensorflow/compiler/xla/service/hlo_memory_scheduler.h"
+#include "tensorflow/compiler/xla/service/hlo_opcode.h"
 #include "tensorflow/compiler/xla/service/hlo_ordering.h"
+#include "tensorflow/compiler/xla/service/hlo_parser.h"
 #include "tensorflow/compiler/xla/shape_util.h"
 #include "tensorflow/compiler/xla/tests/hlo_test_base.h"
 #include "tensorflow/compiler/xla/types.h"
-#include "tensorflow/tsl/lib/core/status_test_util.h"
+#include "tensorflow/core/lib/core/status_test_util.h"
 
 namespace xla {
 namespace {
 class HloInputOutputAliasConfigTest : public HloTestBase {
  protected:
-  void expect_aliased(const ShapeIndex& output_index, int64_t param_number,
+  void expect_aliased(const ShapeIndex& output_index, int64 param_number,
                       const ShapeIndex& param_index,
                       const HloInputOutputAliasConfig& config) {
-    std::optional<ShapeIndex> aliased_output =
+    absl::optional<ShapeIndex> aliased_output =
         config.GetAliasedOutput(param_number, param_index);
 
     EXPECT_TRUE(aliased_output);
     EXPECT_EQ(aliased_output.value(), output_index);
 
-    std::optional<HloInputOutputAliasConfig::Alias> aliased_param =
+    absl::optional<HloInputOutputAliasConfig::Alias> aliased_param =
         config.GetAliasedParameter(output_index);
 
     EXPECT_TRUE(aliased_param);
@@ -51,15 +52,15 @@ class HloInputOutputAliasConfigTest : public HloTestBase {
     EXPECT_EQ(aliased_param->parameter_index, param_index);
   }
 
-  void expect_not_aliased(const ShapeIndex& output_index, int64_t param_number,
+  void expect_not_aliased(const ShapeIndex& output_index, int64 param_number,
                           const ShapeIndex& param_index,
                           const HloInputOutputAliasConfig& config) {
-    std::optional<ShapeIndex> aliased_output =
+    absl::optional<ShapeIndex> aliased_output =
         config.GetAliasedOutput(param_number, param_index);
 
     EXPECT_FALSE(aliased_output && aliased_output == output_index);
 
-    std::optional<HloInputOutputAliasConfig::Alias> aliased_param =
+    absl::optional<HloInputOutputAliasConfig::Alias> aliased_param =
         config.GetAliasedParameter(output_index);
 
     EXPECT_FALSE(aliased_param &&
@@ -69,7 +70,7 @@ class HloInputOutputAliasConfigTest : public HloTestBase {
 };
 
 TEST_F(HloInputOutputAliasConfigTest, SimpleAliasing) {
-  const std::string module_str = R"(
+  const string module_str = R"(
 HloModule TEST
 
 ENTRY main {
@@ -79,14 +80,15 @@ ENTRY main {
 }
 )";
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
-                          ParseAndReturnVerifiedModule(module_str));
+                          ParseAndReturnUnverifiedModule(module_str));
 
   HloInputOutputAliasConfig config(
       module->entry_computation()->root_instruction()->shape());
 
   TF_ASSERT_OK(config.SetUpAlias(
       /*output_index=*/{0}, /*param_number=*/1,
-      /*param_index=*/{}));
+      /*param_index=*/{},
+      /*kind=*/HloInputOutputAliasConfig::AliasKind::kUserAlias));
 
   expect_aliased(/*output_index=*/{0}, /*param_number=*/1,
                  /*param_index=*/{}, config);
@@ -99,7 +101,7 @@ ENTRY main {
 }
 
 TEST_F(HloInputOutputAliasConfigTest, SimpleAliasingWithTupleInput) {
-  const std::string module_str = R"(
+  const string module_str = R"(
 HloModule TEST
 
 ENTRY main {
@@ -110,18 +112,20 @@ ENTRY main {
 }
 )";
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
-                          ParseAndReturnVerifiedModule(module_str));
+                          ParseAndReturnUnverifiedModule(module_str));
 
   HloInputOutputAliasConfig config(
       module->entry_computation()->root_instruction()->shape());
 
   TF_ASSERT_OK(config.SetUpAlias(
       /*output_index=*/{0}, /*param_number=*/0,
-      /*param_index=*/{0}));
+      /*param_index=*/{0},
+      /*kind=*/HloInputOutputAliasConfig::AliasKind::kUserAlias));
 
   TF_ASSERT_OK(config.SetUpAlias(
       /*output_index=*/{1}, /*param_number=*/0,
-      /*param_index=*/{1}));
+      /*param_index=*/{1},
+      /*kind=*/HloInputOutputAliasConfig::AliasKind::kUserAlias));
 
   expect_aliased(/*output_index=*/{0}, /*param_number=*/0,
                  /*param_index=*/{0}, config);
@@ -137,7 +141,7 @@ ENTRY main {
 }
 
 TEST_F(HloInputOutputAliasConfigTest, InputDoNotAliasTwice) {
-  const std::string module_str = R"(
+  const string module_str = R"(
 HloModule TEST
 
 ENTRY main {
@@ -147,18 +151,20 @@ ENTRY main {
 }
 )";
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
-                          ParseAndReturnVerifiedModule(module_str));
+                          ParseAndReturnUnverifiedModule(module_str));
 
   HloInputOutputAliasConfig config(
       module->entry_computation()->root_instruction()->shape());
 
   TF_ASSERT_OK(config.SetUpAlias(
       /*output_index=*/{0}, /*param_number=*/0,
-      /*param_index=*/{}));
+      /*param_index=*/{},
+      /*kind=*/HloInputOutputAliasConfig::AliasKind::kUserAlias));
 
   TF_ASSERT_OK(config.SetUpAlias(
       /*output_index=*/{1}, /*param_number=*/0,
-      /*param_index=*/{}));
+      /*param_index=*/{},
+      /*kind=*/HloInputOutputAliasConfig::AliasKind::kUserAlias));
 
   ASSERT_IS_NOT_OK(config.Verify(*module, [](const Shape& shape) {
     return ShapeUtil::ByteSizeOf(shape);
@@ -166,7 +172,7 @@ ENTRY main {
 }
 
 TEST_F(HloInputOutputAliasConfigTest, SizesMustMatch) {
-  const std::string module_str = R"(
+  const string module_str = R"(
 HloModule TEST
 
 ENTRY main {
@@ -176,14 +182,15 @@ ENTRY main {
 }
 )";
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
-                          ParseAndReturnVerifiedModule(module_str));
+                          ParseAndReturnUnverifiedModule(module_str));
 
   HloInputOutputAliasConfig config(
       module->entry_computation()->root_instruction()->shape());
 
   TF_ASSERT_OK(config.SetUpAlias(
       /*output_index=*/{1}, /*param_number=*/0,
-      /*param_index=*/{}));
+      /*param_index=*/{},
+      /*kind=*/HloInputOutputAliasConfig::AliasKind::kUserAlias));
 
   ASSERT_IS_NOT_OK(config.Verify(*module, [](const Shape& shape) {
     return ShapeUtil::ByteSizeOf(shape);
@@ -191,7 +198,7 @@ ENTRY main {
 }
 
 TEST_F(HloInputOutputAliasConfigTest, OutputDoNotAliasTwice) {
-  const std::string module_str = R"(
+  const string module_str = R"(
 HloModule TEST
 
 ENTRY main {
@@ -201,18 +208,20 @@ ENTRY main {
 }
 )";
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
-                          ParseAndReturnVerifiedModule(module_str));
+                          ParseAndReturnUnverifiedModule(module_str));
 
   HloInputOutputAliasConfig config(
       module->entry_computation()->root_instruction()->shape());
 
   TF_ASSERT_OK(config.SetUpAlias(
       /*output_index=*/{0}, /*param_number=*/0,
-      /*param_index=*/{}));
+      /*param_index=*/{},
+      /*kind=*/HloInputOutputAliasConfig::AliasKind::kUserAlias));
 
   ASSERT_IS_NOT_OK(config.SetUpAlias(
       /*output_index=*/{0}, /*param_number=*/1,
-      /*param_index=*/{}));
+      /*param_index=*/{},
+      /*kind=*/HloInputOutputAliasConfig::AliasKind::kUserAlias));
 }
 }  // namespace
 }  // namespace xla

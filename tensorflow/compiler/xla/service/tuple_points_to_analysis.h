@@ -27,17 +27,19 @@ limitations under the License.
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/types/span.h"
-#include "tensorflow/compiler/xla/hlo/ir/dfs_hlo_visitor_with_default.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_instruction.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_module.h"
+#include "tensorflow/compiler/xla/service/dfs_hlo_visitor_with_default.h"
+#include "tensorflow/compiler/xla/service/hlo_instruction.h"
+#include "tensorflow/compiler/xla/service/hlo_module.h"
 #include "tensorflow/compiler/xla/service/logical_buffer.h"
 #include "tensorflow/compiler/xla/service/logical_buffer_analysis.h"
 #include "tensorflow/compiler/xla/shape_tree.h"
 #include "tensorflow/compiler/xla/statusor.h"
 #include "tensorflow/compiler/xla/types.h"
 #include "tensorflow/compiler/xla/xla_data.pb.h"
-#include "tensorflow/tsl/lib/gtl/compactptrset.h"
-#include "tensorflow/tsl/platform/status.h"
+#include "tensorflow/core/lib/core/status.h"
+#include "tensorflow/core/lib/gtl/compactptrset.h"
+#include "tensorflow/core/platform/macros.h"
+#include "tensorflow/core/platform/types.h"
 
 namespace xla {
 
@@ -68,7 +70,7 @@ class PointsToSet {
 
   // Creates a set containing the union of all LogicalBuffers contained in the
   // PointsToSet.
-  using BufferSet = tsl::gtl::CompactPointerSet<const LogicalBuffer*>;
+  using BufferSet = tensorflow::gtl::CompactPointerSet<const LogicalBuffer*>;
   BufferSet CreateFlattenedSet() const;
 
   // Returns true if the given buffer is in the points-to set at the given
@@ -102,7 +104,7 @@ class PointsToSet {
   // tuple_sources() at the index of an array shape (not a tuple) returns the
   // empty set. The instructions in the set returned by tuple_sources
   // necessarily are either Tuple instructions, constants, or parameters.
-  using SourceSet = tsl::gtl::CompactPointerSet<HloInstruction*>;
+  using SourceSet = tensorflow::gtl::CompactPointerSet<HloInstruction*>;
   const SourceSet& tuple_sources(const ShapeIndex& index) const;
 
   // Add a tuple source instruction for the given index.
@@ -148,8 +150,7 @@ class PointsToSet {
 
   // PointsToSet contains references (const LogicalBuffer*) to elements within
   // TuplePointsToAnalysis, so disable copying.
-  PointsToSet(const PointsToSet&) = delete;
-  PointsToSet& operator=(const PointsToSet&) = delete;
+  TF_DISALLOW_COPY_AND_ASSIGN(PointsToSet);
 };
 
 // This class describes a particular subshape in a computation (instruction and
@@ -169,7 +170,7 @@ class BufferAlias {
   }
   bool operator!=(const BufferAlias& other) const { return !(*this == other); }
 
-  std::string ToString() const;
+  string ToString() const;
 
  private:
   HloInstruction* instruction_;
@@ -246,22 +247,16 @@ class TuplePointsToAnalysis : public DfsHloVisitorWithDefault {
   Status DefaultAction(HloInstruction* hlo_instruction) override;
   Status HandleTuple(HloInstruction* tuple) override;
   Status HandleGetTupleElement(HloInstruction* get_tuple_element) override;
-  Status HandleAsyncStart(HloInstruction* async_start) override;
-  Status HandleAsyncUpdate(HloInstruction* async_update) override;
-  Status HandleAsyncDone(HloInstruction* async_done) override;
   Status HandleBitcast(HloInstruction* bitcast) override;
   Status HandleDomain(HloInstruction* domain) override;
   Status HandleCopy(HloInstruction* copy) override;
-  Status HandleCopyStart(HloInstruction* copy_start) override;
   Status HandleCopyDone(HloInstruction* copy_done) override;
   Status HandleRecvDone(HloInstruction* recv_done) override;
   Status HandleSend(HloInstruction* send) override;
+  Status HandleTupleSelect(HloInstruction* tuple_select) override;
   Status HandleAddDependency(HloInstruction* add_dependency) override;
-  Status HandleCustomCall(HloInstruction* custom_call) override;
-  Status HandleFusion(HloInstruction* fusion) override;
-  Status HandleOptimizationBarrier(HloInstruction* barrier) override;
 
-  std::string ToString() const;
+  string ToString() const;
 
   // Returns true if 'user' cannot possibly use the buffer at 'index' in
   // 'operand'. Returns false otherwise.
@@ -284,9 +279,8 @@ class TuplePointsToAnalysis : public DfsHloVisitorWithDefault {
 
   // Populates instruction-defined buffers and aliases for each instruction
   // in 'instructions'.
-  Status PopulateDefinedBuffersAndAliases(
-      const decltype(std::declval<HloComputation>()
-                         .instructions())& instructions);
+  Status PopulateDefinedBuffersAndAliases(const decltype(
+      std::declval<HloComputation>().instructions())& instructions);
 
   // Creates an empty PointsToSet in the points_to_ map for the given
   // instruction.
@@ -303,12 +297,12 @@ class TuplePointsToAnalysis : public DfsHloVisitorWithDefault {
 
   // Print points-to set for 'instruction' to 'output'.
   void InstructionToString(const HloInstruction* instruction,
-                           std::string* output) const;
+                           string* output) const;
 
   // Information kept per instruction
   struct PerInstruction {
     std::unique_ptr<PointsToSet> points_to_set;
-    // Empirically, ~92% of instructions have 1
+    // Empircally, ~92% of instructions have 1
     // instruction_defined_buffer, and 99% have 0 or 1
     BufferDefinitionVector instruction_defined_buffers;
   };
@@ -328,20 +322,19 @@ class TuplePointsToAnalysis : public DfsHloVisitorWithDefault {
     DCHECK_GE(id, 0);
     auto iter = per_instruction_.find(id);
     if (iter == per_instruction_.end()) {
-      return per_instruction_.emplace(id, std::make_unique<PerInstruction>())
+      return per_instruction_.emplace(id, absl::make_unique<PerInstruction>())
           .first->second.get();
     } else {
       return iter->second.get();
     }
   }
 
-  std::vector<std::pair<HloInstruction*, int64_t>>
-  GetAllUsesOfInstructionAtIndex(HloInstruction* instruction,
-                                 const ShapeIndex& index) const;
+  std::vector<std::pair<HloInstruction*, int64>> GetAllUsesOfInstructionAtIndex(
+      HloInstruction* instruction, const ShapeIndex& index) const;
   bool HasUniqueFusedUseOfOperandAt(HloInstruction* operand,
                                     const ShapeIndex& operand_index,
                                     HloInstruction* fusion,
-                                    const int64_t use_operand_index) const;
+                                    const int64 use_operand_index) const;
 
   // The module this analysis is performed on.
   const HloModule* module_;
@@ -356,8 +349,7 @@ class TuplePointsToAnalysis : public DfsHloVisitorWithDefault {
   // buffer
   std::vector<BufferAliasVector> logical_buffer_aliases_;
 
-  TuplePointsToAnalysis(const TuplePointsToAnalysis&) = delete;
-  TuplePointsToAnalysis& operator=(const TuplePointsToAnalysis&) = delete;
+  TF_DISALLOW_COPY_AND_ASSIGN(TuplePointsToAnalysis);
 };
 
 }  // namespace xla

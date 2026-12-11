@@ -17,25 +17,26 @@ limitations under the License.
 
 #include "tensorflow/core/common_runtime/function.h"
 #include "tensorflow/core/common_runtime/input_colocation_exemption_registry.h"
-#include "tensorflow/core/data/captured_function.h"
-#include "tensorflow/core/data/dataset_utils.h"
 #include "tensorflow/core/framework/dataset.h"
 #include "tensorflow/core/framework/partial_tensor_shape.h"
 #include "tensorflow/core/framework/tensor.h"
+#include "tensorflow/core/kernels/data/captured_function.h"
+#include "tensorflow/core/kernels/data/dataset_utils.h"
+#include "tensorflow/core/util/ptr_util.h"
 
 namespace tensorflow {
 namespace data {
 namespace experimental {
 namespace {
 
-constexpr char kInputImplEmpty[] = "input_impl_empty";
-
 class TakeWhileDatasetOp : public UnaryDatasetOpKernel {
  public:
   explicit TakeWhileDatasetOp(OpKernelConstruction* ctx)
       : UnaryDatasetOpKernel(ctx) {
-    OP_REQUIRES_OK(ctx, FunctionMetadata::Create(
-                            ctx, "predicate", /*params=*/{}, &func_metadata_));
+    FunctionMetadata::Params params;
+    params.is_multi_device_function = true;
+    OP_REQUIRES_OK(ctx, FunctionMetadata::Create(ctx, "predicate", params,
+                                                 &func_metadata_));
     OP_REQUIRES(ctx, func_metadata_->short_circuit_info().indices.size() <= 1,
                 errors::InvalidArgument(
                     "predicate function has more than one return value."));
@@ -65,7 +66,7 @@ class TakeWhileDatasetOp : public UnaryDatasetOpKernel {
 
     std::unique_ptr<IteratorBase> MakeIteratorInternal(
         const string& prefix) const override {
-      return std::make_unique<Iterator>(
+      return MakeUnique<Iterator>(
           Iterator::Params{this, strings::StrCat(prefix, "::TakeWhile")});
     }
 
@@ -81,15 +82,7 @@ class TakeWhileDatasetOp : public UnaryDatasetOpKernel {
       return "TakeWhileDatasetOp::Dataset";
     }
 
-    int64_t CardinalityInternal(CardinalityOptions options) const override {
-      return kUnknownCardinality;
-    }
-
-    Status InputDatasets(
-        std::vector<const DatasetBase*>* inputs) const override {
-      inputs->push_back(input_);
-      return OkStatus();
-    }
+    int64 Cardinality() const override { return kUnknownCardinality; }
 
     Status CheckExternalState() const override {
       TF_RETURN_IF_ERROR(captured_func_->CheckExternalState());
@@ -119,7 +112,7 @@ class TakeWhileDatasetOp : public UnaryDatasetOpKernel {
           {std::make_pair("predicate", f_attr),
            std::make_pair("Targuments", other_arguments_types_attr)},
           output));
-      return OkStatus();
+      return Status::OK();
     }
 
    private:
@@ -128,11 +121,9 @@ class TakeWhileDatasetOp : public UnaryDatasetOpKernel {
       explicit Iterator(const Params& params)
           : DatasetIterator<Dataset>(params) {}
 
-      bool SymbolicCheckpointCompatible() const override { return true; }
-
       Status Initialize(IteratorContext* ctx) override {
         TF_RETURN_IF_ERROR(
-            dataset()->input_->MakeIterator(ctx, this, prefix(), &input_impl_));
+            dataset()->input_->MakeIterator(ctx, prefix(), &input_impl_));
         return dataset()->captured_func_->Instantiate(
             ctx, &instantiated_captured_func_);
       }
@@ -144,7 +135,7 @@ class TakeWhileDatasetOp : public UnaryDatasetOpKernel {
           tf_shared_lock l(mu_);
           if (!input_impl_) {
             *end_of_sequence = true;
-            return OkStatus();
+            return Status::OK();
           }
           TF_RETURN_IF_ERROR(
               input_impl_->GetNext(ctx, out_tensors, end_of_sequence));
@@ -152,11 +143,11 @@ class TakeWhileDatasetOp : public UnaryDatasetOpKernel {
         if (*end_of_sequence) {
           mutex_lock l(mu_);
           input_impl_.reset();
-          return OkStatus();
+          return Status::OK();
         }
         std::vector<Tensor> result;
         TF_RETURN_IF_ERROR(instantiated_captured_func_->RunWithBorrowedArgs(
-            ctx, *out_tensors, &result, model_node()));
+            ctx, *out_tensors, &result));
 
         if (result.size() != 1 || result[0].dtype() != DT_BOOL ||
             result[0].NumElements() != 1) {
@@ -165,11 +156,9 @@ class TakeWhileDatasetOp : public UnaryDatasetOpKernel {
         }
         *end_of_sequence = !result[0].scalar<bool>()();
         if (*end_of_sequence) {
-          mutex_lock l(mu_);
-          input_impl_.reset();
           out_tensors->clear();
         }
-        return OkStatus();
+        return Status::OK();
       }
 
      protected:
@@ -179,36 +168,29 @@ class TakeWhileDatasetOp : public UnaryDatasetOpKernel {
                                          /*ratio=*/1);
       }
 
-      Status SaveInternal(SerializationContext* ctx,
-                          IteratorStateWriter* writer) override {
-        TF_RETURN_IF_ERROR(ctx->HandleCheckExternalStateStatus(
-            dataset()->captured_func_->CheckExternalState()));
+      Status SaveInternal(IteratorStateWriter* writer) override {
         mutex_lock l(mu_);
-        TF_RETURN_IF_ERROR(writer->WriteScalar(
-            full_name(kInputImplEmpty), static_cast<int64_t>(!input_impl_)));
-        if (input_impl_) {
-          TF_RETURN_IF_ERROR(SaveInput(ctx, writer, input_impl_));
-        }
-        return OkStatus();
+        if (input_impl_)
+          TF_RETURN_IF_ERROR(SaveInput(writer, input_impl_));
+        else
+          TF_RETURN_IF_ERROR(
+              writer->WriteScalar(full_name("input_impls_empty"), ""));
+        return Status::OK();
       }
 
       Status RestoreInternal(IteratorContext* ctx,
                              IteratorStateReader* reader) override {
         mutex_lock l(mu_);
-        int64_t input_empty;
-        TF_RETURN_IF_ERROR(
-            reader->ReadScalar(full_name(kInputImplEmpty), &input_empty));
-        if (static_cast<bool>(input_empty)) {
+        if (reader->Contains(full_name("input_impls_empty")))
           input_impl_.reset();
-        } else {
+        else
           TF_RETURN_IF_ERROR(RestoreInput(ctx, reader, input_impl_));
-        }
-        return OkStatus();
+        return Status::OK();
       }
 
      private:
       mutex mu_;
-      std::unique_ptr<IteratorBase> input_impl_ TF_GUARDED_BY(mu_);
+      std::unique_ptr<IteratorBase> input_impl_ GUARDED_BY(mu_);
       std::unique_ptr<InstantiatedCapturedFunction> instantiated_captured_func_;
     };
 

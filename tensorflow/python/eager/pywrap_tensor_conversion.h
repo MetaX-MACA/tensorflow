@@ -73,31 +73,27 @@ struct TFE_TensorHandleCache {
   ~TFE_TensorHandleCache() { DecrefUnrefAll(); }
 
   TFE_TensorHandle* Lookup(PyObject* value, tensorflow::DataType dtype,
-                           TFE_Context* ctx,
                            absl::string_view device_name) const;
 
-  void Insert(PyObject* value, tensorflow::DataType dtype, TFE_Context* ctx,
-              absl::string_view device_name, TFE_TensorHandle* h);
+  void Insert(PyObject* value, tensorflow::DataType dtype,
+              absl::string_view device_name, TFE_TensorHandle* handle);
 
   void Clear();
 
  private:
-  // TODO(kkb): Instead of `TFE_Context*` key, ideally Python's context object
-  // should have TFE_TensorHandleCache instance. Migrate once we Python context
-  // object is backed by C++ data structure. b/169790439
-  using Key = std::tuple<PyObjectPtr, tensorflow::DataType, TFE_Context*,
-                         absl::string_view>;
+  // TODO(slebedev): should the key depend on TFE_Context?
+  using Key = std::tuple<PyObjectPtr, tensorflow::DataType, absl::string_view>;
 
   void DecrefUnrefAll() {
     for (const auto& p : cache) {
       Py_DECREF(static_cast<PyObject*>(std::get<0>(p.first)));
-      TFE_DeleteTensorHandle(p.second);
+      p.second->Unref();
     }
   }
 
   // Not guarded by a mutex because the code is only used while the
   // GIL is held.
-  absl::flat_hash_map<Key, TFE_TensorHandle*> cache;
+  absl::flat_hash_map<Key, tensorflow::TensorHandle*> cache;
 };
 
 }  // namespace tensorflow

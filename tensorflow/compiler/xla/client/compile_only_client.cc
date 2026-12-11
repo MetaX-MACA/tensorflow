@@ -15,22 +15,11 @@ limitations under the License.
 
 #include "tensorflow/compiler/xla/client/compile_only_client.h"
 
-#include <memory>
-
-#include "llvm/ADT/Twine.h"
-#include "llvm/TargetParser/Triple.h"
+#include "absl/memory/memory.h"
+#include "llvm/ADT/Triple.h"
 #include "tensorflow/compiler/xla/status_macros.h"
 
 namespace xla {
-
-StatusOr<std::unique_ptr<HloModuleConfig>>
-CompileOnlyClient::CreateModuleConfig(
-    const ProgramShape& program_shape,
-    absl::Span<const Shape* const> argument_shapes,
-    const ExecutionOptions* execution_options) {
-  return compiler_service_->CreateModuleConfig(program_shape, argument_shapes,
-                                               execution_options);
-}
 
 StatusOr<std::vector<std::unique_ptr<AotCompilationResult>>>
 CompileOnlyClient::CompileAheadOfTime(
@@ -46,13 +35,13 @@ CompileOnlyClient::CompileAheadOfTime(
     TF_RET_CHECK(instance.computation != nullptr);
     service_instance.computation = instance.computation->proto();
     service_instance.argument_layouts = instance.argument_layouts;
-    service_instance.result_layout = *instance.result_layout;
+    service_instance.result_layout = instance.result_layout;
   }
   return compiler_service_->CompileAheadOfTime(service_instances, options,
                                                metadata);
 }
 
-int64_t CompileOnlyClient::PointerSizeForTriple(absl::string_view triple) {
+int64 CompileOnlyClient::PointerSizeForTriple(absl::string_view triple) {
   llvm::Triple llvm_triple(
       llvm::Triple::normalize(llvm::StringRef(triple.data(), triple.size())));
   if (llvm_triple.isArch64Bit()) {

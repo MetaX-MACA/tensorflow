@@ -1,59 +1,49 @@
 # 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 
 load(":build_defs.bzl", "cuda_header_library")
-load("@bazel_skylib//:bzl_library.bzl", "bzl_library")
-load("@bazel_skylib//lib:selects.bzl", "selects")
 
 licenses(["restricted"])  # MPL2, portions GPL v3, LGPL v3, BSD-like
 
 package(default_visibility = ["//visibility:public"])
 
-# Config setting whether TensorFlow is built with CUDA support using clang.
-#
-# TODO(b/174244321), DEPRECATED: this target will be removed when all users
-# have been converted to :is_cuda_enabled (most) or :is_cuda_compiler_clang.
-selects.config_setting_group(
-    name = "using_clang",
-    match_all = [
-        "@local_config_cuda//:is_cuda_enabled",
-        "@local_config_cuda//:is_cuda_compiler_clang",
-    ],
-)
-
-# Config setting whether TensorFlow is built with CUDA support using nvcc.
-#
-# TODO(b/174244321), DEPRECATED: this target will be removed when all users
-# have been converted to :is_cuda_enabled (most) or :is_cuda_compiler_nvcc.
-selects.config_setting_group(
+config_setting(
     name = "using_nvcc",
-    match_all = [
-        "@local_config_cuda//:is_cuda_enabled",
-        "@local_config_cuda//:is_cuda_compiler_nvcc",
-    ],
-)
-
-# Equivalent to using_clang && -c opt.
-selects.config_setting_group(
-    name = "using_clang_opt",
-    match_all = [
-        ":using_clang",
-        ":_opt",
-    ],
+    values = {
+        "define": "using_cuda_nvcc=true",
+    },
 )
 
 config_setting(
-    name = "_opt",
-    values = {"compilation_mode": "opt"},
-    visibility = ["//visibility:private"],
+    name = "using_clang",
+    values = {
+        "define": "using_cuda_clang=true",
+    },
 )
 
-# Provides CUDA headers for '#include "third_party/gpus/cuda/include/cuda.h"'
-# All clients including TensorFlow should use these directives.
+# Equivalent to using_clang && -c opt.
+config_setting(
+    name = "using_clang_opt",
+    values = {
+        "define": "using_cuda_clang=true",
+        "compilation_mode": "opt",
+    },
+)
+
+config_setting(
+    name = "darwin",
+    values = {"cpu": "darwin"},
+)
+
+config_setting(
+    name = "freebsd",
+    values = {"cpu": "freebsd"},
+)
+
 cuda_header_library(
     name = "cuda_headers",
     hdrs = [
         "cuda/cuda_config.h",
-        ":cuda-include",
+        ":cuda-include"
     ],
     include_prefix = "third_party/gpus",
     includes = [
@@ -68,8 +58,10 @@ cuda_header_library(
 cc_library(
     name = "cudart_static",
     srcs = ["cuda/lib/%{cudart_static_lib}"],
-    linkopts = [
-        "-ldl",
+    linkopts = select({
+        ":freebsd": [],
+        "//conditions:default": ["-ldl"],
+    }) + [
         "-lpthread",
         %{cudart_static_linkopt}
     ],
@@ -78,6 +70,7 @@ cc_library(
 cc_library(
     name = "cuda_driver",
     srcs = ["cuda/lib/%{cuda_driver_lib}"],
+    deps = [":runtime_cu"],
 )
 
 cc_library(
@@ -85,51 +78,16 @@ cc_library(
     srcs = ["cuda/lib/%{cudart_lib}"],
     data = ["cuda/lib/%{cudart_lib}"],
     linkstatic = 1,
+    deps = [":runtime_cu"],
 )
 
 cuda_header_library(
     name = "cublas_headers",
     hdrs = [":cublas-include"],
     include_prefix = "third_party/gpus/cuda/include",
-    includes = ["cublas/include"],
     strip_include_prefix = "cublas/include",
     deps = [":cuda_headers"],
-)
-
-cuda_header_library(
-    name = "cusolver_headers",
-    hdrs = [":cusolver-include"],
-    include_prefix = "third_party/gpus/cuda/include",
-    includes = ["cusolver/include"],
-    strip_include_prefix = "cusolver/include",
-    deps = [":cuda_headers"],
-)
-
-cuda_header_library(
-    name = "cufft_headers",
-    hdrs = [":cufft-include"],
-    include_prefix = "third_party/gpus/cuda/include",
-    includes = ["cufft/include"],
-    strip_include_prefix = "cufft/include",
-    deps = [":cuda_headers"],
-)
-
-cuda_header_library(
-    name = "cusparse_headers",
-    hdrs = [":cusparse-include"],
-    include_prefix = "third_party/gpus/cuda/include",
-    includes = ["cusparse/include"],
-    strip_include_prefix = "cusparse/include",
-    deps = [":cuda_headers"],
-)
-
-cuda_header_library(
-    name = "curand_headers",
-    hdrs = [":curand-include"],
-    include_prefix = "third_party/gpus/cuda/include",
-    includes = ["curand/include"],
-    strip_include_prefix = "curand/include",
-    deps = [":cuda_headers"],
+    includes = ["cublas/include"],
 )
 
 cc_library(
@@ -140,19 +98,29 @@ cc_library(
 )
 
 cc_library(
-    name = "cublasLt",
-    srcs = ["cuda/lib/%{cublasLt_lib}"],
-    data = ["cuda/lib/%{cublasLt_lib}"],
-    linkstatic = 1,
-)
-
-cc_library(
     name = "cusolver",
     srcs = ["cuda/lib/%{cusolver_lib}"],
     data = ["cuda/lib/%{cusolver_lib}"],
     linkopts = ["-lgomp"],
     linkstatic = 1,
 )
+
+cc_library(
+    name = "runtime_cu",
+    srcs = ["cuda/lib/%{runtime_cu_lib}"],
+    data = ["cuda/lib/%{runtime_cu_lib}"],
+    linkopts = ["-lgomp"],
+    linkstatic = 1,
+)
+
+cc_library(
+    name = "mcToolsExt",
+    srcs = ["cuda/lib/%{mcToolsExt_lib}"],
+    data = ["cuda/lib/%{mcToolsExt_lib}"],
+    linkopts = ["-lgomp"],
+    linkstatic = 1,
+)
+
 
 cc_library(
     name = "cudnn",
@@ -187,31 +155,31 @@ cc_library(
     name = "cuda",
     deps = [
         ":cublas",
-        ":cublasLt",
         ":cuda_headers",
         ":cudart",
         ":cudnn",
         ":cufft",
         ":curand",
+        ":runtime_cu",
+        ":mcToolsExt"
     ],
-)
-
-alias(
-    name = "cub_headers",
-    actual = "%{cub_actual}",
 )
 
 cuda_header_library(
     name = "cupti_headers",
     hdrs = [":cuda-extras"],
-    include_prefix = "third_party/gpus",
+    include_prefix="third_party/gpus",
     includes = ["cuda/extras/CUPTI/include/"],
-    deps = [":cuda_headers"],
+    deps = [":cuda_headers",
+            ":mcToolsExt"],
 )
 
 cc_library(
     name = "cupti_dsos",
+    srcs = ["cuda/lib/%{cupti_lib}"],
     data = ["cuda/lib/%{cupti_lib}"],
+    linkstatic = 1,
+    deps = [":mcToolsExt"],
 )
 
 cc_library(
@@ -225,19 +193,6 @@ cc_library(
 cc_library(
     name = "libdevice_root",
     data = [":cuda-nvvm"],
-)
-
-bzl_library(
-    name = "build_defs_bzl",
-    srcs = ["build_defs.bzl"],
-    deps = [
-        "@bazel_skylib//lib:selects",
-    ],
-)
-
-py_library(
-    name = "cuda_config_py",
-    srcs = ["cuda/cuda_config.py"],
 )
 
 %{copy_rules}

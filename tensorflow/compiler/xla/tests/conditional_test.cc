@@ -14,8 +14,6 @@ limitations under the License.
 ==============================================================================*/
 
 #include <random>
-#include <utility>
-
 #include "tensorflow/compiler/xla/client/xla_builder.h"
 #include "tensorflow/compiler/xla/client/xla_computation.h"
 #include "tensorflow/compiler/xla/tests/client_library_test_base.h"
@@ -33,7 +31,7 @@ class ConditionalOpTest : public ClientLibraryTestBase {
     ConstantR0<float>(&builder, value);
     auto build_status = builder.Build();
     EXPECT_IS_OK(build_status.status());
-    return std::move(build_status).value();
+    return build_status.ConsumeValueOrDie();
   }
 
   XlaComputation CreateR0IdentityComputation() {
@@ -41,7 +39,7 @@ class ConditionalOpTest : public ClientLibraryTestBase {
     Parameter(&builder, 0, r0f32_, "x");
     auto build_status = builder.Build();
     EXPECT_IS_OK(build_status.status());
-    return std::move(build_status).value();
+    return build_status.ConsumeValueOrDie();
   }
 
   XlaComputation CreateCeilComputation(const Shape& shape) {
@@ -50,7 +48,7 @@ class ConditionalOpTest : public ClientLibraryTestBase {
     Ceil(param);
     auto build_status = builder.Build();
     EXPECT_IS_OK(build_status.status());
-    return std::move(build_status).value();
+    return build_status.ConsumeValueOrDie();
   }
 
   XlaComputation CreateR0CeilComputation() {
@@ -67,7 +65,7 @@ class ConditionalOpTest : public ClientLibraryTestBase {
     Floor(param);
     auto build_status = builder.Build();
     EXPECT_IS_OK(build_status.status());
-    return std::move(build_status).value();
+    return build_status.ConsumeValueOrDie();
   }
 
   XlaComputation CreateR0FloorComputation() {
@@ -78,7 +76,7 @@ class ConditionalOpTest : public ClientLibraryTestBase {
     return CreateFloorComputation(r1s2f32_);
   }
 
-  XlaComputation CreateTupleCeilComputation(const std::string& computation_name,
+  XlaComputation CreateTupleCeilComputation(const string& computation_name,
                                             const Shape& tuple_shape) {
     XlaBuilder builder(computation_name);
     auto tuple = Parameter(&builder, 0, tuple_shape, "tuple");
@@ -89,7 +87,7 @@ class ConditionalOpTest : public ClientLibraryTestBase {
     Tuple(&builder, {x_ceil, y_ceil});
     auto build_status = builder.Build();
     EXPECT_IS_OK(build_status.status());
-    return std::move(build_status).value();
+    return build_status.ConsumeValueOrDie();
   }
 
   XlaComputation CreateR0TupleCeilComputation() {
@@ -100,8 +98,8 @@ class ConditionalOpTest : public ClientLibraryTestBase {
     return CreateTupleCeilComputation("CeilR1", tuple_2_r1s2f32_);
   }
 
-  XlaComputation CreateTupleFloorComputation(
-      const std::string& computation_name, const Shape& tuple_shape) {
+  XlaComputation CreateTupleFloorComputation(const string& computation_name,
+                                             const Shape& tuple_shape) {
     XlaBuilder builder(computation_name);
     auto tuple = Parameter(&builder, 0, tuple_shape, "tuple");
     auto x = GetTupleElement(tuple, 0);
@@ -111,7 +109,7 @@ class ConditionalOpTest : public ClientLibraryTestBase {
     Tuple(&builder, {x_floor, y_floor});
     auto build_status = builder.Build();
     EXPECT_IS_OK(build_status.status());
-    return std::move(build_status).value();
+    return build_status.ConsumeValueOrDie();
   }
 
   XlaComputation CreateR0TupleFloorComputation() {
@@ -122,7 +120,7 @@ class ConditionalOpTest : public ClientLibraryTestBase {
     return CreateTupleFloorComputation("FloorR1", tuple_2_r1s2f32_);
   }
 
-  XlaComputation CreateTupleAddComputation(const std::string& computation_name,
+  XlaComputation CreateTupleAddComputation(const string& computation_name,
                                            const Shape& tuple_shape) {
     XlaBuilder builder(computation_name);
     auto tuple = Parameter(&builder, 0, tuple_shape, "tuple");
@@ -131,7 +129,7 @@ class ConditionalOpTest : public ClientLibraryTestBase {
     Add(x, y);
     auto build_status = builder.Build();
     EXPECT_IS_OK(build_status.status());
-    return std::move(build_status).value();
+    return build_status.ConsumeValueOrDie();
   }
 
   XlaComputation CreateR0TupleAddComputation() {
@@ -142,7 +140,7 @@ class ConditionalOpTest : public ClientLibraryTestBase {
     return CreateTupleAddComputation("AddR1", tuple_2_r1s2f32_);
   }
 
-  XlaComputation CreateTupleSubComputation(const std::string& computation_name,
+  XlaComputation CreateTupleSubComputation(const string& computation_name,
                                            const Shape& tuple_shape) {
     XlaBuilder builder(computation_name);
     auto tuple = Parameter(&builder, 0, tuple_shape, "tuple");
@@ -151,7 +149,7 @@ class ConditionalOpTest : public ClientLibraryTestBase {
     Sub(x, y);
     auto build_status = builder.Build();
     EXPECT_IS_OK(build_status.status());
-    return std::move(build_status).value();
+    return build_status.ConsumeValueOrDie();
   }
 
   XlaComputation CreateR0TupleSubComputation() {
@@ -197,8 +195,8 @@ XLA_TEST_P(CaseOpTest, Parameters0) {
     SCOPED_TRACE(bi);
     XlaBuilder builder(TestName());
     XlaOp branch_index;
-    auto branch_index_arg = CreateR0Parameter<int32_t>(
-        bi, 0, "branch_index_arg", &builder, &branch_index);
+    auto branch_index_arg = CreateR0Parameter<int32>(bi, 0, "branch_index_arg",
+                                                     &builder, &branch_index);
     auto operand = Tuple(&builder, {});
 
     std::vector<XlaOp> operands(num_branches, operand);
@@ -240,8 +238,8 @@ XLA_TEST_P(CaseOpTest, Parameters1) {
     SCOPED_TRACE(bi);
     XlaBuilder builder(TestName());
     XlaOp branch_index;
-    auto branch_index_arg = CreateR0Parameter<int32_t>(
-        bi, 0, "branch_index_arg", &builder, &branch_index);
+    auto branch_index_arg = CreateR0Parameter<int32>(bi, 0, "branch_index_arg",
+                                                     &builder, &branch_index);
 
     auto make_branch = [&builder, this](int i) {
       auto sb = builder.CreateSubBuilder(absl::StrCat("branch_", i));
@@ -349,14 +347,15 @@ XLA_TEST_F(ConditionalOpTest, ConditionalWithCall) {
   auto false_operand = Parameter(&inner_builder, 2, r0f32_, "param2");
   Conditional(pred_cond, true_operand, CreateR0CeilComputation(), false_operand,
               CreateR0FloorComputation());
-  auto inner_builder_result = inner_builder.Build().value();
+  auto inner_builder_result = inner_builder.Build();
 
   XlaBuilder builder(TestName());
   XlaOp pred;
   auto pred_arg = CreateR0Parameter<bool>(false, 0, "pred", &builder, &pred);
   auto operand1 = ConstantR0<float>(&builder, 56.4f);
   auto operand2 = ConstantR0<float>(&builder, 12.6f);
-  Call(&builder, inner_builder_result, {pred, operand1, operand2});
+  Call(&builder, inner_builder_result.ConsumeValueOrDie(),
+       {pred, operand1, operand2});
 
   ComputeAndCompareR0<float>(&builder, 12.0f, {pred_arg.get()}, error_spec_);
 }
@@ -415,7 +414,7 @@ XLA_TEST_P(CaseOpTest, Parameters2Array) {
     XlaBuilder builder(TestName());
     XlaOp branch_index;
     auto branch_index_arg =
-        CreateR0Parameter<int32_t>(bi, 0, "pred", &builder, &branch_index);
+        CreateR0Parameter<int32>(bi, 0, "pred", &builder, &branch_index);
     auto operand1 = ConstantR1<float>(&builder, {24.0f, 56.0f});
     auto operand2 = ConstantR1<float>(&builder, {10.0f, 11.0f});
     auto operands = Tuple(&builder, {operand1, operand2});
@@ -527,8 +526,8 @@ XLA_TEST_F(ConditionalOpTest, ReturnTupleofPredicateScalarArray) {
   XlaOp pred;
   auto pred_arg = CreateR0Parameter<bool>(true, 0, "pred", &builder, &pred);
   auto operands = Tuple(&builder, {});
-  Conditional(pred, operands, std::move(true_builder_result).value(), operands,
-              std::move(false_builder_result).value());
+  Conditional(pred, operands, true_builder_result.ConsumeValueOrDie(), operands,
+              false_builder_result.ConsumeValueOrDie());
 
   ComputeAndCompareTuple(&builder,
                          LiteralUtil::MakeTupleFromSlices(
@@ -572,8 +571,8 @@ XLA_TEST_F(ConditionalOpTest, ReturnNestedTuple) {
   XlaOp pred;
   auto pred_arg = CreateR0Parameter<bool>(false, 0, "pred", &builder, &pred);
   auto operands = Tuple(&builder, {});
-  Conditional(pred, operands, std::move(true_builder_result).value(), operands,
-              std::move(false_builder_result).value());
+  Conditional(pred, operands, true_builder_result.ConsumeValueOrDie(), operands,
+              false_builder_result.ConsumeValueOrDie());
 
   ComputeAndCompareTuple(
       &builder,
@@ -652,7 +651,7 @@ XLA_TEST_F(ConditionalOpTest, NestedConditionals) {
   auto operand2 = ConstantR0<float>(&builder, 12.2f);
   auto operand3 = ConstantR0<float>(&builder, 43.3f);
   auto tuple_operand = Tuple(&builder, {pred2, operand1, operand2});
-  Conditional(pred1, tuple_operand, std::move(inner_builder_result).value(),
+  Conditional(pred1, tuple_operand, inner_builder_result.ConsumeValueOrDie(),
               operand3, CreateR0IdentityComputation());
 
   ComputeAndCompareR0<float>(&builder, 12.0f,
@@ -680,7 +679,7 @@ XLA_TEST_F(ConditionalOpTest, ConditionalInNestedComputation) {
   auto operand1 = ConstantR0<float>(&builder, 1.1f);
   auto operand2 = ConstantR0<float>(&builder, 12.2f);
   auto tuple_operand = Tuple(&builder, {pred, operand1, operand2});
-  Call(&builder, std::move(inner_builder_result).value(), {tuple_operand});
+  Call(&builder, inner_builder_result.ConsumeValueOrDie(), {tuple_operand});
 
   ComputeAndCompareR0<float>(&builder, 12.0f, {pred_arg.get()}, error_spec_);
 }
@@ -697,7 +696,7 @@ XLA_TEST_F(ConditionalOpTest, ShapeMismatch) {
 
   auto result = builder.Build();
   EXPECT_FALSE(result.ok());
-  EXPECT_THAT(result.status().message(),
+  EXPECT_THAT(result.status().error_message(),
               ::testing::HasSubstr("operand 0 must match the shape of the "
                                    "only parameter of branch computation 0"));
 }
@@ -711,7 +710,7 @@ XLA_TEST_F(ConditionalOpTest, SwappedInputsInSequentialConditionals) {
     auto x = GetTupleElement(param0, 0);
     auto y = GetTupleElement(param0, 1);
     Tuple(&builder, {y, x});
-    swapper = builder.Build().value();
+    swapper = builder.Build().ConsumeValueOrDie();
   }
   XlaComputation forwarder;
   {
@@ -720,7 +719,7 @@ XLA_TEST_F(ConditionalOpTest, SwappedInputsInSequentialConditionals) {
     auto x = GetTupleElement(param0, 0);
     auto y = GetTupleElement(param0, 1);
     Tuple(&builder, {x, y});
-    forwarder = builder.Build().value();
+    forwarder = builder.Build().ConsumeValueOrDie();
   }
   XlaComputation main;
   {
@@ -732,7 +731,7 @@ XLA_TEST_F(ConditionalOpTest, SwappedInputsInSequentialConditionals) {
     auto res = Conditional(lt_pred, param0, forwarder, param0, swapper);
     auto ge_pred = Ge(x, y);
     Conditional(ge_pred, res, swapper, res, forwarder);
-    main = builder.Build().value();
+    main = builder.Build().ConsumeValueOrDie();
   }
 
   auto test_swap = [&](float a, float b) {
@@ -766,7 +765,7 @@ XLA_TEST_F(ConditionalOpTest, DuplicateElementsConditional) {
     auto e0 = GetTupleElement(p, 0);
     auto e1 = GetTupleElement(p, 1);
     Tuple(&builder, {e0, e1, e0});
-    then_comp = builder.Build().value();
+    then_comp = builder.Build().ConsumeValueOrDie();
   }
   XlaComputation else_comp;
   {
@@ -775,15 +774,15 @@ XLA_TEST_F(ConditionalOpTest, DuplicateElementsConditional) {
     auto e0 = GetTupleElement(p, 0);
     auto e1 = GetTupleElement(p, 1);
     Tuple(&builder, {e0, e1, e1});
-    else_comp = builder.Build().value();
+    else_comp = builder.Build().ConsumeValueOrDie();
   }
 
   {
     // Pred is true case.
     std::vector<Literal> args;
-    args.push_back(LiteralUtil::MakeTupleFromSlices(
-        {LiteralUtil::CreateR0<int32_t>(123),
-         LiteralUtil::CreateR0<int32_t>(-42)}));
+    args.push_back(
+        LiteralUtil::MakeTupleFromSlices({LiteralUtil::CreateR0<int32>(123),
+                                          LiteralUtil::CreateR0<int32>(-42)}));
     args.push_back(LiteralUtil::CreateR0<bool>(true));
     XlaBuilder builder(TestName() + ".main");
     auto p = Parameter(&builder, 0, tuple2, "p0");
@@ -794,9 +793,9 @@ XLA_TEST_F(ConditionalOpTest, DuplicateElementsConditional) {
   {
     // Pred is false case.
     std::vector<Literal> args;
-    args.push_back(LiteralUtil::MakeTupleFromSlices(
-        {LiteralUtil::CreateR0<int32_t>(123),
-         LiteralUtil::CreateR0<int32_t>(-42)}));
+    args.push_back(
+        LiteralUtil::MakeTupleFromSlices({LiteralUtil::CreateR0<int32>(123),
+                                          LiteralUtil::CreateR0<int32>(-42)}));
     args.push_back(LiteralUtil::CreateR0<bool>(false));
     XlaBuilder builder(TestName() + ".main");
     auto p = Parameter(&builder, 0, tuple2, "p0");

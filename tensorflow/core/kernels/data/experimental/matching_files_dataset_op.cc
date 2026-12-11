@@ -13,12 +13,12 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 #include <queue>
-
-#include "tensorflow/core/framework/dataset.h"
 #include "tensorflow/core/framework/op_kernel.h"
 #include "tensorflow/core/framework/partial_tensor_shape.h"
 #include "tensorflow/core/framework/tensor.h"
 #include "tensorflow/core/framework/tensor_shape.h"
+#include "tensorflow/core/kernels/data/dataset.h"
+#include "tensorflow/core/lib/core/blocking_counter.h"
 #include "tensorflow/core/lib/core/errors.h"
 #include "tensorflow/core/lib/core/threadpool.h"
 #include "tensorflow/core/lib/io/buffered_inputstream.h"
@@ -28,7 +28,6 @@ limitations under the License.
 #include "tensorflow/core/lib/io/record_reader.h"
 #include "tensorflow/core/lib/io/zlib_compression_options.h"
 #include "tensorflow/core/lib/io/zlib_inputstream.h"
-#include "tensorflow/core/platform/blocking_counter.h"
 #include "tensorflow/core/platform/env.h"
 
 namespace tensorflow {
@@ -45,7 +44,7 @@ class MatchingFilesDatasetOp : public DatasetOpKernel {
     OP_REQUIRES_OK(ctx, ctx->input("patterns", &patterns_t));
     const auto patterns = patterns_t->flat<tstring>();
     size_t num_patterns = static_cast<size_t>(patterns.size());
-    std::vector<tstring> pattern_strs;
+    std::vector<string> pattern_strs;
     pattern_strs.reserve(num_patterns);
 
     for (size_t i = 0; i < num_patterns; i++) {
@@ -58,12 +57,12 @@ class MatchingFilesDatasetOp : public DatasetOpKernel {
  private:
   class Dataset : public DatasetBase {
    public:
-    Dataset(OpKernelContext* ctx, std::vector<tstring> patterns)
+    Dataset(OpKernelContext* ctx, std::vector<string> patterns)
         : DatasetBase(DatasetContext(ctx)), patterns_(std::move(patterns)) {}
 
     std::unique_ptr<IteratorBase> MakeIteratorInternal(
         const string& prefix) const override {
-      return std::make_unique<Iterator>(
+      return absl::make_unique<Iterator>(
           Iterator::Params{this, strings::StrCat(prefix, "::MatchingFiles")});
     }
 
@@ -82,12 +81,7 @@ class MatchingFilesDatasetOp : public DatasetOpKernel {
       return "MatchingFilesDatasetOp::Dataset";
     }
 
-    Status InputDatasets(
-        std::vector<const DatasetBase*>* inputs) const override {
-      return OkStatus();
-    }
-
-    Status CheckExternalState() const override { return OkStatus(); }
+    Status CheckExternalState() const override { return Status::OK(); }
 
    protected:
     Status AsGraphDefInternal(SerializationContext* ctx,
@@ -96,7 +90,7 @@ class MatchingFilesDatasetOp : public DatasetOpKernel {
       Node* patterns_node = nullptr;
       TF_RETURN_IF_ERROR(b->AddVector(patterns_, &patterns_node));
       TF_RETURN_IF_ERROR(b->AddDataset(this, {patterns_node}, output));
-      return OkStatus();
+      return Status::OK();
     }
 
    private:
@@ -139,7 +133,7 @@ class MatchingFilesDatasetOp : public DatasetOpKernel {
               out_tensors->emplace_back(std::move(filepath_tensor));
               *end_of_sequence = false;
               hasMatch_ = true;
-              return OkStatus();
+              return Status::OK();
             }
 
             // In this case, current_path is a directory. Then continue the
@@ -149,7 +143,6 @@ class MatchingFilesDatasetOp : public DatasetOpKernel {
           } else {
             // search a new pattern
             current_pattern_ = dataset()->patterns_[current_pattern_index_];
-            StringPiece current_pattern_view = StringPiece(current_pattern_);
 
             // Windows paths contain backslashes and Windows APIs accept forward
             // and backslashes equivalently, so we convert the pattern to use
@@ -157,17 +150,17 @@ class MatchingFilesDatasetOp : public DatasetOpKernel {
             // indicator of Windows paths. Note that this is not ideal, since
             // the API expects backslash as an escape character, but no code
             // appears to rely on this behavior
-            if (current_pattern_view.find('\\') != std::string::npos) {
+            if (current_pattern_.find('\\') != std::string::npos) {
               isWindows_ = true;
-              std::replace(&current_pattern_[0],
-                           &current_pattern_[0] + current_pattern_.size(), '\\',
-                           '/');
+              std::replace(current_pattern_.begin(), current_pattern_.end(),
+                           '\\', '/');
             } else {
               isWindows_ = false;
             }
 
-            StringPiece fixed_prefix = current_pattern_view.substr(
-                0, current_pattern_view.find_first_of("*?[\\"));
+            StringPiece fixed_prefix =
+                StringPiece(current_pattern_)
+                    .substr(0, current_pattern_.find_first_of("*?[\\"));
             string current_dir(io::Dirname(fixed_prefix));
 
             // If current_dir is empty then we need to fix up fixed_prefix and
@@ -185,7 +178,7 @@ class MatchingFilesDatasetOp : public DatasetOpKernel {
 
         *end_of_sequence = true;
         if (hasMatch_) {
-          return OkStatus();
+          return Status::OK();
         } else {
           return errors::NotFound("Don't find any matched files");
         }
@@ -197,8 +190,7 @@ class MatchingFilesDatasetOp : public DatasetOpKernel {
         return model::MakeSourceNode(std::move(args));
       }
 
-      Status SaveInternal(SerializationContext* ctx,
-                          IteratorStateWriter* writer) override {
+      Status SaveInternal(IteratorStateWriter* writer) override {
         mutex_lock l(mu_);
         TF_RETURN_IF_ERROR(writer->WriteScalar(
             full_name("current_pattern_index"), current_pattern_index_));
@@ -226,39 +218,36 @@ class MatchingFilesDatasetOp : public DatasetOpKernel {
           }
         }
 
-        return OkStatus();
+        return Status::OK();
       }
 
       Status RestoreInternal(IteratorContext* ctx,
                              IteratorStateReader* reader) override {
         mutex_lock l(mu_);
-        int64_t current_pattern_index;
+        int64 current_pattern_index;
         TF_RETURN_IF_ERROR(reader->ReadScalar(
             full_name("current_pattern_index"), &current_pattern_index));
         current_pattern_index_ = size_t(current_pattern_index);
 
-        tstring current_pattern_tstr;
         TF_RETURN_IF_ERROR(reader->ReadScalar(full_name("current_pattern"),
-                                              &current_pattern_tstr));
-        current_pattern_ = current_pattern_tstr;
-
-        int64_t hasMatch;
+                                              &current_pattern_));
+        int64 hasMatch;
         TF_RETURN_IF_ERROR(
             reader->ReadScalar(full_name("hasMatch"), &hasMatch));
         hasMatch_ = static_cast<bool>(hasMatch);
 
-        int64_t isWindows;
+        int64 isWindows;
         TF_RETURN_IF_ERROR(
             reader->ReadScalar(full_name("isWindows"), &isWindows));
         isWindows_ = static_cast<bool>(isWindows);
 
         if (reader->Contains(full_name("queue_size"))) {
-          int64_t queue_size;
+          int64 queue_size;
           TF_RETURN_IF_ERROR(
               reader->ReadScalar(full_name("queue_size"), &queue_size));
           for (int i = 0; i < queue_size; i++) {
-            tstring path;
-            int64_t path_status;
+            string path;
+            int64 path_status;
             TF_RETURN_IF_ERROR(reader->ReadScalar(
                 full_name(strings::StrCat("path_", i)), &path));
             TF_RETURN_IF_ERROR(reader->ReadScalar(
@@ -268,13 +257,13 @@ class MatchingFilesDatasetOp : public DatasetOpKernel {
           }
         }
 
-        return OkStatus();
+        return Status::OK();
       }
 
      private:
       Status UpdateIterator(IteratorContext* ctx, FileSystem* fs,
                             const string& dir, const string& eval_pattern)
-          TF_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+          EXCLUSIVE_LOCKS_REQUIRED(mu_) {
         StringPiece fixed_prefix =
             StringPiece(eval_pattern)
                 .substr(0, eval_pattern.find_first_of("*?[\\"));
@@ -289,7 +278,7 @@ class MatchingFilesDatasetOp : public DatasetOpKernel {
           // All the files in the heap are matched with the pattern, so finish
           // the search if current_path is a file.
           if (!current_path.second) {
-            return OkStatus();
+            return Status::OK();
           }
 
           filepath_queue_.pop();
@@ -369,14 +358,14 @@ class MatchingFilesDatasetOp : public DatasetOpKernel {
       typedef std::pair<string, bool> PathStatus;
       std::priority_queue<PathStatus, std::vector<PathStatus>,
                           std::greater<PathStatus>>
-          filepath_queue_ TF_GUARDED_BY(mu_);
-      size_t current_pattern_index_ TF_GUARDED_BY(mu_) = 0;
-      tstring current_pattern_ TF_GUARDED_BY(mu_);
-      bool hasMatch_ TF_GUARDED_BY(mu_) = false;
-      bool isWindows_ TF_GUARDED_BY(mu_) = false;
+          filepath_queue_ GUARDED_BY(mu_);
+      size_t current_pattern_index_ GUARDED_BY(mu_) = 0;
+      string current_pattern_ GUARDED_BY(mu_);
+      bool hasMatch_ GUARDED_BY(mu_) = false;
+      bool isWindows_ GUARDED_BY(mu_) = false;
     };
 
-    const std::vector<tstring> patterns_;
+    const std::vector<string> patterns_;
   };
 };
 

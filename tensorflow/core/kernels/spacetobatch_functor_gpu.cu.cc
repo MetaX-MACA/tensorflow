@@ -1,5 +1,3 @@
-// 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
-
 /* Copyright 2015 The TensorFlow Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -46,9 +44,8 @@ struct S2BParameters {
 // To simplify template implementation given lack of constexpr if, both the
 // input and output pointers are non-const.
 template <typename T, int NUM_BLOCK_DIMS, bool B2S>
-__global__ void S2B(const int32 nthreads, T* __restrict__ space_tensor_ptr,
-                    S2BParameters<NUM_BLOCK_DIMS> args,
-                    T* __restrict__ batch_tensor_ptr) {
+__global__ void S2B(const int32 nthreads, T* space_tensor_ptr,
+                    S2BParameters<NUM_BLOCK_DIMS> args, T* batch_tensor_ptr) {
   GPU_1D_KERNEL_LOOP(batch_tensor_idx, nthreads) {
     int32 remaining_batch_tensor_idx = batch_tensor_idx;
 
@@ -98,65 +95,7 @@ __global__ void S2B(const int32 nthreads, T* __restrict__ space_tensor_ptr,
     }
   }
 }
-template <typename T, int NUM_BLOCK_DIMS, bool B2S>
-__global__ void S2B_f4(const int32 nthreads, T* __restrict__ space_tensor_ptr,
-                    S2BParameters<NUM_BLOCK_DIMS> args,
-                    T* __restrict__ batch_tensor_ptr) {
-  int size_times = sizeof(float4) / sizeof(T);
-  float4* space_tensor_ptr_f4 = (float4*)space_tensor_ptr;
-  float4* batch_tensor_ptr_f4 = (float4*)batch_tensor_ptr;
-  args.batch_tensor_shape[NUM_BLOCK_DIMS + 1] /= size_times;
-  GPU_1D_KERNEL_LOOP(batch_tensor_idx, nthreads / size_times) {
-    // 1 args.batch_tensor_shape 多维size
-    // 2 remaining_batch_tensor_idx 展平idx
-    int32 remaining_batch_tensor_idx = batch_tensor_idx;
-    // 3 batch_tensor_po多维idx
-    int32 batch_tensor_pos[NUM_BLOCK_DIMS + 2];  // 多维idx
-    for (int dim = NUM_BLOCK_DIMS + 1; dim >= 1; --dim) {
-      batch_tensor_pos[dim] =
-          remaining_batch_tensor_idx % args.batch_tensor_shape[dim];
-      remaining_batch_tensor_idx /= args.batch_tensor_shape[dim];
-    }
-    batch_tensor_pos[0] = remaining_batch_tensor_idx;
 
-    // args.space_tensor_batch SB
-    const int32 space_tensor_batch_pos = batch_tensor_pos[0] % args.space_tensor_batch;
-    int32 remaining_block_idx = batch_tensor_pos[0] / args.space_tensor_batch;
-    int32 space_tensor_idx = batch_tensor_pos[NUM_BLOCK_DIMS + 1];
-    int32 space_tensor_stride = args.batch_tensor_shape[NUM_BLOCK_DIMS + 1];
-    
-    for (int block_dim = NUM_BLOCK_DIMS - 1; block_dim >= 0; --block_dim) {
-      int32 offset = remaining_block_idx;
-      if (block_dim > 0) {
-        offset %= args.block_shape[block_dim];
-      }
-      int32 space_tensor_pos =
-          batch_tensor_pos[block_dim + 1] * args.block_shape[block_dim] +
-          offset - args.pad_start[block_dim];
-      if (space_tensor_pos < 0 ||
-          space_tensor_pos >= args.space_tensor_spatial_shape[block_dim]) {
-        if (B2S == false) {
-          // In the space-to-batch case, write zero padding.
-          batch_tensor_ptr_f4[batch_tensor_idx] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);;
-        }
-        break;
-      }
-      space_tensor_idx += space_tensor_stride * space_tensor_pos;
-      space_tensor_stride *= args.space_tensor_spatial_shape[block_dim];
-      if (block_dim == 0) {
-        space_tensor_idx += space_tensor_stride * space_tensor_batch_pos;
-        if (B2S == false) {
-          batch_tensor_ptr_f4[batch_tensor_idx] =
-              ldg(space_tensor_ptr_f4 + space_tensor_idx);
-        } else {
-          space_tensor_ptr_f4[space_tensor_idx] =
-              ldg(batch_tensor_ptr_f4 + batch_tensor_idx);
-        }
-      }
-      remaining_block_idx /= args.block_shape[block_dim];
-    }
-  }
-}
 namespace functor {
 template <typename T, int NUM_BLOCK_DIMS, bool B2S>
 struct SpaceToBatchFunctor<GPUDevice, T, NUM_BLOCK_DIMS, B2S> {
@@ -170,7 +109,7 @@ struct SpaceToBatchFunctor<GPUDevice, T, NUM_BLOCK_DIMS, B2S> {
       typename TTypes<BatchT, NUM_BLOCK_DIMS + 2>::Tensor batch_tensor) {
     // Kernel execution fails if number of elements is zero.
     if (batch_tensor.size() == 0) {
-      return OkStatus();
+      return Status::OK();
     }
     S2BParameters<NUM_BLOCK_DIMS> args;
     args.space_tensor_batch = space_tensor.dimension(0);
@@ -201,24 +140,13 @@ struct SpaceToBatchFunctor<GPUDevice, T, NUM_BLOCK_DIMS, B2S> {
     }
     GpuLaunchConfig config =
         GetGpuLaunchConfig(static_cast<int32>(total_count), d);
-    // std::cout << "block_cnt " << config.block_count << "thread_per_block " << config.thread_per_block << "config.virtual_thread_count " << config.virtual_thread_count << std::endl;
-    int size_times = sizeof(float4) / sizeof(T);
-    if (args.batch_tensor_shape[NUM_BLOCK_DIMS + 1] % size_times){
-      return GpuLaunchKernel(S2B<T, NUM_BLOCK_DIMS, B2S>, config.block_count,
+    return GpuLaunchKernel(S2B<T, NUM_BLOCK_DIMS, B2S>, config.block_count,
                            config.thread_per_block, 0, d.stream(),
                            config.virtual_thread_count,
                            const_cast<T*>(space_tensor.data()), args,
                            const_cast<T*>(batch_tensor.data()));
-    } else {
-      return GpuLaunchKernel(S2B_f4<T, NUM_BLOCK_DIMS, B2S>, config.block_count*8,
-                           config.thread_per_block, 0, d.stream(),
-                           config.virtual_thread_count,
-                           const_cast<T*>(space_tensor.data()), args,
-                           const_cast<T*>(batch_tensor.data()));
-    }
   }
 };
-
 
 // Instantiate.
 #define INSTANTIATE(NUM_BLOCK_DIMS, T)                                      \
@@ -229,7 +157,7 @@ struct SpaceToBatchFunctor<GPUDevice, T, NUM_BLOCK_DIMS, B2S> {
 #define INSTANTIATE_FOR_T(T) \
   TF_SPACETOBATCH_FOR_EACH_NUM_BLOCK_DIMS(INSTANTIATE, T)
 
-TF_CALL_GPU_NUMBER_TYPES(INSTANTIATE_FOR_T);
+TF_CALL_GPU_NUMBER_TYPES(INSTANTIATE_FOR_T)
 
 #undef INSTANTIATE_FOR_T
 #undef INSTANTIATE

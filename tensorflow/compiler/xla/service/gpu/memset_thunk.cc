@@ -1,5 +1,3 @@
-// 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
-
 /* Copyright 2018 The TensorFlow Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -17,7 +15,8 @@ limitations under the License.
 
 #include "tensorflow/compiler/xla/service/gpu/memset_thunk.h"
 
-#include "tensorflow/compiler/xla/stream_executor/stream_executor.h"
+#include "tensorflow/compiler/xla/service/gpu/hlo_execution_profiler.h"
+#include "tensorflow/stream_executor/stream_executor.h"
 
 namespace xla {
 namespace gpu {
@@ -25,22 +24,19 @@ namespace gpu {
 Status MemzeroThunk::ExecuteOnStream(const ExecuteParams& params) {
   se::DeviceMemoryBase dest_data =
       params.buffer_allocations->GetDeviceAddress(dest_);
+  auto op_profiler =
+      params.profiler->MakeScopedInstructionProfiler(hlo_instruction());
   params.stream->ThenMemZero(&dest_data, dest_data.size());
-  return OkStatus();
-}
-
-Status Memset8BitValueThunk::ExecuteOnStream(const ExecuteParams& params) {
-  se::DeviceMemoryBase dest_data =
-      params.buffer_allocations->GetDeviceAddress(dest_);
-  params.stream->ThenMemset8(&dest_data, value_, dest_data.size());
-  return OkStatus();
+  return Status::OK();
 }
 
 Status Memset32BitValueThunk::ExecuteOnStream(const ExecuteParams& params) {
   se::DeviceMemoryBase dest_data =
       params.buffer_allocations->GetDeviceAddress(dest_);
+  auto op_profiler =
+      params.profiler->MakeScopedInstructionProfiler(hlo_instruction());
   params.stream->ThenMemset32(&dest_data, value_, dest_data.size());
-  return OkStatus();
+  return Status::OK();
 }
 
 }  // namespace gpu

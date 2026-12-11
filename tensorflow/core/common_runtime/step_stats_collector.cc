@@ -12,10 +12,8 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
+
 #include "tensorflow/core/common_runtime/step_stats_collector.h"
-
-#include <memory>
-
 #include "tensorflow/core/common_runtime/costmodel_manager.h"
 #include "tensorflow/core/framework/allocation_description.pb.h"
 #include "tensorflow/core/framework/op_kernel.h"
@@ -29,6 +27,7 @@ limitations under the License.
 #include "tensorflow/core/lib/strings/scanner.h"
 #include "tensorflow/core/lib/strings/stringprintf.h"
 #include "tensorflow/core/platform/logging.h"
+#include "tensorflow/core/util/ptr_util.h"
 
 namespace tensorflow {
 namespace {
@@ -36,30 +35,21 @@ const int kMaxAllocReportNodes = 100;
 const float kMaxAllocReportFraction = 0.99;
 
 struct AllocStats {
-  std::map<int64_t, std::vector<string>> nodes_by_size;
-  int64_t total_bytes = 0;
-  int64_t total_nodes = 0;
+  std::map<int64, std::vector<string>> nodes_by_size;
+  int64 total_bytes = 0;
+  int64 total_nodes = 0;
 };
-
-bool IsRecv(const NodeDef* node) {
-  return node->op() == "_Recv" || node->op() == "_HostRecv";
-}
-
-bool IsSend(const NodeDef* node) {
-  return node->op() == "_Send" || node->op() == "_HostSend";
-}
-
 }  // namespace
 
 NodeExecStatsWrapper::NodeExecStatsWrapper(
-    const NodeDef* node, StepStatsCollector* step_stats_collector)
-    : NodeExecStatsWrapper(std::make_unique<NodeExecStats>(), node,
+    const Node* node, StepStatsCollector* step_stats_collector)
+    : NodeExecStatsWrapper(MakeUnique<NodeExecStats>(), node,
                            step_stats_collector) {
   stats_->set_node_name(node->name());
 }
 
 NodeExecStatsWrapper::NodeExecStatsWrapper(
-    std::unique_ptr<NodeExecStats> stats, const NodeDef* node,
+    std::unique_ptr<NodeExecStats> stats, const Node* node,
     StepStatsCollector* step_stats_collector)
     : stats_(std::move(stats)),
       node_(node),
@@ -71,9 +61,9 @@ void NodeExecStatsWrapper::Done(const string& device) {
   DCHECK(node_);
   string memory;
   for (auto& all : stats_->memory()) {
-    int64_t tot = all.total_bytes();
+    int64 tot = all.total_bytes();
     if (tot >= 0.1 * 1048576.0) {
-      int64_t peak = all.peak_bytes();
+      int64 peak = all.peak_bytes();
       if (peak > 0) {
         memory =
             strings::StrCat(memory, "[", all.allocator_name(),
@@ -85,38 +75,39 @@ void NodeExecStatsWrapper::Done(const string& device) {
       }
     }
   }
-  const AttrSlice attrs(*node_);
+  const AttrSlice attrs = node_->attrs();
   string text;
   if (IsSend(node_)) {
     string tensor_name;
     TF_CHECK_OK(GetNodeAttr(attrs, "tensor_name", &tensor_name));
     string recv_device;
     TF_CHECK_OK(GetNodeAttr(attrs, "recv_device", &recv_device));
-    text = strings::StrCat(memory, node_->name(), " = ", node_->op(), "(",
-                           tensor_name, " @", recv_device, ")");
+    text = strings::StrCat(memory, node_->name(), " = ", node_->type_string(),
+                           "(", tensor_name, " @", recv_device);
   } else if (IsRecv(node_)) {
     string tensor_name;
     TF_CHECK_OK(GetNodeAttr(attrs, "tensor_name", &tensor_name));
     string send_device;
     TF_CHECK_OK(GetNodeAttr(attrs, "send_device", &send_device));
-    text = strings::StrCat(memory, node_->name(), " = ", node_->op(), "(",
-                           tensor_name, " @", send_device, ")");
+    text = strings::StrCat(memory, node_->name(), " = ", node_->type_string(),
+                           "(", tensor_name, " @", send_device);
   } else {
-    text = strings::StrCat(memory, node_->name(), " = ", node_->op(), "(",
-                           absl::StrJoin(node_->input(), ", "), ")");
+    text =
+        strings::StrCat(memory, node_->name(), " = ", node_->type_string(), "(",
+                        absl::StrJoin(node_->requested_inputs(), ", "), ")");
   }
   stats_->set_timeline_label(text);
   step_stats_collector_->Save(device, this);
 }
 
 void NodeExecStatsWrapper::RecordExecutorStarted() {
-  int64_t now_nanos = Env::Default()->NowNanos();
+  int64 now_nanos = Env::Default()->NowNanos();
   stats_->set_all_start_micros(now_nanos / EnvTime::kMicrosToNanos);
   stats_->set_all_start_nanos(now_nanos);
 }
 
 void NodeExecStatsWrapper::RecordComputeStarted() {
-  int64_t now_nanos = Env::Default()->NowNanos();
+  int64 now_nanos = Env::Default()->NowNanos();
   DCHECK_NE(stats_->all_start_micros(), 0);
   DCHECK_NE(stats_->all_start_nanos(), 0);
   stats_->set_op_start_rel_micros(now_nanos / EnvTime::kMicrosToNanos -
@@ -125,7 +116,7 @@ void NodeExecStatsWrapper::RecordComputeStarted() {
 }
 
 void NodeExecStatsWrapper::RecordComputeEnded() {
-  int64_t now_nanos = Env::Default()->NowNanos();
+  int64 now_nanos = Env::Default()->NowNanos();
   DCHECK_NE(stats_->all_start_micros(), 0);
   DCHECK_NE(stats_->all_start_nanos(), 0);
   stats_->set_op_end_rel_micros(now_nanos / EnvTime::kMicrosToNanos -
@@ -134,7 +125,7 @@ void NodeExecStatsWrapper::RecordComputeEnded() {
 }
 
 void NodeExecStatsWrapper::RecordExecutorEnded() {
-  int64_t now_nanos = Env::Default()->NowNanos();
+  int64 now_nanos = Env::Default()->NowNanos();
   DCHECK_NE(stats_->all_start_micros(), 0);
   DCHECK_NE(stats_->all_start_nanos(), 0);
   stats_->set_all_end_rel_micros(now_nanos / EnvTime::kMicrosToNanos -
@@ -142,7 +133,7 @@ void NodeExecStatsWrapper::RecordExecutorEnded() {
   stats_->set_all_end_rel_nanos(now_nanos - stats_->all_start_nanos());
 }
 
-void NodeExecStatsWrapper::SetScheduled(int64_t nanos) {
+void NodeExecStatsWrapper::SetScheduled(int64 nanos) {
   stats_->set_scheduled_micros(nanos / EnvTime::kMicrosToNanos);
   stats_->set_scheduled_nanos(nanos);
 }
@@ -164,6 +155,16 @@ void NodeExecStatsWrapper::SetOutput(int slot, const Tensor* tensor) {
   NodeOutput* node_output = stats_->add_output();
   node_output->set_slot(slot);
   tensor->FillDescription(node_output->mutable_tensor_description());
+}
+
+void NodeExecStatsWrapper::SetReferencedTensors(
+    const TensorReferenceVector& tensors) {
+  // be careful not to increment the reference count on any tensor
+  // while recording the information
+  for (size_t i = 0; i < tensors.size(); ++i) {
+    AllocationDescription* description = stats_->add_referenced_tensor();
+    tensors.at(i).FillDescription(description);
+  }
 }
 
 void NodeExecStatsWrapper::AddAllocation(
@@ -306,7 +307,7 @@ void StepStatsCollector::BuildCostModel(
     }
   }
 
-  for (const auto& itr : device_map) {
+  for (auto itr : device_map) {
     const StringPiece device = itr.first;
     if (per_device_stats.find(device) == per_device_stats.end()) {
       continue;
@@ -328,7 +329,7 @@ void StepStatsCollector::BuildCostModel(
       for (const auto& node_stats : dev_stats.hardware_stats->node_stats()) {
         string node_name = node_stats.node_name();
         // Remove the part of op name (e.g. :Conv2D) in the end of a node name.
-        size_t pos = node_name.find_first_of(':');
+        size_t pos = node_name.find_first_of(":");
         if (pos != std::string::npos) {
           node_name = node_name.substr(0, pos);
         }
@@ -337,7 +338,7 @@ void StepStatsCollector::BuildCostModel(
         // such ops, we sum up the time for all its GPU kernels.
         if (name_to_hw_node_stats.find(node_name) !=
             name_to_hw_node_stats.end()) {
-          int64_t time = name_to_hw_node_stats[node_name].op_end_rel_micros();
+          int64 time = name_to_hw_node_stats[node_name].op_end_rel_micros();
           name_to_hw_node_stats[node_name].set_op_end_rel_micros(
               time + node_stats.op_end_rel_micros());
         } else {
@@ -425,7 +426,7 @@ void StepStatsCollector::SaveThreadName(const string& device,
 }
 
 NodeExecStatsInterface* StepStatsCollector::CreateNodeExecStats(
-    const NodeDef* node) {
+    const Node* node) {
   // Only collect statistics for non-transfer nodes.
   if (IsSend(node) || IsRecv(node)) {
     return nullptr;
@@ -433,8 +434,7 @@ NodeExecStatsInterface* StepStatsCollector::CreateNodeExecStats(
   return new NodeExecStatsWrapper(node, this);
 }
 
-string StepStatsCollector::ReportAllocsOnResourceExhausted(
-    const absl::string_view err) {
+string StepStatsCollector::ReportAllocsOnResourceExhausted(const string& err) {
   mutex_lock l(mu_);
   if (err.find("OOM") == err.npos) {
     return "";
@@ -464,7 +464,7 @@ string StepStatsCollector::ReportAllocsOnResourceExhausted(
         TrackingAllocator* tracking_alloc = alloc.second;
         gtl::InlinedVector<AllocRecord, 4> cur_records =
             tracking_alloc->GetCurrentRecords();
-        int64_t cur_bytes = 0;
+        int64 cur_bytes = 0;
         for (const auto& r : cur_records) {
           cur_bytes += r.alloc_bytes;
         }
@@ -481,8 +481,8 @@ string StepStatsCollector::ReportAllocsOnResourceExhausted(
   for (const auto& dev_allocs_it : allocs_map) {
     const auto& dev = dev_allocs_it.first;
     const AllocStats& dev_allocs_stats = dev_allocs_it.second;
-    int64_t reported_bytes = 0;
-    int64_t reported_nodes = 0;
+    int64 reported_bytes = 0;
+    int64 reported_nodes = 0;
     bool done = false;
     strings::StrAppend(&report, "\nCurrent usage from device: ", dev.first,
                        ", allocator: ", dev.second, "\n");
@@ -503,8 +503,8 @@ string StepStatsCollector::ReportAllocsOnResourceExhausted(
       }
       if (done) break;
     }
-    int64_t remain_nodes = dev_allocs_stats.total_nodes - reported_nodes;
-    int64_t remain_bytes = dev_allocs_stats.total_bytes - reported_bytes;
+    int64 remain_nodes = dev_allocs_stats.total_nodes - reported_nodes;
+    int64 remain_bytes = dev_allocs_stats.total_bytes - reported_bytes;
     if (remain_nodes > 0) {
       strings::StrAppend(&report, "  Remaining ", remain_nodes, " nodes with ",
                          strings::HumanReadableNumBytes(remain_bytes), "\n");

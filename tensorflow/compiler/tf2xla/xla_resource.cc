@@ -21,6 +21,7 @@ limitations under the License.
 #include "absl/memory/memory.h"
 #include "tensorflow/compiler/tf2xla/shape_util.h"
 #include "tensorflow/compiler/tf2xla/sharding_util.h"
+#include "tensorflow/compiler/tf2xla/xla_context.h"
 #include "tensorflow/compiler/tf2xla/xla_helpers.h"
 #include "tensorflow/compiler/xla/client/xla_builder.h"
 
@@ -40,8 +41,8 @@ namespace tensorflow {
 }
 
 /*static*/ std::unique_ptr<XlaResource> XlaResource::CreateStack(
-    string name, DataType type, int64_t max_size) {
-  return std::make_unique<XlaResource>(
+    string name, DataType type, int64 max_size) {
+  return absl::make_unique<XlaResource>(
       XlaResource::kStack, /*arg_num=*/-1, std::move(name), type, TensorShape(),
       /*initial_value=*/xla::XlaOp(),
       /*max_array_size=*/max_size,
@@ -51,20 +52,19 @@ namespace tensorflow {
 
 /*static*/ std::unique_ptr<XlaResource> XlaResource::CreateTensorArray(
     string name, DataType type, TensorShape shape, xla::XlaOp initial_value,
-    int64_t max_array_size) {
-  return std::make_unique<XlaResource>(
+    int64 max_array_size) {
+  return absl::make_unique<XlaResource>(
       XlaResource::kTensorArray, /*arg_num=*/-1, std::move(name), type, shape,
       initial_value, max_array_size,
       /*tensor_array_gradients=*/std::set<string>{},
       /*tensor_array_multiple_writes_aggregate=*/false);
 }
 
-XlaResource::XlaResource(
-    Kind kind, int arg_num, string name, DataType type, TensorShape shape,
-    xla::XlaOp initial_value, int64_t max_array_size,
-    const std::set<string>& tensor_array_gradients,
-    bool tensor_array_multiple_writes_aggregate,
-    const std::optional<ManagedStackTrace>& definition_stack_trace)
+XlaResource::XlaResource(Kind kind, int arg_num, string name, DataType type,
+                         TensorShape shape, const xla::XlaOp& initial_value,
+                         int64 max_array_size,
+                         const std::set<string>& tensor_array_gradients,
+                         bool tensor_array_multiple_writes_aggregate)
     : kind_(kind),
       arg_num_(arg_num),
       name_(std::move(name)),
@@ -74,8 +74,7 @@ XlaResource::XlaResource(
       initial_value_(initial_value),
       max_array_size_(max_array_size),
       tensor_array_multiple_writes_aggregate_(
-          tensor_array_multiple_writes_aggregate),
-      definition_stack_trace_(definition_stack_trace) {
+          tensor_array_multiple_writes_aggregate) {
   CHECK(kind_ != kInvalid);
 
   for (const string& gradient : tensor_array_gradients) {
@@ -89,27 +88,26 @@ XlaResource::XlaResource(
 
 Status XlaResource::SetTypeAndShape(DataType type, const TensorShape& shape) {
   if (type == DT_INVALID) {
-    return errors::InvalidArgument(
-        "Attempted to set type of resource '", name_, "'' to an invalid type",
-        DefinitionLocationMsg(definition_stack_trace_));
+    return errors::InvalidArgument("Attempted to set type of resource '", name_,
+                                   "'' to an invalid type");
   }
   if (initialized() && type_ != type) {
-    return errors::InvalidArgument(
-        "Trying to assign variable with wrong dtype. Expected ",
-        DataTypeString(type_), " got ", DataTypeString(type),
-        DefinitionLocationMsg(definition_stack_trace_));
+    return errors::InvalidArgument("Type of resource ", name_,
+                                   " cannot be changed after initialization: "
+                                   "old type was ",
+                                   DataTypeString(type_), ", new type is ",
+                                   DataTypeString(type));
   }
   if (initialized() && shape_ != shape) {
-    return errors::InvalidArgument(
-        "Shape of resource ", name_,
-        " cannot be changed after initialization: "
-        "old shape was ",
-        shape_.DebugString(), ", new shape is ", shape.DebugString(),
-        DefinitionLocationMsg(definition_stack_trace_));
+    return errors::InvalidArgument("Shape of resource ", name_,
+                                   " cannot be changed after initialization: "
+                                   "old shape was ",
+                                   shape_.DebugString(), ", new shape is ",
+                                   shape.DebugString());
   }
   type_ = type;
   shape_ = shape;
-  return OkStatus();
+  return Status::OK();
 }
 
 Status XlaResource::SetValue(const xla::XlaOp& value) {
@@ -119,12 +117,10 @@ Status XlaResource::SetValue(const xla::XlaOp& value) {
         "' must be initialized with a valid type before use.");
   }
   value_ = value;
-  is_overwritten_ = true;
-  return OkStatus();
+  return Status::OK();
 }
 
 Status XlaResource::SetZeroValue(xla::XlaBuilder* builder) {
-  is_overwritten_ = true;
   if (type_ == DT_INVALID) {
     return errors::InvalidArgument(
         "Resource '", name_,
@@ -138,7 +134,7 @@ Status XlaResource::SetZeroValue(xla::XlaBuilder* builder) {
     }
     case kTensorArray: {
       TensorShape ta_shape;
-      TF_RETURN_IF_ERROR(ta_shape.AddDimWithStatus(max_array_size_));
+      ta_shape.AddDim(max_array_size_);
       ta_shape.AppendShape(shape_);
       value_ = xla::Broadcast(XlaHelpers::Zero(builder, type_),
                               ta_shape.dim_sizes());
@@ -146,7 +142,7 @@ Status XlaResource::SetZeroValue(xla::XlaBuilder* builder) {
     }
     case kStack: {
       TensorShape ta_shape;
-      TF_RETURN_IF_ERROR(ta_shape.AddDimWithStatus(max_array_size_));
+      ta_shape.AddDim(max_array_size_);
       ta_shape.AppendShape(shape_);
       value_ =
           xla::Tuple(builder, {xla::Broadcast(XlaHelpers::Zero(builder, type_),
@@ -159,7 +155,7 @@ Status XlaResource::SetZeroValue(xla::XlaBuilder* builder) {
     default:
       LOG(FATAL) << "Invalid resource type";
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 Status XlaResource::GetOrCreateTensorArrayGradient(const string& source,
@@ -171,7 +167,7 @@ Status XlaResource::GetOrCreateTensorArrayGradient(const string& source,
   std::unique_ptr<XlaResource>& gradient = tensor_array_gradients_[source];
   if (!gradient) {
     TensorShape ta_shape;
-    TF_RETURN_IF_ERROR(ta_shape.AddDimWithStatus(max_array_size_));
+    ta_shape.AddDim(max_array_size_);
     ta_shape.AppendShape(shape_);
     xla::XlaOp gradient_value =
         xla::Broadcast(XlaHelpers::Zero(builder, type_), ta_shape.dim_sizes());
@@ -183,7 +179,7 @@ Status XlaResource::GetOrCreateTensorArrayGradient(const string& source,
                         /*tensor_array_multiple_writes_aggregate=*/true));
   }
   *gradient_out = gradient.get();
-  return OkStatus();
+  return Status::OK();
 }
 
 Status XlaResource::Pack(xla::XlaOp* pack, xla::XlaBuilder* builder) const {
@@ -198,7 +194,7 @@ Status XlaResource::Pack(xla::XlaOp* pack, xla::XlaBuilder* builder) const {
     }
     *pack = xla::Tuple(builder, elems);
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 Status XlaResource::SetFromPack(const std::set<string>& gradient_sources,
@@ -229,7 +225,7 @@ Status XlaResource::SetFromPack(const std::set<string>& gradient_sources,
       gradient->value_ = v;
     }
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 }  // namespace tensorflow

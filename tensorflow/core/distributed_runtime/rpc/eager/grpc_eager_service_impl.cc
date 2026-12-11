@@ -15,22 +15,19 @@ limitations under the License.
 
 #include "tensorflow/core/distributed_runtime/rpc/eager/grpc_eager_service_impl.h"
 
-#include <memory>
-
 #include "tensorflow/core/distributed_runtime/rpc/eager/grpc_eager_service.h"
+#include "tensorflow/core/distributed_runtime/rpc/grpc_call.h"
 #include "tensorflow/core/distributed_runtime/rpc/grpc_channel.h"
 #include "tensorflow/core/distributed_runtime/rpc/grpc_util.h"
 #include "tensorflow/core/distributed_runtime/rpc/grpc_worker_cache.h"
-#include "tensorflow/tsl/distributed_runtime/rpc/grpc_call.h"
+#include "tensorflow/core/util/ptr_util.h"
 
 namespace tensorflow {
 namespace eager {
 
 GrpcEagerServiceImpl::GrpcEagerServiceImpl(
-    WorkerEnv* env, ::grpc::ServerBuilder* server_builder)
-    : env_(env),
-      local_impl_(env),
-      enqueue_streaming_thread_(env_->env, "enqueue_streaming_thread", 1) {
+    const WorkerEnv* env, ::grpc::ServerBuilder* server_builder)
+    : env_(env), local_impl_(env) {
   server_builder->RegisterService(&service_);
   cq_ = server_builder->AddCompletionQueue();
 }
@@ -43,25 +40,25 @@ Status GrpcEagerServiceImpl::CreateMasterContext(
 void GrpcEagerServiceImpl::HandleRPCsLoop() {
 #define ENQUEUE_REQUEST(method)                                            \
   do {                                                                     \
-    tsl::Call<GrpcEagerServiceImpl, grpc::EagerService::AsyncService,      \
-              method##Request, method##Response>::                         \
+    Call<GrpcEagerServiceImpl, grpc::EagerService::AsyncService,           \
+         method##Request, method##Response>::                              \
         EnqueueRequest(&service_, cq_.get(),                               \
                        &grpc::EagerService::AsyncService::Request##method, \
                        &GrpcEagerServiceImpl::method##Handler, false);     \
   } while (0)
   ENQUEUE_REQUEST(CreateContext);
-  ENQUEUE_REQUEST(UpdateContext);
   ENQUEUE_REQUEST(Enqueue);
   ENQUEUE_REQUEST(WaitQueueDone);
-  ENQUEUE_REQUEST(RunComponentFunction);
   ENQUEUE_REQUEST(KeepAlive);
   ENQUEUE_REQUEST(CloseContext);
+  ENQUEUE_REQUEST(RegisterFunction);
+  ENQUEUE_REQUEST(SendTensor);
 #undef ENQUEUE_REQUEST
 
   // Request a StreamingEnqueue call.
-  tsl::ServerBidirectionalStreamingCall<GrpcEagerServiceImpl,
-                                        grpc::EagerService::AsyncService,
-                                        EnqueueRequest, EnqueueResponse>::
+  ServerBidirectionalStreamingCall<GrpcEagerServiceImpl,
+                                   grpc::EagerService::AsyncService,
+                                   EnqueueRequest, EnqueueResponse>::
       EnqueueRequest(&service_, cq_.get(),
                      &grpc::EagerService::AsyncService::RequestStreamingEnqueue,
                      &GrpcEagerServiceImpl::StreamingEnqueueHandler);
@@ -74,8 +71,8 @@ void GrpcEagerServiceImpl::HandleRPCsLoop() {
       // The queue is shutting down.
       break;
     }
-    tsl::GrpcCallTag<GrpcEagerServiceImpl>* callback_tag =
-        static_cast<tsl::GrpcCallTag<GrpcEagerServiceImpl>*>(tag);
+    GrpcCallTag<GrpcEagerServiceImpl>* callback_tag =
+        static_cast<GrpcCallTag<GrpcEagerServiceImpl>*>(tag);
 
     if (callback_tag) {
       callback_tag->OnCompleted(this, ok);
@@ -90,7 +87,7 @@ void GrpcEagerServiceImpl::Shutdown() {
   // This enqueues a special event (with a null tag)
   // that causes the completion queue to be shut down on the
   // polling thread.
-  shutdown_alarm_ = std::make_unique<::grpc::Alarm>(
+  shutdown_alarm_ = MakeUnique<::grpc::Alarm>(
       cq_.get(), gpr_now(GPR_CLOCK_MONOTONIC), nullptr);
 }
 

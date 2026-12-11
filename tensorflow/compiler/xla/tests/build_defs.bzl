@@ -1,17 +1,31 @@
 """Build rules for XLA testing."""
 
-load("//tensorflow/compiler/xla:xla.bzl", "xla_cc_test")
+load("@local_config_cuda//cuda:build_defs.bzl", "cuda_is_configured")
 load("//tensorflow/compiler/xla/tests:plugin.bzl", "plugins")
+load("//tensorflow:tensorflow.bzl", "tf_cc_test")
 load(
-    "//tensorflow/compiler/xla/stream_executor:build_defs.bzl",
-    "if_gpu_is_configured",
-)
-load(
-    "//tensorflow/tsl/platform:build_config_root.bzl",
-    "tf_gpu_tests_tags",
+    "//tensorflow/core/platform:default/build_config_root.bzl",
+    "tf_cuda_tests_tags",
 )
 
 all_backends = ["cpu", "gpu"] + plugins.keys()
+
+def filter_backends(backends):
+    """Removes "gpu" from a backend list if CUDA is not enabled.
+
+    This allows us to simply hardcode lists including "gpu" here and in the
+    BUILD file, without causing failures when CUDA isn't enabled.'
+
+    Args:
+      backends: A list of backends to filter.
+
+    Returns:
+      The filtered list of backends.
+    """
+    if cuda_is_configured():
+        return backends
+    else:
+        return [backend for backend in backends if backend != "gpu"]
 
 def xla_test(
         name,
@@ -19,7 +33,7 @@ def xla_test(
         deps,
         xla_test_library_deps = [],
         backends = [],
-        disabled_backends = [],
+        blacklisted_backends = [],
         real_hardware_only = False,
         args = [],
         tags = [],
@@ -30,15 +44,20 @@ def xla_test(
         **kwargs):
     """Generates cc_test targets for the given XLA backends.
 
-    This rule generates a cc_test target for one or more XLA backends. The arguments
-    are identical to cc_test with two additions: 'backends' and 'backend_args'.
-    'backends' specifies the backends to generate tests for ("cpu", "gpu"), and
-    'backend_args'/'backend_tags' specifies backend-specific args parameters to use
-    when generating the cc_test.
+    This rule generates a cc_test target for one or more XLA backends and also a
+    platform-agnostic cc_library rule. The arguments are identical to cc_test with
+    two additions: 'backends' and 'backend_args'. 'backends' specifies the
+    backends to generate tests for ("cpu", "gpu"), and
+    'backend_args'/'backend_tags' specifies backend-specific args parameters to
+    use when generating the cc_test.
 
     The name of the cc_tests are the provided name argument with the backend name
-    appended. For example, if name parameter is "foo_test", then the cpu
-    test target will be "foo_test_cpu".
+    appended, and the cc_library target name is the provided name argument with
+    "_lib" appended. For example, if name parameter is "foo_test", then the cpu
+    test target will be "foo_test_cpu" and the cc_library target is "foo_lib".
+
+    The cc_library target can be used to link with other plugins outside of
+    xla_test.
 
     The build rule also defines a test suite ${name} which includes the tests for
     each of the supported backends.
@@ -79,7 +98,7 @@ def xla_test(
       backends: A list of backends to generate tests for. Supported values: "cpu",
         "gpu". If this list is empty, the test will be generated for all supported
         backends.
-      disabled_backends: A list of backends to NOT generate tests for.
+      blacklisted_backends: A list of backends to NOT generate tests for.
       args: Test arguments for the target.
       tags: Tags for the target.
       copts: Additional copts to pass to the build.
@@ -101,10 +120,18 @@ def xla_test(
     backends = [
         backend
         for backend in backends
-        if backend not in disabled_backends
+        if backend not in blacklisted_backends
     ]
 
-    for backend in backends:
+    native.cc_library(
+        name = "%s_lib" % name,
+        srcs = srcs,
+        copts = copts,
+        testonly = True,
+        deps = deps,
+    )
+
+    for backend in filter_backends(backends):
         test_name = "%s_%s" % (name, backend)
         this_backend_tags = ["xla_%s" % backend]
         this_backend_copts = []
@@ -114,9 +141,9 @@ def xla_test(
             backend_deps = ["//tensorflow/compiler/xla/service:cpu_plugin"]
             backend_deps += ["//tensorflow/compiler/xla/tests:test_macros_cpu"]
         elif backend == "gpu":
-            backend_deps = if_gpu_is_configured(["//tensorflow/compiler/xla/service:gpu_plugin"])
-            backend_deps += if_gpu_is_configured(["//tensorflow/compiler/xla/tests:test_macros_gpu"])
-            this_backend_tags += tf_gpu_tests_tags()
+            backend_deps = ["//tensorflow/compiler/xla/service:gpu_plugin"]
+            backend_deps += ["//tensorflow/compiler/xla/tests:test_macros_gpu"]
+            this_backend_tags += tf_cuda_tests_tags()
         elif backend in plugins:
             backend_deps = []
             backend_deps += plugins[backend]["deps"]
@@ -131,7 +158,7 @@ def xla_test(
             for lib_dep in xla_test_library_deps:
                 backend_deps += ["%s_%s" % (lib_dep, backend)]
 
-        xla_cc_test(
+        tf_cc_test(
             name = test_name,
             srcs = srcs,
             tags = tags + backend_tags.get(backend, []) + this_backend_tags,
@@ -145,7 +172,7 @@ def xla_test(
 
         test_names.append(test_name)
 
-    native.test_suite(name = name, tags = tags, tests = test_names)
+    native.test_suite(name = name, tests = test_names)
 
 def xla_test_library(
         name,
@@ -191,7 +218,7 @@ def xla_test_library(
     if not backends:
         backends = all_backends
 
-    for backend in backends:
+    for backend in filter_backends(backends):
         this_backend_copts = []
         if backend in ["cpu", "gpu"]:
             backend_deps = ["//tensorflow/compiler/xla/tests:test_macros_%s" % backend]
@@ -214,7 +241,7 @@ def xla_test_library(
 def generate_backend_suites(backends = []):
     if not backends:
         backends = all_backends
-    for backend in backends:
+    for backend in filter_backends(backends):
         native.test_suite(
             name = "%s_tests" % backend,
             tags = ["xla_%s" % backend, "-broken", "manual"],
@@ -223,7 +250,7 @@ def generate_backend_suites(backends = []):
 def generate_backend_test_macros(backends = []):
     if not backends:
         backends = all_backends
-    for backend in backends:
+    for backend in filter_backends(backends):
         manifest = ""
         if backend in plugins:
             manifest = plugins[backend]["disabled_manifest"]
@@ -238,6 +265,11 @@ def generate_backend_test_macros(backends = []):
                 "-DXLA_DISABLED_MANIFEST=\\\"%s\\\"" % manifest,
             ],
             deps = [
-                "//tensorflow/tsl/platform:logging",
+                "@com_google_absl//absl/container:flat_hash_map",
+                "@com_google_absl//absl/strings",
+                "//tensorflow/compiler/xla:types",
+                "//tensorflow/core:lib",
+                "//tensorflow/core:regexp_internal",
+                "//tensorflow/core:test",
             ],
         )

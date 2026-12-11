@@ -18,7 +18,6 @@ limitations under the License.
 #include <iostream>
 #include <memory>
 #include <string>
-#include <utility>
 
 #include "absl/strings/str_format.h"
 #include "absl/strings/str_join.h"
@@ -27,37 +26,36 @@ limitations under the License.
 #include "tensorflow/compiler/xla/client/client_library.h"
 #include "tensorflow/compiler/xla/client/local_client.h"
 #include "tensorflow/compiler/xla/client/xla_computation.h"
-#include "tensorflow/compiler/xla/hlo/ir/dfs_hlo_visitor_with_default.h"
+#include "tensorflow/compiler/xla/service/dfs_hlo_visitor_with_default.h"
 #include "tensorflow/compiler/xla/service/hlo.pb.h"
 #include "tensorflow/compiler/xla/service/service.h"
 #include "tensorflow/compiler/xla/statusor.h"
 #include "tensorflow/compiler/xla/types.h"
-#include "tensorflow/tsl/platform/env.h"
-#include "tensorflow/tsl/platform/init_main.h"
-#include "tensorflow/tsl/platform/logging.h"
+#include "tensorflow/core/platform/env.h"
+#include "tensorflow/core/platform/init_main.h"
+#include "tensorflow/core/platform/logging.h"
 
 namespace xla {
 namespace tools {
 
 class OperationDumper : public DfsHloVisitorWithDefault {
  public:
-  explicit OperationDumper(const std::string& path) : path_(path) {}
+  explicit OperationDumper(const string& path) : path_(path) {}
 
   Status DefaultAction(HloInstruction* hlo) override {
-    std::string params = absl::StrJoin(
-        hlo->operands(), ", ",
-        [](std::string* out, const HloInstruction* operand) {
+    string params = absl::StrJoin(
+        hlo->operands(), ", ", [](string* out, const HloInstruction* operand) {
           absl::StrAppend(out, ShapeUtil::HumanString(operand->shape()));
         });
     // Spit `op_name(params...) -> result_type :: path` to stdout.
     std::cout << absl::StrFormat("%s :: (%s) -> %s :: %s\n",
                                  HloOpcodeString(hlo->opcode()), params,
                                  ShapeUtil::HumanString(hlo->shape()), path_);
-    return OkStatus();
+    return Status::OK();
   }
 
  private:
-  std::string path_;
+  string path_;
 };
 
 void RealMain(absl::Span<char* const> args) {
@@ -66,17 +64,18 @@ void RealMain(absl::Span<char* const> args) {
       ClientLibrary::GetXlaService(client->platform());
   for (char* arg : args) {
     HloSnapshot snapshot;
-    TF_CHECK_OK(tsl::ReadBinaryProto(tsl::Env::Default(), arg, &snapshot));
+    TF_CHECK_OK(tensorflow::ReadBinaryProto(tensorflow::Env::Default(), arg,
+                                            &snapshot));
     auto computation_status = client->LoadSnapshot(snapshot);
     if (!computation_status.ok()) {
       fprintf(stderr, "could not load snapshot for %s: %s\n", arg,
               computation_status.status().ToString().c_str());
       continue;
     }
-    XlaComputation computation = std::move(computation_status).value();
+    XlaComputation computation = computation_status.ConsumeValueOrDie();
 
     std::unique_ptr<ProgramShape> program_shape =
-        client->GetComputationShape(computation).value();
+        client->GetComputationShape(computation).ConsumeValueOrDie();
 
     std::vector<const Shape*> layouts;
     layouts.reserve(program_shape->parameters_size());
@@ -86,11 +85,10 @@ void RealMain(absl::Span<char* const> args) {
     ExecutableBuildOptions build_options;
     build_options.set_device_ordinal(0);
     build_options.set_result_layout(program_shape->result());
-    auto executables =
-        local_service->CompileExecutables(computation, layouts, build_options)
-            .value();
-    CHECK_EQ(executables.size(), 1);
-    const HloModule& module = executables[0]->module();
+    StatusOr<std::unique_ptr<Executable>> executable =
+        local_service->CompileExecutable(computation, layouts, build_options);
+
+    const HloModule& module = executable.ValueOrDie()->module();
 
     OperationDumper dumper(arg);
     for (auto* computation : module.computations()) {
@@ -103,7 +101,7 @@ void RealMain(absl::Span<char* const> args) {
 }  // namespace xla
 
 int main(int argc, char** argv) {
-  tsl::port::InitMain(argv[0], &argc, &argv);
+  tensorflow::port::InitMain(argv[0], &argc, &argv);
 
   absl::Span<char* const> args(argv, argc);
   args.remove_prefix(1);  // Pop off the binary name, argv[0]

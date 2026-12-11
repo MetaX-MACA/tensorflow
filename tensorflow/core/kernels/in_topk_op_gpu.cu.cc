@@ -37,9 +37,9 @@ namespace functor {
 //   1: If prediction is larger than the target prediction for the batch.
 template <typename T, typename TargetT>
 __global__ void ComputePredictionMaskKernel(
-    const T* __restrict__ predictions,    // dims: [ num_targets x num_classes ]
-    const TargetT* __restrict__ targets,  // dims: [ num_targets ]
-    int64* __restrict__ mask,             // dims: [ num_targets x num_classes ]
+    const T* predictions,    // dims: [ num_targets x num_classes ]
+    const TargetT* targets,  // dims: [ num_targets ]
+    int64* mask,             // dims: [ num_targets x num_classes ]
     int num_targets, int num_classes) {
   GPU_1D_KERNEL_LOOP(i, num_targets * num_classes) {
     const int batch_index = i / num_classes;
@@ -100,12 +100,6 @@ struct InTopKFunctor<GPUDevice, T, TargetT> {
         errors::InvalidArgument(
             "Number of targets * number of classes must be less than INT_MAX"));
 
-    if (num_targets == 0 || num_classes == 0) {
-      // Result is empty, so shortcut the rest of the function to avoid
-      // launching kernels with empty input.
-      return;
-    }
-
     // Temporary storage for a mask computed by  `ComputePredictionMaskKernel`.
     Tensor predictions_mask;
     OP_REQUIRES_OK(
@@ -129,14 +123,14 @@ struct InTopKFunctor<GPUDevice, T, TargetT> {
         context, GpuLaunchKernel(ComputePredictionMaskKernel<T, TargetT>,
                                  config.block_count, config.thread_per_block, 0,
                                  d.stream(), predictions.data(), targets.data(),
-                                 predictions_mask.flat<int64_t>().data(),
+                                 predictions_mask.flat<int64>().data(),
                                  num_targets, num_classes));
 
     // Reduce prediction masks to number of predictions larger than the target
     // prediction, or to the negative value if we can't compute an answer.
     {
-      auto in = predictions_mask.matrix<int64_t>();
-      auto out = num_larger_prediction.flat<int64_t>();
+      auto in = predictions_mask.matrix<int64>();
+      auto out = num_larger_prediction.flat<int64>();
 
       ReduceImpl<int64, MaskSum, int64*, int64*, Dims<1>>(
           context, (int64*)out.data(), (int64*)in.data(), in.rank(),
@@ -146,18 +140,18 @@ struct InTopKFunctor<GPUDevice, T, TargetT> {
     }
 
     // Compute if target prediction is in top K predictions.
-    auto cnt = num_larger_prediction.flat<int64_t>();
+    auto cnt = num_larger_prediction.flat<int64>();
 
     if (k.k_tensor != nullptr) {
       if (k.k_tensor->dtype() == DT_INT32) {
         output.device(d) =
             (cnt >= cnt.constant(0)) &&
-            (cnt < k.k_tensor->flat<int32>().template cast<int64_t>().broadcast(
+            (cnt < k.k_tensor->flat<int32>().template cast<int64>().broadcast(
                        Dims<1>(num_targets)));
       } else {
         output.device(d) =
             (cnt >= cnt.constant(0)) &&
-            (cnt < k.k_tensor->flat<int64_t>().broadcast(Dims<1>(num_targets)));
+            (cnt < k.k_tensor->flat<int64>().broadcast(Dims<1>(num_targets)));
       }
     } else {
       output.device(d) =

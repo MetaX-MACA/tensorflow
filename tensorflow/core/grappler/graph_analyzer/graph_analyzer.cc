@@ -35,7 +35,7 @@ Status GraphAnalyzer::Run() {
   // The signature computation code would detect this too, but better
   // to report it up front than spend time computing all the graphs first.
   if (subgraph_size_ > Signature::kMaxGraphSize) {
-    return Status(absl::StatusCode::kInvalidArgument,
+    return Status(error::INVALID_ARGUMENT,
                   absl::StrFormat("Subgraphs of %d nodes are not supported, "
                                   "the maximal supported node count is %d.",
                                   subgraph_size_, Signature::kMaxGraphSize));
@@ -53,7 +53,7 @@ Status GraphAnalyzer::Run() {
     return st;
   }
 
-  return OkStatus();
+  return Status::OK();
 }
 
 Status GraphAnalyzer::BuildMap() {
@@ -92,8 +92,7 @@ void GraphAnalyzer::FindSubgraphs() {
 }
 
 void GraphAnalyzer::ExtendSubgraph(Subgraph* parent) {
-  const int next_parent_id = parent->id().size() + 1;
-  bool will_complete = (next_parent_id == subgraph_size_);
+  bool will_complete = (parent->id().size() + 1 == subgraph_size_);
   SubgraphPtrSet& sg_set = will_complete ? result_ : partial_;
 
   const GenNode* last_all_or_none_node = nullptr;
@@ -152,8 +151,7 @@ void GraphAnalyzer::ExtendSubgraphAllOrNone(Subgraph* parent,
     // point in growing it more, can just skip over the rest of the links.
     for (const auto& link : nbit->second) {
       id.insert(link.node);
-      const int id_size = id.size();
-      if (id_size > subgraph_size_) {
+      if (id.size() > subgraph_size_) {
         return;  // Too big.
       }
     }
@@ -179,8 +177,7 @@ void GraphAnalyzer::ExtendSubgraphPortAllOrNone(Subgraph* parent,
   // point in growing it more, can just skip over the rest of the links.
   for (const auto& link : nbit->second) {
     id.insert(link.node);
-    const int id_size = id.size();
-    if (id_size > subgraph_size_) {
+    if (id.size() > subgraph_size_) {
       return;  // Too big.
     }
   }
@@ -194,15 +191,15 @@ void GraphAnalyzer::AddExtendedSubgraph(Subgraph* parent,
     return;  // Nothing new was added.
   }
 
-  auto sg = std::make_unique<Subgraph>(id);
+  auto sg = absl::make_unique<Subgraph>(id);
   SubgraphPtrSet& spec_sg_set =
       (id.size() == subgraph_size_) ? result_ : partial_;
   if (spec_sg_set.find(sg) != spec_sg_set.end()) {
     // This subgraph was already found by extending from a different path.
     return;
   }
-  const int id_size = id.size();
-  if (id_size != subgraph_size_) {
+
+  if (id.size() != subgraph_size_) {
     todo_.push_back(sg.get());
   }
   spec_sg_set.insert(std::move(sg));
@@ -284,7 +281,7 @@ Status GraphAnalyzer::CollateResult() {
 
   // Collate by the signatures of the graphs.
   for (const auto& it : result_) {
-    auto sig = std::make_unique<Signature>();
+    auto sig = absl::make_unique<Signature>();
     it->ExtractForSignature(&sig->map);
     Status status = sig->Compute();
     if (!status.ok()) {
@@ -305,7 +302,7 @@ Status GraphAnalyzer::CollateResult() {
 
   result_.clear();  // Not needed after collation.
 
-  return OkStatus();
+  return Status::OK();
 }
 
 std::vector<string> GraphAnalyzer::DumpRawSubgraphs() {
@@ -333,9 +330,9 @@ Status GraphAnalyzer::OutputSubgraphs() {
   }
   std::cout << "Total: " << total << '\n';
   if (std::cout.fail()) {
-    return Status(absl::StatusCode::kDataLoss, "Failed to write to stdout");
+    return Status(error::DATA_LOSS, "Failed to write to stdout");
   } else {
-    return OkStatus();
+    return Status::OK();
   }
 }
 

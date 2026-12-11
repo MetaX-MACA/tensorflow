@@ -8,8 +8,5 @@ Whenever you add a new builtin op, please execute:
 ```sh
 bazel run \
   //tensorflow/lite/schema/builtin_ops_header:generate > \
-  tensorflow/lite/builtin_ops.h &&
-bazel run \
-  //tensorflow/lite/schema/builtin_ops_list:generate > \
-  tensorflow/lite/kernels/builtin_ops_list.inc
+  tensorflow/lite/builtin_ops.h
 ```

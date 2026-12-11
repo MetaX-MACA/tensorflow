@@ -9,10 +9,6 @@ tf_module {
     mtype: "<type \'str\'>"
   }
   member {
-    name: "Asset"
-    mtype: "<type \'type\'>"
-  }
-  member {
     name: "Builder"
     mtype: "<type \'type\'>"
   }
@@ -30,14 +26,6 @@ tf_module {
   }
   member {
     name: "CLASSIFY_OUTPUT_SCORES"
-    mtype: "<type \'str\'>"
-  }
-  member {
-    name: "DEBUG_DIRECTORY"
-    mtype: "<type \'str\'>"
-  }
-  member {
-    name: "DEBUG_INFO_FILENAME_PB"
     mtype: "<type \'str\'>"
   }
   member {
@@ -95,10 +83,6 @@ tf_module {
   member {
     name: "SERVING"
     mtype: "<type \'str\'>"
-  }
-  member {
-    name: "SaveOptions"
-    mtype: "<type \'type\'>"
   }
   member {
     name: "TPU"
@@ -182,7 +166,7 @@ tf_module {
   }
   member_method {
     name: "load_v2"
-    argspec: "args=[\'export_dir\', \'tags\', \'options\'], varargs=None, keywords=None, defaults=[\'None\', \'None\'], "
+    argspec: "args=[\'export_dir\', \'tags\'], varargs=None, keywords=None, defaults=[\'None\'], "
   }
   member_method {
     name: "main_op_with_restore"
@@ -202,7 +186,7 @@ tf_module {
   }
   member_method {
     name: "save"
-    argspec: "args=[\'obj\', \'export_dir\', \'signatures\', \'options\'], varargs=None, keywords=None, defaults=[\'None\', \'None\'], "
+    argspec: "args=[\'obj\', \'export_dir\', \'signatures\'], varargs=None, keywords=None, defaults=[\'None\'], "
   }
   member_method {
     name: "simple_save"

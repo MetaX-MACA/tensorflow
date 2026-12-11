@@ -1,3 +1,5 @@
+// 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
+
 /* Copyright 2019 The TensorFlow Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -16,188 +18,65 @@ limitations under the License.
 #ifndef TENSORFLOW_COMPILER_XLA_SERVICE_GPU_NCCL_ALL_REDUCE_THUNK_H_
 #define TENSORFLOW_COMPILER_XLA_SERVICE_GPU_NCCL_ALL_REDUCE_THUNK_H_
 
-#include <optional>
-#include <vector>
-
-#include "tensorflow/compiler/xla/mlir_hlo/lhlo/IR/lhlo_ops.h"
-#include "tensorflow/compiler/xla/mlir_hlo/lhlo_gpu/IR/lhlo_gpu_ops.h"
-#include "tensorflow/compiler/xla/service/collective_ops_utils.h"
-#include "tensorflow/compiler/xla/service/gpu/nccl_collective_thunk.h"
+#include "absl/container/flat_hash_set.h"
+#include "tensorflow/compiler/xla/service/buffer_assignment.h"
+#include "tensorflow/compiler/xla/service/gpu/buffer_allocations.h"
+#include "tensorflow/compiler/xla/service/gpu/hlo_execution_profiler.h"
+#include "tensorflow/compiler/xla/service/gpu/thunk.h"
+#include "tensorflow/compiler/xla/service/hlo_instruction.h"
+#include "tensorflow/core/platform/mutex.h"
+#include "tensorflow/core/platform/stream_executor_no_cuda.h"
+#include "tensorflow/core/platform/types.h"
+#include "__cuda_runtime.h"
 
 namespace xla {
 namespace gpu {
 
-struct NcclAllReduceConfig {
-  NcclCollectiveConfig config;
-  ReductionKind reduction_kind;
-};
-
-// Thunk that performs a NCCL-based All-Reduce or Reduce-Scatter among CUDA
-// GPU-based replicas.
-class NcclAllReduceReduceScatterThunkBase : public NcclCollectiveThunk {
+// Thunk that performs a NCCL-based All-Reduce among CUDA GPU-based replicas.
+class NcclAllReduceThunk : public Thunk {
  public:
-  static std::optional<ReductionKind> MatchAllReduceComputation(
-      mlir::Region& computation);
+  // Returns whether NCCL operations appear possible to perform; e.g. if we
+  // haven't done a build with the CUDA compiler enabled, we can't compile the
+  // NCCL header, and thus this will be false.
+  //
+  // When this is false, the ExecuteOnStream() call will simply return a status
+  // error.
+  static bool NcclIsEnabled();
 
-  NcclAllReduceReduceScatterThunkBase(Kind kind, ThunkInfo thunk_info,
-                                      NcclAllReduceConfig config,
-                                      std::vector<Buffer> buffers);
+  // Gets the set of devices that have a NCCL channel open.  This is primarily
+  // for testing.
+  //
+  // (Indeed, because the NCCL channels are a global variable, in the real
+  // world, the value returned here is stale as soon as you read it, so it's not
+  // clear how you *could* use it for anything other than tests.)
+  static absl::flat_hash_set<int> DevicesWithOpenNcclChannels();
 
- protected:
-  const NcclCollectiveConfig& config() const override { return config_.config; }
+  // TODO(b/125951860): Plumb more datatypes / reduction operators. Initial
+  // implementation is simply F32 summation.
+  //
+  // TODO(b/125951860): Support all-reduces with replica groups, i.e.
+  // all-reduces that compute multiple sums across subsets of all replicas.
+  NcclAllReduceThunk(int64 replica_count, int64 element_count,
+                     const BufferAllocation::Slice& source_buffer,
+                     const BufferAllocation::Slice& destination_buffer,
+                     const HloInstruction* all_reduce);
+  ~NcclAllReduceThunk() override;
 
-  const NcclAllReduceConfig config_;
-  const std::vector<Buffer> buffers_;
-};
-
-// -----------------------------------------------------------------------------
-// AllReduce thunks
-// -----------------------------------------------------------------------------
-
-class NcclAllReduceThunkBase : public NcclAllReduceReduceScatterThunkBase {
- public:
-  using NcclAllReduceReduceScatterThunkBase::
-      NcclAllReduceReduceScatterThunkBase;
-
- protected:
-  Status RunAllReduce(const ExecuteParams& params, se::Stream& stream,
-                      ncclComm_t comm);
-};
-
-class NcclAllReduceThunk : public NcclAllReduceThunkBase {
- public:
-  NcclAllReduceThunk(ThunkInfo thunk_info, mlir::lmhlo::AllReduceOp op,
-                     std::vector<Buffer> buffers);
-
-  static const char* GetHloOpName() { return "all-reduce"; }
-
-  // Checks whether the given instruction can be implemented using NCCL.
-  // If yes, returns OK, else returns an error indicating why it cannot be
-  // implemented.
-  static Status CheckImplementable(mlir::lmhlo::AllReduceOp op,
-                                   int64_t replica_count,
-                                   int64_t partition_count);
-  static bool IsDegenerate(mlir::lmhlo::AllReduceOp op, int64_t replica_count,
-                           int64_t partition_count);
-  static CollectiveOpGroupMode GetGroupMode(mlir::lmhlo::AllReduceOp op);
-  static constexpr bool IsAsync() { return false; }
-
- protected:
-  Status RunNcclCollective(const ExecuteParams& params,
-                           ncclComm_t comm) override;
-};
-
-class NcclAllReduceStartThunk : public NcclAllReduceThunkBase {
- public:
-  NcclAllReduceStartThunk(ThunkInfo thunk_info,
-                          mlir::lmhlo_gpu::AllReduceStartOp op,
-                          std::vector<Buffer> buffers);
-
-  static const char* GetHloOpName() { return "all-reduce-start"; }
-
-  static Status CheckImplementable(mlir::lmhlo_gpu::AllReduceStartOp op,
-                                   int64_t replica_count,
-                                   int64_t partition_count);
-  static bool IsDegenerate(mlir::lmhlo_gpu::AllReduceStartOp op,
-                           int64_t replica_count, int64_t partition_count);
-  static CollectiveOpGroupMode GetGroupMode(
-      mlir::lmhlo_gpu::AllReduceStartOp op);
-  static constexpr bool IsAsync() { return true; }
-
-  AsyncExecutor& async_executor() { return async_; }
-
- protected:
-  Status RunNcclCollective(const ExecuteParams& params,
-                           ncclComm_t comm) override;
+  Status ExecuteOnStream(const ExecuteParams& params) override;
 
  private:
-  AsyncExecutor async_;
+  // Extra data stored in NcclAllReduceThunk whose types we don't want exposed
+  // in the header file.  (This is mainly because the implementation of
+  // NcclAllReduceThunk is different depending on whether CUDA is enabled in the
+  // build, and we don't want to expose *that* mess in the header.)
+  struct AuxData;
+
+  const int64 replica_count_;
+  const int64 element_count_;
+  const BufferAllocation::Slice source_buffer_;
+  const BufferAllocation::Slice destination_buffer_;
+  std::unique_ptr<AuxData> aux_data_;
 };
-
-class NcclAllReduceDoneThunk : public NcclCollectiveDoneThunk {
- public:
-  NcclAllReduceDoneThunk(ThunkInfo thunk_info,
-                         NcclCollectiveThunk::AsyncExecutor& async)
-      : NcclCollectiveDoneThunk(Thunk::kNcclAllReduceDone, thunk_info, async) {}
-};
-
-// -----------------------------------------------------------------------------
-// ReduceScatter thunks
-// -----------------------------------------------------------------------------
-
-class NcclReduceScatterThunkBase : public NcclAllReduceReduceScatterThunkBase {
- public:
-  using NcclAllReduceReduceScatterThunkBase::
-      NcclAllReduceReduceScatterThunkBase;
-
- protected:
-  Status RunReduceScatter(const ExecuteParams& params, se::Stream& stream,
-                          ncclComm_t comm);
-};
-
-class NcclReduceScatterThunk : public NcclReduceScatterThunkBase {
- public:
-  NcclReduceScatterThunk(ThunkInfo thunk_info, mlir::lmhlo::ReduceScatterOp op,
-                         std::vector<Buffer> buffers);
-
-  static const char* GetHloOpName() { return "reduce-scatter"; }
-
-  static Status CheckImplementable(mlir::lmhlo::ReduceScatterOp op,
-                                   int64_t replica_count,
-                                   int64_t partition_count);
-  static bool IsDegenerate(mlir::lmhlo::ReduceScatterOp op,
-                           int64_t replica_count, int64_t partition_count);
-  static CollectiveOpGroupMode GetGroupMode(mlir::lmhlo::ReduceScatterOp op);
-  static constexpr bool IsAsync() { return false; }
-
- protected:
-  Status RunNcclCollective(const ExecuteParams& params,
-                           ncclComm_t comm) override;
-};
-
-class NcclReduceScatterStartThunk : public NcclReduceScatterThunkBase {
- public:
-  NcclReduceScatterStartThunk(ThunkInfo thunk_info,
-                              mlir::lmhlo_gpu::ReduceScatterStartOp op,
-                              std::vector<Buffer> buffers);
-
-  static const char* GetHloOpName() { return "reduce-scatter-start"; }
-
-  static Status CheckImplementable(mlir::lmhlo_gpu::ReduceScatterStartOp op,
-                                   int64_t replica_count,
-                                   int64_t partition_count);
-  static bool IsDegenerate(mlir::lmhlo_gpu::ReduceScatterStartOp op,
-                           int64_t replica_count, int64_t partition_count);
-  static CollectiveOpGroupMode GetGroupMode(
-      mlir::lmhlo_gpu::ReduceScatterStartOp op);
-  static constexpr bool IsAsync() { return true; }
-  AsyncExecutor& async_executor() { return async_; }
-
- protected:
-  Status RunNcclCollective(const ExecuteParams& params,
-                           ncclComm_t comm) override;
-
- private:
-  AsyncExecutor async_;
-};
-
-class NcclReduceScatterDoneThunk : public NcclCollectiveDoneThunk {
- public:
-  NcclReduceScatterDoneThunk(ThunkInfo thunk_info,
-                             NcclCollectiveThunk::AsyncExecutor& async)
-      : NcclCollectiveDoneThunk(Thunk::kNcclReduceScatterDone, thunk_info,
-                                async) {}
-};
-
-// -----------------------------------------------------------------------------
-
-Status RunAllReduce(ReductionKind reduction_kind,
-                    std::vector<DeviceBufferPair>& buffers, se::Stream& stream,
-                    ncclComm_t comm);
-
-Status RunReduceScatter(ReductionKind reduction_kind,
-                        std::vector<DeviceBufferPair>& buffers,
-                        se::Stream& stream, ncclComm_t comm);
 
 }  // namespace gpu
 }  // namespace xla

@@ -12,8 +12,6 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
-#include "tensorflow/lite/profiling/profiler.h"
-
 #include <unistd.h>
 
 #include <chrono>  // NOLINT(build/c++11)
@@ -22,13 +20,15 @@ limitations under the License.
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "tensorflow/lite/profiling/profiler.h"
+#include "tensorflow/lite/testing/util.h"
 
 namespace tflite {
 namespace profiling {
 namespace {
 
 double GetDurationOfEventMs(const ProfileEvent* event) {
-  return (event->elapsed_time) / 1e3;
+  return (event->end_timestamp_us - event->begin_timestamp_us) / 1e3;
 }
 
 void SleepForQuarterSecond(tflite::Profiler* profiler) {
@@ -51,20 +51,6 @@ void ParentFunction(tflite::Profiler* profiler) {
 TEST(ProfilerTest, NoProfilesAreCollectedWhenDisabled) {
   BufferedProfiler profiler(1024);
   ParentFunction(&profiler);
-  auto profile_events = profiler.GetProfileEvents();
-  EXPECT_EQ(0, profile_events.size());
-}
-
-TEST(ProfilerTest, NoProfilesAreCollectedWhenEventTypeUnsupported) {
-  BufferedProfiler profiler(1024);
-  tflite::Profiler* p = &profiler;
-  p->AddEvent("Hello",
-              Profiler::EventType::GENERAL_RUNTIME_INSTRUMENTATION_EVENT,
-              /*elaped_time*/ 1,
-              /*event_metadata*/ 2);
-  auto handler = p->BeginEvent(
-      "begin", Profiler::EventType::GENERAL_RUNTIME_INSTRUMENTATION_EVENT, 0);
-  p->EndEvent(handler);
   auto profile_events = profiler.GetProfileEvents();
   EXPECT_EQ(0, profile_events.size());
 }
@@ -111,13 +97,13 @@ TEST(ProfilingTest, ProfilesAreCollected) {
 
 TEST(ProfilingTest, NullProfiler) {
   Profiler* profiler = nullptr;
-  { SCOPED_TAGGED_OPERATOR_PROFILE(profiler, "noop", 1); }
+  { SCOPED_OPERATOR_PROFILE(profiler, 1); }
 }
 
 TEST(ProfilingTest, ScopedProfile) {
   BufferedProfiler profiler(1024);
   profiler.StartProfiling();
-  { SCOPED_TAGGED_OPERATOR_PROFILE(&profiler, "noop", 1); }
+  { SCOPED_OPERATOR_PROFILE(&profiler, 1); }
   profiler.StopProfiling();
   auto profile_events = profiler.GetProfileEvents();
   EXPECT_EQ(1, profile_events.size());
@@ -126,7 +112,7 @@ TEST(ProfilingTest, ScopedProfile) {
 TEST(ProfilingTest, NoopProfiler) {
   NoopProfiler profiler;
   profiler.StartProfiling();
-  { SCOPED_TAGGED_OPERATOR_PROFILE(&profiler, "noop", 1); }
+  { SCOPED_OPERATOR_PROFILE(&profiler, 1); }
   profiler.StopProfiling();
   auto profile_events = profiler.GetProfileEvents();
   EXPECT_EQ(0, profile_events.size());
@@ -135,3 +121,9 @@ TEST(ProfilingTest, NoopProfiler) {
 }  // namespace
 }  // namespace profiling
 }  // namespace tflite
+
+int main(int argc, char** argv) {
+  ::tflite::LogToStderr();
+  ::testing::InitGoogleTest(&argc, argv);
+  return RUN_ALL_TESTS();
+}

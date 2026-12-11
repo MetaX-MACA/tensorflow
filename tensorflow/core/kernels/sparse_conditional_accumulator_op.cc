@@ -37,7 +37,7 @@ class SparseConditionalAccumulatorOp : public ConditionalAccumulatorBaseOp {
           new SparseConditionalAccumulator<Device, T>(
               dtype_, shape_, cinfo_.name(), reduction_type_);
       *ret = accumulator;
-      return OkStatus();
+      return Status::OK();
     };
   }
 
@@ -45,12 +45,12 @@ class SparseConditionalAccumulatorOp : public ConditionalAccumulatorBaseOp {
   // it with cond2 otherwise.
   Status CheckSignature(OpKernelContext* ctx) override {
     TF_RETURN_IF_ERROR(ctx->MatchSignature({}, {DT_STRING_REF}));
-    return OkStatus();
+    return Status::OK();
   }
 
   void SetHandleToOutput(OpKernelContext* ctx)
-      TF_SHARED_LOCKS_REQUIRED(mu_) override {
-    ctx->set_output_ref(0, &mu_, &accumulator_);
+      SHARED_LOCKS_REQUIRED(mu_) override {
+    ctx->set_output_ref(0, &mu_, accumulator_handle_.AccessTensor(ctx));
   }
 
   TF_DISALLOW_COPY_AND_ASSIGN(SparseConditionalAccumulatorOp);

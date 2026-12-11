@@ -1,12 +1,9 @@
 # Description:
 #   SQL library.
 
-load("//tensorflow/core/platform:rules_cc.bzl", "cc_library")
-
 package(
-    # copybara:uncomment default_applicable_licenses = ["//tensorflow:license"],
     default_visibility = ["//visibility:public"],
-    licenses = ["notice"],
+    licenses = ["notice"],  # Apache 2.0
 )
 
 cc_library(

@@ -1,8 +1,7 @@
 # Testdata for OVIC benchmarker demo App and tests.
 
 package(
-    # copybara:uncomment default_applicable_licenses = ["//tensorflow:license"],
-    licenses = ["notice"],
+    licenses = ["notice"],  # Apache 2.0
 )
 
 filegroup(

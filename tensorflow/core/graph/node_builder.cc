@@ -15,19 +15,14 @@ limitations under the License.
 
 #include "tensorflow/core/graph/node_builder.h"
 
-#include <unordered_map>
 #include <vector>
-
 #include "tensorflow/core/framework/node_def_util.h"
-#include "tensorflow/core/framework/types.pb.h"
 #include "tensorflow/core/framework/versions.pb.h"
 #include "tensorflow/core/lib/core/errors.h"
-#include "tensorflow/core/platform/statusor.h"
-#include "tensorflow/core/protobuf/error_codes.pb.h"
 
 namespace tensorflow {
 
-NodeBuilder::NodeOut::NodeOut(Node* n, int32_t i)  // NOLINT(runtime/explicit)
+NodeBuilder::NodeOut::NodeOut(Node* n, int32 i)  // NOLINT(runtime/explicit)
     : node(n),
       error(false),
       name(node != nullptr ? node->name() : (error = true, "")),
@@ -36,7 +31,7 @@ NodeBuilder::NodeOut::NodeOut(Node* n, int32_t i)  // NOLINT(runtime/explicit)
 
 NodeBuilder::NodeOut::NodeOut(OutputTensor t) : NodeOut(t.node, t.index) {}
 
-NodeBuilder::NodeOut::NodeOut(StringPiece n, int32_t i, DataType t)
+NodeBuilder::NodeOut::NodeOut(StringPiece n, int32 i, DataType t)
     : node(nullptr), error(false), name(n), index(i), dt(t) {}
 
 NodeBuilder::NodeOut::NodeOut()
@@ -117,17 +112,9 @@ NodeBuilder& NodeBuilder::XlaCluster(StringPiece xla_cluster) {
   return *this;
 }
 
-StatusOr<Node*> NodeBuilder::Finalize(Graph* graph, bool consume) {
-  Node* out;
-  TF_RETURN_IF_ERROR(Finalize(graph, &out, consume));
-  return out;
-}
-
 Status NodeBuilder::Finalize(Graph* graph, Node** created_node, bool consume) {
   // In case of error, set *created_node to nullptr.
-  if (created_node != nullptr) {
-    *created_node = nullptr;
-  }
+  if (created_node != nullptr) *created_node = nullptr;
   if (!errors_.empty()) {
     return errors::InvalidArgument(absl::StrJoin(errors_, "\n"));
   }
@@ -137,8 +124,9 @@ Status NodeBuilder::Finalize(Graph* graph, Node** created_node, bool consume) {
   TF_RETURN_IF_ERROR(ValidateNodeDef(node_def, def_builder_.op_def()));
   TF_RETURN_IF_ERROR(
       CheckOpDeprecation(def_builder_.op_def(), graph->versions().producer()));
-
-  TF_ASSIGN_OR_RETURN(Node * node, graph->AddNode(std::move(node_def)));
+  Status status;
+  Node* node = graph->AddNode(std::move(node_def), &status);
+  if (!status.ok()) return status;
 
   node->set_assigned_device_name(assigned_device_);
 
@@ -150,10 +138,8 @@ Status NodeBuilder::Finalize(Graph* graph, Node** created_node, bool consume) {
   for (Node* control_input : control_inputs_) {
     graph->AddControlEdge(control_input, node);
   }
-
   if (created_node != nullptr) *created_node = node;
-
-  return OkStatus();
+  return Status::OK();
 }
 
 void NodeBuilder::AddIndexError(const Node* node, int i) {

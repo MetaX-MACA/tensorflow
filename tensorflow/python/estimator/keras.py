@@ -19,10 +19,14 @@ and will soon break!
 """
 # pylint: disable=unused-import,g-bad-import-order,g-import-not-at-top,wildcard-import
 
-from tensorflow_estimator.python.estimator import keras_lib
+from __future__ import absolute_import
+from __future__ import division
+from __future__ import print_function
+
+from tensorflow_estimator.python.estimator import keras
 
 # Include attrs that start with single underscore.
 _HAS_DYNAMIC_ATTRIBUTES = True
-keras_lib.__all__ = [s for s in dir(keras_lib) if not s.startswith('__')]
+keras.__all__ = [s for s in dir(keras) if not s.startswith('__')]
 
-from tensorflow_estimator.python.estimator.keras_lib import *
+from tensorflow_estimator.python.estimator.keras import *

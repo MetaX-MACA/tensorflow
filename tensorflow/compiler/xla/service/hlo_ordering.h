@@ -21,13 +21,13 @@ limitations under the License.
 #include <utility>
 
 #include "absl/container/flat_hash_map.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_instruction.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_module.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_reachability.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_schedule.h"
 #include "tensorflow/compiler/xla/service/call_graph.h"
 #include "tensorflow/compiler/xla/service/hlo.pb.h"
 #include "tensorflow/compiler/xla/service/hlo_dataflow_analysis.h"
+#include "tensorflow/compiler/xla/service/hlo_instruction.h"
+#include "tensorflow/compiler/xla/service/hlo_module.h"
+#include "tensorflow/compiler/xla/service/hlo_reachability.h"
+#include "tensorflow/compiler/xla/service/hlo_schedule.h"
 #include "tensorflow/compiler/xla/service/hlo_value.h"
 #include "tensorflow/compiler/xla/types.h"
 
@@ -37,32 +37,9 @@ namespace xla {
 // determine live range overlap of HLO instruction output buffers.
 class HloOrdering {
  public:
-  explicit HloOrdering(const HloModule* module)
+  HloOrdering(const HloModule* module)
       : module_(module), call_graph_(CallGraph::Build(module)) {}
   virtual ~HloOrdering() = default;
-
-  // Specify the ordering constraints between a pair of instructions a and b.
-  enum class ExecutionConstraint {
-    // Indicate a and b are the same instruction;
-    kIsSame,
-    // Indicate a runs before b starts;
-    kRunBeforeStart,
-    // Indicate a runs before b ends but after b starts, e.g., when b is a
-    // conditional or while loop;
-    kRunBeforeEnd,
-    // Only one of a or b runs each time their common ancestor is evaluated,
-    // and a is in an earlier branch than b.
-    kRunExclusiveBefore,
-    // Only one of a or b runs each time, and a is in a later branch than b.
-    kRunExclusiveAfter,
-    // Indicate a runs after b ends.
-    kRunAfter,
-    // An order cannot be detrermined as a and b do not have a common ancestor.
-    kUnordered,
-  };
-  // Return the execution constraint between a and b.
-  HloOrdering::ExecutionConstraint GetExecutionConstraint(
-      const HloInstruction* a, const HloInstruction* b) const;
 
   // Returns true if instruction 'a' executes before instruction 'b'. This is
   // not reflexive, that is, an instruction does not execute before itself.
@@ -73,15 +50,9 @@ class HloOrdering {
   bool IsDefinedBefore(const HloValue& a, const HloValue& b) const;
 
   // Returns whether the given use is before the given value definition under
-  // the given ordering. Set use_is_always_before_def_in_same_instr to false if
-  // you want the analysis to always consider a use at an instruction's operand
-  // to be strictly before that instructions definition. The configuration needs
-  // to be false when result will be used to remove unnecessary copy
-  // instructions, due to additional buffer sharing constraints.
-  bool UsesBeforeValueDefinition(
-      absl::Span<const HloUse* const> uses, const HloValue& value,
-      const HloDataflowAnalysis& dataflow,
-      bool use_is_always_before_def_in_same_instr = false) const;
+  // the given ordering.
+  bool UseIsBeforeValueDefinition(const HloUse& use, const HloValue& value,
+                                  const HloDataflowAnalysis& dataflow) const;
   // Returns whether the given values interfere. Two values interfere if they
   // may both be simultaneously live.
   bool MayInterfere(const HloValue& a, const HloValue& b,
@@ -89,9 +60,8 @@ class HloOrdering {
 
   // Returns true if the live range of the given value 'a' is strictly before
   // the live range of value 'b' using the given HLO ordering.
-  bool LiveRangeStrictlyBefore(
-      const HloValue& a, const HloValue& b, const HloDataflowAnalysis& dataflow,
-      bool use_is_always_before_def_in_same_instr = false) const;
+  bool LiveRangeStrictlyBefore(const HloValue& a, const HloValue& b,
+                               const HloDataflowAnalysis& dataflow) const;
 
   // Returns the sequential instruction order for the given computation, or
   // nullptr if the computation does not have a sequential ordering.
@@ -101,7 +71,7 @@ class HloOrdering {
   // Return the call graph of the module used to compute ordering.
   const CallGraph& call_graph() const { return *call_graph_; }
 
-  virtual std::string ToString() const = 0;
+  virtual string ToString() const = 0;
 
  protected:
   // Returns true if instruction 'a' executes before instruction 'b'.
@@ -142,7 +112,7 @@ class PredecessorHloOrdering : public HloOrdering {
 
  protected:
   explicit PredecessorHloOrdering(const HloModule* module);
-  std::string ToStringHelper(const std::string& name) const;
+  string ToStringHelper(const string& name) const;
 
   bool ExecutesBeforeInSameComputation(const HloInstruction* a,
                                        const HloInstruction* b) const override;
@@ -181,7 +151,7 @@ class DependencyHloOrdering : public PredecessorHloOrdering {
   explicit DependencyHloOrdering(const HloModule* module);
   ~DependencyHloOrdering() override = default;
 
-  std::string ToString() const override;
+  string ToString() const override;
 };
 
 // An HLO ordering based on a total order of instructions in each computation.
@@ -211,15 +181,15 @@ class DependencyHloOrdering : public PredecessorHloOrdering {
 // interference is reduced relative to DependencyHloOrdering.
 class SequentialHloOrdering : public HloOrdering {
  public:
-  explicit SequentialHloOrdering(const HloSchedule& schedule);
-  explicit SequentialHloOrdering(HloSchedule&& schedule);
+  SequentialHloOrdering(const HloSchedule& schedule);
+  SequentialHloOrdering(HloSchedule&& schedule);
   ~SequentialHloOrdering() override = default;
 
   // Returns the sequential instruction order for the given computation.
   const HloInstructionSequence* SequentialOrder(
       const HloComputation& computation) const override;
 
-  std::string ToString() const override;
+  string ToString() const override;
 
  protected:
   void Initialize();

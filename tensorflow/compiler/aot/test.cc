@@ -70,7 +70,9 @@ TEST(TEST_NAME, NoCrash) {
 }
 
 // Simple benchmark that repeatedly runs the generated function.
-void BM_NAME(benchmark::State& state) {
+void BM_NAME(int iters) {
+  testing::StopTiming();
+
   Eigen::ThreadPool pool(port::MaxParallelism());
   Eigen::ThreadPoolDevice device(&pool, pool.NumThreads());
 
@@ -78,9 +80,11 @@ void BM_NAME(benchmark::State& state) {
   computation.set_thread_pool(&device);
   zero_buffers(&computation);
 
-  for (auto s : state) {
+  testing::StartTiming();
+  while (--iters) {
     computation.Run();
   }
+  testing::StopTiming();
 }
 BENCHMARK(BM_NAME);
 

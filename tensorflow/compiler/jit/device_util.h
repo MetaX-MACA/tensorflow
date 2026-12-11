@@ -13,8 +13,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#ifndef TENSORFLOW_COMPILER_JIT_DEVICE_UTIL_H_
-#define TENSORFLOW_COMPILER_JIT_DEVICE_UTIL_H_
+#ifndef TENSORFLOW_COMPILER_JIT_DEVICE_INFO_CACHE_H_
+#define TENSORFLOW_COMPILER_JIT_DEVICE_INFO_CACHE_H_
 
 #include <functional>
 #include <memory>
@@ -29,9 +29,6 @@ limitations under the License.
 
 namespace tensorflow {
 namespace jit {
-class DeviceInfoCache;
-class DeviceSet;
-
 // Instances of DeviceId represent TensorFlow devices as integers.
 //
 // This helps avoid having to manipulate device names as strings when
@@ -72,8 +69,7 @@ class DeviceSet {
   void ForEach(FnTy func) const {
     // This is really a poor man's iterator, we should consider writing a proper
     // iterator if this ends up being used widely.
-    for (int word_index = 0, end = storage_.size(); word_index < end;
-         word_index++) {
+    for (int word_index = 0; word_index < storage_.size(); word_index++) {
       uint64 word = storage_[word_index];
       while (word != 0) {
         uint64 only_lowest_bit_set = word & -word;
@@ -118,7 +114,7 @@ class DeviceInfoCache {
     return names_[device.id()];
   }
 
-  StatusOr<DeviceId> GetIdFor(absl::string_view name);
+  xla::StatusOr<DeviceId> GetIdFor(absl::string_view name);
 
   using DeviceRegistration = const XlaOpRegistry::DeviceRegistration;
 
@@ -126,7 +122,8 @@ class DeviceInfoCache {
     return id_to_compilation_device_[device.id()];
   }
 
-  StatusOr<DeviceRegistration*> GetCompilationDevice(absl::string_view name) {
+  xla::StatusOr<DeviceRegistration*> GetCompilationDevice(
+      absl::string_view name) {
     TF_ASSIGN_OR_RETURN(DeviceId device_id, GetIdFor(name));
     return GetCompilationDevice(device_id);
   }
@@ -137,7 +134,8 @@ class DeviceInfoCache {
 
   using DeviceTypeConstRef = std::reference_wrapper<const DeviceType>;
 
-  StatusOr<DeviceTypeConstRef> GetDeviceTypeFor(absl::string_view device_name) {
+  xla::StatusOr<DeviceTypeConstRef> GetDeviceTypeFor(
+      absl::string_view device_name) {
     TF_ASSIGN_OR_RETURN(DeviceId device_id, GetIdFor(device_name));
     return std::cref(*id_to_device_type_[device_id.id()]);
   }
@@ -196,7 +194,7 @@ Status DeviceNameToDeviceType(const string& device, DeviceType* device_type);
 //   case it is the responsibility of the optimization pass that injected the
 //   CPU nodes into the cluster to ensure that these nodes can be compiled by
 //   the unknown XLA backend.
-StatusOr<jit::DeviceId> PickDeviceForXla(
+xla::StatusOr<jit::DeviceId> PickDeviceForXla(
     const jit::DeviceInfoCache& device_info_cache,
     const jit::DeviceSet& devices, bool allow_mixing_unknown_and_cpu);
 
@@ -205,9 +203,9 @@ StatusOr<jit::DeviceId> PickDeviceForXla(
 //
 // We return a failing Status for errors unrelated to the device choice
 // algorithm itself.
-StatusOr<std::optional<jit::DeviceId>> MaybePickDeviceForXla(
+xla::StatusOr<absl::optional<jit::DeviceId>> MaybePickDeviceForXla(
     const jit::DeviceInfoCache& device_info_cache,
     const jit::DeviceSet& devices, bool allow_mixing_unknown_and_cpu);
 }  // namespace tensorflow
 
-#endif  // TENSORFLOW_COMPILER_JIT_DEVICE_UTIL_H_
+#endif  // TENSORFLOW_COMPILER_JIT_DEVICE_INFO_CACHE_H_

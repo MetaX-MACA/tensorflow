@@ -13,26 +13,23 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "tensorflow/core/common_runtime/constant_folding.h"
-
 #include <algorithm>
 #include <atomic>
 #include <set>
-#include <string>
 #include <unordered_map>
 #include <vector>
 
-#include "absl/container/flat_hash_set.h"
+#include "tensorflow/core/common_runtime/constant_folding.h"
+
 #include "tensorflow/core/common_runtime/device_factory.h"
 #include "tensorflow/core/common_runtime/executor.h"
-#include "tensorflow/core/common_runtime/function_utils.h"
+#include "tensorflow/core/common_runtime/function.h"
 #include "tensorflow/core/common_runtime/graph_runner.h"
 #include "tensorflow/core/common_runtime/memory_types.h"
 #include "tensorflow/core/common_runtime/rendezvous_mgr.h"
 #include "tensorflow/core/framework/log_memory.h"
 #include "tensorflow/core/framework/op_kernel.h"
 #include "tensorflow/core/framework/types.h"
-#include "tensorflow/core/framework/types.pb.h"
 #include "tensorflow/core/graph/algorithm.h"
 #include "tensorflow/core/graph/node_builder.h"
 #include "tensorflow/core/graph/subgraph.h"
@@ -47,13 +44,6 @@ limitations under the License.
 namespace tensorflow {
 
 namespace {
-
-const char kScopedAllocatorAttrName[] = "_scoped_allocator";
-
-// For stateless RNGs ops, they are pure but device-dependent. Those ops are not
-// constant-foldable.
-static absl::flat_hash_set<std::string>* kBlockList =
-    new absl::flat_hash_set<std::string>({"StatelessRandomGetKeyCounter"});
 
 // Test to see if the Op is one that turns into a constant when its
 // inputs' shapes are known.
@@ -104,7 +94,7 @@ bool MaybeReplaceShapeOrShapeNOp(
     DataType op_type = n->output_type(0);
     Tensor t(op_type, TensorShape({rank}));
     if (op_type == DT_INT64) {
-      auto vec = t.vec<int64_t>();
+      auto vec = t.vec<int64>();
       for (int i = 0; i < rank; ++i) {
         vec(i) = shape.dim_size(i);
       }
@@ -158,9 +148,9 @@ bool MaybeReplaceSizeOp(const Node* n,
   }
   DataType op_type = n->output_type(0);
   Tensor t(op_type, TensorShape({}));
-  int64_t size = input_shapes[0].num_elements();
+  int64 size = input_shapes[0].num_elements();
   if (op_type == DT_INT64) {
-    t.scalar<int64_t>()() = size;
+    t.scalar<int64>()() = size;
   } else {
     CHECK(op_type == DT_INT32);
     if (size > INT_MAX) {
@@ -227,12 +217,10 @@ bool IsConstantFoldable(
     const std::unordered_map<string, std::vector<PartialTensorShape>>*
         shape_map,
     const std::function<bool(const Node*)>& consider,
-    int64_t max_constant_size_in_bytes,
     std::unordered_map<const Node*, std::vector<Tensor>>*
         shape_replacement_map) {
   if (n->IsConstant()) {
-    // Skip constant folding resources as they cannot be deep copied.
-    return n->output_type(0) != DT_RESOURCE;
+    return true;
   }
   if (MaybeReplaceShapeOp(n, shape_map, shape_replacement_map)) {
     return true;
@@ -242,20 +230,6 @@ bool IsConstantFoldable(
   }
   if (consider && !consider(n)) {
     return false;
-  }
-  if (shape_map != nullptr) {
-    // We can skip the node if an output is known to be oversized.
-    auto shape_it = shape_map->find(n->name());
-    if (shape_it != shape_map->end()) {
-      for (int64_t i = 0; i < shape_it->second.size(); ++i) {
-        const auto& out_shape = shape_it->second[i];
-        if (out_shape.IsFullyDefined() &&
-            out_shape.num_elements() * DataTypeSize(n->output_type(i)) >
-                max_constant_size_in_bytes) {
-          return false;
-        }
-      }
-    }
   }
   if (n->IsControlFlow() || n->IsSend() || n->IsRecv()) {
     return false;
@@ -282,20 +256,6 @@ bool IsConstantFoldable(
   if (!KernelDefAvailable(DeviceType(DEVICE_CPU), n->def())) {
     return false;
   }
-  // Do not constant fold nodes which will be allocated by ScopedAllocator.
-  // This is because the constant-folding graph will not contain the
-  // `_ScopedAllocator` node, and that is necessary to be able to run a node
-  // that will use this allocator.
-  if (n->attrs().Find(kScopedAllocatorAttrName) != nullptr) {
-    VLOG(2) << "Skip node [" << n->DebugString()
-            << "] for constant folding due to scoped allocator";
-    return false;
-  }
-  if (kBlockList->contains(n->type_string())) {
-    VLOG(2) << "Skip node [" << n->DebugString()
-            << "] for constant folding, it is in constant folding block list";
-    return false;
-  }
   return true;
 }
 
@@ -309,7 +269,6 @@ void ConsiderConstantFoldableNode(
     std::unordered_map<const Node*, std::vector<Tensor>>* shape_replacement_map,
     bool* internal_node_inserted) {
   if (IsConstantFoldable(n, opts.shape_map, opts.consider,
-                         opts.max_constant_size_in_bytes,
                          shape_replacement_map)) {
     // A node is constant provided all of its non-control incoming Tensors come
     // from constant nodes, or it's a shape Op with statically known inputs in
@@ -385,6 +344,11 @@ void FindConstantFoldableNodes(
 }
 
 typedef std::pair<Node*, int> NodeAndOutput;
+
+int64 UniqueConstantId() {
+  static std::atomic_int_fast64_t unique_constant_id;
+  return unique_constant_id.fetch_add(1);
+}
 
 // Adds n to constant_graph which is being built up for subsequent evaluation of
 // constant propagation. node_map is the mapping of nodes in the original graph
@@ -503,7 +467,7 @@ Graph* GetConstantGraph(
 bool ReplaceTensorWithConstant(
     Graph* graph, const Device* partition_device, NodeAndOutput tensor,
     const Tensor& constant, const gtl::FlatSet<Node*>& control_deps,
-    int64_t max_constant_size_in_bytes,
+    int64 max_constant_size_in_bytes,
     const ConstantFoldNameGenerator& generate_new_name) {
   // Be conservative when replacing a tensor with a constant, when not
   // running on CPU.
@@ -606,13 +570,11 @@ Status ConstantFold(const ConstantFoldingOptions& opts,
   port::ScopedSetRound round(FE_TONEAREST);
 
   DumpGraph("Before", graph);
-
   ConstantFoldNameGenerator generate_new_name = opts.generate_new_name;
-  std::atomic_int_fast64_t constant_unique_id{0};
   if (generate_new_name == nullptr) {
-    generate_new_name = [&constant_unique_id](Graph* graph, string old_name) {
+    generate_new_name = [](Graph* graph, string old_name) {
       return strings::StrCat(graph->NewName(old_name), "__cf__",
-                             constant_unique_id.fetch_add(1));
+                             UniqueConstantId());
     };
   }
 
@@ -625,7 +587,7 @@ Status ConstantFold(const ConstantFoldingOptions& opts,
     VLOG(1) << "No constant foldable nodes found";
     *was_mutated = false;
     // This is not an error, so return the status as OK.
-    return OkStatus();
+    return Status::OK();
   }
 
   std::map<NodeAndOutput, NodeAndOutput> tensors_to_fetch;
@@ -638,7 +600,7 @@ Status ConstantFold(const ConstantFoldingOptions& opts,
     VLOG(1) << "No constant nodes found that feed into the original graph.";
     *was_mutated = false;
     // This is not an error, so return the status as OK.
-    return OkStatus();
+    return Status::OK();
   }
   VLOG(1) << "Constant foldable " << constant_graph->num_node_ids() << " : "
           << graph->num_node_ids();
@@ -681,7 +643,7 @@ Status ConstantFold(const ConstantFoldingOptions& opts,
 
   // Fetch the constant tensors and replace the corresponding tensors in the
   // original graph with those constants.
-  int32_t num_nodes_replaced = 0;
+  int32 num_nodes_replaced = 0;
   for (size_t c = 0; c < outputs.size(); ++c) {
     const gtl::FlatSet<Node*>& control_deps =
         constant_control_deps[tensors_to_replace[c].first];
@@ -695,7 +657,7 @@ Status ConstantFold(const ConstantFoldingOptions& opts,
   DumpGraph("After", graph);
 
   *was_mutated = (num_nodes_replaced > 0);
-  return OkStatus();
+  return Status::OK();
 }
 
 }  // namespace tensorflow

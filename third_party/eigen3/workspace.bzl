@@ -16,7 +16,7 @@ def repo():
     tf_http_archive(
         name = "eigen_archive",
         build_file = "//third_party/eigen3:eigen_archive.BUILD",
-        sha256 = "1320a86ffd05403bda5ea8c8a0dda12f9cceba7db33a707165b2793ec8e4aed3",
+        sha256 = "a121e6c28be8d4714c00901fbf08a869a3e7c6a93c5c3608e5c4c62145fe9578",
         #strip_prefix = "eigen-{commit}".format(commit = EIGEN_COMMIT),
 	urls = tf_mirror_urls("https://localhost/eigen.tar.gz"),
     )

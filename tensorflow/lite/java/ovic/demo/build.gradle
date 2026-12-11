@@ -3,7 +3,7 @@
 buildscript {
     repositories {
         google()
-        mavenCentral()
+        jcenter()
     }
     dependencies {
         classpath 'com.android.tools.build:gradle:3.1.4'
@@ -16,11 +16,7 @@ buildscript {
 allprojects {
     repositories {
         google()
-        mavenCentral()
-        maven {  // Only for snapshot artifacts
-            name 'ossrh-snapshot'
-            url 'https://oss.sonatype.org/content/repositories/snapshots'
-        }
+        jcenter()
     }
 }
 

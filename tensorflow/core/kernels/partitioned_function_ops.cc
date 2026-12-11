@@ -26,16 +26,16 @@ limitations under the License.
 #include "tensorflow/core/framework/types.pb.h"
 #include "tensorflow/core/lib/random/random.h"
 #include "tensorflow/core/lib/strings/strcat.h"
-#include "tensorflow/core/platform/errors.h"
 #include "tensorflow/core/profiler/lib/traceme.h"
 #include "tensorflow/core/protobuf/config.pb.h"
 #include "tensorflow/core/protobuf/rewriter_config.pb.h"
-#ifndef IS_MOBILE_PLATFORM
+#include "tensorflow/core/util/ptr_util.h"
+#ifndef __ANDROID__
 #include "tensorflow/core/grappler/optimizers/meta_optimizer.h"
 #endif
 
 #if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
-#include "tensorflow/compiler/xla/stream_executor/stream.h"
+#include "tensorflow/stream_executor/stream.h"
 #endif  // GOOGLE_CUDA || TENSORFLOW_USE_ROCM
 
 namespace tensorflow {
@@ -43,8 +43,7 @@ namespace tensorflow {
 PartitionedCallOp::PartitionedCallOp(OpKernelConstruction* ctx)
     : AsyncOpKernel(ctx),
       func_(new NameAttrList),
-      config_proto_(new ConfigProto),
-      shared_rendezvous_(false) {
+      config_proto_(new ConfigProto) {
   OP_REQUIRES_OK(
       ctx, ctx->GetAttr(FunctionLibraryDefinition::kFuncAttr, func_.get()));
   string deprecated_config_serialized;
@@ -137,13 +136,8 @@ Status PartitionedCallOp::FillOutputDevices(
   const FunctionLibraryDefinition* flib = lib.GetFunctionLibraryDefinition();
   const FunctionDef* fdef = flib->Find(func_->name());
   if (fdef == nullptr) {
-    return errors::NotFound("Failed to find definition for function \"",
+    return errors::NotFound("Failed for find definition for function \"",
                             func_->name(), "\"");
-  }
-  auto func_attrs = fdef->attr();
-  auto attr = func_attrs.find(FunctionLibraryDefinition::kSharedRendezvousAttr);
-  if (attr != func_attrs.end() && attr->second.b()) {
-    shared_rendezvous_ = true;
   }
 
   bool is_type_list;
@@ -157,12 +151,14 @@ Status PartitionedCallOp::FillOutputDevices(
         // outputs empty, and rely on a Placer and colocation constraints to
         // infer correct placement for the function output.
         opts->output_devices.push_back("");
+      } else if (MTypeFromDType(dtype) == HOST_MEMORY) {
+        opts->output_devices.push_back(cpu_device.name());
       } else {
         opts->output_devices.push_back(opts->target);
       }
     }
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 Status PartitionedCallOp::Instantiate(FunctionLibraryRuntime* lib,
@@ -170,14 +166,8 @@ Status PartitionedCallOp::Instantiate(FunctionLibraryRuntime* lib,
                                       std::vector<Tensor>* inputs,
                                       FunctionLibraryRuntime::Handle* handle) {
   FunctionLibraryRuntime::InstantiateOptions opts;
-  const auto* config = (ctx->function_library())
-                           ? ctx->function_library()->config_proto()
-                           : nullptr;
-  if (config) {
-    opts.config_proto = *config;
-  }
 
-#ifndef IS_MOBILE_PLATFORM
+#ifndef __ANDROID__
   // Android tf library does not include grappler.
   grappler::GrapplerItem::OptimizationOptions optimization_options;
   // Tensorflow 2.0 in eager mode with automatic control dependencies will
@@ -217,6 +207,8 @@ Status PartitionedCallOp::Instantiate(FunctionLibraryRuntime* lib,
     if (dtype == DT_RESOURCE) {
       const ResourceHandle& handle = tensor.flat<ResourceHandle>()(0);
       opts.input_devices.push_back(handle.device());
+    } else if (MTypeFromDType(dtype) == HOST_MEMORY) {
+      opts.input_devices.push_back(cpu_device->name());
     } else {
       opts.input_devices.push_back(opts.target);
     }
@@ -227,7 +219,7 @@ Status PartitionedCallOp::Instantiate(FunctionLibraryRuntime* lib,
 
   TF_RETURN_IF_ERROR(
       lib->Instantiate(func_->name(), AttrSlice(&func_->attr()), opts, handle));
-  return OkStatus();
+  return Status::OK();
 }
 
 void PartitionedCallOp::RunFunction(FunctionLibraryRuntime::Handle handle,
@@ -247,26 +239,35 @@ void PartitionedCallOp::RunFunction(FunctionLibraryRuntime::Handle handle,
   // TODO(akshayka): Consider selecting a runner on a per-device basis,
   // i.e., using device-specific threadpools when available.
   run_opts.runner = ctx->runner();
-  run_opts.run_all_kernels_inline = ctx->run_all_kernels_inline();
   run_opts.source_device =
       lib->device() == nullptr ? "" : lib->device()->name();
   run_opts.allow_dead_tensors = true;
-  if (shared_rendezvous_) {
-    run_opts.rendezvous = ctx->rendezvous();
-  }
+
+  Rendezvous* rendez;
+  OP_REQUIRES_OK_ASYNC(
+      ctx,
+      ctx->create_rendezvous(run_opts.step_id,
+                             ctx->function_library()->device_mgr(), &rendez),
+      done);
+  run_opts.rendezvous = rendez;
 
   std::vector<Tensor>* rets = new std::vector<Tensor>;
   const string& func_name = func_->name();
-  profiler::TraceMe trace_me("PartitionedCallOp");
+  profiler::TraceMe trace_me(
+      [&] {
+        return absl::StrCat(
+            "PartitionedCallOp #parent_step_id=", ctx->step_id(),
+            ",function_step_id=", run_opts.step_id, "#");
+      },
+      /*level=*/2);
   lib->Run(run_opts, handle, inputs, rets,
-           [rets, done = std::move(done), ctx, func_name,
+           [rets, rendez, done, ctx, func_name,
             step_container](const Status& status) {
              if (!status.ok()) {
                const string function_and_msg =
                    strings::StrCat(errors::FormatFunctionForError(func_name),
-                                   " ", status.message());
-               ctx->SetStatus(
-                   errors::CreateWithUpdatedMessage(status, function_and_msg));
+                                   " ", status.error_message());
+               ctx->SetStatus(Status(status.code(), function_and_msg));
              } else {
                for (int i = 0; i < rets->size(); ++i) {
                  ctx->set_output(i, (*rets)[i]);
@@ -274,6 +275,7 @@ void PartitionedCallOp::RunFunction(FunctionLibraryRuntime::Handle handle,
              }
              delete rets;
              delete step_container;
+             rendez->Unref();
              done();
            });
 }
@@ -282,12 +284,19 @@ REGISTER_KERNEL_BUILDER(Name("PartitionedCall").Device(DEVICE_CPU),
                         PartitionedCallOp);
 REGISTER_KERNEL_BUILDER(Name("StatefulPartitionedCall").Device(DEVICE_CPU),
                         PartitionedCallOp);
-REGISTER_KERNEL_BUILDER(Name("PartitionedCall").Device(DEVICE_DEFAULT),
+REGISTER_KERNEL_BUILDER(Name("PartitionedCall").Device(DEVICE_GPU),
                         PartitionedCallOp);
-REGISTER_KERNEL_BUILDER(Name("StatefulPartitionedCall").Device(DEVICE_DEFAULT),
+REGISTER_KERNEL_BUILDER(Name("StatefulPartitionedCall").Device(DEVICE_GPU),
                         PartitionedCallOp);
 
 REGISTER_INPUT_COLOCATION_EXEMPTION("PartitionedCall");
 REGISTER_INPUT_COLOCATION_EXEMPTION("StatefulPartitionedCall");
+
+#if TENSORFLOW_USE_SYCL
+REGISTER_KERNEL_BUILDER(Name("PartitionedCall").Device(DEVICE_SYCL),
+                        PartitionedCallOp);
+REGISTER_KERNEL_BUILDER(Name("StatefulPartitionedCall").Device(DEVICE_SYCL),
+                        PartitionedCallOp);
+#endif  // TENSORFLOW_USE_SYCL
 
 }  // namespace tensorflow

@@ -12,13 +12,12 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
-#include <string>
 #include <vector>
 
-#include "tensorflow/core/platform/logging.h"
 #include "tensorflow/lite/toco/graph_transformations/graph_transformations.h"
 #include "tensorflow/lite/toco/model.h"
 #include "tensorflow/lite/toco/tooling_util.h"
+#include "tensorflow/core/platform/logging.h"
 
 namespace toco {
 
@@ -32,7 +31,7 @@ bool TransposeAffectsMemoryOrder(std::vector<int> perm,
   // just the shape) then the flat buffer representation shouldn't change.
   std::vector<int> old_major_index_ordering;
   std::vector<int> new_major_index_ordering;
-  for (int i = 0, end = in_shape.size(); i < end; i++) {
+  for (int i = 0; i < in_shape.size(); i++) {
     if (in_shape[i] != 1) {
       old_major_index_ordering.push_back(i);
     }
@@ -55,7 +54,7 @@ bool TransposeAffectsMemoryOrder(std::vector<int> perm,
   *modified = false;
   auto transpose_it = model->operators.begin() + op_index;
   if (transpose_it->get()->type != OperatorType::kTranspose) {
-    return ::tensorflow::OkStatus();
+    return ::tensorflow::Status::OK();
   }
   TransposeOperator* transpose_op =
       static_cast<TransposeOperator*>(transpose_it->get());
@@ -64,14 +63,14 @@ bool TransposeAffectsMemoryOrder(std::vector<int> perm,
   const auto& output_array = model->GetArray(transpose_op->outputs[0]);
   if (!input_array.has_shape() || !output_array.has_shape()) {
     // Yield until PropagateFixedSizes has been run on this op.
-    return ::tensorflow::OkStatus();
+    return ::tensorflow::Status::OK();
   }
   // Note: We can assume we have error checked inputs in PropagateFixedSizes.
 
-  // Check that the permutation has propagated.
+  // Check that the permutation has propogated.
   std::vector<int> const& perm = transpose_op->perm;
   if (perm.empty()) {
-    return ::tensorflow::OkStatus();
+    return ::tensorflow::Status::OK();
   }
 
   // This transpose is trivial if non-unitary dimensions remain in the same
@@ -80,7 +79,7 @@ bool TransposeAffectsMemoryOrder(std::vector<int> perm,
   std::vector<int> const& output_dims = output_array.shape().dims();
 
   if (TransposeAffectsMemoryOrder(perm, input_dims)) {
-    return ::tensorflow::OkStatus();
+    return ::tensorflow::Status::OK();
   }
 
   // This transpose is trivial. Replace it with a Reshape op.
@@ -91,9 +90,8 @@ bool TransposeAffectsMemoryOrder(std::vector<int> perm,
   reshape_op->outputs = transpose_op->outputs;
 
   // Create a new input array for the shape input
-  std::string perm_array_name = transpose_op->inputs[1];
-  std::string shape_array_name =
-      toco::AvailableArrayName(*model, perm_array_name);
+  string perm_array_name = transpose_op->inputs[1];
+  string shape_array_name = toco::AvailableArrayName(*model, perm_array_name);
   Array& shape_array = model->GetOrCreateArray(shape_array_name);
   *(shape_array.mutable_shape()->mutable_dims()) = {
       1, static_cast<int>(output_dims.size())};
@@ -113,7 +111,7 @@ bool TransposeAffectsMemoryOrder(std::vector<int> perm,
   DeleteOpAndArrays(model, transpose_op);
 
   *modified = true;
-  return ::tensorflow::OkStatus();
+  return ::tensorflow::Status::OK();
 }
 
 }  // namespace toco

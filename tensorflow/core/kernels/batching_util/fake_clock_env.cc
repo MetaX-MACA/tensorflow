@@ -72,7 +72,7 @@ uint64 FakeClockEnv::NowMicros() const {
   }
 }
 
-void FakeClockEnv::SleepForMicroseconds(int64_t micros) {
+void FakeClockEnv::SleepForMicroseconds(int64 micros) {
   if (micros == 0) {
     return;
   }

@@ -107,7 +107,7 @@ class SparsifyGatherTest : public ::testing::Test {
           CreateNode("save/Const", "Const", {}, &graph_def);
 
       Tensor tensor_names_values(DT_STRING, TensorShape({1}));
-      test::FillValues<tstring>(&tensor_names_values, {"w"});
+      test::FillValues<string>(&tensor_names_values, {"w"});
       NodeDef* tensor_names_node =
           CreateNode("save/RestoreV2/tensor_names", "Const", {}, &graph_def);
       SetNodeTensorAttr<string>("value", tensor_names_values,
@@ -210,8 +210,8 @@ class SparsifyGatherTest : public ::testing::Test {
     EXPECT_EQ(1, node_lookup.count("w/part_1/indices"));
     EXPECT_EQ("Const", node_lookup.at("w/part_1/indices")->op());
     Tensor expected_indices_tensor(DT_INT64, TensorShape({3}));
-    test::FillValues<int64_t>(&expected_indices_tensor, {0, 2, 3});
-    test::ExpectTensorEqual<int64_t>(
+    test::FillValues<int64>(&expected_indices_tensor, {0, 2, 3});
+    test::ExpectTensorEqual<int64>(
         expected_indices_tensor,
         GetNodeTensorAttr(*(node_lookup.at("w/part_1/indices")), "value"));
 
@@ -320,7 +320,7 @@ class SparsifyGatherTest : public ::testing::Test {
       NodeDef* tensor_names_node =
           CreateNode("save/RestoreV2/tensor_names", "Const", {}, &graph_def);
       Tensor tensor_names_values(DT_STRING, TensorShape({2}));
-      test::FillValues<tstring>(&tensor_names_values, {"w1", "w2"});
+      test::FillValues<string>(&tensor_names_values, {"w1", "w2"});
       SetNodeTensorAttr<string>("value", tensor_names_values,
                                 tensor_names_node);
 
@@ -432,8 +432,8 @@ class SparsifyGatherTest : public ::testing::Test {
     EXPECT_EQ(1, node_lookup.count("w1/part_1/indices"));
     EXPECT_EQ("Const", node_lookup.at("w1/part_1/indices")->op());
     Tensor expected_indices_tensor1(DT_INT64, TensorShape({3}));
-    test::FillValues<int64_t>(&expected_indices_tensor1, {0, 2, 3});
-    test::ExpectTensorEqual<int64_t>(
+    test::FillValues<int64>(&expected_indices_tensor1, {0, 2, 3});
+    test::ExpectTensorEqual<int64>(
         expected_indices_tensor1,
         GetNodeTensorAttr(*(node_lookup.at("w1/part_1/indices")), "value"));
 
@@ -481,8 +481,8 @@ class SparsifyGatherTest : public ::testing::Test {
     EXPECT_EQ(1, node_lookup.count("w2/part_1/indices"));
     EXPECT_EQ("Const", node_lookup.at("w2/part_1/indices")->op());
     Tensor expected_indices_tensor2(DT_INT64, TensorShape({3}));
-    test::FillValues<int64_t>(&expected_indices_tensor2, {0, 2, 3});
-    test::ExpectTensorEqual<int64_t>(
+    test::FillValues<int64>(&expected_indices_tensor2, {0, 2, 3});
+    test::ExpectTensorEqual<int64>(
         expected_indices_tensor2,
         GetNodeTensorAttr(*(node_lookup.at("w2/part_1/indices")), "value"));
 

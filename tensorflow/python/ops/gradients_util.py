@@ -14,32 +14,36 @@
 # ==============================================================================
 """Implements the graph generation for computation of gradients."""
 
+from __future__ import absolute_import
+from __future__ import division
+from __future__ import print_function
+
 import collections
 import contextlib
 
+from six.moves import xrange, zip  # pylint: disable=redefined-builtin
+
 from tensorflow.core.framework import attr_value_pb2
-from tensorflow.python import pywrap_tfe
-from tensorflow.python.eager import backprop_util
+from tensorflow.python.eager import backprop
 from tensorflow.python.eager import context
-from tensorflow.python.framework import composite_tensor
-from tensorflow.python.framework import composite_tensor_gradient
+from tensorflow.python.framework import constant_op
 from tensorflow.python.framework import dtypes
-from tensorflow.python.framework import indexed_slices
+from tensorflow.python.framework import function as framework_function
 from tensorflow.python.framework import ops
 from tensorflow.python.framework import tensor_shape
+from tensorflow.python.framework.func_graph import FuncGraph
 from tensorflow.python.ops import array_ops
 from tensorflow.python.ops import control_flow_ops
 from tensorflow.python.ops import control_flow_state
 from tensorflow.python.ops import control_flow_util
 from tensorflow.python.ops import default_gradient
-from tensorflow.python.ops import gen_functional_ops
+from tensorflow.python.ops import functional_ops
 from tensorflow.python.ops import math_ops
 from tensorflow.python.ops import resource_variable_ops
 from tensorflow.python.ops.unconnected_gradients import UnconnectedGradients
 from tensorflow.python.platform import tf_logging as logging
 from tensorflow.python.util import compat
 from tensorflow.python.util import object_identity
-from tensorflow.python.util import variable_utils
 from tensorflow.python.util.compat import collections_abc
 from tensorflow.python.util.tf_export import tf_export
 
@@ -60,7 +64,7 @@ def _MarkReachedOps(from_ops, reached_ops, func_graphs):
     if op not in reached_ops:
       reached_ops.add(op)
       for output in op.outputs:
-        if backprop_util.IsTrainable(output):
+        if _IsBackpropagatable(output):
           queue.extend(_Consumers(output, func_graphs))
 
 
@@ -155,56 +159,56 @@ def _DefaultGradYs(grad_ys,
     TypeError: If type of any gradient is not valid for its input.
   """
   if len(grad_ys) != len(ys):
-    raise ValueError(f"Length mismatch. Passed {len(grad_ys)} grad_ys for "
-                     f"{len(ys)} ys")
-  grad_ys = indexed_slices.convert_n_to_tensor_or_indexed_slices(
-      grad_ys, name="grad_y")
+    raise ValueError("Passed %d grad_ys for %d ys" % (len(grad_ys), len(ys)))
+  grad_ys = ops.convert_n_to_tensor_or_indexed_slices(grad_ys, name="grad_y")
   new_grad_ys = []
   for i, (y, grad_y) in enumerate(zip(ys, grad_ys)):
     with _maybe_colocate_with(y.op, gradient_uid, colocate_gradients_with_ops):
       if grad_y is None:
         if y.dtype.is_complex:
           raise TypeError(
-              f"Gradients of complex tensors ({y}) must set grad_ys (y.dtype = "
-              f"{dtypes.as_dtype(y.dtype).name})")
+              "Gradients of complex tensors must set grad_ys (y.dtype = %r)" %
+              y.dtype)
         new_grad_ys.append(
-            array_ops.ones(
-                array_ops.shape(y), dtype=y.dtype, name="grad_ys_%d" % i))
+            array_ops.fill(
+                array_ops.shape(y),
+                constant_op.constant(1, dtype=y.dtype, name="grad_ys_%d" % i)))
         continue
       if y.dtype.is_floating or y.dtype.is_integer:
         if not grad_y.dtype.is_floating and not grad_y.dtype.is_integer:
           raise TypeError(
-              f"Gradient type {dtypes.as_dtype(grad_y.dtype).name} generated "
-              f"for real or integer-valued tensor {y} with type "
-              f"{dtypes.as_dtype(y.dtype).name} must be real or integer")
+              "Gradient type %s generated for real or "
+              "integer-valued tensor %s with type %s must be "
+              "real or integer" % (dtypes.as_dtype(grad_y.dtype).name, y,
+                                   dtypes.as_dtype(y.dtype).name))
       elif y.dtype.is_complex:
         if not grad_y.dtype.is_complex:
           raise TypeError(
-              f"Gradient type {dtypes.as_dtype(grad_y.dtype).name} generated "
-              f"for complex-valued tensor {y} with type "
-              f"{dtypes.as_dtype(y.dtype).name} must be real")
+              "Gradient type %s generated for complex-valued "
+              "tensor %s with type %s must be real" % (dtypes.as_dtype(
+                  grad_y.dtype).name, y, dtypes.as_dtype(y.dtype).name))
       elif y.dtype == dtypes.variant:
         if grad_y.dtype != dtypes.variant:
           raise TypeError(
-              f"Gradient type {dtypes.as_dtype(grad_y.dtype).name} generated "
-              f"for variant tensor {y} with type "
-              f"{dtypes.as_dtype(y.dtype).name} must be variant")
+              "Gradient type %s generated for variant "
+              "tensor %s with type %s must be variant" % (dtypes.as_dtype(
+                  grad_y.dtype).name, y, dtypes.as_dtype(y.dtype).name))
       elif y.dtype == dtypes.resource:
         # We assume y is the handle of a ResourceVariable. The gradient of a
         # ResourceVariable should be a numeric value, not another resource.
         if grad_y.dtype == dtypes.resource:
-          raise TypeError(f"Input gradient {grad_y} for resource tensor {y} "
-                          "should not be a resource")
+          raise TypeError("Input gradient %s for resource tensor %s should not "
+                          "be a resource" % (grad_y, y))
       else:
         raise TypeError(
-            f"Tensor {y} with type {dtypes.as_dtype(y.dtype).name} must be "
-            "numeric to obtain a default gradient")
+            "Tensor %s with type %s must be numeric "
+            "to obtain a default gradient" % (y, dtypes.as_dtype(y.dtype).name))
       # Create a grad_y tensor in the name scope of the gradient.
       # Required for TensorArrays to identify which gradient call a
       # grad_y value is coming from.
-      if isinstance(grad_y, indexed_slices.IndexedSlices):
+      if isinstance(grad_y, ops.IndexedSlices):
         new_grad_ys.append(
-            indexed_slices.IndexedSlices(
+            ops.IndexedSlices(
                 indices=(array_ops.identity(
                     grad_y.indices, name="grad_ys_%d_indices" % i)
                          if isinstance(grad_y.indices, ops.Tensor) else
@@ -220,6 +224,24 @@ def _DefaultGradYs(grad_ys,
         new_grad_ys.append(array_ops.identity(grad_y, name="grad_ys_%d" % i))
 
   return new_grad_ys
+
+
+def IsTrainable(tensor_or_dtype):
+  if isinstance(tensor_or_dtype, ops.Tensor):
+    dtype = tensor_or_dtype.dtype
+  else:
+    dtype = tensor_or_dtype
+  dtype = dtypes.as_dtype(dtype)
+  return dtype.base_dtype in (dtypes.float16, dtypes.float32, dtypes.float64,
+                              dtypes.complex64, dtypes.complex128,
+                              dtypes.resource, dtypes.variant)
+
+
+def _IsBackpropagatable(tensor):
+  if IsTrainable(tensor):
+    return True
+  dtype = dtypes.as_dtype(tensor.dtype)
+  return dtype.base_dtype == dtypes.bfloat16
 
 
 def _VerifyGeneratedGradients(grads, op):
@@ -239,8 +261,8 @@ def _VerifyGeneratedGradients(grads, op):
     return
 
   if len(grads) != len(op.inputs):
-    raise ValueError(f"Num gradients {len(grads)} generated for op "
-                     f"{op.node_def} do not match num inputs {len(op.inputs)}")
+    raise ValueError("Num gradients %d generated for op %s do not match num "
+                     "inputs %d" % (len(grads), op.node_def, len(op.inputs)))
 
 
 def _StopOps(from_ops, stop_gradient_ops, pending_count, xs_set):
@@ -294,7 +316,7 @@ def _IsPartitionedCall(op):
 def _SymGrad(op, out_grads):
   """Backprop through a function call node op given its outputs' gradients."""
   f_in = [x for x in op.inputs] + out_grads
-  f_types = [default_gradient.get_zeros_dtype(x) for x in op.inputs]
+  f_types = [x.dtype for x in op.inputs]
   f = attr_value_pb2.NameAttrList()
   if _IsPartitionedCall(op):
     f.name = op.get_attr("f").name
@@ -302,7 +324,11 @@ def _SymGrad(op, out_grads):
     f.name = op.type
   for k in op.node_def.attr:
     f.attr[k].CopyFrom(op.node_def.attr[k])
-  in_grads = gen_functional_ops.symbolic_gradient(input=f_in, Tout=f_types, f=f)
+  # TODO(apassos) use a better dtype here
+  in_grads = functional_ops.symbolic_gradient(
+      input=f_in,
+      Tout=[x if x != dtypes.resource else dtypes.float32 for x in f_types],
+      f=f)
   return in_grads
 
 
@@ -310,10 +336,10 @@ def _MaybeCompile(scope, op, func, grad_fn):
   """Compile the calculation in grad_fn if op was marked as compiled."""
   scope = scope.rstrip("/").replace("/", "_")
   if func is not None:
-    xla_compile = func.cached_definition.attr["_XlaCompile"].b
-    xla_separate_compiled_gradients = func.cached_definition.attr[
+    xla_compile = func.definition.attr["_XlaCompile"].b
+    xla_separate_compiled_gradients = func.definition.attr[
         "_XlaSeparateCompiledGradients"].b
-    xla_scope = func.cached_definition.attr["_XlaScope"].s.decode()
+    xla_scope = func.definition.attr["_XlaScope"].s.decode()
   else:
     try:
       xla_compile = op.get_attr("_XlaCompile")
@@ -321,7 +347,7 @@ def _MaybeCompile(scope, op, func, grad_fn):
           "_XlaSeparateCompiledGradients")
       xla_scope = op.get_attr("_XlaScope").decode()
     except ValueError:
-      xla_compile = False
+      return grad_fn()  # Exit early
 
   if not xla_compile:
     return grad_fn()  # Exit early
@@ -360,21 +386,24 @@ def _RaiseNoGradWrtInitialLoopValError(op, from_ops, xs_set):
     queue.extend(t.op for t in _NonEagerInputs(curr_op, xs_set))
   assert target_op
   raise ValueError(
-      "Cannot compute gradient inside while loop with respect to op "
-      f"'{target_op.name}'. We do not support taking the gradient wrt or "
-      "through the initial value of a loop variable. Gradients can be computed "
-      "through loop invariants or wrt the input parameters to the loop body.")
+      "Cannot compute gradient inside while loop with respect to op '%s'. "
+      "We do not support taking the gradient wrt or through the initial value "
+      "of a loop variable. Gradients can be computed through loop invariants "
+      "or wrt the input parameters to the loop body."
+      % target_op.name)
 
 
 def _IsFunction(graph):
-  # isinstance check for FuncGraphs that avoids the explicit dependency
-  # on func_graph.py and function.py
-  return isinstance(graph, ops.Graph) and graph._building_function  # pylint: disable=protected-access
+  return (isinstance(graph, FuncGraph) or
+          isinstance(graph, framework_function._FuncGraph))  # pylint: disable=protected-access
 
 
 def _Captures(func_graph):
-  assert _IsFunction(func_graph)
-  return func_graph.captures
+  if isinstance(func_graph, FuncGraph):
+    return func_graph.captures
+  else:
+    assert isinstance(func_graph, framework_function._FuncGraph)  # pylint: disable=protected-access
+    return func_graph._captured.items()  # pylint: disable=protected-access
 
 
 def _MaybeCaptured(t):
@@ -400,7 +429,7 @@ def _NonEagerInputs(op, xs_set):
   """Returns the inputs of op, crossing closure boundaries where necessary.
 
   Does not return any captured EagerTensors, i.e., the number of tensors
-  returned may be less than the actual number of inputs.
+  returned may be less than than the actual number of inputs.
 
   Args:
     op: Operation
@@ -475,36 +504,13 @@ def _GradientsHelper(ys,
   if context.executing_eagerly():
     raise RuntimeError("tf.gradients is not supported when eager execution "
                        "is enabled. Use tf.GradientTape instead.")
-  ys = variable_utils.convert_variables_to_tensors(_AsList(ys))
-  xs = [
-      x.handle if resource_variable_ops.is_resource_variable(x) else x
-      for x in _AsList(xs)
-  ]
-  if grad_ys is not None:
-    grad_ys = _AsList(grad_ys)
-
-  # Handle CompositeTensors.
-  if (any(isinstance(x, composite_tensor.CompositeTensor) for x in xs) or
-      any(isinstance(y, composite_tensor.CompositeTensor) for y in ys)):
-    flat_xs = composite_tensor_gradient.get_flat_tensors_for_gradients(xs)
-    flat_ys = composite_tensor_gradient.get_flat_tensors_for_gradients(ys)
-    flat_grad_ys = (
-        None if grad_ys is None else
-        composite_tensor_gradient.get_flat_tensors_for_gradients(grad_ys))
-    flat_grads = _GradientsHelper(flat_ys, flat_xs, flat_grad_ys, name,
-                                  colocate_gradients_with_ops, gate_gradients,
-                                  aggregation_method, stop_gradients,
-                                  unconnected_gradients, src_graph)
-    return composite_tensor_gradient.replace_flat_tensors_for_gradients(
-        xs, flat_grads)
-
   if src_graph is None:
     src_graph = ops.get_default_graph()
   try:
     unconnected_gradients = UnconnectedGradients(unconnected_gradients)
   except ValueError:
     raise ValueError(
-        f"Unknown value for unconnected_gradients: '{unconnected_gradients}'")
+        "Unknown value for unconnected_gradients: %r" % unconnected_gradients)
 
   # If src_graph is a _FuncGraph (i.e. a function body), gather it and all
   # ancestor graphs. This is necessary for correctly handling captured values.
@@ -512,11 +518,19 @@ def _GradientsHelper(ys,
   curr_graph = src_graph
   while _IsFunction(curr_graph):
     func_graphs.append(curr_graph)
-    curr_graph = curr_graph.outer_graph
+    if isinstance(curr_graph, FuncGraph):
+      curr_graph = curr_graph.outer_graph
+    else:
+      assert isinstance(curr_graph, framework_function._FuncGraph)  # pylint: disable=protected-access
+      curr_graph = curr_graph._outer_graph  # pylint: disable=protected-access
 
+  ys = _AsList(ys)
+  xs = _AsList(xs)
   stop_gradients = [] if stop_gradients is None else _AsList(stop_gradients)
   if grad_ys is None:
     grad_ys = [None] * len(ys)
+  else:
+    grad_ys = _AsList(grad_ys)
 
   with ops.name_scope(
       name, "gradients",
@@ -524,8 +538,12 @@ def _GradientsHelper(ys,
     # Get a uid for this call to gradients that can be used to help
     # cluster ops for compilation.
     gradient_uid = ops.get_default_graph().unique_name("uid")
-    ys = indexed_slices.convert_n_to_tensor_or_indexed_slices(ys, name="y")
-    xs = indexed_slices.internal_convert_n_to_tensor_or_indexed_slices(
+    ys = ops.convert_n_to_tensor_or_indexed_slices(ys, name="y")
+    xs = [
+        x.handle if resource_variable_ops.is_resource_variable(x) else x
+        for x in xs
+    ]
+    xs = ops.internal_convert_n_to_tensor_or_indexed_slices(
         xs, name="x", as_ref=True)
     xs_set = object_identity.ObjectIdentitySet(xs)
     grad_ys = _DefaultGradYs(grad_ys, ys, colocate_gradients_with_ops,
@@ -574,7 +592,7 @@ def _GradientsHelper(ys,
     if loop_state:
       loop_exits = loop_state.ProcessUnusedLoopExits(pending_count, to_ops_set)
       for y in loop_exits:
-        if backprop_util.IsTrainable(y):
+        if IsTrainable(y):
           _SetGrad(grads, y, loop_state.ZerosLikeForExit(y))
           queue.append(y.op)
 
@@ -604,22 +622,8 @@ def _GradientsHelper(ys,
           except LookupError:
             if is_func_call:
               if is_partitioned_call:
-                func_name = compat.as_bytes(op.get_attr("f").name)
                 func_call = src_graph._get_function(  # pylint: disable=protected-access
-                    func_name)
-                # When a graph is imported, the FunctionDefs are not copied over
-                # to each sub-graph so we recursively search the outer graphs
-                # for the FunctionDef.
-                if not func_call and hasattr(src_graph, "outer_graph"):
-                  graph = src_graph.outer_graph
-                  while graph is not None:
-                    func_call = graph._get_function(func_name)  # pylint: disable=protected-access
-                    if func_call  is not None:
-                      break
-                    if hasattr(graph, "outer_graph"):
-                      graph = graph.outer_graph
-                    else:
-                      break
+                    compat.as_bytes(op.get_attr("f").name))
               else:
                 func_call = src_graph._get_function(op.type)  # pylint: disable=protected-access
               # Note that __defun is not set if the graph is
@@ -629,17 +633,8 @@ def _GradientsHelper(ys,
               grad_fn = func_call.python_grad_func
             else:
               raise LookupError(
-                  "No gradient defined for operation"
-                  f"'{op.name}' (op type: {op.type}). "
-                  "In general every operation must have an associated "
-                  "`@tf.RegisterGradient` for correct autodiff, which this "
-                  "op is lacking. If you want to pretend this "
-                  "operation is a constant in your program, you may insert "
-                  "`tf.stop_gradient`. This can be useful to silence the "
-                  "error in cases where you know gradients are not needed, "
-                  "e.g. the forward pass of tf.custom_gradient. "
-                  "Please see more details in "
-                  "https://www.tensorflow.org/api_docs/python/tf/custom_gradient.")  # pylint: disable=line-too-long
+                  "No gradient defined for operation '%s' (op type: %s)" %
+                  (op.name, op.type))
         if loop_state:
           loop_state.EnterGradWhileContext(op, before=False)
 
@@ -663,20 +658,16 @@ def _GradientsHelper(ys,
           # therefore dC/doutput[i] is 0.
           for i, out_grad in enumerate(out_grads):
             if (not isinstance(out_grad, ops.Tensor) and not out_grad) and (
-                (not grad_fn and is_func_call)
-                or backprop_util.IsTrainable(op.outputs[i])):
+                (not grad_fn and is_func_call) or IsTrainable(op.outputs[i])):
               # Only trainable outputs or outputs for a function call that
               # will use SymbolicGradient get a zero gradient. Gradient
               # functions should ignore the gradient for other outputs.
               # TODO(apassos) gradients of resource handles might be an
               # issue here because of zeros.
               if loop_state:
-                out_grads[i] = loop_state.ZerosLikeV1WhileLoop(op, i)
-              elif default_gradient.supports_default_grad(op.outputs[i]):
-                # TODO(b/143286622): The supports_default_grad check is needed
-                # because While op emits non-differentiable resource tensors
-                # as outputs. Remove this check when that is not the case.
-                out_grads[i] = control_flow_state.ZerosLike(op, i)
+                out_grads[i] = loop_state.ZerosLike(op, i)
+              else:
+                out_grads[i] = control_flow_state.ZerosLikeOutsideLoop(op, i)
           with ops.name_scope(op.name + "_grad"):
             # pylint: disable=protected-access
             with src_graph._original_op(op):
@@ -717,9 +708,10 @@ def _GradientsHelper(ys,
               except ValueError:
                 raise ValueError(
                     "Incompatible shapes between op input and calculated "
-                    f"input gradient. Forward operation: {op.name}. Input "
-                    f"index: {i}. Original input shape: {t_in.shape}. "
-                    f"Calculated input gradient shape: {in_grad.shape}")
+                    "input gradient.  Forward operation: %s.  Input index: %d. "
+                    "Original input shape: %s.  "
+                    "Calculated input gradient shape: %s" %
+                    (op.name, i, t_in.shape, in_grad.shape))
             if not isinstance(t_in, ops.EagerTensor):
               _SetGrad(grads, t_in, in_grad)
         if loop_state:
@@ -738,7 +730,7 @@ def _HasAnyNotNoneGrads(grads, op):
   """Return true iff op has real gradient."""
   out_grads = _GetGrads(grads, op)
   for out_grad in out_grads:
-    if isinstance(out_grad, (ops.Tensor, indexed_slices.IndexedSlices)):
+    if isinstance(out_grad, (ops.Tensor, ops.IndexedSlices)):
       return True
     if out_grad and isinstance(out_grad, collections_abc.Sequence):
       if any(g is not None for g in out_grad):
@@ -773,7 +765,7 @@ def _UpdatePendingAndEnqueueReady(grads, op, queue, pending_count, loop_state,
             # For an unused exit, if it has trainable outputs, backprop
             # a zero gradient. Otherwise, just ignore it.
             for y in grad_state.unused_exits:
-              if backprop_util.IsTrainable(y):
+              if IsTrainable(y):
                 _SetGrad(grads, y, loop_state.ZerosLikeForExit(y))
               queue.append(y.op)
           else:
@@ -789,7 +781,7 @@ def _SetGrad(grads, t, grad):
   op = t.op
   op_grads = grads.get(op)
   if not op_grads:
-    op_grads = [[] for _ in range(len(op.outputs))]
+    op_grads = [[] for _ in xrange(len(op.outputs))]
     grads[op] = op_grads
   t_grads = op_grads[t.value_index]
   if isinstance(t_grads, list):
@@ -799,33 +791,25 @@ def _SetGrad(grads, t, grad):
     op_grads[t.value_index] = grad
 
 
-def _ZerosLike(t):
-  t_dtype = default_gradient.get_zeros_dtype(t)
-  if t.dtype == dtypes.resource:
-    return array_ops.zeros(
-        resource_variable_ops.variable_shape(t), dtype=t_dtype)
-  else:
-    return array_ops.zeros_like(t, dtype=t_dtype)
-
-
 def _GetGrad(grads, t, unconnected_gradients):
   """Gets gradient for tensor "t"."""
   op = t.op
   op_grads = grads.get(op)
   if not op_grads:
     if unconnected_gradients == UnconnectedGradients.ZERO:
-      return _ZerosLike(t)
+      t_dtype = default_gradient.get_zeros_dtype(t)
+      if t.dtype == dtypes.resource:
+        return array_ops.zeros(
+            resource_variable_ops.variable_shape(t), dtype=t_dtype)
+      else:
+        return array_ops.zeros_like(t, dtype=t_dtype)
     elif unconnected_gradients == UnconnectedGradients.NONE:
       return None
     else:
       raise ValueError(
-          f"Unknown value for unconnected_gradients: '{unconnected_gradients}'")
+          "Unknown value for unconnected_gradients: %r" % unconnected_gradients)
 
   t_grad = op_grads[t.value_index]
-  # This can happen if some other output of `t.op` has non-None grad.
-  if unconnected_gradients == UnconnectedGradients.ZERO and t_grad is None:
-    return _ZerosLike(t)
-
   assert not isinstance(
       t_grad, list), ("gradients list should have been aggregated by now.")
   return t_grad
@@ -836,7 +820,7 @@ def _GetGrads(grads, op):
   if op in grads:
     return grads[op]
   else:
-    return [[] for _ in range(len(op.outputs))]
+    return [[] for _ in xrange(len(op.outputs))]
 
 
 def _AccumulatorShape(inputs):
@@ -860,9 +844,9 @@ def _LogOpGradients(op, out_grads, in_grads):
       return True
 
   logging.vlog(1, "  in  --> %s",
-               ", ".join(x.name for x in out_grads if _FilterGrad(x)))
+               ", ".join([x.name for x in out_grads if _FilterGrad(x)]))
   logging.vlog(1, "  out --> %s",
-               ", ".join(x.name for x in in_grads if _FilterGrad(x)))
+               ", ".join([x.name for x in in_grads if _FilterGrad(x)]))
 
 
 def _MultiDeviceAddN(tensor_list, gradient_uid):
@@ -894,7 +878,7 @@ def _MultiDeviceAddN(tensor_list, gradient_uid):
 
 
 @tf_export("AggregationMethod")
-class AggregationMethod:
+class AggregationMethod(object):
   """A class listing aggregation methods used to combine gradients.
 
   Computing partial derivatives can require aggregating gradient
@@ -914,30 +898,23 @@ class AggregationMethod:
   be supported in future releases:
 
   * `EXPERIMENTAL_TREE`: Gradient terms are summed in pairs using
-    the "AddN" op. This method of summing gradients may reduce
+    using the "AddN" op. This method of summing gradients may reduce
     performance, but it can improve memory utilization because the
     gradients can be released earlier.
-  * `EXPERIMENTAL_ACCUMULATE_N`: Same as `EXPERIMENTAL_TREE`.
 
-  Example usage when computing gradient:
-
-  >>> @tf.function
-  ... def example():
-  ...   x = tf.constant(1.0)
-  ...   y = x * 2.0
-  ...   z = y + y + y + y
-  ...   return tf.gradients(z, [x, y],
-  ...     aggregation_method=tf.AggregationMethod.EXPERIMENTAL_ACCUMULATE_N)
-  >>> example()
-  [<tf.Tensor: shape=(), dtype=float32, numpy=8.0>,
-   <tf.Tensor: shape=(), dtype=float32, numpy=4.0>]
-
+  * `EXPERIMENTAL_ACCUMULATE_N`: Gradient terms are summed using the
+    "AccumulateN" op (see `tf.accumulate_n`), which accumulates the
+    overall sum in a single buffer that is shared across threads.
+    This method of summing gradients can result in a lower memory footprint
+    and lower latency at the expense of higher CPU/GPU utilization.
+    For gradients of types that "AccumulateN" does not support, this
+    summation method falls back on the behavior of `EXPERIMENTAL_TREE`
   """
   ADD_N = 0
   DEFAULT = ADD_N
   # The following are experimental and may not be supported in future releases.
   EXPERIMENTAL_TREE = 1
-  EXPERIMENTAL_ACCUMULATE_N = 2  # An alias for EXPERIMENTAL_ADD_N = 1
+  EXPERIMENTAL_ACCUMULATE_N = 2
 
 
 def _AggregatedGrads(grads,
@@ -971,26 +948,25 @@ def _AggregatedGrads(grads,
   """
   if aggregation_method is None:
     aggregation_method = AggregationMethod.DEFAULT
-  valid_aggregation_methods = [
+  if aggregation_method not in [
       AggregationMethod.ADD_N, AggregationMethod.EXPERIMENTAL_TREE,
-      AggregationMethod.EXPERIMENTAL_ACCUMULATE_N]
-  if aggregation_method not in valid_aggregation_methods:
+      AggregationMethod.EXPERIMENTAL_ACCUMULATE_N
+  ]:
     raise ValueError(
-        f"Invalid `aggregation_method` specified {aggregation_method}. "
-        f"Accepted values are {valid_aggregation_methods}.")
+        "Invalid aggregation_method specified %s." % aggregation_method)
   out_grads = _GetGrads(grads, op)
   for i, out_grad in enumerate(out_grads):
     if loop_state:
-      if isinstance(out_grad, (ops.Tensor, indexed_slices.IndexedSlices)):
+      if isinstance(out_grad, (ops.Tensor, ops.IndexedSlices)):
         assert control_flow_util.IsLoopSwitch(op)
         continue
     # Grads have to be Tensors or IndexedSlices
     if (isinstance(out_grad, collections_abc.Sequence) and not all(
-        isinstance(g, (ops.Tensor, indexed_slices.IndexedSlices))
+        isinstance(g, (ops.Tensor, ops.IndexedSlices))
         for g in out_grad
         if g is not None)):
-      raise TypeError(f"Invalid gradient {out_grad} [index = {i}]. Gradients "
-                      "have to be either all Tensors or all IndexedSlices")
+      raise TypeError("gradients have to be either all Tensors "
+                      "or all IndexedSlices")
     # Aggregate multiple gradients, and convert [] to None.
     if out_grad:
       if len(out_grad) < 2:
@@ -998,7 +974,19 @@ def _AggregatedGrads(grads,
         out_grads[i] = out_grad[0]
       elif all(isinstance(g, ops.Tensor) for g in out_grad if g is not None):
         tensor_shape = _AccumulatorShape(out_grad)
-        if aggregation_method in [
+        if (aggregation_method == AggregationMethod.EXPERIMENTAL_ACCUMULATE_N
+            and len(out_grad) > 2 and tensor_shape.is_fully_defined()):
+          # The benefit of using AccumulateN is that its inputs can be combined
+          # in any order and this can allow the expression to be evaluated with
+          # a smaller memory footprint.  When used with gpu_allocator_retry,
+          # it is possible to compute a sum of terms which are much larger than
+          # total GPU memory.
+          # AccumulateN can currently only be used if we know the shape for
+          # an accumulator variable.  If this is not known, or if we only have
+          # 2 grads then we fall through to the "tree" case below.
+          used = "accumulate_n"
+          out_grads[i] = math_ops.accumulate_n(out_grad)
+        elif aggregation_method in [
             AggregationMethod.EXPERIMENTAL_TREE,
             AggregationMethod.EXPERIMENTAL_ACCUMULATE_N
         ]:
@@ -1021,20 +1009,8 @@ def _AggregatedGrads(grads,
         logging.vlog(2, "  _AggregatedGrads %d x %s using %s", len(out_grad),
                      tensor_shape, used)
       else:
-        out_grads[i] = backprop_util.AggregateIndexedSlicesGradients(out_grad)  # pylint: disable=protected-access
+        out_grads[i] = backprop.aggregate_indexed_slices_gradients(out_grad)  # pylint: disable=protected-access
     else:  # not out_grad
       # out_grads[i] is [], thus its aggregation is simply None.
       out_grads[i] = None
   return out_grads
-
-
-# Represents the output of TFE_Py_TapeSetPossibleGradientTypes. Real enums are
-# unfortunately too slow to use here.
-POSSIBLE_GRADIENT_TYPES_NONE = 0
-POSSIBLE_GRADIENT_TYPES_FIRST_ORDER = 1
-POSSIBLE_GRADIENT_TYPES_HIGHER_ORDER = 2
-
-
-def PossibleTapeGradientTypes(tensors):
-  """Determines whether and how `args` may require tape gradients."""
-  return pywrap_tfe.TFE_Py_TapeSetPossibleGradientTypes(tensors)

@@ -14,6 +14,10 @@
 # ==============================================================================
 """Operations for constructing RaggedTensors."""
 
+from __future__ import absolute_import
+from __future__ import division
+from __future__ import print_function
+
 import numpy as np
 
 from tensorflow.python.framework import constant_op
@@ -23,7 +27,6 @@ from tensorflow.python.framework import tensor_shape
 from tensorflow.python.ops import array_ops
 from tensorflow.python.ops.ragged import ragged_tensor
 from tensorflow.python.ops.ragged import ragged_tensor_value
-from tensorflow.python.util import dispatch
 from tensorflow.python.util.tf_export import tf_export
 
 
@@ -31,15 +34,16 @@ from tensorflow.python.util.tf_export import tf_export
 # Op to construct a constant RaggedTensor from a nested Python list.
 #===============================================================================
 @tf_export("ragged.constant")
-@dispatch.add_dispatch_support
 def constant(pylist, dtype=None, ragged_rank=None, inner_shape=None,
              name=None, row_splits_dtype=dtypes.int64):
   """Constructs a constant RaggedTensor from a nested Python list.
 
   Example:
 
-  >>> tf.ragged.constant([[1, 2], [3], [4, 5, 6]])
-  <tf.RaggedTensor [[1, 2], [3], [4, 5, 6]]>
+  ```python
+  >>> ragged.constant([[1, 2], [3], [4, 5, 6]]).eval()
+  RaggedTensorValue(values=[1, 2, 3, 4, 5, 6], splits=[0, 2, 3, 6])
+  ```
 
   All scalar values in `pylist` must have the same nesting depth `K`, and the
   returned `RaggedTensor` will have rank `K`.  If `pylist` contains no scalar
@@ -55,8 +59,8 @@ def constant(pylist, dtype=None, ragged_rank=None, inner_shape=None,
       `pylist`.
     ragged_rank: An integer specifying the ragged rank of the returned
       `RaggedTensor`.  Must be nonnegative and less than `K`. Defaults to
-      `max(0, K - 1)` if `inner_shape` is not specified.  Defaults to
-      `max(0, K - 1 - len(inner_shape))` if `inner_shape` is specified.
+      `max(0, K - 1)` if `inner_shape` is not specified.  Defaults to `max(0, K
+      - 1 - len(inner_shape))` if `inner_shape` is specified.
     inner_shape: A tuple of integers specifying the shape for individual inner
       values in the returned `RaggedTensor`.  Defaults to `()` if `ragged_rank`
       is not specified.  If `ragged_rank` is specified, then a default is chosen
@@ -84,7 +88,6 @@ def constant(pylist, dtype=None, ragged_rank=None, inner_shape=None,
 
 
 @tf_export(v1=["ragged.constant_value"])
-@dispatch.add_dispatch_support
 def constant_value(pylist, dtype=None, ragged_rank=None, inner_shape=None,
                    row_splits_dtype="int64"):
   """Constructs a RaggedTensorValue from a nested Python list.
@@ -95,9 +98,10 @@ def constant_value(pylist, dtype=None, ragged_rank=None, inner_shape=None,
 
   Example:
 
-  >>> tf.compat.v1.ragged.constant_value([[1, 2], [3], [4, 5, 6]])
-  tf.RaggedTensorValue(values=array([1, 2, 3, 4, 5, 6]),
-                       row_splits=array([0, 2, 3, 6]))
+  ```python
+  >>> ragged.constant_value([[1, 2], [3], [4, 5, 6]])
+  RaggedTensorValue(values=[1, 2, 3, 4, 5, 6], splits=[0, 2, 3, 6])
+  ```
 
   All scalar values in `pylist` must have the same nesting depth `K`, and the
   returned `RaggedTensorValue` will have rank `K`.  If `pylist` contains no
@@ -188,9 +192,6 @@ def _constant_value(ragged_factory, inner_factory, pylist, dtype, ragged_rank,
     if max_depth > scalar_depth:
       raise ValueError("Invalid pylist=%r: empty list nesting is greater "
                        "than scalar value nesting" % pylist)
-    if ragged_rank is not None and max_depth < ragged_rank:
-      raise ValueError(f"Invalid pylist={pylist}, max depth smaller than "
-                       f"ragged_rank={ragged_rank}")
 
   # If both inner_shape and ragged_rank were specified, then check that
   # they are compatible with pylist.
@@ -280,10 +281,7 @@ def _default_inner_shape_for_pylist(pylist, ragged_rank):
     """Returns the inner shape for a python list `item`."""
     if not isinstance(item, (list, tuple)) and np.ndim(item) == 0:
       return ()
-    # Note that we need this check here in case `item` is not a Python list but
-    # fakes as being one (pylist). For a scenario of this, see test added in
-    # https://github.com/tensorflow/tensorflow/pull/48945
-    elif len(item) > 0:  # pylint: disable=g-explicit-length-test
+    elif item:
       return (len(item),) + get_inner_shape(item[0])
     return (0,)
 
@@ -316,7 +314,6 @@ def _default_inner_shape_for_pylist(pylist, ragged_rank):
 
 
 @tf_export(v1=["ragged.placeholder"])
-@dispatch.add_dispatch_support
 def placeholder(dtype, ragged_rank, value_shape=None, name=None):
   """Creates a placeholder for a `tf.RaggedTensor` that will always be fed.
 
@@ -324,6 +321,7 @@ def placeholder(dtype, ragged_rank, value_shape=None, name=None):
   Its value must be fed using the `feed_dict` optional argument to
   `Session.run()`, `Tensor.eval()`, or `Operation.run()`.
 
+  @compatibility{eager} Placeholders are not compatible with eager execution.
 
   Args:
     dtype: The data type for the `RaggedTensor`.
@@ -337,20 +335,6 @@ def placeholder(dtype, ragged_rank, value_shape=None, name=None):
 
   Raises:
     RuntimeError: if eager execution is enabled
-
-  @compatibility(TF2)
-  This API is not compatible with eager execution and `tf.function`. To migrate
-  to TF2, rewrite the code to be compatible with eager execution. Check the
-  [migration
-  guide](https://www.tensorflow.org/guide/migrate#1_replace_v1sessionrun_calls)
-  on replacing `Session.run` calls. In TF2, you can just pass tensors directly
-  into ops and layers. If you want to explicitly set up your inputs, also see
-  [Keras functional API](https://www.tensorflow.org/guide/keras/functional) on
-  how to use `tf.keras.Input` to replace `tf.compat.v1.ragged.placeholder`.
-  `tf.function` arguments also do the job of `tf.compat.v1.ragged.placeholder`.
-  For more details please read [Better
-  performance with tf.function](https://www.tensorflow.org/guide/function).
-  @end_compatibility
   """
   if ragged_rank == 0:
     return array_ops.placeholder(dtype, value_shape, name)
@@ -361,6 +345,5 @@ def placeholder(dtype, ragged_rank, value_shape=None, name=None):
     for i in reversed(range(ragged_rank)):
       row_splits = array_ops.placeholder(dtypes.int64, [None],
                                          "row_splits_%d" % i)
-      result = ragged_tensor.RaggedTensor.from_row_splits(result, row_splits,
-                                                          validate=False)
+      result = ragged_tensor.RaggedTensor(result, row_splits, internal=True)
     return result

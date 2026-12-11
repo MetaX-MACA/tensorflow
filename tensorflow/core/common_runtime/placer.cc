@@ -24,9 +24,9 @@ limitations under the License.
 #include "tensorflow/core/framework/device_attributes.pb.h"
 #include "tensorflow/core/framework/function.h"
 #include "tensorflow/core/framework/graph.pb.h"
+#include "tensorflow/core/framework/node_def_util.h"
 #include "tensorflow/core/framework/types.h"
 #include "tensorflow/core/framework/types.pb.h"
-#include "tensorflow/core/graph/graph_node_util.h"
 #include "tensorflow/core/lib/core/errors.h"
 #include "tensorflow/core/util/dump_graph.h"
 #include "tensorflow/core/util/port.h"
@@ -34,66 +34,6 @@ limitations under the License.
 namespace tensorflow {
 
 namespace {
-
-struct NameCounts {
-  mutex counts_mutex;
-  std::unordered_map<string, int> counts;
-};
-
-string MakeUniqueFilename(string name) {
-  static NameCounts& instance = *new NameCounts;
-
-  // Remove illegal characters from `name`.
-  for (int i = 0; i < name.size(); ++i) {
-    char ch = name[i];
-    if (ch == '/' || ch == '[' || ch == ']' || ch == '*' || ch == '?') {
-      name[i] = '_';
-    }
-  }
-
-  int count;
-  {
-    mutex_lock lock(instance.counts_mutex);
-    count = instance.counts[name]++;
-  }
-
-  string filename = name;
-  if (count > 0) {
-    absl::StrAppend(&filename, "_", count);
-  }
-  absl::StrAppend(&filename, ".txt");
-  return filename;
-}
-
-Status GetFileName(string base_name, string* fname) {
-  const char* dir = nullptr;
-  dir = getenv("TF_DUMP_GRAPH_PREFIX");
-  if (!dir) {
-    return errors::Internal("Failed to get the directory for ", base_name,
-                            " because dump location is not specified through "
-                            "TF_DUMP_GRAPH_PREFIX environment variable");
-  }
-  base_name = MakeUniqueFilename(base_name);
-  *fname = absl::StrCat(dir, "/", base_name);
-  return OkStatus();
-}
-
-void DumpColocationGraph(const string& base_name,
-                         const ColocationGraph& colocation_graph) {
-  string fname;
-  Status status = GetFileName(base_name, &fname);
-  if (status.ok()) {
-    status = WriteStringToFile(Env::Default(), fname,
-                               colocation_graph.DebugString());
-    if (status.ok()) {
-      LOG(INFO) << "Wrote ColocationGraph to " << fname;
-    }
-  }
-  if (!status.ok()) {
-    LOG(ERROR) << "Failed to write final colocation graph to file " << fname
-               << " with " << status.ToString();
-  }
-}
 
 // Returns true if the node has no inputs and produces outputs
 // that are consumed by a single node.
@@ -115,16 +55,6 @@ void LogDeviceAssignment(const Node* node, bool log_device_placement) {
               << "(" << node->type_string()
               << "): " << node->assigned_device_name();
   }
-  if (VLOG_IS_ON(1)) {
-    if (VLOG_IS_ON(4)) {
-      VLOG(4) << "\nNode:\n"
-              << node->def().DebugString()
-              << "placed on: " << node->assigned_device_name();
-    } else {
-      VLOG(1) << node->name() << "(" << node->type_string()
-              << ") placed on: " << node->assigned_device_name();
-    }
-  }
 }
 
 Status AssignAndLog(int assigned_device, Node* node,
@@ -136,7 +66,7 @@ Status AssignAndLog(int assigned_device, Node* node,
   TF_RETURN_IF_ERROR(colocation_graph->LimitToAssignedDevice(*node));
 
   LogDeviceAssignment(node, log_device_placement);
-  return OkStatus();
+  return Status::OK();
 }
 
 }  // namespace
@@ -154,33 +84,24 @@ Placer::Placer(Graph* graph, const string& function_name,
       log_device_placement_(log_device_placement) {}
 
 Placer::Placer(Graph* graph, const string& function_name,
-               const FunctionLibraryDefinition* flib_def,
                const DeviceSet* devices, const Device* default_local_device)
-    : Placer(graph, function_name, flib_def, devices, default_local_device,
-             true, false) {}
+    : Placer(graph, function_name, &graph->flib_def(), devices,
+             default_local_device, true, false) {}
+
 Placer::Placer(Graph* graph, const string& function_name,
-               const FunctionLibraryDefinition* flib_def,
                const DeviceSet* devices)
-    : Placer(graph, function_name, flib_def, devices, nullptr, true, false) {}
+    : Placer(graph, function_name, &graph->flib_def(), devices, nullptr, true,
+             false) {}
 
 Placer::~Placer() {}
 
 Status Placer::Run() {
-  GraphOptimizationPassOptions options;
-  // options.debug_filename_prefix, which is used to create graph dump files,
-  // will be an empty string.
-  return Run(options);
-}
-
-Status Placer::Run(const GraphOptimizationPassOptions& options) {
   if (devices_->devices().empty()) {
     return errors::FailedPrecondition("No devices are registered");
   }
 
   if (VLOG_IS_ON(3)) {
-    DumpGraphToFile(
-        strings::StrCat(options.debug_filename_prefix, "placer_input"), *graph_,
-        nullptr);
+    DumpGraphToFile("placer_input", *graph_, nullptr);
   }
   if (VLOG_IS_ON(5)) {
     for (const Node* node : graph_->op_nodes()) {
@@ -226,11 +147,9 @@ Status Placer::Run(const GraphOptimizationPassOptions& options) {
     if (!status.ok()) {
       return AttachDef(
           errors::InvalidArgument("Cannot assign a device for operation ",
-                                  node->name(), ": ", status.message()),
+                                  node->name(), ": ", status.error_message()),
           *node);
     }
-
-    // TODO(mdan): This is a constrained optimization solver. Write it like one.
 
     // Returns the first device in sorted devices list so we will always
     // choose the same device.
@@ -276,7 +195,7 @@ Status Placer::Run(const GraphOptimizationPassOptions& options) {
     if (!status.ok()) {
       return AttachDef(
           errors::InvalidArgument("Cannot assign a device for operation ",
-                                  node->name(), ": ", status.message()),
+                                  node->name(), ": ", status.error_message()),
           *node);
     }
 
@@ -309,14 +228,9 @@ Status Placer::Run(const GraphOptimizationPassOptions& options) {
   }
 
   if (VLOG_IS_ON(3)) {
-    DumpGraphToFile(
-        strings::StrCat(options.debug_filename_prefix, "placer_output"),
-        *graph_, nullptr);
-    DumpColocationGraph(
-        strings::StrCat(options.debug_filename_prefix, "colocation_graph"),
-        colocation_graph);
+    DumpGraphToFile("placer_output", *graph_, nullptr);
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 bool Placer::CanAssignToDevice(const string& candidate_device_name,

@@ -1,5 +1,3 @@
-// 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
-
 /* Copyright 2015 The TensorFlow Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -33,7 +31,7 @@ Status SoftmaxGrad(const AttrSlice& attrs, FunctionDef* g) {
       // Ret val defs
       {"grad_x: T"},
       // Attr defs
-      {{"T: {float, double, bfloat16}"}},
+      {{"T: {float, double}"}},
       // Nodes
       // Based on _SoftmaxGrad in nn_grad.py.
       {
@@ -45,7 +43,7 @@ Status SoftmaxGrad(const AttrSlice& attrs, FunctionDef* g) {
         {{"grad_x"}, "Mul", {"n2", "softmax"}, {{"T", "$T"}}}
       });
   // clang-format on
-  return OkStatus();
+  return Status::OK();
 }
 REGISTER_OP_GRADIENT("Softmax", SoftmaxGrad);
 
@@ -70,7 +68,7 @@ Status LogSoftmaxGrad(const AttrSlice& attrs, FunctionDef* g) {
         {{"grad_x"}, "Sub", {"grad_logsoftmax", "n1"}, {{"T", "$T"}}}
       });
   // clang-format on
-  return OkStatus();
+  return Status::OK();
 }
 REGISTER_OP_GRADIENT("LogSoftmax", LogSoftmaxGrad);
 
@@ -88,7 +86,7 @@ Status ReluGrad(const AttrSlice& attrs, FunctionDef* g) {
         {{"dx"}, "ReluGrad", {"dy", "x"}, {{"T", "$T"}}}
       });
   // clang-format on
-  return OkStatus();
+  return Status::OK();
 }
 REGISTER_OP_GRADIENT("Relu", ReluGrad);
 
@@ -106,7 +104,7 @@ Status Relu6Grad(const AttrSlice& attrs, FunctionDef* g) {
         {{"dx"}, "Relu6Grad", {"dy", "x"}, {{"T", "$T"}}}
       });
   // clang-format on
-  return OkStatus();
+  return Status::OK();
 }
 REGISTER_OP_GRADIENT("Relu6", Relu6Grad);
 
@@ -135,7 +133,7 @@ Status CrossEntropyGrad(const AttrSlice& attrs, FunctionDef* g) {
       {{"dcost_dlabels"}, "ZerosLike", {"labels"}, {{"T", "$T"}}},
     });
   // clang-format on
-  return OkStatus();
+  return Status::OK();
 }
 REGISTER_OP_GRADIENT("CrossEntropy", CrossEntropyGrad);
 
@@ -171,7 +169,7 @@ Status Conv2DGrad(const AttrSlice& attrs, FunctionDef* g) {
                   {"use_cudnn_on_gpu", "$use_cudnn_on_gpu"}}},
     });
   // clang-format on
-  return OkStatus();
+  return Status::OK();
 }
 REGISTER_OP_GRADIENT("Conv2D", Conv2DGrad);
 
@@ -202,7 +200,7 @@ Status MaxPoolGrad(const AttrSlice& attrs, FunctionDef* g) {
                   {"padding", "$padding"}}}
     });
   // clang-format on
-  return OkStatus();
+  return Status::OK();
 }
 REGISTER_OP_GRADIENT("MaxPool", MaxPoolGrad);
 
@@ -228,7 +226,7 @@ Status AvgPoolGrad(const AttrSlice& attrs, FunctionDef* g) {
                   {"padding", "$padding"}}}
     });
   // clang-format on
-  return OkStatus();
+  return Status::OK();
 }
 REGISTER_OP_GRADIENT("AvgPool", AvgPoolGrad);
 
@@ -259,7 +257,7 @@ Status MaxPoolGradGrad(const AttrSlice& attrs, FunctionDef* g) {
                   {"padding", "$padding"}}}
     });
   // clang-format on
-  return OkStatus();
+  return Status::OK();
 }
 REGISTER_OP_GRADIENT("MaxPoolGrad", MaxPoolGradGrad);
 
@@ -280,45 +278,8 @@ Status BiasAddGrad(const AttrSlice& attrs, FunctionDef* g) {
                       {"data_format", "$data_format"}}}
     });
   // clang-format on
-  return OkStatus();
+  return Status::OK();
 }
 REGISTER_OP_GRADIENT("BiasAdd", BiasAddGrad);
-
-Status FlashAttnGrad(const AttrSlice& attrs, FunctionDef* g) {
-  *g = FunctionDefHelper::Define(
-      "FlashAttnGrad",
-      {"q: T", "k: T", "v: T", "cu_seqlens_q: int32", "cu_seqlens_k: int32", "max_seqlen_q: int64","max_seqlen_k: int64",
-       "fixed_seed_offset: int64", "attn_mask: T", "dropout: float", "causal: bool", "out: T", "softmax_lse: T",
-       "seed_offset: int64", "dout: T"},
-      {"dq: T", "dk: T", "dv: T"},
-      {"T: {half, bfloat16, float}"},
-      {
-          {{"dq", "dk", "dv"}, "FlashAttnGradOp",
-           {"q", "k", "v", "cu_seqlens_q", "cu_seqlens_k", "max_seqlen_q", "max_seqlen_k", "fixed_seed_offset",
-            "attn_mask", "dropout", "causal", "out", "softmax_lse", "seed_offset", "dout"},
-           {{"T", "$T"},}}
-      });
-  return OkStatus();
-}
-
-REGISTER_OP_GRADIENT("FlashAttn", FlashAttnGrad);
-
-Status FlashAttnFixedGrad(const AttrSlice& attrs, FunctionDef* g) {
-  *g = FunctionDefHelper::Define(
-      "FlashAttnFixedGrad",
-      {"q: T", "k: T", "v: T", "fixed_seed_offset: int64", "attn_mask: T", "dropout: float",
-       "causal: bool", "out: T", "softmax_lse: T", "seed_offset: int64", "dout: T"},
-      {"dq: T", "dk: T", "dv: T"},
-      {"T: {half, bfloat16, float}"},
-      {
-          {{"dq", "dk", "dv"}, "FlashAttnFixedGradOp",
-           {"q", "k", "v", "fixed_seed_offset", "attn_mask", "dropout",
-            "causal", "out", "softmax_lse", "seed_offset", "dout"},
-           {{"T", "$T"},}}
-      });
-  return OkStatus();
-}
-
-REGISTER_OP_GRADIENT("FlashAttnFixed", FlashAttnFixedGrad);
 
 }  // end namespace tensorflow

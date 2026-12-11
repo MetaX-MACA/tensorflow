@@ -12,16 +12,12 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
-#include <math.h>
-#include <stdint.h>
-
-#include <vector>
-
-#include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "tensorflow/lite/interpreter.h"
 #include "tensorflow/lite/kernels/internal/test_util.h"
+#include "tensorflow/lite/kernels/register.h"
 #include "tensorflow/lite/kernels/test_util.h"
-#include "tensorflow/lite/schema/schema_generated.h"
+#include "tensorflow/lite/model.h"
 
 namespace tflite {
 namespace {
@@ -60,7 +56,7 @@ TEST(PowOpModel, Simple) {
                             {TensorType_INT32, {}});
   model.PopulateTensor<int32_t>(model.input1(), {12, 2, 7, 8});
   model.PopulateTensor<int32_t>(model.input2(), {1, 2, 3, 1});
-  ASSERT_EQ(model.Invoke(), kTfLiteOk);
+  model.Invoke();
   EXPECT_THAT(model.GetOutputShape(), ElementsAre(1, 2, 2, 1));
   EXPECT_THAT(model.GetOutput(), ElementsAre(12, 4, 343, 8));
 }
@@ -71,7 +67,7 @@ TEST(PowOpModel, NegativeAndZeroValue) {
                             {TensorType_INT32, {}});
   model.PopulateTensor<int32_t>(model.input1(), {0, 2, -7, 8});
   model.PopulateTensor<int32_t>(model.input2(), {1, 2, 3, 0});
-  ASSERT_EQ(model.Invoke(), kTfLiteOk);
+  model.Invoke();
   EXPECT_THAT(model.GetOutputShape(), ElementsAre(1, 2, 2, 1));
   EXPECT_THAT(model.GetOutput(), ElementsAre(0, 4, -343, 1));
 }
@@ -82,7 +78,7 @@ TEST(PowOpModel, Float) {
                           {TensorType_FLOAT32, {}});
   model.PopulateTensor<float>(model.input1(), {0.3, 0.4, 0.7, 5.8});
   model.PopulateTensor<float>(model.input2(), {0.5, 2.7, 3.1, 3.2});
-  ASSERT_EQ(model.Invoke(), kTfLiteOk);
+  model.Invoke();
   EXPECT_THAT(model.GetOutputShape(), ElementsAre(1, 2, 2, 1));
   EXPECT_THAT(model.GetOutput(),
               ElementsAreArray(ArrayFloatNear(
@@ -95,7 +91,7 @@ TEST(PowOpModel, NegativeFloatTest) {
                           {TensorType_FLOAT32, {}});
   model.PopulateTensor<float>(model.input1(), {0.3, 0.4, 0.7, 5.8});
   model.PopulateTensor<float>(model.input2(), {0.5, -2.7, 3.1, -3.2});
-  ASSERT_EQ(model.Invoke(), kTfLiteOk);
+  model.Invoke();
   EXPECT_THAT(model.GetOutputShape(), ElementsAre(1, 2, 2, 1));
   EXPECT_THAT(model.GetOutput(),
               ElementsAreArray(ArrayFloatNear(
@@ -107,7 +103,7 @@ TEST(PowOpModel, BroadcastTest) {
                             {TensorType_INT32, {1}}, {TensorType_INT32, {}});
   model.PopulateTensor<int32_t>(model.input1(), {12, 2, 7, 8});
   model.PopulateTensor<int32_t>(model.input2(), {4});
-  ASSERT_EQ(model.Invoke(), kTfLiteOk);
+  model.Invoke();
   EXPECT_THAT(model.GetOutputShape(), ElementsAre(1, 2, 2, 1));
   EXPECT_THAT(model.GetOutput(), ElementsAre(20736, 16, 2401, 4096));
 }
@@ -117,7 +113,7 @@ TEST(PowOpModel, BroadcastFloatTest) {
                           {TensorType_FLOAT32, {1}}, {TensorType_FLOAT32, {}});
   model.PopulateTensor<float>(model.input1(), {12, 2, 7, 8});
   model.PopulateTensor<float>(model.input2(), {4});
-  ASSERT_EQ(model.Invoke(), kTfLiteOk);
+  model.Invoke();
   EXPECT_THAT(model.GetOutputShape(), ElementsAre(1, 2, 2, 1));
   EXPECT_THAT(model.GetOutput(), ElementsAre(20736, 16, 2401, 4096));
 }
@@ -146,7 +142,7 @@ TEST(PowOpModel, FloatSingleIntegerExponentTest) {
     // Random deviate exponent, e.g., 1.99999 or 2.00001.
     exponent += UniformRandomInt(-1, 1) * 1e-5;
     model.PopulateTensor<float>(model.input2(), {exponent});
-    ASSERT_EQ(model.Invoke(), kTfLiteOk);
+    model.Invoke();
     EXPECT_THAT(model.GetOutputShape(), ElementsAre(1, 2, 2, 1));
     std::vector<float> output_data(input_size);
     CalculateTrueResults(input_data, exponent, input_size, &output_data);
@@ -167,7 +163,7 @@ TEST(PowOpModel, IntSingleIntegerExponentTest) {
     model.PopulateTensor<int32_t>(model.input1(), input_data);
     int exponent = i;
     model.PopulateTensor<int32_t>(model.input2(), {exponent});
-    ASSERT_EQ(model.Invoke(), kTfLiteOk);
+    model.Invoke();
     EXPECT_THAT(model.GetOutputShape(), ElementsAre(1, 2, 2, 1));
     std::vector<int32_t> output_data(input_size);
     CalculateTrueResults(input_data, exponent, input_size, &output_data);

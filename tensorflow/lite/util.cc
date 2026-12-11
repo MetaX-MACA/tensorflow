@@ -14,45 +14,14 @@ limitations under the License.
 ==============================================================================*/
 #include "tensorflow/lite/util.h"
 
-#include <stddef.h>
-#include <stdint.h>
-
-#include <algorithm>
 #include <complex>
 #include <cstring>
-#include <initializer_list>
-#include <memory>
-#include <string>
-#include <vector>
-
-#include "tensorflow/lite/builtin_ops.h"
-#include "tensorflow/lite/core/c/common.h"
-#include "tensorflow/lite/core/macros.h"
-#include "tensorflow/lite/schema/schema_generated.h"
 
 namespace tflite {
-namespace {
-
-TfLiteStatus UnresolvedOpInvoke(TfLiteContext* context, TfLiteNode* node) {
-  TF_LITE_KERNEL_LOG(context,
-                     "Encountered an unresolved custom op. Did you miss "
-                     "a custom op or delegate?");
-  return kTfLiteError;
-}
-
-}  // namespace
 
 bool IsFlexOp(const char* custom_name) {
   return custom_name && strncmp(custom_name, kFlexCustomCodePrefix,
                                 strlen(kFlexCustomCodePrefix)) == 0;
-}
-
-std::unique_ptr<TfLiteIntArray, TfLiteIntArrayDeleter> BuildTfLiteIntArray(
-    const std::vector<int>& data) {
-  std::unique_ptr<TfLiteIntArray, TfLiteIntArrayDeleter> result(
-      TfLiteIntArrayCreate(data.size()));
-  std::copy(data.begin(), data.end(), result->data);
-  return result;
 }
 
 TfLiteIntArray* ConvertVectorToTfLiteIntArray(const std::vector<int>& input) {
@@ -60,9 +29,9 @@ TfLiteIntArray* ConvertVectorToTfLiteIntArray(const std::vector<int>& input) {
                                       input.data());
 }
 
-TfLiteIntArray* ConvertArrayToTfLiteIntArray(const int ndims, const int* dims) {
-  TfLiteIntArray* output = TfLiteIntArrayCreate(ndims);
-  for (size_t i = 0; i < ndims; i++) {
+TfLiteIntArray* ConvertArrayToTfLiteIntArray(const int rank, const int* dims) {
+  TfLiteIntArray* output = TfLiteIntArrayCreate(rank);
+  for (size_t i = 0; i < rank; i++) {
     output->data[i] = dims[i];
   }
   return output;
@@ -97,10 +66,7 @@ TfLiteStatus GetSizeOfType(TfLiteContext* context, const TfLiteType type,
       *bytes = sizeof(float);
       break;
     case kTfLiteInt32:
-      *bytes = sizeof(int32_t);
-      break;
-    case kTfLiteUInt32:
-      *bytes = sizeof(uint32_t);
+      *bytes = sizeof(int);
       break;
     case kTfLiteUInt8:
       *bytes = sizeof(uint8_t);
@@ -108,20 +74,11 @@ TfLiteStatus GetSizeOfType(TfLiteContext* context, const TfLiteType type,
     case kTfLiteInt64:
       *bytes = sizeof(int64_t);
       break;
-    case kTfLiteUInt64:
-      *bytes = sizeof(uint64_t);
-      break;
     case kTfLiteBool:
       *bytes = sizeof(bool);
       break;
     case kTfLiteComplex64:
       *bytes = sizeof(std::complex<float>);
-      break;
-    case kTfLiteComplex128:
-      *bytes = sizeof(std::complex<double>);
-      break;
-    case kTfLiteUInt16:
-      *bytes = sizeof(uint16_t);
       break;
     case kTfLiteInt16:
       *bytes = sizeof(int16_t);
@@ -132,102 +89,22 @@ TfLiteStatus GetSizeOfType(TfLiteContext* context, const TfLiteType type,
     case kTfLiteFloat16:
       *bytes = sizeof(TfLiteFloat16);
       break;
-    case kTfLiteFloat64:
-      *bytes = sizeof(double);
-      break;
-    case kTfLiteInt4:
-      // TODO(b/246647008): Multiplying this value by the number of elements
-      // does not yield the size of a tensor when 4-bit values are packed
-      // 2 to a byte.
-      *bytes = sizeof(int8_t);
-      break;
     default:
-      if (context) {
-        TF_LITE_KERNEL_LOG(
-            context,
-            "Type %d is unsupported. Only float16, float32, float64, int8, "
-            "int16, int32, int64, uint8, uint64, bool, complex64 and "
-            "complex128 supported currently.",
-            type);
-      }
+      context->ReportError(
+          context,
+          "Type %d is unsupported. Only float32, int8, int16, int32, int64, "
+          "uint8, bool, complex64 supported currently.",
+          type);
       return kTfLiteError;
   }
   return kTfLiteOk;
 }
 
-TfLiteRegistration CreateUnresolvedCustomOp(const char* custom_op_name) {
-  return TfLiteRegistration{nullptr,
-                            nullptr,
-                            nullptr,
-                            /*invoke*/ &UnresolvedOpInvoke,
-                            nullptr,
-                            BuiltinOperator_CUSTOM,
-                            custom_op_name,
-                            1};
+TfLiteStatus UnresolvedOpInvoke(TfLiteContext* context, TfLiteNode* node) {
+  context->ReportError(context,
+                       "Encountered an unresolved custom op. Did you miss "
+                       "a custom op or delegate?");
+  return kTfLiteError;
 }
 
-bool IsUnresolvedCustomOp(const TfLiteRegistration& registration) {
-  return registration.builtin_code == tflite::BuiltinOperator_CUSTOM &&
-         registration.invoke == &UnresolvedOpInvoke;
-}
-
-std::string GetOpNameByRegistration(const TfLiteRegistration& registration) {
-  auto op = registration.builtin_code;
-  std::string result =
-      EnumNameBuiltinOperator(static_cast<BuiltinOperator>(op));
-  if ((op == kTfLiteBuiltinCustom || op == kTfLiteBuiltinDelegate) &&
-      registration.custom_name) {
-    result += " " + std::string(registration.custom_name);
-  }
-  return result;
-}
-
-bool IsValidationSubgraph(const char* name) {
-  // NOLINTNEXTLINE: can't use absl::StartsWith as absl is not allowed.
-  return name && std::string(name).find(kValidationSubgraphNamePrefix) == 0;
-}
-
-TfLiteStatus MultiplyAndCheckOverflow(size_t a, size_t b, size_t* product) {
-  // Multiplying a * b where a and b are size_t cannot result in overflow in a
-  // size_t accumulator if both numbers have no non-zero bits in their upper
-  // half.
-  constexpr size_t size_t_bits = 8 * sizeof(size_t);
-  constexpr size_t overflow_upper_half_bit_position = size_t_bits / 2;
-  *product = a * b;
-  // If neither integers have non-zero bits past 32 bits can't overflow.
-  // Otherwise check using slow devision.
-  if (TFLITE_EXPECT_FALSE((a | b) >> overflow_upper_half_bit_position != 0)) {
-    if (a != 0 && *product / a != b) return kTfLiteError;
-  }
-  return kTfLiteOk;
-}
-
-TfLiteStatus BytesRequired(TfLiteType type, const int* dims, size_t dims_size,
-                           size_t* bytes, TfLiteContext context_) {
-  TF_LITE_ENSURE(&context_, bytes != nullptr);
-  // When 'dims_size' is 0, we simply assume it's a scalar. Therefore, we start
-  // 'count' as 1.
-  size_t count = 1;
-  for (int k = 0; k < dims_size; k++) {
-    size_t old_count = count;
-    TF_LITE_ENSURE_MSG(
-        &context_,
-        MultiplyAndCheckOverflow(old_count, dims[k], &count) == kTfLiteOk,
-        "BytesRequired number of elements overflowed.\n");
-  }
-  size_t type_size = 0;
-  TF_LITE_ENSURE_OK(&context_, GetSizeOfType(&context_, type, &type_size));
-  TF_LITE_ENSURE_MSG(
-      &context_, MultiplyAndCheckOverflow(type_size, count, bytes) == kTfLiteOk,
-      "BytesRequired number of bytes overflowed.\n");
-
-  // GetSizeOfType doesn't work for kTfLiteInt4 due to it having 2 values packed
-  // into 1 byte so the output of GetSizeOfType is the same as int8 aka 1 byte.
-  // Thus the required bytes must be divided by half after everything for int4.
-  if (type == kTfLiteInt4) {
-    *bytes = (*bytes + 1) / 2;
-  }
-
-  return kTfLiteOk;
-}
 }  // namespace tflite

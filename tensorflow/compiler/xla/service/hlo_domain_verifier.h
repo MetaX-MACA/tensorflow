@@ -19,11 +19,11 @@ limitations under the License.
 #include <string>
 #include <vector>
 
-#include "tensorflow/compiler/xla/hlo/ir/hlo_domain_metadata.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_module.h"
 #include "tensorflow/compiler/xla/service/hlo_domain_map.h"
+#include "tensorflow/compiler/xla/service/hlo_domain_metadata.h"
+#include "tensorflow/compiler/xla/service/hlo_module.h"
 #include "tensorflow/compiler/xla/service/hlo_pass_interface.h"
-#include "tensorflow/tsl/platform/status.h"
+#include "tensorflow/core/lib/core/status.h"
 
 namespace xla {
 
@@ -31,15 +31,11 @@ namespace xla {
 // surrounded by the same metadata.
 class HloDomainVerifier : public HloModulePass {
  public:
-  HloDomainVerifier(std::vector<std::string> kinds)
-      : kinds_(std::move(kinds)) {}
+  HloDomainVerifier(std::vector<string> kinds) : kinds_(std::move(kinds)) {}
 
   absl::string_view name() const override { return "domain_verifier"; }
 
-  using HloPassInterface::Run;
-  StatusOr<bool> Run(
-      HloModule* module,
-      const absl::flat_hash_set<absl::string_view>& execution_threads) override;
+  StatusOr<bool> Run(HloModule* module) override;
 
   // Verify that the whole kDomain frontier bounding the instruction reach set,
   // has matching metadata.
@@ -61,7 +57,7 @@ class HloDomainVerifier : public HloModulePass {
  private:
   class RunContext;
 
-  std::vector<std::string> kinds_;
+  std::vector<string> kinds_;
 };
 
 }  // namespace xla

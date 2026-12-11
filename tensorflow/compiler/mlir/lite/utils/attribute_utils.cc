@@ -13,18 +13,19 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "mlir/IR/BuiltinAttributes.h"  // from @llvm-project
-#include "mlir/IR/BuiltinTypes.h"  // from @llvm-project
+#include "mlir/IR/Attributes.h"  // TF:local_config_mlir
+#include "mlir/IR/StandardTypes.h"  // TF:local_config_mlir
 
 namespace mlir {
 namespace TFL {
 
 FloatAttr ExtractSingleElementAsFloat(ElementsAttr attr) {
-  if (attr.getShapedType().getNumElements() != 1 ||
-      !attr.getShapedType().getElementType().isa<FloatType>()) {
+  if (attr.getType().getNumElements() != 1 ||
+      !attr.getType().getElementType().isa<FloatType>()) {
     return {};
   }
-  return attr.getSplatValue<FloatAttr>();
+  SmallVector<uint64_t, 8> index(attr.getType().getRank(), 0);
+  return attr.getValue<FloatAttr>(index);
 }
 
 FloatAttr GetSingleElementAsFloatOrSelf(Attribute attr) {
@@ -36,11 +37,12 @@ FloatAttr GetSingleElementAsFloatOrSelf(Attribute attr) {
 }
 
 IntegerAttr ExtractSingleElementAsInteger(ElementsAttr attr) {
-  if (attr.getShapedType().getNumElements() != 1 ||
-      !attr.getShapedType().getElementType().isSignlessInteger()) {
+  if (attr.getType().getNumElements() != 1 ||
+      !attr.getType().getElementType().isa<IntegerType>()) {
     return {};
   }
-  return attr.getSplatValue<IntegerAttr>();
+  SmallVector<uint64_t, 8> index(attr.getType().getRank(), 0);
+  return attr.getValue<IntegerAttr>(index);
 }
 
 }  // namespace TFL

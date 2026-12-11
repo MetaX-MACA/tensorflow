@@ -33,7 +33,6 @@ limitations under the License.
 #include "tensorflow/core/lib/core/errors.h"
 #include "tensorflow/core/lib/core/stringpiece.h"
 #include "tensorflow/core/lib/gtl/map_util.h"
-#include "tensorflow/core/platform/protobuf.h"
 #include "tensorflow/core/platform/types.h"
 
 namespace tensorflow {
@@ -69,9 +68,6 @@ bool IsIdentityConsumingSwitch(const MutableGraphView& graph,
     }
 
     NodeDef* input_node = graph.GetNode(tensor_id.node());
-    if (input_node == nullptr) {
-      return false;
-    }
     return IsSwitch(*input_node);
   }
   return false;
@@ -186,11 +182,11 @@ void SwapFanoutsMapValues(FanoutsMap* fanouts,
   if (from_exists && to_exists) {
     std::swap(from_fanouts->second, to_fanouts->second);
   } else if (from_exists) {
-    auto node = fanouts->extract(from_fanouts);
-    fanouts->emplace(to_port, std::move(node.mapped()));
+    fanouts->emplace(to_port, std::move(from_fanouts->second));
+    fanouts->erase(from_port);
   } else if (to_exists) {
-    auto node = fanouts->extract(to_port);
-    fanouts->emplace(from_port, std::move(node.mapped()));
+    fanouts->emplace(from_port, std::move(to_fanouts->second));
+    fanouts->erase(to_port);
   }
 }
 
@@ -206,10 +202,11 @@ void SwapRegularFanoutsAndMaxPortValues(FanoutsMap* fanouts,
                                    int end) {
     for (int i = start; i <= end; ++i) {
       MutableGraphView::OutputPort from_port(from, i);
-      auto node = fanouts->extract(from_port);
-      if (!node.empty()) {
+      auto from_fanouts = fanouts->find(from_port);
+      if (from_fanouts != fanouts->end()) {
         MutableGraphView::OutputPort to_port(to, i);
-        fanouts->emplace(to_port, std::move(node.mapped()));
+        fanouts->emplace(to_port, std::move(from_fanouts->second));
+        fanouts->erase(from_port);
       }
     }
   };
@@ -272,7 +269,7 @@ Status CheckFaninIsRegular(const TensorId& fanin, ErrorHandler handler) {
     return handler(absl::Substitute("fanin '$0' must be a regular tensor id",
                                     fanin.ToString()));
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 Status CheckFaninIsValid(const TensorId& fanin, ErrorHandler handler) {
@@ -280,7 +277,7 @@ Status CheckFaninIsValid(const TensorId& fanin, ErrorHandler handler) {
     return handler(absl::Substitute("fanin '$0' must be a valid tensor id",
                                     fanin.ToString()));
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 Status CheckAddingFaninToSelf(absl::string_view node_name,
@@ -289,7 +286,7 @@ Status CheckAddingFaninToSelf(absl::string_view node_name,
     return handler(
         absl::Substitute("can't add fanin '$0' to self", fanin.ToString()));
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 Status CheckRemovingFaninFromSelf(absl::string_view node_name,
@@ -298,7 +295,7 @@ Status CheckRemovingFaninFromSelf(absl::string_view node_name,
     return handler(absl::Substitute("can't remove fanin '$0' from self",
                                     fanin.ToString()));
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 string NodeMissingErrorMsg(absl::string_view node_name) {
@@ -310,7 +307,7 @@ Status CheckNodeExists(absl::string_view node_name, NodeDef* node,
   if (node == nullptr) {
     return handler(NodeMissingErrorMsg(node_name));
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 Status CheckPortRange(int port, int min, int max, ErrorHandler handler) {
@@ -321,7 +318,7 @@ Status CheckPortRange(int port, int min, int max, ErrorHandler handler) {
     return handler(
         absl::Substitute("port must be in range [$0, $1]", min, max));
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 string SwapNodeNamesSwitchControlErrorMsg(absl::string_view node_name) {
@@ -335,24 +332,6 @@ string GeneratedNameForIdentityConsumingSwitch(
   return AddPrefixToNodeName(
       absl::StrCat(fanin.node->name(), "_", fanin.port_id),
       kMutableGraphViewCtrl);
-}
-
-string PrintInTextFormat(const protobuf::MessageLite& message) {
-  // Unfortunately proto2::TextFormat::Printer::PrintToString does not have
-  // a overload for MessageLite so here we have to use
-  // MessageLite::ShortDebugString.
-  return message.ShortDebugString();
-}
-
-string PrintInTextFormat(const protobuf::Message& message) {
-  string message_text;
-  ::tensorflow::protobuf::TextFormat::Printer printer;
-  printer.SetSingleLineMode(true);
-  printer.PrintToString(message, &message_text);
-  if (!message_text.empty() && message_text[message_text.size() - 1] == ' ') {
-    message_text.resize(message_text.size() - 1);
-  }
-  return message_text;
 }
 
 }  // namespace
@@ -374,7 +353,8 @@ void MutableGraphView::AddAndDedupFanouts(NodeDef* node) {
         CanDedupControlWithRegularInput(*this, input_node_name);
     bool can_dedup_control =
         is_control_input && (can_dedup_control_with_regular_input ||
-                             controlling_fanins.contains(input_node_name));
+                             (!can_dedup_control_with_regular_input &&
+                              controlling_fanins.contains(input_node_name)));
     if (!gtl::InsertIfNotPresent(&fanins, input_node_name) &&
         can_dedup_control) {
       node->mutable_input()->SwapElements(pos, last_pos);
@@ -508,7 +488,7 @@ Status MutableGraphView::AddSubgraph(GraphDef&& subgraph) {
     AddAndDedupFanouts(node);
   }
 
-  return OkStatus();
+  return Status::OK();
 }
 
 Status MutableGraphView::UpdateNode(
@@ -519,7 +499,7 @@ Status MutableGraphView::UpdateNode(
     attr_strs.reserve(attrs.size());
     for (const auto& attr : attrs) {
       string attr_str = absl::Substitute("('$0', $1)", attr.first,
-                                         PrintInTextFormat(attr.second));
+                                         attr.second.ShortDebugString());
       attr_strs.push_back(attr_str);
     }
     string params =
@@ -549,7 +529,7 @@ Status MutableGraphView::UpdateNode(
   }
 
   if (node->op() == op) {
-    return OkStatus();
+    return Status::OK();
   }
 
   node->set_op(string(op));
@@ -562,7 +542,7 @@ Status MutableGraphView::UpdateNode(
     }
   }
 
-  return OkStatus();
+  return Status::OK();
 }
 
 Status MutableGraphView::UpdateNodeName(absl::string_view from_node_name,
@@ -580,7 +560,7 @@ Status MutableGraphView::UpdateNodeName(absl::string_view from_node_name,
   TF_RETURN_IF_ERROR(CheckNodeExists(from_node_name, node, error_status));
 
   if (node->name() == to_node_name) {
-    return OkStatus();
+    return Status::OK();
   }
   if (HasNode(to_node_name)) {
     return error_status(
@@ -605,7 +585,7 @@ Status MutableGraphView::UpdateNodeName(absl::string_view from_node_name,
   nodes().erase(node->name());
   node->set_name(string(to_node_name));
   nodes().emplace(node->name(), node);
-  return OkStatus();
+  return Status::OK();
 }
 
 Status MutableGraphView::SwapNodeNames(absl::string_view from_node_name,
@@ -622,7 +602,7 @@ Status MutableGraphView::SwapNodeNames(absl::string_view from_node_name,
   NodeDef* from_node = GetNode(from_node_name);
   TF_RETURN_IF_ERROR(CheckNodeExists(from_node_name, from_node, error_status));
   if (from_node_name == to_node_name) {
-    return OkStatus();
+    return Status::OK();
   }
   NodeDef* to_node = GetNode(to_node_name);
   TF_RETURN_IF_ERROR(CheckNodeExists(to_node_name, to_node, error_status));
@@ -639,7 +619,7 @@ Status MutableGraphView::SwapNodeNames(absl::string_view from_node_name,
     SwapFanoutInputs(*this, &fanouts(), &max_regular_output_port(), from_node,
                      to_node);
     swap_names();
-    return OkStatus();
+    return Status::OK();
   }
 
   bool from_is_switch = IsSwitch(*from_node);
@@ -699,10 +679,7 @@ Status MutableGraphView::SwapNodeNames(absl::string_view from_node_name,
       [this](NodeDef* node, const FanoutsMap::iterator& control_fanouts) {
         if (CanDedupControlWithRegularInput(*this, *node) &&
             control_fanouts != fanouts().end()) {
-          for (auto it = control_fanouts->second.begin();
-               it != control_fanouts->second.end();) {
-            // Advance `it` before invalidation from removal.
-            const auto& control_fanout = *it++;
+          for (const auto& control_fanout : control_fanouts->second) {
             if (HasRegularFaninNode(*this, *control_fanout.node,
                                     node->name())) {
               RemoveControllingFaninInternal(control_fanout.node, node);
@@ -750,7 +727,7 @@ Status MutableGraphView::SwapNodeNames(absl::string_view from_node_name,
     }
   }
 
-  return OkStatus();
+  return Status::OK();
 }
 
 Status MutableGraphView::UpdateFanouts(absl::string_view from_node_name,
@@ -771,7 +748,7 @@ Status MutableGraphView::UpdateFanoutsInternal(NodeDef* from_node,
   VLOG(2) << absl::Substitute("Update fanouts from '$0' to '$1'.",
                               from_node->name(), to_node->name());
   if (from_node == to_node) {
-    return OkStatus();
+    return Status::OK();
   }
 
   // Update internal state with the new output_port->input_port edge.
@@ -860,7 +837,7 @@ Status MutableGraphView::UpdateFanoutsInternal(NodeDef* from_node,
     max_regular_output_port().erase(from_node);
   }
 
-  return OkStatus();
+  return Status::OK();
 }
 
 bool MutableGraphView::AddFaninInternal(NodeDef* node,
@@ -927,7 +904,7 @@ Status MutableGraphView::AddRegularFanin(absl::string_view node_name,
   TF_RETURN_IF_ERROR(CheckNodeExists(fanin.node(), fanin_node, error_status));
 
   AddFaninInternal(node, {fanin_node, fanin.index()});
-  return OkStatus();
+  return Status::OK();
 }
 
 Status MutableGraphView::AddRegularFaninByPort(absl::string_view node_name,
@@ -971,7 +948,7 @@ Status MutableGraphView::AddRegularFaninByPort(absl::string_view node_name,
     RemoveControllingFaninInternal(node, fanin_node);
   }
 
-  return OkStatus();
+  return Status::OK();
 }
 
 NodeDef* MutableGraphView::GetControllingFaninToAdd(absl::string_view node_name,
@@ -1061,7 +1038,7 @@ Status MutableGraphView::AddControllingFanin(absl::string_view node_name,
   }
   AddFaninInternal(node, {control_node, Graph::kControlSlot});
 
-  return OkStatus();
+  return Status::OK();
 }
 
 bool MutableGraphView::RemoveRegularFaninInternal(NodeDef* node,
@@ -1137,7 +1114,7 @@ Status MutableGraphView::RemoveRegularFanin(absl::string_view node_name,
   TF_RETURN_IF_ERROR(CheckNodeExists(fanin.node(), fanin_node, error_status));
 
   RemoveRegularFaninInternal(node, {fanin_node, fanin.index()});
-  return OkStatus();
+  return Status::OK();
 }
 
 Status MutableGraphView::RemoveRegularFaninByPort(absl::string_view node_name,
@@ -1180,7 +1157,7 @@ Status MutableGraphView::RemoveRegularFaninByPort(absl::string_view node_name,
     max_regular_input_port()[node] = updated_last_regular_input_port;
   }
 
-  return OkStatus();
+  return Status::OK();
 }
 
 bool MutableGraphView::RemoveControllingFaninInternal(NodeDef* node,
@@ -1218,7 +1195,7 @@ Status MutableGraphView::RemoveControllingFanin(
       CheckNodeExists(fanin_node_name, fanin_node, error_status));
 
   RemoveControllingFaninInternal(node, fanin_node);
-  return OkStatus();
+  return Status::OK();
 }
 
 Status MutableGraphView::RemoveAllFanins(absl::string_view node_name,
@@ -1233,7 +1210,7 @@ Status MutableGraphView::RemoveAllFanins(absl::string_view node_name,
   }
 
   if (node->input().empty()) {
-    return OkStatus();
+    return Status::OK();
   }
 
   const int num_regular_fanins =
@@ -1241,7 +1218,7 @@ Status MutableGraphView::RemoveAllFanins(absl::string_view node_name,
   RemoveFaninsInternal(node, keep_controlling_fanins);
   if (keep_controlling_fanins) {
     if (num_regular_fanins == 0) {
-      return OkStatus();
+      return Status::OK();
     } else if (num_regular_fanins < node->input_size()) {
       node->mutable_input()->DeleteSubrange(0, num_regular_fanins);
     } else {
@@ -1250,7 +1227,7 @@ Status MutableGraphView::RemoveAllFanins(absl::string_view node_name,
   } else {
     node->clear_input();
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 Status MutableGraphView::UpdateFanin(absl::string_view node_name,
@@ -1289,7 +1266,7 @@ Status MutableGraphView::UpdateFanin(absl::string_view node_name,
   }
 
   if (from_fanin == to_fanin) {
-    return OkStatus();
+    return Status::OK();
   }
 
   bool from_fanin_is_control = IsTensorIdControlling(from_fanin);
@@ -1304,7 +1281,7 @@ Status MutableGraphView::UpdateFanin(absl::string_view node_name,
     if (modified) {
       AddFaninInternal(node, {to_fanin_node, to_fanin.index()});
     }
-    return OkStatus();
+    return Status::OK();
   }
 
   // In place mutation of regular fanins, requires no shifting of ports.
@@ -1312,15 +1289,22 @@ Status MutableGraphView::UpdateFanin(absl::string_view node_name,
   const int num_regular_fanins =
       NumFanins(*node, /*include_controlling_nodes=*/false);
   bool modified = false;
+  absl::flat_hash_set<InputPort>* from_fanin_port_fanouts = nullptr;
+  absl::flat_hash_set<InputPort>* to_fanin_port_fanouts = nullptr;
   for (int i = 0; i < num_regular_fanins; ++i) {
     if (ParseTensorName(node->input(i)) == from_fanin) {
       InputPort input(node, i);
+      if (from_fanin_port_fanouts == nullptr) {
+        OutputPort from_fanin_port(from_fanin_node, from_fanin.index());
+        from_fanin_port_fanouts = &fanouts()[from_fanin_port];
+      }
+      from_fanin_port_fanouts->erase(input);
 
-      OutputPort from_fanin_port(from_fanin_node, from_fanin.index());
-      fanouts()[from_fanin_port].erase(input);
-
-      OutputPort to_fanin_port(to_fanin_node, to_fanin.index());
-      fanouts()[to_fanin_port].insert(input);
+      if (to_fanin_port_fanouts == nullptr) {
+        OutputPort to_fanin_port(to_fanin_node, to_fanin.index());
+        to_fanin_port_fanouts = &fanouts()[to_fanin_port];
+      }
+      to_fanin_port_fanouts->insert(input);
 
       node->set_input(i, to_fanin_string);
       modified = true;
@@ -1329,9 +1313,8 @@ Status MutableGraphView::UpdateFanin(absl::string_view node_name,
 
   // Dedup control dependencies and update max regular output ports.
   if (modified) {
-    OutputPort from_fanin_port(from_fanin_node, from_fanin.index());
     UpdateMaxRegularOutputPortForRemovedFanin(
-        {from_fanin_node, from_fanin.index()}, fanouts()[from_fanin_port]);
+        {from_fanin_node, from_fanin.index()}, *from_fanin_port_fanouts);
     if (max_regular_output_port()[to_fanin_node] < to_fanin.index()) {
       max_regular_output_port()[to_fanin_node] = to_fanin.index();
     }
@@ -1340,7 +1323,7 @@ Status MutableGraphView::UpdateFanin(absl::string_view node_name,
     }
   }
 
-  return OkStatus();
+  return Status::OK();
 }
 
 Status MutableGraphView::UpdateRegularFaninByPort(absl::string_view node_name,
@@ -1365,7 +1348,7 @@ Status MutableGraphView::UpdateRegularFaninByPort(absl::string_view node_name,
 
   TensorId tensor_id = ParseTensorName(node->input(port));
   if (tensor_id == fanin) {
-    return OkStatus();
+    return Status::OK();
   }
 
   InputPort input(node, port);
@@ -1384,7 +1367,7 @@ Status MutableGraphView::UpdateRegularFaninByPort(absl::string_view node_name,
     RemoveControllingFaninInternal(node, fanin_node);
   }
 
-  return OkStatus();
+  return Status::OK();
 }
 
 Status MutableGraphView::SwapRegularFaninsByPorts(absl::string_view node_name,
@@ -1405,12 +1388,12 @@ Status MutableGraphView::SwapRegularFaninsByPorts(absl::string_view node_name,
                                     error_status));
 
   if (from_port == to_port) {
-    return OkStatus();
+    return Status::OK();
   }
   TensorId from_fanin = ParseTensorName(node->input(from_port));
   TensorId to_fanin = ParseTensorName(node->input(to_port));
   if (from_fanin == to_fanin) {
-    return OkStatus();
+    return Status::OK();
   }
 
   InputPort from_input(node, from_port);
@@ -1428,7 +1411,7 @@ Status MutableGraphView::SwapRegularFaninsByPorts(absl::string_view node_name,
 
   node->mutable_input()->SwapElements(from_port, to_port);
 
-  return OkStatus();
+  return Status::OK();
 }
 
 Status MutableGraphView::UpdateAllRegularFaninsToControlling(
@@ -1499,7 +1482,7 @@ Status MutableGraphView::UpdateAllRegularFaninsToControlling(
   node->mutable_input()->DeleteSubrange(pos, node->input_size() - pos);
   max_regular_input_port().erase(node);
 
-  return OkStatus();
+  return Status::OK();
 }
 
 Status MutableGraphView::CheckNodesCanBeDeleted(
@@ -1562,7 +1545,7 @@ Status MutableGraphView::CheckNodesCanBeDeleted(
     return MutationError("DeleteNodes", params, error_msg);
   }
 
-  return OkStatus();
+  return Status::OK();
 }
 
 Status MutableGraphView::DeleteNodes(
@@ -1600,7 +1583,7 @@ Status MutableGraphView::DeleteNodes(
     graph()->mutable_node()->DeleteSubrange(last_pos + 1, last_idx - last_pos);
   }
 
-  return OkStatus();
+  return Status::OK();
 }
 
 void MutableGraphView::RemoveFaninsInternal(NodeDef* deleted_node,

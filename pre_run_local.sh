@@ -6,7 +6,7 @@
 #export MACA_CLANG_PATH=/workspace/llvm-project/release/bin
 export MACA_CLANG_PATH=/opt/maca/mxgpu_llvm/bin
 export MACA_PATH=/opt/maca
-export MACA_PATH_SRC=/opt/maca-20241027.189
+export MACA_PATH_SRC=/opt/maca-20261115
 #export MACA_LLVM19_CLANG_PATH="/workspace/llvm19_sdk/opt/maca-20250901/mxgpu_llvm/bin"
 export CUBRIDGE_HOME=/root
 export TF_CUDA_PATHS=${CUBRIDGE_HOME}/cu-bridge/CUDA_DIR

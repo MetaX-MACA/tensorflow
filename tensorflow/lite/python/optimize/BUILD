@@ -1,9 +1,8 @@
-load("//tensorflow:tensorflow.default.bzl", "pybind_extension")
+load("//tensorflow:tensorflow.bzl", "tf_py_wrap_cc")
 
 package(
-    # copybara:uncomment default_applicable_licenses = ["//tensorflow:license"],
     default_visibility = ["//visibility:public"],
-    licenses = ["notice"],
+    licenses = ["notice"],  # Apache 2.0
 )
 
 cc_library(
@@ -12,38 +11,28 @@ cc_library(
     hdrs = ["calibration_wrapper.h"],
     deps = [
         "//tensorflow/lite:framework",
-        "//tensorflow/lite:shared_library",
-        "//tensorflow/lite/core:framework",
-        "//tensorflow/lite/core/c:common",
-        "//tensorflow/lite/core/kernels:builtin_ops",
+        "//tensorflow/lite/c:c_api_internal",
+        "//tensorflow/lite/kernels:builtin_ops",
         "//tensorflow/lite/python/interpreter_wrapper:numpy",
         "//tensorflow/lite/python/interpreter_wrapper:python_error_reporter",
         "//tensorflow/lite/python/interpreter_wrapper:python_utils",
-        "//tensorflow/lite/tools/optimize:quantization_wrapper_utils",
         "//tensorflow/lite/tools/optimize:quantize_model",
         "//tensorflow/lite/tools/optimize/calibration:calibration_reader",
         "//tensorflow/lite/tools/optimize/calibration:calibrator_lib",
-        "//third_party/python_runtime:headers",  # buildcleaner: keep
+        "//third_party/py/numpy:headers",
+        "//third_party/python_runtime:headers",
         "@com_google_absl//absl/memory",
-        "@com_google_absl//absl/strings:str_format",
-        "@com_google_absl//absl/types:optional",
     ],
 )
 
-pybind_extension(
-    name = "_pywrap_tensorflow_lite_calibration_wrapper",
+tf_py_wrap_cc(
+    name = "tensorflow_lite_wrap_calibration_wrapper",
     srcs = [
-        "calibration_wrapper_pybind11.cc",
+        "calibration_wrapper.i",
     ],
-    hdrs = ["calibration_wrapper.h"],
-    link_in_framework = True,
     deps = [
         ":calibration_wrapper_lib",
-        "//tensorflow/lite:framework",
-        "//tensorflow/lite/core:framework_stable",
-        "//tensorflow/python:pybind11_lib",
         "//third_party/python_runtime:headers",
-        "@pybind11",
     ],
 )
 
@@ -52,14 +41,11 @@ py_library(
     srcs = [
         "calibrator.py",
     ],
-    srcs_version = "PY3",
+    srcs_version = "PY2AND3",
     visibility = ["//visibility:public"],
     deps = [
-        ":_pywrap_tensorflow_lite_calibration_wrapper",  # buildcleaner: keep
-        "//tensorflow/lite/python:convert_phase",
-        "//tensorflow/lite/python:interpreter",
-        "//tensorflow/python:dtypes",
-        "//tensorflow/python/util:lazy_loader",
+        "//tensorflow/lite/python/optimize:tensorflow_lite_wrap_calibration_wrapper",
+        "//tensorflow/python:util",
         "//third_party/py/numpy",
     ],
 )
@@ -71,16 +57,16 @@ py_test(
         ":test_data",
         "//tensorflow/lite:testdata/multi_add.bin",
     ],
-    python_version = "PY3",
-    srcs_version = "PY3",
+    python_version = "PY2",
+    srcs_version = "PY2AND3",
     tags = ["no_oss"],
     deps = [
         ":calibrator",
+        "//tensorflow/lite/python:lite_constants",
+        "//tensorflow/lite/python/optimize:tensorflow_lite_wrap_calibration_wrapper",
         "//tensorflow/python:client_testlib",
-        "//tensorflow/python:dtypes",
         "//tensorflow/python:framework_test_lib",
-        "//tensorflow/python/platform:resource_loader",
+        "//tensorflow/python:platform",
         "//third_party/py/numpy",
-        "@absl_py//absl/testing:parameterized",
     ],
 )

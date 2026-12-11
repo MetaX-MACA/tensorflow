@@ -14,12 +14,51 @@
 # ==============================================================================
 """Unified callbacks op execution and creation under eager and graph modes."""
 
+from __future__ import absolute_import
+from __future__ import division
+from __future__ import print_function
+
+import threading
+
 from tensorflow.python.eager import context
 from tensorflow.python.eager import execute
 
+# A thread-local state object. It may hold the following attributes:
+#   - `callbacks`: the thread-local stack of op callbacks.
+#   - `invoking_callbacks`: a boolean used to keep track of whether
+#     we are currently invoking an op_callback.
+_state = threading.local()
 
-def add_op_callback(callback_fn):
-  r"""Add a thread-local callback that intercepts op execution and op creation.
+
+class _OpCallbackContextManager(object):
+  """Context manager for op callbacks."""
+
+  def __init__(self, callback_fn):
+    self._callback_fn = callback_fn
+
+  def __enter__(self):
+    """A method of when a scope of this context manager is being entered."""
+    # Monkey-patch `execute.execute()`.
+    execute.execute = execute.execute_with_callbacks
+    if not hasattr(_state, "callback_stack"):
+      _state.callback_stack = []
+      _state.invoking_callbacks = False
+    _state.callback_stack.append(self._callback_fn)
+
+    ctx = context.context()
+    if ctx.executing_eagerly():
+      ctx.post_execution_callbacks.append(self._callback_fn)
+
+  def __exit__(self, exec_type, exec_value, exec_traceback):
+    """A method of when a scope of this context manager is being exited."""
+    _state.callback_stack.pop()
+    ctx = context.context()
+    if ctx.executing_eagerly():
+      ctx.post_execution_callbacks.pop()
+
+
+def op_callback(callback_fn):
+  r"""Intercepts op execution and op creation.
 
   The `callback_fn` will be invoked immediately after any of the three types
   of events:
@@ -28,16 +67,6 @@ def add_op_callback(callback_fn):
     - The execution of a FuncGraph under eager mode,
     - The creation of an op during graph construction (e.g., in
       @tf.function-decorated Python functions).
-
-  Known limitations:
-    1. Under graph mode, overriding the output tensors of control-flow ops,
-       including "If", "StatelessIf" and "While", may cause errors
-       (b/139668453). Overriding other tensors in a graph consisting of such
-       control-flow ops is okay.
-    2. Under eager mode, calling eager ops from the callback function itself
-       may lead to recursion stack overflow. This can be prevented by
-       returning from the callback function immediately on encountering the
-       op type involved (b/140334369).
 
   Args:
     callback_fn: A callback_fn that has the following signature:
@@ -75,7 +104,7 @@ def add_op_callback(callback_fn):
         #            "MatMul_2".
         # graph: The graph that the op belongs to (if any).
         #        - In eager execution of an op or FuncGraph, this is `None`.
-        #        - In graph construction, this is the op's enclosing graph
+        #        - In graph construction, this is the op's containing graph
         #          as a `tf.Graph` object.
         #
         # Return values:
@@ -85,7 +114,7 @@ def add_op_callback(callback_fn):
         #   `outputs` argument.
         #   If the return value is `None`, downstream execution or graph
         #   construction will be unaffected.
-        #   However, if the return value is a `list` or `tuple` of `Tensor`s,
+        #   Howevevr, if the return value is a `list` or `tuple` of `Tensor`s,
         #   - In eager execution, these returned `Tensor`s should be
         #     `EagerTensor`s. Their values will replace the original values of
         #     `outputs` for downstream eager execution. (*Not implemented yet*).
@@ -93,8 +122,13 @@ def add_op_callback(callback_fn):
         #     non-eager `Tensor`s. Their values will replace the original
         #     `outputs` for downstream graph construction.
 
+  Returns:
+    A thread-local context manager. Within the scope of the context
+    manager, all eager op/graph execution and graph op construction
+    will invoke `callback_fn`.
+
   Raises:
-    ValueEror: If `callback_fn` is `None` or not callable.
+    ValueEror: If `callback_fn` is not callable.
   """
   # TODO(b/139668041): Implement support for overriding `EagerTensor`s from
   # callback.
@@ -103,12 +137,8 @@ def add_op_callback(callback_fn):
   if not callable(callback_fn):
     raise ValueError(
         "Callback function passed to op_callback() is expected to be callable, "
-        f"but got {callback_fn} of type {type(callback_fn)}.")
-  ctx = context.context()
-  ctx.add_op_callback(callback_fn)
-  if ctx.executing_eagerly():
-    # Monkey-patch `execute.execute()`.
-    execute.execute = execute.execute_with_callbacks
+        "but is not. Recevied %s" % callback_fn)
+  return _OpCallbackContextManager(callback_fn)
 
 
 def should_invoke_op_callbacks():
@@ -118,31 +148,9 @@ def should_invoke_op_callbacks():
     A thread-local result (boolean) indicating whether any op callback(s) exist
     and should be invoked.
   """
-  ctx = context.context()
-  return ctx.op_callbacks and not ctx.invoking_op_callbacks
-
-
-def remove_op_callback(op_callback):
-  """Remove an already-added op callback.
-
-  Args:
-    op_callback: The op callback to be removed.
-
-  Raises:
-    KeyError: If `op_callback` has not been registered using `add_op_callback()`
-      before.
-  """
-  ctx = context.context()
-  ctx.remove_op_callback(op_callback)
-  if ctx.executing_eagerly() and not ctx.op_callbacks:
-    # Undo monkey-patch of execute.execute if there are no more callbacks.
-    execute.execute = execute.quick_execute
-
-
-def clear_op_callbacks():
-  """Clear all op callbacks registered in the current thread."""
-  for callback in context.context().op_callbacks:
-    remove_op_callback(callback)
+  return (
+      hasattr(_state, "callback_stack") and _state.callback_stack and
+      not (hasattr(_state, "invoking_callbacks") and _state.invoking_callbacks))
 
 
 def invoke_op_callbacks(op_type,
@@ -166,7 +174,7 @@ def invoke_op_callbacks(op_type,
       eager execution and are non-eager `Tensor`s in the case of graph
       construction.
     op_name: Name of the op. Applicable if and only if this method is invoked
-      due to the graph construction of an op or the eager execution of a
+      due to the graph construction of an op or the eager execution of of a
       `FuncGraph`.
     graph: The graph involved (if any).
       - In the case if the eager execution of an op or FuncGraph, this is
@@ -178,11 +186,10 @@ def invoke_op_callbacks(op_type,
     `None`, or a `list` or `tuple` of output tenors that will override the
     original (input) `outputs`.
   """
-  ctx = context.context()
-  if ctx.op_callbacks:
+  if _state.callback_stack:
     # Guards against stack overflow that can result from recursive invocation
     # due to op constructions inside client-supplied op callbacks.
-    ctx.invoking_op_callbacks = True
+    _state.invoking_callbacks = True
     try:
       if isinstance(attrs, dict):
         attrs_list = []
@@ -194,7 +201,7 @@ def invoke_op_callbacks(op_type,
         attrs_tuple = attrs
 
       new_outputs = outputs
-      for callback in ctx.op_callbacks:
+      for callback in reversed(_state.callback_stack):
         new_outputs = callback(
             op_type,
             inputs,
@@ -204,11 +211,11 @@ def invoke_op_callbacks(op_type,
             graph=graph)
         if new_outputs is not None and len(new_outputs) != len(outputs):
           raise ValueError(
-              f"The op callback returned {len(new_outputs)} tensors, which "
-              f"does not match the original number of outputs of op {op_name} "
-              f"({len(outputs)}).")
+              "The op callback returned %s tensors, which does not match the "
+              "original number of outputs of op %s (%d)." %
+              (len(new_outputs), op_name, len(outputs)))
       return new_outputs
     finally:
-      ctx.invoking_op_callbacks = False
+      _state.invoking_callbacks = False
   else:
     return outputs

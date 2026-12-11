@@ -12,111 +12,60 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
+
 #include "tensorflow/core/kernels/data/dataset_ops.h"
 
-#include <memory>
-#include <vector>
-
-// On mobile we do not provide this functionality because not all of its
-// dependencies are available there.
-#if !defined(IS_MOBILE_PLATFORM)
-#include "tensorflow/core/common_runtime/graph_constructor.h"
 #include "tensorflow/core/common_runtime/graph_runner.h"
 #include "tensorflow/core/common_runtime/process_function_library_runtime.h"
-#include "tensorflow/core/data/dataset_utils.h"
-#include "tensorflow/core/data/serialization_utils.h"
 #include "tensorflow/core/framework/dataset.h"
+#include "tensorflow/core/framework/dataset_stateful_op_whitelist.h"
 #include "tensorflow/core/framework/graph.pb.h"
 #include "tensorflow/core/framework/op_kernel.h"
-#include "tensorflow/core/util/device_name_utils.h"
+#include "tensorflow/core/graph/graph_constructor.h"
+#include "tensorflow/core/graph/graph_def_builder.h"
+#include "tensorflow/core/kernels/data/dataset_utils.h"
 
 namespace tensorflow {
 namespace data {
 
-/* static */ constexpr const char* const DatasetToGraphOp::kAllowStateful;
-/* static */ constexpr const char* const
-    DatasetToGraphOp::kStripDeviceAssignment;
-/* static */ constexpr const char* const DatasetToGraphOp::kExternalStatePolicy;
-/* static */ constexpr const char* const DatasetToGraphOp::kDatasetToGraph;
+/* static */ constexpr const char* const DatasetToGraphOp::kStatefulWhitelist;
 /* static */ constexpr const char* const DatasetFromGraphOp::kGraphDef;
 /* static */ constexpr const char* const DatasetFromGraphOp::kHandle;
 
-namespace {
-constexpr char kPyFunc[] = "PyFunc";
-constexpr char kCardinalityOptions[] = "cardinality_options";
-}  // namespace
-
 // See documentation in ../../ops/dataset_ops.cc for a high-level
 // description of the following op.
-DatasetToGraphOp::DatasetToGraphOp(OpKernelConstruction* ctx)
-    : OpKernel(ctx), op_version_(ctx->def().op() == kDatasetToGraph ? 1 : 2) {
-  if (op_version_ == 2) {
-    if (ctx->HasAttr(kExternalStatePolicy)) {
-      int64_t external_state_policy;
-      OP_REQUIRES_OK(
-          ctx, ctx->GetAttr(kExternalStatePolicy, &external_state_policy));
-      external_state_policy_ = ExternalStatePolicy(external_state_policy);
-    }
-  } else {
-    if (ctx->HasAttr(kAllowStateful)) {
-      bool allow_stateful;
-      OP_REQUIRES_OK(ctx, ctx->GetAttr(kAllowStateful, &allow_stateful));
-      if (allow_stateful) {
-        external_state_policy_ = ExternalStatePolicy::POLICY_WARN;
-      } else {
-        external_state_policy_ = ExternalStatePolicy::POLICY_FAIL;
-      }
-    }
-  }
-
-  if (ctx->HasAttr(kStripDeviceAssignment)) {
+DatasetToGraphOp::DatasetToGraphOp(OpKernelConstruction* ctx) : OpKernel(ctx) {
+  if (ctx->HasAttr(kStatefulWhitelist)) {
     OP_REQUIRES_OK(
-        ctx, ctx->GetAttr(kStripDeviceAssignment, &strip_device_assignment_));
+        ctx, ctx->GetAttr(kStatefulWhitelist, &whitelisted_stateful_ops_));
   }
 }
 
 void DatasetToGraphOp::Compute(OpKernelContext* ctx) {
   DatasetBase* dataset;
   OP_REQUIRES_OK(ctx, GetDatasetFromVariantTensor(ctx->input(0), &dataset));
-  if (dataset->options().optional_external_state_policy_case() ==
-      Options::kExternalStatePolicy) {
-    external_state_policy_ = dataset->options().external_state_policy();
-  }
-  SerializationContext::Params params(ctx);
-  params.external_state_policy = external_state_policy_;
-
-  GraphDef graph_def;
-  Status s = AsGraphDef(dataset, SerializationContext(params), &graph_def);
-  if (!s.ok()) {
-    ctx->CtxFailure(errors::FailedPrecondition(
-        "Failed to serialize the input pipeline graph: ", s.message()));
-    return;
-  }
-  if (strip_device_assignment_) {
-    auto library = graph_def.mutable_library();
-    for (auto& function : (*library->mutable_function())) {
-      for (auto& node : (*function.mutable_node_def())) {
-        // We do not strip the device assignment from `PyFunc` ops because they
-        // need to be pinned to a host that is known to have Python interpreter.
-        if (!node.device().empty() && node.op() != kPyFunc) {
-          *node.mutable_device() = DeviceNameUtils::LocalName(node.device());
-        }
-      }
+  std::vector<int> whitelist_indices_to_remove;
+  for (int i = 0; i < whitelisted_stateful_ops_.size(); ++i) {
+    const string stateful_op = whitelisted_stateful_ops_[i];
+    if (!WhitelistedStatefulOpRegistry::Global()->Contains(stateful_op)) {
+      whitelist_indices_to_remove.push_back(i);
+      // Make sure op is registered first. We maybe don't need this check?
+      const OpDef* op_def;
+      OP_REQUIRES_OK(ctx,
+                     OpRegistry::Global()->LookUpOpDef(stateful_op, &op_def));
+      OP_REQUIRES_OK(ctx,
+                     WhitelistedStatefulOpRegistry::Global()->Add(stateful_op));
     }
   }
-
+  GraphDef graph_def;
+  OP_REQUIRES_OK(
+      ctx, AsGraphDef(ctx, dataset, SerializationContext({}), &graph_def));
   Tensor* result;
   OP_REQUIRES_OK(ctx, ctx->allocate_output(0, TensorShape({}), &result));
   result->scalar<tstring>()() = graph_def.SerializeAsString();
-}
-
-DatasetCardinalityOp::DatasetCardinalityOp(OpKernelConstruction* ctx)
-    : OpKernel(ctx), cardinality_options_(new CardinalityOptions) {
-  if (ctx->HasAttr(kCardinalityOptions)) {
-    string options_serialized;
-    OP_REQUIRES_OK(ctx, ctx->GetAttr(kCardinalityOptions, &options_serialized));
-    if (!options_serialized.empty())
-      cardinality_options_->ParseFromString(options_serialized);
+  for (int index : whitelist_indices_to_remove) {
+    OP_REQUIRES_OK(ctx, WhitelistedStatefulOpRegistry::Global()->Remove(
+                            whitelisted_stateful_ops_[index]));
   }
 }
 
@@ -125,12 +74,13 @@ void DatasetCardinalityOp::Compute(OpKernelContext* ctx) {
   OP_REQUIRES_OK(ctx, GetDatasetFromVariantTensor(ctx->input(0), &dataset));
   Tensor* result;
   OP_REQUIRES_OK(ctx, ctx->allocate_output(0, TensorShape({}), &result));
-  result->scalar<int64_t>()() = dataset->Cardinality(*cardinality_options_);
+  result->scalar<int64>()() = dataset->Cardinality();
 }
 
 void DatasetFromGraphOp::Compute(OpKernelContext* ctx) {
-  tstring graph_def_string;
-  OP_REQUIRES_OK(ctx, ParseScalarArgument(ctx, kGraphDef, &graph_def_string));
+  string graph_def_string;
+  OP_REQUIRES_OK(ctx,
+                 ParseScalarArgument(ctx, kGraphDef, &graph_def_string));
   GraphDef graph_def;
   OP_REQUIRES(ctx, graph_def.ParseFromString(graph_def_string),
               errors::InvalidArgument("Could not parse GraphDef"));
@@ -166,8 +116,6 @@ void DatasetFromGraphOp::Compute(OpKernelContext* ctx) {
 
 REGISTER_KERNEL_BUILDER(Name("DatasetToGraph").Device(DEVICE_CPU),
                         DatasetToGraphOp);
-REGISTER_KERNEL_BUILDER(Name("DatasetToGraphV2").Device(DEVICE_CPU),
-                        DatasetToGraphOp);
 
 REGISTER_KERNEL_BUILDER(Name("DatasetCardinality").Device(DEVICE_CPU),
                         DatasetCardinalityOp);
@@ -180,4 +128,3 @@ REGISTER_KERNEL_BUILDER(Name("DatasetFromGraph").Device(DEVICE_CPU),
 
 }  // namespace data
 }  // namespace tensorflow
-#endif  // !IS_MOBILE_PLATFORM

@@ -15,11 +15,17 @@
 
 # pylint: disable=wildcard-import,unused-import
 """Protocol Buffer encoding and decoding from tensors."""
-# pylint: disable=unused-import
+from __future__ import absolute_import
+from __future__ import division
+from __future__ import print_function
+
 from tensorflow.python.framework import ops
 from tensorflow.python.ops.gen_decode_proto_ops import decode_proto_v2 as decode_proto
 from tensorflow.python.ops.gen_encode_proto_ops import encode_proto
-# pylint: enable=unused-import
+from tensorflow.python.util.tf_export import tf_export
+
+tf_export("io.decode_proto")(decode_proto)
+tf_export("io.encode_proto")(encode_proto)
 
 ops.NotDifferentiable("DecodeProtoV2")
 ops.NotDifferentiable("EncodeProto")

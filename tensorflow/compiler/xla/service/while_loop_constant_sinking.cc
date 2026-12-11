@@ -14,23 +14,20 @@ limitations under the License.
 ==============================================================================*/
 
 #include "tensorflow/compiler/xla/service/while_loop_constant_sinking.h"
-
 #include "absl/algorithm/container.h"
 #include "absl/container/inlined_vector.h"
 #include "tensorflow/compiler/xla/service/while_util.h"
 #include "tensorflow/compiler/xla/util.h"
 
 namespace xla {
-namespace {
 
 // Replaces all uses of old_instr with new_instr except the use at
 // `while_body_root` (which must be a tuple instruction) at index `tuple_index`.
 // This utility helps us replace an instruction in the while body with a
 // constant while still keeping it trivially loop invariant.
-Status ReplaceUsesWhileKeepingLoopInvariance(HloInstruction* old_instr,
-                                             HloInstruction* new_instr,
-                                             HloInstruction* while_body_root,
-                                             int64_t tuple_index) {
+static Status ReplaceUsesWhileKeepingLoopInvariance(
+    HloInstruction* old_instr, HloInstruction* new_instr,
+    HloInstruction* while_body_root, int64 tuple_index) {
   CHECK_EQ(while_body_root->opcode(), HloOpcode::kTuple);
 
   std::vector<HloInstruction*> users;
@@ -38,7 +35,7 @@ Status ReplaceUsesWhileKeepingLoopInvariance(HloInstruction* old_instr,
   absl::c_copy(old_instr->users(), std::back_inserter(users));
 
   for (auto* user : users) {
-    for (int64_t i = 0, e = user->operand_count(); i < e; i++) {
+    for (int64 i = 0, e = user->operand_count(); i < e; i++) {
       if (user->operand(i) == old_instr &&
           !(user == while_body_root && i == tuple_index)) {
         TF_RETURN_IF_ERROR(user->ReplaceOperandWith(i, new_instr));
@@ -46,23 +43,8 @@ Status ReplaceUsesWhileKeepingLoopInvariance(HloInstruction* old_instr,
     }
   }
 
-  return OkStatus();
+  return Status::OK();
 }
-
-HloInstruction* CloneHelper(const HloInstruction* instruction,
-                            HloComputation* computation) {
-  if (instruction->opcode() == HloOpcode::kConstant) {
-    return computation->AddInstruction(instruction->Clone(/*suffix=*/".sunk"));
-  }
-  if (instruction->opcode() == HloOpcode::kBroadcast) {
-    return computation->AddInstruction(instruction->CloneWithNewOperands(
-        instruction->shape(),
-        {CloneHelper(instruction->operand(0), computation)}));
-  }
-  LOG(FATAL) << "Unexpected instruction.";
-}
-
-}  // namespace
 
 StatusOr<bool> WhileLoopConstantSinking::TrySinkingConstantsIntoWhileLoop(
     HloInstruction* while_instr) {
@@ -76,21 +58,18 @@ StatusOr<bool> WhileLoopConstantSinking::TrySinkingConstantsIntoWhileLoop(
 
   bool changed = false;
 
-  absl::flat_hash_map<int64_t, absl::InlinedVector<HloInstruction*, 1>>
+  absl::flat_hash_map<int64, absl::InlinedVector<HloInstruction*, 1>>
       conditional_gte_index_to_insts =
           WhileUtil::GetGTEsMapForWhileConditional(*while_cond);
   std::vector<HloInstruction*> invariant_body_gtes =
       WhileUtil::GetInvariantGTEsForWhileBody(*while_body);
 
   for (HloInstruction* invariant_body_gte : invariant_body_gtes) {
-    int64_t index = invariant_body_gte->tuple_index();
+    int64 index = invariant_body_gte->tuple_index();
     const HloInstruction& invariant_value = *init_value.operand(index);
 
-    // Original value should be a constant or broadcast of constant.
-    if (invariant_value.opcode() != HloOpcode::kConstant &&
-        (!sink_broadcast_of_constants_ ||
-         invariant_value.opcode() != HloOpcode::kBroadcast ||
-         invariant_value.operand(0)->opcode() != HloOpcode::kConstant)) {
+    // Original value should be a constant.
+    if (invariant_value.opcode() != HloOpcode::kConstant) {
       continue;
     }
 
@@ -98,7 +77,7 @@ StatusOr<bool> WhileLoopConstantSinking::TrySinkingConstantsIntoWhileLoop(
     // Should have at least one user that's not while_body_root.
     if (invariant_body_gte->user_count() > 1) {
       HloInstruction* constant_instr =
-          CloneHelper(&invariant_value, while_body);
+          while_body->AddInstruction(invariant_value.Clone(/*suffix=*/".sunk"));
       TF_RETURN_IF_ERROR(ReplaceUsesWhileKeepingLoopInvariance(
           invariant_body_gte, constant_instr, while_body->root_instruction(),
           index));
@@ -114,8 +93,8 @@ StatusOr<bool> WhileLoopConstantSinking::TrySinkingConstantsIntoWhileLoop(
     for (HloInstruction* invariant_cond_gte : it->second) {
       // Should have at least one user.
       if (invariant_cond_gte->user_count() > 0) {
-        HloInstruction* constant_instr =
-            CloneHelper(&invariant_value, while_cond);
+        HloInstruction* constant_instr = while_cond->AddInstruction(
+            invariant_value.Clone(/*suffix=*/".sunk"));
         TF_RETURN_IF_ERROR(
             invariant_cond_gte->ReplaceAllUsesWith(constant_instr));
         changed = true;
@@ -126,16 +105,14 @@ StatusOr<bool> WhileLoopConstantSinking::TrySinkingConstantsIntoWhileLoop(
   return changed;
 }
 
-StatusOr<bool> WhileLoopConstantSinking::Run(
-    HloModule* module,
-    const absl::flat_hash_set<absl::string_view>& execution_threads) {
+StatusOr<bool> WhileLoopConstantSinking::Run(HloModule* module) {
   VLOG(2) << "HLO module before WhileLoopConstantSinking:";
   XLA_VLOG_LINES(2, module->ToString());
 
   bool changed = false;
   std::vector<HloInstruction*> while_instrs;
-  for (auto* comp : module->MakeNonfusionComputations(execution_threads)) {
-    // Right now we don't particularly care about optimizing while-of-while
+  for (auto* comp : module->MakeNonfusionComputations()) {
+    // Right now we don't particulary care about optimizing while-of-while
     // patterns.  If/When we do, we'll want to visit the outer while (while_0)
     // before we visit the inner while (while_1):
     //
@@ -157,7 +134,9 @@ StatusOr<bool> WhileLoopConstantSinking::Run(
     // This will let us sink the constant into the outer while first and then
     // into the inner while in a single run of this pass.
     absl::c_copy_if(comp->instructions(), std::back_inserter(while_instrs),
-                    HloPredicateIsOp<HloOpcode::kWhile>);
+                    [](const HloInstruction* instr) {
+                      return instr->opcode() == HloOpcode::kWhile;
+                    });
   }
 
   for (HloInstruction* while_instr : while_instrs) {

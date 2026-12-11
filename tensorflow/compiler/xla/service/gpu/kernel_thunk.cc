@@ -15,46 +15,36 @@ limitations under the License.
 
 #include "tensorflow/compiler/xla/service/gpu/kernel_thunk.h"
 
-#include <memory>
-#include <string>
-#include <utility>
-#include <vector>
-
+#include "absl/memory/memory.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "tensorflow/compiler/xla/service/gpu/gpu_executable.h"
+#include "tensorflow/compiler/xla/service/gpu/hlo_execution_profiler.h"
 #include "tensorflow/compiler/xla/service/gpu/stream_executor_util.h"
 #include "tensorflow/compiler/xla/status_macros.h"
-#include "tensorflow/compiler/xla/stream_executor/device_memory.h"
-#include "tensorflow/compiler/xla/stream_executor/kernel.h"
-#include "tensorflow/compiler/xla/stream_executor/stream_executor.h"
 #include "tensorflow/compiler/xla/types.h"
 #include "tensorflow/compiler/xla/util.h"
-#include "tensorflow/tsl/platform/errors.h"
-#include "tensorflow/tsl/platform/logging.h"
+#include "tensorflow/core/lib/core/errors.h"
+#include "tensorflow/core/platform/logging.h"
+#include "tensorflow/core/platform/stream_executor_no_cuda.h"
+#include "tensorflow/stream_executor/device_memory.h"
+#include "tensorflow/stream_executor/kernel.h"
 
 namespace xla {
 namespace gpu {
 
-KernelThunk::KernelThunk(ThunkInfo thunk_info,
-                         std::vector<BufferAllocation::Slice> args,
-                         const std::string& kernel_name,
-                         const LaunchDimensions& launch_dimensions,
-                         std::vector<mlir::Value> values)
-    : Thunk(Kind::kKernel, thunk_info),
-      args_(std::move(args)),
+KernelThunk::KernelThunk(absl::Span<const BufferAllocation* const> args,
+                         const string& kernel_name,
+                         const HloInstruction* hlo_instruction,
+                         int unroll_factor)
+    : Thunk(Kind::kKernel, hlo_instruction),
+      args_(args.begin(), args.end()),
       kernel_name_(kernel_name),
-      launch_dimensions_(launch_dimensions),
-      values_(std::move(values)) {}
-
-std::string KernelThunk::ToStringExtra(int indent) const {
-  return absl::StrFormat(", kernel = %s, launch dimensions = %s", kernel_name_,
-                         launch_dimensions_.ToString());
-}
+      unroll_factor_(unroll_factor) {}
 
 Status KernelThunk::Initialize(const GpuExecutable& executable,
                                se::StreamExecutor* executor) {
-  absl::MutexLock lock(&mutex_);
+  tensorflow::mutex_lock lock(mutex_);
 
   // Load the kernel into the device if necessary.
   //
@@ -66,30 +56,17 @@ Status KernelThunk::Initialize(const GpuExecutable& executable,
     TF_ASSIGN_OR_RETURN(
         std::unique_ptr<se::KernelBase> kernel,
         CreateKernel(kernel_name_, args_.size(), executable.text(),
-                     executable.binary(), executor,
-                     launch_dimensions_.SharedMemBytes()));
+                     executable.binary(), executor));
 
     kernel_cache_.emplace(executor, std::move(kernel));
   }
 
-  return OkStatus();
+  return Status::OK();
 }
 
-static void PrintBufferContents(
-    se::Stream* stream, absl::Span<const se::DeviceMemoryBase> buffer_args) {
-  int input_idx = 0;
-  for (const se::DeviceMemoryBase& buf : buffer_args) {
-    auto host_buffer = std::make_unique<char[]>(buf.size());
-    CHECK(stream->ThenMemcpy(host_buffer.get(), buf, buf.size()).ok());
-    CHECK(stream->BlockHostUntilDone().ok());
-
-    std::string buffer_contents;
-    for (int i = 0; i < buf.size(); i++) {
-      absl::StrAppendFormat(&buffer_contents, "%x ",
-                            static_cast<unsigned>(host_buffer[i]));
-    }
-    VLOG(100) << "BUF(" << input_idx++ << ") = " << buffer_contents;
-  }
+void KernelThunk::SetLaunchDimensions(const LaunchDimensions& launch_dims) {
+  tensorflow::mutex_lock lock(mutex_);
+  launch_dimensions_ = launch_dims;
 }
 
 Status KernelThunk::ExecuteOnStream(const ExecuteParams& params) {
@@ -99,7 +76,7 @@ Status KernelThunk::ExecuteOnStream(const ExecuteParams& params) {
   const se::KernelBase* kernel = nullptr;
 
   {
-    absl::MutexLock lock(&mutex_);
+    tensorflow::mutex_lock lock(mutex_);
     auto it = kernel_cache_.find(executor);
     CHECK(it != kernel_cache_.end())
         << "Initialize() not called for StreamExecutor " << executor;
@@ -109,19 +86,18 @@ Status KernelThunk::ExecuteOnStream(const ExecuteParams& params) {
 
   VLOG(3) << "Launching " << kernel->name();
   absl::InlinedVector<se::DeviceMemoryBase, 4> buffer_args;
-  for (const BufferAllocation::Slice& arg : args_) {
-    se::DeviceMemoryBase buf = params.buffer_allocations->GetDeviceAddress(arg);
-    VLOG(3) << "  Arg: alloc #" << arg.index() << ", offset: " << arg.offset()
-            << ": " << buf.opaque() << " (" << buf.size() << "B)";
+  for (const BufferAllocation* arg : args_) {
+    se::DeviceMemoryBase buf =
+        params.buffer_allocations->GetDeviceAddress(arg->index());
+    VLOG(3) << "  Arg: alloc #" << arg->index() << ": " << buf.opaque() << "  ("
+            << buf.size() << "B)";
     buffer_args.push_back(buf);
   }
-
-  if (VLOG_IS_ON(100)) {
-    PrintBufferContents(params.stream, buffer_args);
-  }
-
-  return ExecuteKernelOnStream(*kernel, buffer_args, launch_dimensions,
-                               params.stream);
+  auto op_profiler =
+      params.profiler->MakeScopedInstructionProfiler(hlo_instruction());
+  return ExecuteKernelOnStream(*kernel, buffer_args,
+                               launch_dimensions.threads_per_block(),
+                               launch_dimensions.block_count(), params.stream);
 }
 
 }  // namespace gpu

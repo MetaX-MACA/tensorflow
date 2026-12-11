@@ -59,17 +59,17 @@ class KernelSupportLibrary {
       llvm::Value* step,
       const std::function<void(llvm::Value* ind_var, bool is_first_iteration)>&
           for_body_generator) {
-    CHECK_EQ(OkStatus(),
+    CHECK_EQ(Status::OK(),
              ForWithStatus(
                  name, start, end, step,
                  [&](llvm::Value* ind_var, bool is_first_iteration) -> Status {
                    for_body_generator(ind_var, is_first_iteration);
-                   return OkStatus();
+                   return Status::OK();
                  }));
   }
 
   Status ForWithStatus(
-      absl::string_view name, int64_t start, int64_t end, int64_t step,
+      absl::string_view name, int64 start, int64 end, int64 step,
       const std::function<Status(
           llvm::Value* ind_var, bool is_first_iteration)>& for_body_generator) {
     return ForWithStatus(name, /*start=*/b_->getInt64(start),
@@ -78,7 +78,7 @@ class KernelSupportLibrary {
   }
 
   void For(
-      absl::string_view name, int64_t start, int64_t end, int64_t step,
+      absl::string_view name, int64 start, int64 end, int64 step,
       const std::function<void(llvm::Value* ind_var, bool is_first_iteration)>&
           for_body_generator) {
     For(name, /*start=*/b_->getInt64(start),
@@ -116,13 +116,13 @@ class KernelSupportLibrary {
         name, start, end, step, peel_first_iteration,
         [&](llvm::Value* ind_var, llvm::Value* is_first_iteration) -> Status {
           for_body_generator(ind_var, is_first_iteration);
-          return OkStatus();
+          return Status::OK();
         }));
   }
 
   Status ForWithStatus(
-      absl::string_view name, llvm::Value* start, llvm::Value* end,
-      int64_t step, bool peel_first_iteration,
+      absl::string_view name, llvm::Value* start, llvm::Value* end, int64 step,
+      bool peel_first_iteration,
       const std::function<Status(llvm::Value* ind_var,
                                  llvm::Value* is_first_iteration)>&
           for_body_generator) {
@@ -133,7 +133,7 @@ class KernelSupportLibrary {
   }
 
   void For(absl::string_view name, llvm::Value* start, llvm::Value* end,
-           int64_t step, bool peel_first_iteration,
+           int64 step, bool peel_first_iteration,
            const std::function<void(llvm::Value* ind_var,
                                     llvm::Value* is_first_iteration)>&
                for_body_generator) {
@@ -164,8 +164,7 @@ class KernelSupportLibrary {
   }
 
   Status ForWithStatus(
-      absl::string_view name, llvm::Value* start, llvm::Value* end,
-      int64_t step,
+      absl::string_view name, llvm::Value* start, llvm::Value* end, int64 step,
       const std::function<Status(llvm::Value* ind_var)>& for_body_generator) {
     return ForWithStatus(name, start, end,
                          llvm::ConstantInt::get(start->getType(), step),
@@ -176,15 +175,14 @@ class KernelSupportLibrary {
   }
 
   void For(
-      absl::string_view name, llvm::Value* start, llvm::Value* end,
-      int64_t step,
+      absl::string_view name, llvm::Value* start, llvm::Value* end, int64 step,
       const std::function<void(llvm::Value* ind_var)>& for_body_generator) {
     For(name, start, end, llvm::ConstantInt::get(start->getType(), step),
         for_body_generator);
   }
 
   Status ForWithStatus(
-      absl::string_view name, int64_t start, int64_t end, int64_t step,
+      absl::string_view name, int64 start, int64 end, int64 step,
       const std::function<Status(llvm::Value* ind_var)>& for_body_generator) {
     return ForWithStatus(name, /*start=*/b_->getInt64(start),
                          /*end=*/b_->getInt64(end),
@@ -192,7 +190,7 @@ class KernelSupportLibrary {
   }
 
   void For(
-      absl::string_view name, int64_t start, int64_t end, int64_t step,
+      absl::string_view name, int64 start, int64 end, int64 step,
       const std::function<void(llvm::Value* ind_var)>& for_body_generator) {
     For(name, /*start=*/b_->getInt64(start),
         /*end=*/b_->getInt64(end),
@@ -205,48 +203,43 @@ class KernelSupportLibrary {
   //     `true_block_generator()`;
   //   else
   //      `false_block_generator()`;
-  // The else is skipped if false_block_generator is null.
   Status IfWithStatus(
       absl::string_view name, llvm::Value* condition,
       const std::function<Status()>& true_block_generator,
-      const std::function<Status()>& false_block_generator = nullptr);
+      const std::function<Status()>& false_block_generator = []() -> Status {
+        return Status::OK();
+      });
 
   Status IfWithStatus(
       llvm::Value* condition,
       const std::function<Status()>& true_block_generator,
       const std::function<Status()>& false_block_generator = []() -> Status {
-        return OkStatus();
+        return Status::OK();
       }) {
     return IfWithStatus("", condition, true_block_generator,
                         false_block_generator);
   }
 
-  void If(llvm::Value* condition,
-          const std::function<void()>& true_block_generator,
-          const std::function<void()>& false_block_generator = nullptr) {
+  void If(
+      llvm::Value* condition, const std::function<void()>& true_block_generator,
+      const std::function<void()>& false_block_generator = []() {}) {
     If("", condition, true_block_generator, false_block_generator);
   }
 
-  void If(absl::string_view name, llvm::Value* condition,
-          const std::function<void()>& true_block_generator,
-          const std::function<void()>& false_block_generator = nullptr) {
-    if (false_block_generator != nullptr) {
-      TF_CHECK_OK(IfWithStatus(
-          name, condition,
-          [&]() {
-            true_block_generator();
-            return OkStatus();
-          },
-          [&]() {
-            false_block_generator();
-            return OkStatus();
-          }));
-    } else {
-      TF_CHECK_OK(IfWithStatus(name, condition, [&]() {
-        true_block_generator();
-        return OkStatus();
-      }));
-    }
+  void If(
+      absl::string_view name, llvm::Value* condition,
+      const std::function<void()>& true_block_generator,
+      const std::function<void()>& false_block_generator = []() {}) {
+    TF_CHECK_OK(IfWithStatus(
+        name, condition,
+        [&]() {
+          true_block_generator();
+          return Status::OK();
+        },
+        [&]() {
+          false_block_generator();
+          return Status::OK();
+        }));
   }
 
   using ArgumentVector = absl::Span<llvm::Value* const>;

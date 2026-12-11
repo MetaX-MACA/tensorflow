@@ -19,8 +19,7 @@ op {
     list of tensors (T).
 END
   }
-  summary: "Applies a for loop."
-  description: <<END
+  summary: <<END
   ```python
    output = input;
    for i in range(start, limit, delta)

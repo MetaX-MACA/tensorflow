@@ -23,14 +23,27 @@ limitations under the License.
 #define EIGEN_USE_GPU
 
 #include "third_party/eigen3/unsupported/Eigen/CXX11/Tensor"
+#if GOOGLE_CUDA
+#include "device/device_reduce.cuh"
+#include "device/device_select.cuh"
+#include "iterator/counting_input_iterator.cuh"
+#include "iterator/transform_input_iterator.cuh"
+#elif TENSORFLOW_USE_ROCM
+#include "external/rocprim_archive/hipcub/include/hipcub/hipcub.hpp"
+#endif
 #include "tensorflow/core/framework/bounds_check.h"
 #include "tensorflow/core/framework/register_types.h"
 #include "tensorflow/core/framework/tensor_types.h"
-#include "tensorflow/core/kernels/gpu_prim.h"
 #include "tensorflow/core/kernels/where_op.h"
 #include "tensorflow/core/platform/macros.h"
 #include "tensorflow/core/platform/types.h"
 #include "tensorflow/core/util/gpu_kernel_helper.h"
+
+#if GOOGLE_CUDA
+namespace gpuprim = ::cub;
+#elif TENSORFLOW_USE_ROCM
+namespace gpuprim = ::hipcub;
+#endif
 
 namespace tensorflow {
 
@@ -41,11 +54,10 @@ namespace functor {
 template <int NDIM, typename TIndex>
 __global__ void PropagateWhereIndicesKernel(
     const TIndex output_rows, const typename Eigen::array<TIndex, NDIM> strides,
-    int64* __restrict__ output) {
+    int64* output) {
   // TODO(ebrevdo): Use a multi-dimensional loop, increasing the
   // dimensions of individual indices manually, instead of relying on
   // a scalar loop variable and using integer division.
-  if(NDIM == 1) return;
   GPU_1D_KERNEL_LOOP(i, output_rows) {
     TIndex index_value = ldg(output + NDIM * i);
 #pragma unroll
@@ -139,7 +151,7 @@ struct NumTrue<GPUDevice, T, TIndex> {
   EIGEN_ALWAYS_INLINE static Status Compute(
       OpKernelContext* ctx, const GPUDevice& d,
       typename TTypes<T>::ConstFlat input,
-      typename TTypes<TIndex>::UnalignedScalar num_true) {
+      typename TTypes<TIndex>::Scalar num_true) {
     const auto& cu_stream = GetGpuStream(ctx);
 
     std::size_t temp_storage_bytes = 0;
@@ -164,7 +176,7 @@ struct NumTrue<GPUDevice, T, TIndex> {
 
     Tensor temp_storage;
     TF_RETURN_IF_ERROR(ctx->allocate_temp(
-        DT_INT8, TensorShape({static_cast<int64_t>(temp_storage_bytes)}),
+        DT_INT8, TensorShape({static_cast<int64>(temp_storage_bytes)}),
         &temp_storage));
 
     auto second_success = reducer(
@@ -181,7 +193,7 @@ struct NumTrue<GPUDevice, T, TIndex> {
           temp_storage_bytes, ", status: ", GpuGetErrorString(second_success));
     }
 
-    return OkStatus();
+    return Status::OK();
   }
 };
 
@@ -261,10 +273,10 @@ struct Where<GPUDevice, NDIM, T, TIndex> {
   EIGEN_ALWAYS_INLINE static Status Compute(
       OpKernelContext* ctx, const GPUDevice& d,
       typename TTypes<T, NDIM>::ConstTensor input,
-      typename TTypes<int64_t>::Matrix output, TIndex* found_true_host) {
+      typename TTypes<int64>::Matrix output, TIndex* found_true_host) {
     if (output.dimension(0) == 0) {
       // Nothing to do.
-      return OkStatus();
+      return Status::OK();
     }
 
     const auto& cu_stream = GetGpuStream(ctx);
@@ -301,7 +313,7 @@ struct Where<GPUDevice, NDIM, T, TIndex> {
 
     Tensor temp_storage;
     TF_RETURN_IF_ERROR(ctx->allocate_temp(
-        DT_INT8, TensorShape({static_cast<int64_t>(temp_storage_bytes)}),
+        DT_INT8, TensorShape({static_cast<int64>(temp_storage_bytes)}),
         &temp_storage));
 
     auto second_success = counter(
@@ -321,23 +333,6 @@ struct Where<GPUDevice, NDIM, T, TIndex> {
 
     // TODO(ebrevdo): Find a way to synchronously copy back data from
     // found_true_device to *found_true_host.
-    // const Eigen::array<TIndex, NDIM> strides =
-    //     CalculateStrides<TIndex, T, NDIM>(input);
-    // const TIndex output_rows = output.dimension(0);
-    // GpuLaunchConfig config = GetGpuLaunchConfig(output_rows, d);
-
-    // printf("num_block = %d, num_thread = %d\n", config.block_count, config.thread_per_block);
-    // const int num_thread = 256;
-    // const int x = (output_rows + num_thread -1) / num_thread;
-    // const int num_block = std::min( 8*104 , x);
-    // printf("my_num_block = %d, my_num_thread = %d, NDIM = %d \n\n", num_block, num_thread, NDIM);
-
-    // TF_CHECK_OK(GpuLaunchKernel(PropagateWhereIndicesKernel<NDIM, TIndex>,
-    //                             num_block, num_thread, 0,
-    //                             d.stream(), output_rows, strides,
-    //                             output.data()));
-
-    ////////////////////////////以下为原始实现///////////////////////////////////////////////
 
     const Eigen::array<TIndex, NDIM> strides =
         CalculateStrides<TIndex, T, NDIM>(input);
@@ -348,24 +343,9 @@ struct Where<GPUDevice, NDIM, T, TIndex> {
                                 d.stream(), output_rows, strides,
                                 output.data()));
 
-    // return Status::OK();
-    return absl::OkStatus();
+    return Status::OK();
   }
 };
-
-//                  原始实现
-//     const Eigen::array<TIndex, NDIM> strides =
-//         CalculateStrides<TIndex, T, NDIM>(input);
-//     const TIndex output_rows = output.dimension(0);
-//     GpuLaunchConfig config = GetGpuLaunchConfig(output_rows, d);
-//     TF_CHECK_OK(GpuLaunchKernel(PropagateWhereIndicesKernel<NDIM, TIndex>,
-//                                 config.block_count, config.thread_per_block, 0,
-//                                 d.stream(), output_rows, strides,
-//                                 output.data()));
-
-//     return OkStatus();
-//   }
-// };
 
 #define DECLARE_GPU_SPEC_INDEX(Dims, T, TIndex) \
   template struct Where<GPUDevice, Dims, T, TIndex>

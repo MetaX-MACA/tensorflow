@@ -20,40 +20,41 @@ limitations under the License.
 
 #include "absl/algorithm/container.h"
 #include "absl/container/flat_hash_map.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_computation.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_instruction.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_module.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_opcode.h"
 #include "tensorflow/compiler/xla/service/heap_simulator.h"
+#include "tensorflow/compiler/xla/service/hlo_computation.h"
 #include "tensorflow/compiler/xla/service/hlo_dce.h"
+#include "tensorflow/compiler/xla/service/hlo_instruction.h"
+#include "tensorflow/compiler/xla/service/hlo_module.h"
+#include "tensorflow/compiler/xla/service/hlo_opcode.h"
 #include "tensorflow/compiler/xla/service/hlo_ordering.h"
+#include "tensorflow/compiler/xla/service/hlo_parser.h"
 #include "tensorflow/compiler/xla/shape_util.h"
 #include "tensorflow/compiler/xla/tests/hlo_test_base.h"
 #include "tensorflow/compiler/xla/types.h"
 #include "tensorflow/compiler/xla/xla_data.pb.h"
-#include "tensorflow/tsl/lib/core/status_test_util.h"
+#include "tensorflow/core/lib/core/status_test_util.h"
 
 namespace xla {
 namespace {
 
 class HloSchedulingTest : public HloTestBase {};
 
-int64_t PeakMemoryUseOfEntryComputation(
+int64 PeakMemoryUseOfEntryComputation(
     HloModule* module, LogicalBuffer::SizeFunction size_function) {
   CHECK(module->has_entry_computation());
   CHECK(module->has_schedule());
 
   std::unique_ptr<HloAliasAnalysis> alias_analysis =
-      HloAliasAnalysis::Run(module).value();
+      HloAliasAnalysis::Run(module).ConsumeValueOrDie();
 
   const HloSchedule& schedule = module->schedule();
 
   HloComputation* computation = module->entry_computation();
   const HloInstructionSequence& sequence = schedule.sequence(computation);
-  return HeapSimulator::Run(
-             std::make_unique<NoFragmentationStatsHeap<HloValue>>(),
-             *computation, sequence, *alias_analysis, size_function)
-      .value()
+  return HeapSimulator::Run(absl::make_unique<NoFragmentationStatsHeap>(),
+                            *computation, sequence, *alias_analysis,
+                            size_function)
+      .ValueOrDie()
       .heap_size;
 }
 
@@ -136,24 +137,24 @@ ENTRY root {
 })";
 
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
-                          ParseAndReturnVerifiedModule(module_str));
+                          ParseAndReturnUnverifiedModule(module_str));
 
   auto size_fn = [](const BufferValue& buffer) {
     return ShapeUtil::ByteSizeOf(buffer.shape(), /*pointer_size=*/8);
   };
-  int64_t peak_memory;
+  int64 peak_memory;
   TF_ASSERT_OK_AND_ASSIGN(
       HloSchedule schedule,
       ScheduleModule(module.get(), size_fn,
                      ComputationSchedulerToModuleScheduler(ListMemoryScheduler),
-                     /*execution_threads=*/{}, &peak_memory));
+                     &peak_memory));
   TF_ASSERT_OK(module->set_schedule(schedule));
   // Verify that all instructions are in the sequence.
   const std::vector<HloInstruction*>& sequence =
       schedule.sequence(module->entry_computation()).instructions();
   EXPECT_EQ(module->entry_computation()->instruction_count(), sequence.size());
 
-  absl::flat_hash_map<std::string, const HloInstruction*> instructions_by_name;
+  std::unordered_map<string, const HloInstruction*> instructions_by_name;
   for (const HloInstruction* instruction : sequence) {
     instructions_by_name[instruction->name()] = instruction;
   }
@@ -189,7 +190,7 @@ ENTRY entry {
 )";
 
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
-                          ParseAndReturnVerifiedModule(module_str));
+                          ParseAndReturnUnverifiedModule(module_str));
 
   auto size_fn = [](const BufferValue& buffer) {
     return ShapeUtil::ByteSizeOf(buffer.shape(), /*pointer_size=*/8);
@@ -204,17 +205,19 @@ ENTRY entry {
       schedule.sequence(module->entry_computation()).instructions();
   EXPECT_EQ(module->entry_computation()->instruction_count(), sequence.size());
 
-  absl::flat_hash_map<std::string, const HloInstruction*> instructions_by_name;
+  std::unordered_map<string, const HloInstruction*> instructions_by_name;
   for (const HloInstruction* instruction : sequence) {
     instructions_by_name[instruction->name()] = instruction;
   }
 
-  EXPECT_LT(absl::c_find(sequence, instructions_by_name.at("send-done")),
-            absl::c_find(sequence, instructions_by_name.at("n1")));
+  SequentialHloOrdering ordering(schedule);
+  EXPECT_TRUE(ordering.ExecutesBefore(instructions_by_name.at("send-done"),
+                                      instructions_by_name.at("n1")));
 }
 
 TEST_F(HloSchedulingTest, TuplesAreAccountedCorrectly) {
   auto builder = HloComputation::Builder(TestName());
+  const auto TUPLE_SIZE = 1;
   const Shape r1f32 = ShapeUtil::MakeShape(xla::F32, {6});
 
   // Wrap lit in abs because constants are considered free by
@@ -244,7 +247,7 @@ TEST_F(HloSchedulingTest, TuplesAreAccountedCorrectly) {
       ScheduleModule(
           module.get(),
           [](const BufferValue& buffer) {
-            return ShapeUtil::ByteSizeOf(buffer.shape(), 1);
+            return ShapeUtil::ByteSizeOf(buffer.shape(), TUPLE_SIZE);
           },
           ComputationSchedulerToModuleScheduler(ListMemoryScheduler)));
 
@@ -331,7 +334,7 @@ ENTRY main {
 }
 )";
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
-                          ParseAndReturnVerifiedModule(hlo_string));
+                          ParseAndReturnUnverifiedModule(hlo_string));
   EXPECT_FALSE(module->has_schedule());
   TF_ASSERT_OK(HloTrivialScheduler().Run(module.get()).status());
   ASSERT_TRUE(module->has_schedule());

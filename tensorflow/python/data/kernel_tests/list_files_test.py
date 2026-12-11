@@ -14,48 +14,41 @@
 # ==============================================================================
 """Tests for `tf.data.Dataset.list_files()`."""
 
+from __future__ import absolute_import
+from __future__ import division
+from __future__ import print_function
+
 from os import path
 import shutil
 import tempfile
 
-from absl.testing import parameterized
-
 from tensorflow.python.data.kernel_tests import test_base
 from tensorflow.python.data.ops import dataset_ops
-from tensorflow.python.framework import combinations
 from tensorflow.python.framework import errors
+from tensorflow.python.framework import test_util
 from tensorflow.python.platform import test
 from tensorflow.python.util import compat
 
 
-class ListFilesTest(test_base.DatasetTestBase, parameterized.TestCase):
+@test_util.run_all_in_graph_and_eager_modes
+class ListFilesTest(test_base.DatasetTestBase):
 
   def setUp(self):
-    super(ListFilesTest, self).setUp()
     self.tmp_dir = tempfile.mkdtemp()
 
   def tearDown(self):
     shutil.rmtree(self.tmp_dir, ignore_errors=True)
-    super(ListFilesTest, self).tearDown()
 
   def _touchTempFiles(self, filenames):
     for filename in filenames:
       open(path.join(self.tmp_dir, filename), 'a').close()
 
-  @combinations.generate(test_base.default_test_combinations())
-  def testEmptyDirectory(self):
-    with self.assertRaisesWithPredicateMatch(errors.InvalidArgumentError,
-                                             'No files matched'):
-      dataset = dataset_ops.Dataset.list_files(path.join(self.tmp_dir, '*'))
-      # We need requires_initialization=True so that getNext uses
-      # make_initializable_iterator instead of make_one_shot_iterator.
-      # make_one_shot_iterator has an issue where it fails to capture control
-      # dependencies when capturing the dataset, so it loses the assertion that
-      # list_files matches at least one file.
-      # TODO(b/140837601): Make this work with make_one_shot_iterator.
-      self.getNext(dataset, requires_initialization=True)
+  # Note: eager mode fails in assertion error same as initializer in graph mode.
+  @test_util.run_deprecated_v1
+  def testSkipEagerEmptyDirectory(self):
+    dataset = dataset_ops.Dataset.list_files(path.join(self.tmp_dir, '*'))
+    self.assertDatasetProduces(dataset, expected_output=[])
 
-  @combinations.generate(test_base.default_test_combinations())
   def testSimpleDirectory(self):
     filenames = ['a', 'b', 'c']
     self._touchTempFiles(filenames)
@@ -69,7 +62,6 @@ class ListFilesTest(test_base.DatasetTestBase, parameterized.TestCase):
         ],
         assert_items_equal=True)
 
-  @combinations.generate(test_base.default_test_combinations())
   def testSimpleDirectoryNotShuffled(self):
     filenames = ['b', 'c', 'a']
     self._touchTempFiles(filenames)
@@ -109,13 +101,12 @@ class ListFilesTest(test_base.DatasetTestBase, parameterized.TestCase):
 
     # Each run should produce the same set of filenames, which may be
     # different from the order of `expected_filenames`.
-    self.assertCountEqual(expected_filenames, all_actual_filenames[0])
+    self.assertItemsEqual(expected_filenames, all_actual_filenames[0])
     # However, the different runs should produce filenames in the same order
     # as each other.
     self.assertEqual(all_actual_filenames[0], all_actual_filenames[1])
     self.assertEqual(all_actual_filenames[0], all_actual_filenames[2])
 
-  @combinations.generate(test_base.default_test_combinations())
   def tesEmptyDirectoryInitializer(self):
 
     def dataset_fn():
@@ -127,7 +118,6 @@ class ListFilesTest(test_base.DatasetTestBase, parameterized.TestCase):
                         'No files matched pattern'),
         requires_initialization=True)
 
-  @combinations.generate(test_base.default_test_combinations())
   def testSimpleDirectoryInitializer(self):
     filenames = ['a', 'b', 'c']
     self._touchTempFiles(filenames)
@@ -141,7 +131,6 @@ class ListFilesTest(test_base.DatasetTestBase, parameterized.TestCase):
         ],
         assert_items_equal=True)
 
-  @combinations.generate(test_base.default_test_combinations())
   def testFileSuffixes(self):
     filenames = ['a.txt', 'b.py', 'c.py', 'd.pyc']
     self._touchTempFiles(filenames)
@@ -155,7 +144,6 @@ class ListFilesTest(test_base.DatasetTestBase, parameterized.TestCase):
         ],
         assert_items_equal=True)
 
-  @combinations.generate(test_base.default_test_combinations())
   def testFileMiddles(self):
     filenames = ['a.txt', 'b.py', 'c.pyc']
     self._touchTempFiles(filenames)
@@ -169,7 +157,6 @@ class ListFilesTest(test_base.DatasetTestBase, parameterized.TestCase):
         ],
         assert_items_equal=True)
 
-  @combinations.generate(test_base.default_test_combinations())
   def testNoShuffle(self):
     filenames = ['a', 'b', 'c']
     self._touchTempFiles(filenames)
@@ -195,11 +182,10 @@ class ListFilesTest(test_base.DatasetTestBase, parameterized.TestCase):
       actual_filenames.append(compat.as_bytes(self.evaluate(next_element())))
     with self.assertRaises(errors.OutOfRangeError):
       self.evaluate(next_element())
-    self.assertCountEqual(expected_filenames, actual_filenames)
+    self.assertItemsEqual(expected_filenames, actual_filenames)
     self.assertEqual(actual_filenames[:len(filenames)],
                      actual_filenames[len(filenames):])
 
-  @combinations.generate(test_base.default_test_combinations())
   def testMultiplePatternsAsList(self):
     filenames = ['a.txt', 'b.py', 'c.py', 'd.pyc']
     self._touchTempFiles(filenames)
@@ -214,7 +200,6 @@ class ListFilesTest(test_base.DatasetTestBase, parameterized.TestCase):
         ],
         assert_items_equal=True)
 
-  @combinations.generate(test_base.default_test_combinations())
   def testMultiplePatternsAsTensor(self):
     filenames = ['a.txt', 'b.py', 'c.py', 'd.pyc']
     self._touchTempFiles(filenames)
@@ -228,6 +213,7 @@ class ListFilesTest(test_base.DatasetTestBase, parameterized.TestCase):
             for filename in filenames[:-1]
         ],
         assert_items_equal=True)
+
 
 
 if __name__ == '__main__':

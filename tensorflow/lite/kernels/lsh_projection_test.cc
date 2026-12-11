@@ -13,14 +13,13 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include <initializer_list>
 #include <vector>
 
-#include <gmock/gmock.h>
 #include <gtest/gtest.h>
-#include "flatbuffers/flatbuffers.h"  // from @flatbuffers
+#include "tensorflow/lite/interpreter.h"
+#include "tensorflow/lite/kernels/register.h"
 #include "tensorflow/lite/kernels/test_util.h"
-#include "tensorflow/lite/schema/schema_generated.h"
+#include "tensorflow/lite/model.h"
 
 namespace tflite {
 namespace {
@@ -85,15 +84,9 @@ TEST(LSHProjectionOpTest2, Dense1DInputs) {
   m.SetHash({0.123, 0.456, -0.321, 1.234, 5.678, -4.321});
   m.SetWeight({1.0, 1.0, 1.0, 1.0, 1.0});
 
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
 
-#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && \
-    __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
-  // Hash returns differently on machines with different endianness
-  EXPECT_THAT(m.GetOutput(), ElementsAre(0, 0, 1, 1, 1, 0));
-#else
   EXPECT_THAT(m.GetOutput(), ElementsAre(0, 0, 0, 1, 0, 0));
-#endif
 }
 
 TEST(LSHProjectionOpTest2, Sparse1DInputs) {
@@ -102,15 +95,9 @@ TEST(LSHProjectionOpTest2, Sparse1DInputs) {
   m.SetInput({12345, 54321, 67890, 9876, -12345678});
   m.SetHash({0.123, 0.456, -0.321, 1.234, 5.678, -4.321});
 
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
 
-#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && \
-    __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
-  // Hash returns differently on machines with different endianness
-  EXPECT_THAT(m.GetOutput(), ElementsAre(0 + 0, 4 + 3, 8 + 2));
-#else
   EXPECT_THAT(m.GetOutput(), ElementsAre(0 + 0, 4 + 1, 8 + 0));
-#endif
 }
 
 TEST(LSHProjectionOpTest2, Sparse3DInputs) {
@@ -121,15 +108,9 @@ TEST(LSHProjectionOpTest2, Sparse3DInputs) {
   m.SetHash({0.123, 0.456, -0.321, 1.234, 5.678, -4.321});
   m.SetWeight({0.12, 0.34, 0.56, 0.67, 0.78});
 
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
 
-#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && \
-    __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
-  // Hash returns differently on machines with different endianness
-  EXPECT_THAT(m.GetOutput(), ElementsAre(0 + 0, 4 + 3, 8 + 2));
-#else
   EXPECT_THAT(m.GetOutput(), ElementsAre(0 + 2, 4 + 1, 8 + 1));
-#endif
 }
 
 }  // namespace

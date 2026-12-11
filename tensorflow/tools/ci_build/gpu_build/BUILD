@@ -3,8 +3,7 @@
 # learning applications.
 
 package(
-    # copybara:uncomment default_applicable_licenses = ["//tensorflow:license"],
-    licenses = ["notice"],
+    licenses = ["notice"],  # Apache 2.0
 )
 
 sh_binary(
@@ -21,5 +20,5 @@ filegroup(
             "**/OWNERS",
         ],
     ),
-    visibility = ["//visibility:private"],
+    visibility = ["//tensorflow:__subpackages__"],
 )

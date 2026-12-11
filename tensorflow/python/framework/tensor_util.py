@@ -13,18 +13,20 @@
 # limitations under the License.
 # ==============================================================================
 """Utilities to create TensorProtos."""
-import typing
-from typing import Protocol
+from __future__ import absolute_import
+from __future__ import division
+from __future__ import print_function
+
 import numpy as np
+import six
 
 from tensorflow.core.framework import tensor_pb2
 from tensorflow.core.framework import tensor_shape_pb2
-from tensorflow.python.client import pywrap_tf_session as c_api
+from tensorflow.python.eager import context
 from tensorflow.python.framework import dtypes
-from tensorflow.python.framework import errors_impl
+from tensorflow.python.framework import ops
+from tensorflow.python.framework import tensor_like
 from tensorflow.python.framework import tensor_shape
-from tensorflow.python.types import core
-from tensorflow.python.types import internal
 from tensorflow.python.util import compat
 from tensorflow.python.util import nest
 from tensorflow.python.util.tf_export import tf_export
@@ -71,48 +73,10 @@ def FastAppendBFloat16ArrayToTensorProto(tensor_proto, proto_values):
           proto_values, dtype=dtypes.bfloat16.as_numpy_dtype).view(np.uint16))
 
 
-def ExtractBitsFromFloat8e5m2(x):
-  return np.asarray(
-      x, dtype=dtypes.float8_e5m2.as_numpy_dtype).view(np.uint8).item()
-
-
-def SlowAppendFloat8e5m2ArrayToTensorProto(tensor_proto, proto_values):
-  tensor_proto.half_val.extend(
-      [ExtractBitsFromFloat8e5m2(x) for x in proto_values])
-
-
-def FastAppendFloat8e5m2ArrayToTensorProto(tensor_proto, proto_values):
-  fast_tensor_util.AppendFloat8ArrayToTensorProto(
-      tensor_proto,
-      np.asarray(proto_values,
-                 dtype=dtypes.float8_e5m2.as_numpy_dtype).view(np.uint8))
-
-
-def ExtractBitsFromFloat8e4m3fn(x):
-  return np.asarray(
-      x, dtype=dtypes.float8_e4m3fn.as_numpy_dtype).view(np.uint8).item()
-
-
-def SlowAppendFloat8e4m3fnArrayToTensorProto(tensor_proto, proto_values):
-  tensor_proto.half_val.extend(
-      [ExtractBitsFromFloat8e4m3fn(x) for x in proto_values])
-
-
-def FastAppendFloat8e4m3fnArrayToTensorProto(tensor_proto, proto_values):
-  fast_tensor_util.AppendFloat8ArrayToTensorProto(
-      tensor_proto,
-      np.asarray(proto_values,
-                 dtype=dtypes.float8_e4m3fn.as_numpy_dtype).view(np.uint8))
-
-
 if _FAST_TENSOR_UTIL_AVAILABLE:
   _NP_TO_APPEND_FN = {
       dtypes.bfloat16.as_numpy_dtype:
           FastAppendBFloat16ArrayToTensorProto,
-      dtypes.float8_e5m2.as_numpy_dtype:
-          FastAppendFloat8e5m2ArrayToTensorProto,
-      dtypes.float8_e4m3fn.as_numpy_dtype:
-          FastAppendFloat8e4m3fnArrayToTensorProto,
       np.float16:
           _MediumAppendFloat16ArrayToTensorProto,
       np.float32:
@@ -139,18 +103,18 @@ if _FAST_TENSOR_UTIL_AVAILABLE:
           fast_tensor_util.AppendComplex64ArrayToTensorProto,
       np.complex128:
           fast_tensor_util.AppendComplex128ArrayToTensorProto,
-      np.object_:
+      np.object:
           fast_tensor_util.AppendObjectArrayToTensorProto,
-      np.bool_:
+      np.bool:
           fast_tensor_util.AppendBoolArrayToTensorProto,
       dtypes.qint8.as_numpy_dtype:
           fast_tensor_util.AppendInt8ArrayToTensorProto,
       dtypes.quint8.as_numpy_dtype:
           fast_tensor_util.AppendUInt8ArrayToTensorProto,
       dtypes.qint16.as_numpy_dtype:
-          fast_tensor_util.AppendInt16ArrayToTensorProto,
+          fast_tensor_util.AppendInt8ArrayToTensorProto,
       dtypes.quint16.as_numpy_dtype:
-          fast_tensor_util.AppendUInt16ArrayToTensorProto,
+          fast_tensor_util.AppendUInt8ArrayToTensorProto,
       dtypes.qint32.as_numpy_dtype:
           fast_tensor_util.AppendInt32ArrayToTensorProto,
       # NOTE(touts): Intentionally no way to feed a DT_BFLOAT16.
@@ -193,59 +157,34 @@ else:
     tensor_proto.bool_val.extend([x.item() for x in proto_values])
 
   _NP_TO_APPEND_FN = {
-      dtypes.bfloat16.as_numpy_dtype:
-          SlowAppendBFloat16ArrayToTensorProto,
-      dtypes.float8_e5m2.as_numpy_dtype:
-          SlowAppendFloat8e5m2ArrayToTensorProto,
-      dtypes.float8_e4m3fn.as_numpy_dtype:
-          SlowAppendFloat8e4m3fnArrayToTensorProto,
-      np.float16:
-          SlowAppendFloat16ArrayToTensorProto,
-      np.float32:
-          SlowAppendFloat32ArrayToTensorProto,
-      np.float64:
-          SlowAppendFloat64ArrayToTensorProto,
-      np.int32:
-          SlowAppendIntArrayToTensorProto,
-      np.int64:
-          SlowAppendInt64ArrayToTensorProto,
-      np.uint8:
-          SlowAppendIntArrayToTensorProto,
-      np.uint16:
-          SlowAppendIntArrayToTensorProto,
-      np.uint32:
-          SlowAppendUInt32ArrayToTensorProto,
-      np.uint64:
-          SlowAppendUInt64ArrayToTensorProto,
-      np.int8:
-          SlowAppendIntArrayToTensorProto,
-      np.int16:
-          SlowAppendIntArrayToTensorProto,
-      np.complex64:
-          SlowAppendComplex64ArrayToTensorProto,
-      np.complex128:
-          SlowAppendComplex128ArrayToTensorProto,
-      np.object_:
-          SlowAppendObjectArrayToTensorProto,
-      np.bool_:
-          SlowAppendBoolArrayToTensorProto,
-      dtypes.qint8.as_numpy_dtype:
-          SlowAppendQIntArrayToTensorProto,
-      dtypes.quint8.as_numpy_dtype:
-          SlowAppendQIntArrayToTensorProto,
-      dtypes.qint16.as_numpy_dtype:
-          SlowAppendQIntArrayToTensorProto,
-      dtypes.quint16.as_numpy_dtype:
-          SlowAppendQIntArrayToTensorProto,
-      dtypes.qint32.as_numpy_dtype:
-          SlowAppendQIntArrayToTensorProto,
+      dtypes.bfloat16.as_numpy_dtype: SlowAppendBFloat16ArrayToTensorProto,
+      np.float16: SlowAppendFloat16ArrayToTensorProto,
+      np.float32: SlowAppendFloat32ArrayToTensorProto,
+      np.float64: SlowAppendFloat64ArrayToTensorProto,
+      np.int32: SlowAppendIntArrayToTensorProto,
+      np.int64: SlowAppendInt64ArrayToTensorProto,
+      np.uint8: SlowAppendIntArrayToTensorProto,
+      np.uint16: SlowAppendIntArrayToTensorProto,
+      np.uint32: SlowAppendUInt32ArrayToTensorProto,
+      np.uint64: SlowAppendUInt64ArrayToTensorProto,
+      np.int8: SlowAppendIntArrayToTensorProto,
+      np.int16: SlowAppendIntArrayToTensorProto,
+      np.complex64: SlowAppendComplex64ArrayToTensorProto,
+      np.complex128: SlowAppendComplex128ArrayToTensorProto,
+      np.object: SlowAppendObjectArrayToTensorProto,
+      np.bool: SlowAppendBoolArrayToTensorProto,
+      dtypes.qint8.as_numpy_dtype: SlowAppendQIntArrayToTensorProto,
+      dtypes.quint8.as_numpy_dtype: SlowAppendQIntArrayToTensorProto,
+      dtypes.qint16.as_numpy_dtype: SlowAppendQIntArrayToTensorProto,
+      dtypes.quint16.as_numpy_dtype: SlowAppendQIntArrayToTensorProto,
+      dtypes.qint32.as_numpy_dtype: SlowAppendQIntArrayToTensorProto,
       # NOTE(touts): Intentionally no way to feed a DT_BFLOAT16.
   }
 
 
 def GetFromNumpyDTypeDict(dtype_dict, dtype):
   # NOTE: dtype_dict.get(dtype) always returns None.
-  for key, val in dtype_dict.items():
+  for key, val in six.iteritems(dtype_dict):
     if key == dtype:
       return val
   return None
@@ -256,7 +195,7 @@ def GetNumpyAppendFn(dtype):
   # dtype with a single constant (np.string does not exist) to decide
   # dtype is a "string" type. We need to compare the dtype.type to be
   # sure it's a string type.
-  if dtype.type == np.bytes_ or dtype.type == np.str_:
+  if dtype.type == np.string_ or dtype.type == np.unicode_:
     if _FAST_TENSOR_UTIL_AVAILABLE:
       return fast_tensor_util.AppendObjectArrayToTensorProto
     else:
@@ -296,10 +235,9 @@ def _FlattenToStrings(nested_strings):
 
 
 _TENSOR_CONTENT_TYPES = frozenset([
-    dtypes.float16, dtypes.float32, dtypes.float64, dtypes.int32, dtypes.uint8,
-    dtypes.int16, dtypes.int8, dtypes.int64, dtypes.qint8, dtypes.quint8,
-    dtypes.qint16, dtypes.quint16, dtypes.qint32, dtypes.uint32, dtypes.uint64,
-    dtypes.float8_e5m2, dtypes.float8_e4m3fn
+    dtypes.float32, dtypes.float64, dtypes.int32, dtypes.uint8, dtypes.int16,
+    dtypes.int8, dtypes.int64, dtypes.qint8, dtypes.quint8, dtypes.qint16,
+    dtypes.quint16, dtypes.qint32, dtypes.uint32, dtypes.uint64
 ])
 
 
@@ -322,12 +260,8 @@ def _check_quantized(values):
 
 def _generate_isinstance_check(expected_types):
   def inner(values):
-    for v in nest.flatten(values):
-      if not (isinstance(v, expected_types) or
-              (isinstance(v, np.ndarray) and
-               issubclass(v.dtype.type, expected_types))):
-        _check_failed(v)
-
+    _ = [_check_failed(v) for v in nest.flatten(values)
+         if not isinstance(v, expected_types)]
   return inner
 
 _check_int = _generate_isinstance_check(
@@ -340,7 +274,7 @@ _check_bool = _generate_isinstance_check(bool)
 
 def _check_not_tensor(values):
   _ = [_check_failed(v) for v in nest.flatten(values)
-       if isinstance(v, core.Symbol)]
+       if isinstance(v, ops.Tensor)]
 # pylint: enable=invalid-name
 
 _TF_TO_IS_OK = {
@@ -391,15 +325,15 @@ def _AssertCompatible(values, dtype):
   except ValueError as e:
     [mismatch] = e.args
     if dtype is None:
-      raise TypeError("Expected any non-tensor type, but got a tensor instead.")
+      raise TypeError("List of Tensors when single Tensor expected")
     else:
-      raise TypeError(f"Expected {dtype.name}, but got {mismatch} of type "
-                      f"'{type(mismatch).__name__}'.")
+      raise TypeError("Expected %s, got %s of type '%s' instead." %
+                      (dtype.name, repr(mismatch), type(mismatch).__name__))
 
 
 def _is_array_like(obj):  # pylint: disable=invalid-name
   """Check if a given object is array-like."""
-  if isinstance(obj, core.Symbol) and not isinstance(obj, core.Value):  # pylint: disable=protected-access
+  if isinstance(obj, ops.Tensor) and not isinstance(obj, ops._EagerTensorBase):  # pylint: disable=protected-access
     # Tensor implements __array__ only so it can inform the user that it is not
     # a valid array.
     return False
@@ -427,14 +361,12 @@ def make_tensor_proto(values, dtype=None, shape=None, verify_shape=False,
   common workflow. That said, this utility function is still useful for
   generating TF Serving request protos:
 
-  ```python
     request = tensorflow_serving.apis.predict_pb2.PredictRequest()
     request.model_spec.name = "my_model"
     request.model_spec.signature_name = "serving_default"
     request.inputs["images"].CopyFrom(tf.make_tensor_proto(X_new))
-  ```
 
-  `make_tensor_proto` accepts "values" of a python scalar, a python list, a
+  make_tensor_proto accepts "values" of a python scalar, a python list, a
   numpy ndarray, or a numpy scalar.
 
   If "values" is a python scalar or a python list, make_tensor_proto
@@ -444,9 +376,9 @@ def make_tensor_proto(values, dtype=None, shape=None, verify_shape=False,
   type with the given dtype.
 
   In either case above, the numpy ndarray (either the caller provided
-  or the auto-converted) must have the compatible type with dtype.
+  or the auto converted) must have the compatible type with dtype.
 
-  `make_tensor_proto` then converts the numpy array to a tensor proto.
+  make_tensor_proto then converts the numpy array to a tensor proto.
 
   If "shape" is None, the resulting tensor proto represents the numpy
   array precisely.
@@ -520,9 +452,10 @@ def make_tensor_proto(values, dtype=None, shape=None, verify_shape=False,
       # We need to pass in quantized values as tuples, so don't apply the shape
       if (list(nparray.shape) != _GetDenseDimensions(values) and
           not is_quantized):
-        raise ValueError(f"Expected values {values} to be a dense tensor with "
-                         f"shape {_GetDenseDimensions(values)}, but got shape "
-                         f"{list(nparray.shape)}.")
+        raise ValueError("""Argument must be a dense tensor: %s"""
+                         """ - got shape %s, but wanted %s.""" %
+                         (values, list(nparray.shape),
+                          _GetDenseDimensions(values)))
 
     # python/numpy default float type is float64. We prefer float32 instead.
     if (nparray.dtype == np.float64) and dtype is None:
@@ -538,7 +471,7 @@ def make_tensor_proto(values, dtype=None, shape=None, verify_shape=False,
   # conversion says.
   numpy_dtype = dtypes.as_dtype(nparray.dtype)
   if numpy_dtype is None:
-    raise TypeError(f"Unrecognized data type: {nparray.dtype}.")
+    raise TypeError("Unrecognized data type: %s" % nparray.dtype)
 
   # If dtype was specified and is a quantized type, we convert
   # numpy_dtype back into the quantized version.
@@ -547,8 +480,8 @@ def make_tensor_proto(values, dtype=None, shape=None, verify_shape=False,
 
   if dtype is not None and (not hasattr(dtype, "base_dtype") or
                             dtype.base_dtype != numpy_dtype.base_dtype):
-    raise TypeError(f"`dtype` {dtype} is not compatible with {values} of "
-                    f"dtype {nparray.dtype}.")
+    raise TypeError("Incompatible types: %s vs. %s. Value is %s" %
+                    (dtype, nparray.dtype, values))
 
   # If shape is not given, get the shape from the numpy array.
   if shape is None:
@@ -564,17 +497,18 @@ def make_tensor_proto(values, dtype=None, shape=None, verify_shape=False,
       if nparray.shape == (1,) or nparray.shape == tuple():
         pass
       elif nparray.size != shape_size:
-        raise TypeError(f"Expected Tensor's shape: {tuple(shape)}, but got "
-                        f"{nparray.shape}.")
+        raise TypeError("Expected Tensor's shape: %s, got %s." %
+                        (tuple(shape), nparray.shape))
 
     else:
       if verify_shape and nparray.shape != tuple(shape):
-        raise TypeError(f"Expected Tensor's shape: {tuple(shape)}, but got "
-                        f"{nparray.shape}.")
+        raise TypeError("Expected Tensor's shape: %s, got %s." %
+                        (tuple(shape), nparray.shape))
 
       if nparray.size > shape_size:
-        raise ValueError("Too many elements provided. Takes at most "
-                         f"{shape_size:d}, but got {nparray.size:d}.")
+        raise ValueError(
+            "Too many elements provided. Needed at most %d, but received %d" %
+            (shape_size, nparray.size))
 
   tensor_proto = tensor_pb2.TensorProto(
       dtype=numpy_dtype.as_datatype_enum,
@@ -584,7 +518,7 @@ def make_tensor_proto(values, dtype=None, shape=None, verify_shape=False,
     if nparray.size * nparray.itemsize >= (1 << 31):
       raise ValueError(
           "Cannot create a tensor proto whose content is larger than 2GB.")
-    tensor_proto.tensor_content = nparray.tobytes()
+    tensor_proto.tensor_content = nparray.tostring()
     return tensor_proto
 
   # If we were not given values as a numpy array, compute the proto_values
@@ -597,7 +531,7 @@ def make_tensor_proto(values, dtype=None, shape=None, verify_shape=False,
 
     # At this point, values may be a list of objects that we could not
     # identify a common type for (hence it was inferred as
-    # np.object_/dtypes.string).  If we are unable to convert it to a
+    # np.object/dtypes.string).  If we are unable to convert it to a
     # string, we raise a more helpful error message.
     #
     # Ideally, we'd be able to convert the elements of the list to a
@@ -606,10 +540,9 @@ def make_tensor_proto(values, dtype=None, shape=None, verify_shape=False,
     try:
       str_values = [compat.as_bytes(x) for x in proto_values]
     except TypeError:
-      raise TypeError(f"Failed to convert elements of {values} to Tensor. "
-                      "Consider casting elements to a supported type. See "
-                      "https://www.tensorflow.org/api_docs/python/tf/dtypes "
-                      "for supported TF dtypes.")
+      raise TypeError("Failed to convert object of type %s to Tensor. "
+                      "Contents: %s. Consider casting elements to a "
+                      "supported type." % (type(values), values))
     tensor_proto.string_val.extend(str_values)
     return tensor_proto
 
@@ -619,7 +552,7 @@ def make_tensor_proto(values, dtype=None, shape=None, verify_shape=False,
   append_fn = GetNumpyAppendFn(proto_values.dtype)
   if append_fn is None:
     raise TypeError(
-        f"Element type not supported in TensorProto: {numpy_dtype.name}.")
+        "Element type not supported in TensorProto: %s" % numpy_dtype.name)
   append_fn(tensor_proto, proto_values)
 
   return tensor_proto
@@ -631,17 +564,6 @@ def MakeNdarray(tensor):
   """Create a numpy ndarray from a tensor.
 
   Create a numpy ndarray with the same shape and data as the tensor.
-
-  For example:
-
-  ```python
-  # Tensor a has shape (2,3)
-  a = tf.constant([[1,2,3],[4,5,6]])
-  proto_tensor = tf.make_tensor_proto(a)  # convert `tensor a` to a proto tensor
-  tf.make_ndarray(proto_tensor) # output: array([[1, 2, 3],
-  #                                              [4, 5, 6]], dtype=int32)
-  # output has shape (2,3)
-  ```
 
   Args:
     tensor: A TensorProto.
@@ -663,7 +585,7 @@ def MakeNdarray(tensor):
                           dtype=dtype).copy().reshape(shape))
 
   if tensor_dtype == dtypes.string:
-    # np.pad throws on these arrays of type np.object_.
+    # np.pad throws on these arrays of type np.object.
     values = list(tensor.string_val)
     padding = num_elements - len(values)
     if padding > 0:
@@ -676,9 +598,6 @@ def MakeNdarray(tensor):
     # of the fp16: we need to reinterpret this as a proper float16
     values = np.fromiter(tensor.half_val, dtype=np.uint16)
     values.dtype = tensor_dtype.as_numpy_dtype
-  elif tensor_dtype == dtypes.float8_e5m2 or tensor_dtype == dtypes.float8_e4m3fn:
-    values = np.fromiter(tensor.float8_val, dtype=np.uint8)
-    values.dtype = tensor_dtype.as_numpy_dtype
   elif tensor_dtype == dtypes.float32:
     values = np.fromiter(tensor.float_val, dtype=dtype)
   elif tensor_dtype == dtypes.float64:
@@ -690,10 +609,6 @@ def MakeNdarray(tensor):
     values = np.fromiter(tensor.int_val, dtype=dtype)
   elif tensor_dtype == dtypes.int64:
     values = np.fromiter(tensor.int64_val, dtype=dtype)
-  elif tensor_dtype == dtypes.uint32:
-    values = np.fromiter(tensor.uint32_val, dtype=dtype)
-  elif tensor_dtype == dtypes.uint64:
-    values = np.fromiter(tensor.uint64_val, dtype=dtype)
   elif tensor_dtype == dtypes.complex64:
     it = iter(tensor.scomplex_val)
     values = np.array([complex(x[0], x[1]) for x in zip(it, it)], dtype=dtype)
@@ -703,9 +618,7 @@ def MakeNdarray(tensor):
   elif tensor_dtype == dtypes.bool:
     values = np.fromiter(tensor.bool_val, dtype=dtype)
   else:
-    raise TypeError(f"Unsupported tensor type: {tensor.dtype}. See "
-                    "https://www.tensorflow.org/api_docs/python/tf/dtypes "
-                    "for supported TF dtypes.")
+    raise TypeError("Unsupported tensor type: %s" % tensor.dtype)
 
   if values.size == 0:
     return np.zeros(shape, dtype)
@@ -731,21 +644,19 @@ def ShapeEquals(tensor_proto, shape):
       TensorShape, list, or tuple.
   """
   if not isinstance(tensor_proto, tensor_pb2.TensorProto):
-    raise TypeError("`tensor_proto` must be a tensor_pb2.TensorProto object, "
-                    f"but got type {type(tensor_proto)}.")
+    raise TypeError("tensor_proto is not a tensor_pb2.TensorProto object")
   if isinstance(shape, tensor_shape_pb2.TensorShapeProto):
     shape = [d.size for d in shape.dim]
   elif not isinstance(shape, (list, tuple)):
-    raise TypeError("`shape` must be a list or tuple, but got type "
-                    f"{type(shape)}.")
+    raise TypeError("shape is not a list or tuple")
   tensor_shape_list = [d.size for d in tensor_proto.tensor_shape.dim]
   return all(x == y for x, y in zip(tensor_shape_list, shape))
 
 
 def _ConstantValue(tensor, partial):
   # TODO(touts): Support Variables?
-  if not isinstance(tensor, core.Symbol):
-    raise TypeError(f"{tensor!r} must be a Tensor, but got {type(tensor)}.")
+  if not isinstance(tensor, ops.Tensor):
+    raise TypeError("%r is not a Tensor, has type %s" % (tensor, type(tensor)))
   if tensor.op.type == "Const":
     return MakeNdarray(tensor.op.get_attr("value"))
   elif tensor.op.type == "Shape":
@@ -825,26 +736,7 @@ def _ConstantValue(tensor, partial):
       if value is None and not partial:
         return None
       values.append(value)
-    try:
-      return np.array(values)
-    except ValueError:
-      # If partial=True, some of the elements of values may be None.
-      return np.array(values, dtype=object)
-  elif tensor.op.type == "Unpack":
-    # We can't handle axis != 0 Unpacks at the moment.
-    if tensor.op.get_attr("axis") != 0:
-      return None
-    value = constant_value(tensor.op.inputs[0], partial)
-    if value is None:
-      return None
-    return value[tensor.value_index]
-  elif tensor.op.type == "Split":
-    dim = constant_value(tensor.op.inputs[0])
-    value = constant_value(tensor.op.inputs[1], partial)
-    if value is None or dim is None:
-      return None
-    split = np.split(value, tensor.op.get_attr("num_split"), dim)
-    return split[tensor.value_index]
+    return np.array(values)
   elif tensor.op.type == "Fill":
     fill_shape = tensor.shape
     fill_value = constant_value(tensor.op.inputs[1])
@@ -868,10 +760,6 @@ def _ConstantValue(tensor, partial):
     if value2 is None:
       return None
     return np.not_equal(value1, value2)
-  elif tensor.op.type == "StopGradient":
-    return constant_value(tensor.op.inputs[0], partial)
-  elif tensor.op.type in ("CheckNumericsV2", "DebugIdentityV2", "Identity"):
-    return constant_value(tensor.op.inputs[0], partial)
   else:
     return None
 
@@ -882,41 +770,6 @@ def constant_value(tensor, partial=False):  # pylint: disable=invalid-name
 
   This function attempts to partially evaluate the given tensor, and
   returns its value as a numpy ndarray if this succeeds.
-
-  Example usage:
-
-  >>> a = tf.constant(10)
-  >>> tf.get_static_value(a)
-  10
-  >>> b = tf.constant(20)
-  >>> tf.get_static_value(tf.add(a, b))
-  30
-
-  >>> # `tf.Variable` is not supported.
-  >>> c = tf.Variable(30)
-  >>> print(tf.get_static_value(c))
-  None
-
-  Using `partial` option is most relevant when calling `get_static_value` inside
-  a `tf.function`. Setting it to `True` will return the results but for the
-  values that cannot be evaluated will be `None`. For example:
-
-  ```python
-  class Foo:
-    def __init__(self):
-      self.a = tf.Variable(1)
-      self.b = tf.constant(2)
-
-    @tf.function
-    def bar(self, partial):
-      packed = tf.raw_ops.Pack(values=[self.a, self.b])
-      static_val = tf.get_static_value(packed, partial=partial)
-      tf.print(static_val)
-
-  f = Foo()
-  f.bar(partial=True)  # `array([None, array(2, dtype=int32)], dtype=object)`
-  f.bar(partial=False)  # `None`
-  ```
 
   Compatibility(V1): If `constant_value(tensor)` returns a non-`None` result, it
   will no longer be possible to feed a different value for `tensor`. This allows
@@ -935,16 +788,11 @@ def constant_value(tensor, partial=False):  # pylint: disable=invalid-name
   Raises:
     TypeError: if tensor is not an ops.Tensor.
   """
-  if isinstance(tensor, core.Value):
-    try:
-      return tensor.numpy()
-    except errors_impl.UnimplementedError:
-      # Some EagerTensors may not implement .numpy/resolve, e.g. parallel
-      # tensors with multiple components on different devices.
-      return None
+  if isinstance(tensor, ops.EagerTensor):
+    return tensor.numpy()
   if not is_tensor(tensor):
     return tensor
-  if not isinstance(tensor, core.Symbol):
+  if not isinstance(tensor, ops.Tensor):
     return None
   ret = _ConstantValue(tensor, partial)
   if ret is not None:
@@ -973,8 +821,8 @@ def constant_value_as_shape(tensor):  # pylint: disable=invalid-name
   Raises:
     ValueError: If the shape is rank-0 and is not statically known to be -1.
   """
-  if isinstance(tensor, core.Value):
-    return tensor_shape.TensorShape(
+  if isinstance(tensor, ops.EagerTensor):
+    return tensor_shape.as_shape(
         [dim if dim != -1 else None for dim in tensor.numpy()])
 
   if tensor.get_shape().ndims == 0:
@@ -985,27 +833,13 @@ def constant_value_as_shape(tensor):  # pylint: disable=invalid-name
           "known scalar with value '-1' to describe an unknown shape.")
     if value != -1:
       raise ValueError(
-          f"Received a scalar value '{value}' as shape; require a statically "
-          "known scalar with value '-1' to describe an unknown shape.")
+          "Received a scalar value '%s' as shape; require a statically known "
+          "scalar with value '-1' to describe an unknown shape." % value)
     return tensor_shape.unknown_shape()
 
   shape = tensor.get_shape().with_rank(1)
   if shape == [0]:
     return tensor_shape.TensorShape([])
-  elif tensor.op.type == "Cast":
-    pre_cast = constant_value_as_shape(tensor.op.inputs[0])
-    if pre_cast.dims is None:
-      # the input to cast has a totally undefined shape; just return that.
-      return pre_cast
-    cast_dtype = dtypes.as_dtype(tensor.op.get_attr("DstT"))
-    if cast_dtype not in (dtypes.int32, dtypes.int64):
-      return tensor_shape.unknown_shape(shape.dims[0].value)
-    dest_dtype_shape_array = np.array(
-        [x if x is not None else -1 for x in pre_cast.as_list()]).astype(
-            cast_dtype.as_numpy_dtype)
-    return tensor_shape.TensorShape([
-        x if x >= 0 else None
-        for x in dest_dtype_shape_array])
   elif tensor.op.type == "Shape":
     return tensor.op.inputs[0].get_shape()
   elif tensor.op.type == "Pack":
@@ -1097,62 +931,73 @@ def constant_value_as_shape(tensor):  # pylint: disable=invalid-name
   return ret
 
 
-@typing.runtime_checkable
-class IsTensorLike(Protocol):
-
-  def is_tensor_like(self):  # pylint: disable=invalid-name
-    pass
-
-
-tf_type_classes = (internal.NativeObject, core.Tensor, IsTensorLike)
-
-
-# TODO(mdan): Deprecate in favor of more static-friendly types.
 @tf_export("is_tensor")
-def is_tf_type(x):  # pylint: disable=invalid-name
-  """Checks whether `x` is a TF-native type that can be passed to many TF ops.
+def is_tensor(x):  # pylint: disable=invalid-name
+  """Checks whether `x` is a tensor or "tensor-like".
 
-  Use `is_tensor` to differentiate types that can ingested by TensorFlow ops
-  without any conversion (e.g., `tf.Tensor`, `tf.SparseTensor`, and
-  `tf.RaggedTensor`) from types that need to be converted into tensors before
-  they are ingested (e.g., numpy `ndarray` and Python scalars).
-
-  For example, in the following code block:
-
-  ```python
-  if not tf.is_tensor(t):
-    t = tf.convert_to_tensor(t)
-  return t.shape, t.dtype
-  ```
-
-  we check to make sure that `t` is a tensor (and convert it if not) before
-  accessing its `shape` and `dtype`.  (But note that not all TensorFlow native
-  types have shapes or dtypes; `tf.data.Dataset` is an example of a TensorFlow
-  native type that has neither shape nor dtype.)
+  If `is_tensor(x)` returns `True`, it is safe to assume that `x` is a tensor or
+  can be converted to a tensor using `ops.convert_to_tensor(x)`.
 
   Args:
     x: A python object to check.
 
   Returns:
-    `True` if `x` is a TensorFlow-native type.
+    `True` if `x` is a tensor or "tensor-like", `False` if not.
   """
-  return isinstance(x, tf_type_classes)
+  return (isinstance(x, tensor_like._TensorLike) or  # pylint: disable=protected-access
+          ops.is_dense_tensor_like(x) or
+          getattr(x, "is_tensor_like", False))
 
 
-# Deprecated alias for tensor_util.is_tf_type.
-is_tensor = is_tf_type
+def shape_tensor(shape):  # pylint: disable=invalid-name
+  """Convert to an int32 or int64 tensor, defaulting to int32 if empty."""
+  dtype = None
+  if isinstance(shape, (tuple, list)):
+    if not shape:
+      dtype = dtypes.int32
+    else:
+      # If there are Dimension objects in the shape, unwrap them. This can be a
+      # problem if v1 and v2 TensorShape objects get mixed up in partial
+      # conversions, leading to shapes such as (1, 2, Dimension(5)), which are
+      # not convertible to Tensors becasue of mixed content.
+      shape = tuple(map(tensor_shape.dimension_value, shape))
+  return ops.convert_to_tensor(shape, dtype=dtype, name="shape")
 
 
-def try_evaluate_constant(tensor):  # pylint: disable=invalid-name
-  """Evaluates a symbolic tensor as a constant.
+# DO NOT USE: For testing only.
+_ENABLE_MAYBE_SET_STATIC_SHAPE = True
+
+
+def maybe_set_static_shape(tensor, shape):  # pylint: disable=invalid-name
+  """Sets the shape of `tensor` to the `shape`'s constant value, if inferrable.
+
+  This is a temporary workaround to fix shape inference across functional op
+  boundaries. E.g.
+
+  ```python
+  shape = tf.constant([3])
+  @tf.function
+  def f():
+    u = tf.random_uniform(shape)
+    return u
+  ```
+
+  If we were to rely solely on C++ shape inference, the shape of `u` inside
+  `f` would be unknown because C++ shape inference is not aware of the outer
+  graph and all it sees is a Placeholder node when backtracing the captured
+  tensor for `shape`. `maybe_set_static_shape` computes the static shape value
+  of `shape` by traversing the `FuncGraph` boundaries and sets the correct
+  shape.
+
+  A longer term solution would be to fix C++ shape inference.
 
   Args:
-    tensor: a symbolic Tensor.
-
-  Returns:
-    ndarray if the evaluation succeeds, or None if it fails.
+    tensor: A tensor.
+    shape: A shape tensor.
   """
-  # pylint: disable=protected-access
-  with tensor.graph._c_graph.get() as c_graph:
-    return c_api.TF_TryEvaluateConstant_wrapper(c_graph, tensor._as_tf_output())
-  # pylint: enable=protected-access
+  if (_ENABLE_MAYBE_SET_STATIC_SHAPE and not context.executing_eagerly() and
+      ops.get_default_graph().building_function and
+      not tensor.shape.is_fully_defined() and is_tensor(shape)):
+    shape = shape_tensor(shape)
+    const_shape = constant_value_as_shape(shape)
+    tensor.set_shape(const_shape)

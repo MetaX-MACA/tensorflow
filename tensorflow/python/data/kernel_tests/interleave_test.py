@@ -13,34 +13,33 @@
 # limitations under the License.
 # ==============================================================================
 """Tests for `tf.data.Dataset.interleave()`."""
+from __future__ import absolute_import
+from __future__ import division
+from __future__ import print_function
+
 import multiprocessing
 import os
 
 from absl.testing import parameterized
 import numpy as np
 
-from tensorflow.python.data.experimental.ops import testing
-from tensorflow.python.data.kernel_tests import checkpoint_test_base
 from tensorflow.python.data.kernel_tests import test_base
 from tensorflow.python.data.ops import dataset_ops
-from tensorflow.python.data.ops import options as options_lib
-from tensorflow.python.framework import combinations
 from tensorflow.python.framework import errors
 from tensorflow.python.framework import sparse_tensor
+from tensorflow.python.framework import test_util
 from tensorflow.python.ops import array_ops
-from tensorflow.python.ops import math_ops
 from tensorflow.python.ops import sparse_ops
 from tensorflow.python.platform import test
 
 
-def _interleave(lists, cycle_length, block_length, num_parallel_calls=None):
+def _interleave(lists, cycle_length, block_length):
   """Reference implementation of interleave used for testing.
 
   Args:
     lists: a list of lists to interleave
     cycle_length: the length of the interleave cycle
     block_length: the length of the interleave block
-    num_parallel_calls: the number of parallel calls
 
   Yields:
     Elements of `lists` interleaved in the order determined by `cycle_length`
@@ -54,21 +53,8 @@ def _interleave(lists, cycle_length, block_length, num_parallel_calls=None):
   # `open_iterators` are the iterators whose elements are currently being
   # interleaved.
   open_iterators = []
-  if cycle_length is None:
-    # The logic here needs to match interleave C++ kernels.
-    cpu_count = multiprocessing.cpu_count()
-    if hasattr(os, "sched_getaffinity"):
-      try:
-        cpu_count = len(os.sched_getaffinity(0))
-      except NotImplementedError:
-        pass
-    if num_parallel_calls is None:
-      cycle_length = cpu_count
-    elif num_parallel_calls == dataset_ops.AUTOTUNE:
-      cycle_length = (cpu_count + 2) // 3
-    else:
-      cycle_length = min(num_parallel_calls, cpu_count)
-
+  if cycle_length == dataset_ops.AUTOTUNE:
+    cycle_length = multiprocessing.cpu_count()
   for i in range(cycle_length):
     if all_iterators:
       open_iterators.append(all_iterators.pop(0))
@@ -106,47 +92,29 @@ def _repeat(values, count):
   return [[value] * value for value in np.tile(values, count)]
 
 
+@test_util.run_all_in_graph_and_eager_modes
 class InterleaveTest(test_base.DatasetTestBase, parameterized.TestCase):
 
-  @combinations.generate(
-      combinations.times(
-          test_base.default_test_combinations(),
-          combinations.combine(
-              input_values=[[4, 5, 6]],
-              cycle_length=1,
-              block_length=1,
-              expected_elements=[[
-                  4, 4, 4, 4, 5, 5, 5, 5, 5, 6, 6, 6, 6, 6, 6, 4, 4, 4, 4, 5, 5,
-                  5, 5, 5, 6, 6, 6, 6, 6, 6
-              ]]) + combinations.combine(
-                  input_values=[[4, 5, 6]],
-                  cycle_length=2,
-                  block_length=1,
-                  expected_elements=[[
-                      4, 5, 4, 5, 4, 5, 4, 5, 5, 6, 6, 4, 6, 4, 6, 4, 6, 4, 6,
-                      5, 6, 5, 6, 5, 6, 5, 6, 5, 6, 6
-                  ]]) + combinations.combine(
-                      input_values=[[4, 5, 6]],
-                      cycle_length=2,
-                      block_length=3,
-                      expected_elements=[[
-                          4, 4, 4, 5, 5, 5, 4, 5, 5, 6, 6, 6, 4, 4, 4, 6, 6, 6,
-                          4, 5, 5, 5, 6, 6, 6, 5, 5, 6, 6, 6
-                      ]]) + combinations.combine(
-                          input_values=[[4, 5, 6]],
-                          cycle_length=7,
-                          block_length=2,
-                          expected_elements=[[
-                              4, 4, 5, 5, 6, 6, 4, 4, 5, 5, 6, 6, 4, 4, 5, 5, 6,
-                              6, 4, 4, 5, 5, 6, 6, 5, 6, 6, 5, 6, 6
-                          ]]) +
-          combinations.combine(
-              input_values=[[4, 0, 6]],
-              cycle_length=2,
-              block_length=1,
-              expected_elements=[[
-                  4, 4, 6, 4, 6, 4, 6, 6, 4, 6, 4, 6, 4, 4, 6, 6, 6, 6, 6, 6
-              ]])))
+  @parameterized.named_parameters(
+      ("1", [4, 5, 6], 1, 1, [
+          4, 4, 4, 4, 5, 5, 5, 5, 5, 6, 6, 6, 6, 6, 6, 4, 4, 4, 4, 5, 5, 5, 5,
+          5, 6, 6, 6, 6, 6, 6
+      ]),
+      ("2", [4, 5, 6], 2, 1, [
+          4, 5, 4, 5, 4, 5, 4, 5, 5, 6, 6, 4, 6, 4, 6, 4, 6, 4, 6, 5, 6, 5, 6,
+          5, 6, 5, 6, 5, 6, 6
+      ]),
+      ("3", [4, 5, 6], 2, 3, [
+          4, 4, 4, 5, 5, 5, 4, 5, 5, 6, 6, 6, 4, 4, 4, 6, 6, 6, 4, 5, 5, 5, 6,
+          6, 6, 5, 5, 6, 6, 6
+      ]),
+      ("4", [4, 5, 6], 7, 2, [
+          4, 4, 5, 5, 6, 6, 4, 4, 5, 5, 6, 6, 4, 4, 5, 5, 6, 6, 4, 4, 5, 5, 6,
+          6, 5, 6, 6, 5, 6, 6
+      ]),
+      ("5", [4, 0, 6], 2, 1,
+       [4, 4, 6, 4, 6, 4, 6, 6, 4, 6, 4, 6, 4, 4, 6, 6, 6, 6, 6, 6]),
+  )
   def testPythonImplementation(self, input_values, cycle_length, block_length,
                                expected_elements):
     input_lists = _repeat(input_values, 2)
@@ -156,35 +124,28 @@ class InterleaveTest(test_base.DatasetTestBase, parameterized.TestCase):
                                        block_length)):
       self.assertEqual(expected, produced)
 
-  @combinations.generate(
-      combinations.times(
-          test_base.default_test_combinations(),
-          combinations.combine(
-              input_values=[np.int64([4, 5, 6])],
-              cycle_length=1,
-              block_length=3,
-              num_parallel_calls=[None, 1]) + combinations.combine(
-                  input_values=[np.int64([4, 5, 6])],
-                  cycle_length=2,
-                  block_length=[1, 3],
-                  num_parallel_calls=[None, 1, 2]) + combinations.combine(
-                      input_values=[np.int64([4, 5, 6])],
-                      cycle_length=7,
-                      block_length=2,
-                      num_parallel_calls=[None, 1, 3, 5, 7]) +
-          combinations.combine(
-              input_values=[np.int64([4, 5, 6, 7])],
-              cycle_length=None,
-              block_length=3,
-              num_parallel_calls=[None, 1]) + combinations.combine(
-                  input_values=[np.int64([]), np.int64([0, 0, 0])],
-                  cycle_length=2,
-                  block_length=3,
-                  num_parallel_calls=[None]) + combinations.combine(
-                      input_values=[np.int64([4, 0, 6])],
-                      cycle_length=2,
-                      block_length=3,
-                      num_parallel_calls=[None, 1, 2])))
+  @parameterized.named_parameters(
+      ("1", np.int64([4, 5, 6]), 1, 3, None),
+      ("2", np.int64([4, 5, 6]), 1, 3, 1),
+      ("3", np.int64([4, 5, 6]), 2, 1, None),
+      ("4", np.int64([4, 5, 6]), 2, 1, 1),
+      ("5", np.int64([4, 5, 6]), 2, 1, 2),
+      ("6", np.int64([4, 5, 6]), 2, 3, None),
+      ("7", np.int64([4, 5, 6]), 2, 3, 1),
+      ("8", np.int64([4, 5, 6]), 2, 3, 2),
+      ("9", np.int64([4, 5, 6]), 7, 2, None),
+      ("10", np.int64([4, 5, 6]), 7, 2, 1),
+      ("11", np.int64([4, 5, 6]), 7, 2, 3),
+      ("12", np.int64([4, 5, 6]), 7, 2, 5),
+      ("13", np.int64([4, 5, 6]), 7, 2, 7),
+      ("14", np.int64([4, 5, 6]), dataset_ops.AUTOTUNE, 3, None),
+      ("15", np.int64([4, 5, 6]), dataset_ops.AUTOTUNE, 3, 1),
+      ("16", np.int64([]), 2, 3, None),
+      ("17", np.int64([0, 0, 0]), 2, 3, None),
+      ("18", np.int64([4, 0, 6]), 2, 3, None),
+      ("19", np.int64([4, 0, 6]), 2, 3, 1),
+      ("20", np.int64([4, 0, 6]), 2, 3, 2),
+  )
   def testInterleaveDataset(self, input_values, cycle_length, block_length,
                             num_parallel_calls):
     count = 2
@@ -194,27 +155,25 @@ class InterleaveTest(test_base.DatasetTestBase, parameterized.TestCase):
             cycle_length, block_length, num_parallel_calls)
     expected_output = [
         element for element in _interleave(
-            _repeat(input_values, count), cycle_length, block_length,
-            num_parallel_calls)
+            _repeat(input_values, count), cycle_length, block_length)
     ]
     self.assertDatasetProduces(dataset, expected_output)
 
-  @combinations.generate(
-      combinations.times(
-          test_base.default_test_combinations(),
-          combinations.combine(
-              input_values=[np.float32([1., np.nan, 2., np.nan, 3.])],
-              cycle_length=1,
-              block_length=3,
-              num_parallel_calls=[None, 1]) + combinations.combine(
-                  input_values=[np.float32([1., np.nan, 2., np.nan, 3.])],
-                  cycle_length=2,
-                  block_length=[1, 3],
-                  num_parallel_calls=[None, 1, 2]) + combinations.combine(
-                      input_values=[np.float32([1., np.nan, 2., np.nan, 3.])],
-                      cycle_length=7,
-                      block_length=2,
-                      num_parallel_calls=[None, 1, 3, 5, 7])))
+  @parameterized.named_parameters(
+      ("1", np.float32([1., np.nan, 2., np.nan, 3.]), 1, 3, None),
+      ("2", np.float32([1., np.nan, 2., np.nan, 3.]), 1, 3, 1),
+      ("3", np.float32([1., np.nan, 2., np.nan, 3.]), 2, 1, None),
+      ("4", np.float32([1., np.nan, 2., np.nan, 3.]), 2, 1, 1),
+      ("5", np.float32([1., np.nan, 2., np.nan, 3.]), 2, 1, 2),
+      ("6", np.float32([1., np.nan, 2., np.nan, 3.]), 2, 3, None),
+      ("7", np.float32([1., np.nan, 2., np.nan, 3.]), 2, 3, 1),
+      ("8", np.float32([1., np.nan, 2., np.nan, 3.]), 2, 3, 2),
+      ("9", np.float32([1., np.nan, 2., np.nan, 3.]), 7, 2, None),
+      ("10", np.float32([1., np.nan, 2., np.nan, 3.]), 7, 2, 1),
+      ("11", np.float32([1., np.nan, 2., np.nan, 3.]), 7, 2, 3),
+      ("12", np.float32([1., np.nan, 2., np.nan, 3.]), 7, 2, 5),
+      ("13", np.float32([1., np.nan, 2., np.nan, 3.]), 7, 2, 7),
+  )
   def testInterleaveDatasetError(self, input_values, cycle_length, block_length,
                                  num_parallel_calls):
     dataset = dataset_ops.Dataset.from_tensor_slices(input_values).map(
@@ -232,7 +191,6 @@ class InterleaveTest(test_base.DatasetTestBase, parameterized.TestCase):
     with self.assertRaises(errors.OutOfRangeError):
       self.evaluate(get_next())
 
-  @combinations.generate(test_base.default_test_combinations())
   def testInterleaveSparse(self):
 
     def _map_fn(i):
@@ -255,30 +213,20 @@ class InterleaveTest(test_base.DatasetTestBase, parameterized.TestCase):
     with self.assertRaises(errors.OutOfRangeError):
       self.evaluate(get_next())
 
-  @combinations.generate(
-      combinations.times(
-          test_base.default_test_combinations(),
-          combinations.combine(
-              input_values=[np.int64([4, 5, 6])],
-              cycle_length=1,
-              block_length=3,
-              num_parallel_calls=1) + combinations.combine(
-                  input_values=[np.int64([4, 5, 6])],
-                  cycle_length=2,
-                  block_length=[1, 3],
-                  num_parallel_calls=[1, 2]) + combinations.combine(
-                      input_values=[np.int64([4, 5, 6])],
-                      cycle_length=7,
-                      block_length=2,
-                      num_parallel_calls=[1, 3, 5, 7]) + combinations.combine(
-                          input_values=[np.int64([4, 5, 6, 7])],
-                          cycle_length=None,
-                          block_length=3,
-                          num_parallel_calls=1) + combinations.combine(
-                              input_values=[np.int64([4, 0, 6])],
-                              cycle_length=2,
-                              block_length=3,
-                              num_parallel_calls=[1, 2])))
+  @parameterized.named_parameters(
+      ("1", np.int64([4, 5, 6]), 1, 3, 1),
+      ("2", np.int64([4, 5, 6]), 2, 1, 1),
+      ("3", np.int64([4, 5, 6]), 2, 1, 2),
+      ("4", np.int64([4, 5, 6]), 2, 3, 1),
+      ("5", np.int64([4, 5, 6]), 2, 3, 2),
+      ("6", np.int64([4, 5, 6]), 7, 2, 1),
+      ("7", np.int64([4, 5, 6]), 7, 2, 3),
+      ("8", np.int64([4, 5, 6]), 7, 2, 5),
+      ("9", np.int64([4, 5, 6]), 7, 2, 7),
+      ("10", np.int64([4, 5, 6]), dataset_ops.AUTOTUNE, 3, 1),
+      ("11", np.int64([4, 0, 6]), 2, 3, 1),
+      ("12", np.int64([4, 0, 6]), 2, 3, 2),
+  )
   def testSloppyInterleaveDataset(self, input_values, cycle_length,
                                   block_length, num_parallel_calls):
     count = 2
@@ -286,13 +234,12 @@ class InterleaveTest(test_base.DatasetTestBase, parameterized.TestCase):
         count).interleave(
             lambda x: dataset_ops.Dataset.from_tensors(x).repeat(x),
             cycle_length, block_length, num_parallel_calls)
-    options = options_lib.Options()
-    options.deterministic = False
+    options = dataset_ops.Options()
+    options.experimental_deterministic = False
     dataset = dataset.with_options(options)
     expected_output = [
         element for element in _interleave(
-            _repeat(input_values, count), cycle_length, block_length,
-            num_parallel_calls)
+            _repeat(input_values, count), cycle_length, block_length)
     ]
     get_next = self.getNext(dataset)
     actual_output = []
@@ -300,7 +247,6 @@ class InterleaveTest(test_base.DatasetTestBase, parameterized.TestCase):
       actual_output.append(self.evaluate(get_next()))
     self.assertAllEqual(expected_output.sort(), actual_output.sort())
 
-  @combinations.generate(test_base.default_test_combinations())
   def testInterleaveMap(self):
     dataset = dataset_ops.Dataset.range(100)
 
@@ -313,7 +259,6 @@ class InterleaveTest(test_base.DatasetTestBase, parameterized.TestCase):
 
     self.assertDatasetProduces(dataset, [4 * x for x in range(100)])
 
-  @combinations.generate(test_base.default_test_combinations())
   def testParallelInterleaveCached(self):
     dataset = dataset_ops.Dataset.range(5)
     dataset = dataset.cache(os.path.join(self.get_temp_dir(), "cache_dir"))
@@ -324,133 +269,6 @@ class InterleaveTest(test_base.DatasetTestBase, parameterized.TestCase):
     dataset = dataset.interleave(
         interleave_fn, cycle_length=2, num_parallel_calls=2)
     self.assertDatasetProduces(dataset, list(range(5)))
-
-  @combinations.generate(
-      combinations.times(
-          test_base.default_test_combinations(),
-          combinations.combine(
-              local_determinism=[None, True, False],
-              global_determinism=[True, False])))
-  def testDeterminismConfiguration(self, local_determinism, global_determinism):
-    expect_determinism = local_determinism or (local_determinism is None and
-                                               global_determinism)
-    elements = list(range(1000))
-
-    def dataset_fn(delay_ms):
-
-      def interleave_fn(x):
-        ds = dataset_ops.Dataset.from_tensors(x)
-        if math_ops.equal(x, 0):
-          ds = ds.apply(testing.sleep(delay_ms * 1000))
-        else:
-          ds = ds.apply(testing.sleep(0))
-        return ds
-
-      dataset = dataset_ops.Dataset.from_tensor_slices(elements)
-      dataset = dataset.interleave(
-          interleave_fn,
-          cycle_length=10,
-          num_parallel_calls=10,
-          deterministic=local_determinism)
-      opts = options_lib.Options()
-      opts.deterministic = global_determinism
-      dataset = dataset.with_options(opts)
-      return dataset
-
-    self.checkDeterminism(dataset_fn, expect_determinism, elements)
-
-  @combinations.generate(
-      combinations.times(test_base.default_test_combinations(),
-                         combinations.combine(num_parallel_calls=[None, 1])))
-  def testName(self, num_parallel_calls):
-
-    def fn(x):
-      return dataset_ops.Dataset.from_tensors(x)
-
-    dataset = dataset_ops.Dataset.from_tensors(42).interleave(
-        fn, num_parallel_calls=num_parallel_calls, name="interleave")
-    self.assertDatasetProduces(dataset, [42])
-
-  @combinations.generate(
-      combinations.times(test_base.default_test_combinations(),
-                         combinations.combine(num_parallel_calls=[None, 1])))
-  def testMapFuncMustReturnDataset(self, num_parallel_calls):
-
-    def map_fn(x):
-      return [x]
-
-    with self.assertRaisesRegex(
-        TypeError, "The `map_func` argument must return a `Dataset` object."):
-      dataset_ops.Dataset.from_tensors(42).interleave(
-          map_fn, num_parallel_calls=num_parallel_calls)
-
-
-class InterleaveCheckpointTest(
-    checkpoint_test_base.CheckpointTestBase, parameterized.TestCase
-):
-
-  @combinations.generate(
-      combinations.times(
-          test_base.default_test_combinations(),
-          checkpoint_test_base.default_test_combinations(),
-          combinations.combine(
-              symbolic_checkpoint=[False, True],
-              cycle_length=2,
-              block_length=[1, 3],
-              num_parallel_calls=[None, 1, 2])))
-  def test(self, verify_fn, symbolic_checkpoint, cycle_length, block_length,
-           num_parallel_calls):
-
-    num_repeats = 2
-    input_values = np.array([2, 3], dtype=np.int64)
-
-    def _build_dataset():
-      dataset = dataset_ops.Dataset.from_tensor_slices(input_values)
-      dataset = dataset.repeat(num_repeats)
-      dataset = dataset.interleave(
-          lambda x: dataset_ops.Dataset.from_tensors(x).repeat(x), cycle_length,
-          block_length, num_parallel_calls)
-      options = options_lib.Options()
-      options.experimental_symbolic_checkpoint = symbolic_checkpoint
-      dataset = dataset.with_options(options)
-      return dataset
-
-    num_outputs = np.sum(input_values) * num_repeats
-    verify_fn(self, _build_dataset, num_outputs)
-
-  @combinations.generate(
-      combinations.times(test_base.default_test_combinations(),
-                         checkpoint_test_base.default_test_combinations(),
-                         combinations.combine(num_parallel_calls=[None, 2])))
-  def testNested(self, verify_fn, num_parallel_calls):
-
-    def build_ds():
-
-      inner_ds = dataset_ops.Dataset.from_tensor_slices(range(10))
-      ds = dataset_ops.Dataset.from_tensors(inner_ds).repeat(10)
-      return ds.interleave(
-          lambda x: x, cycle_length=5, num_parallel_calls=num_parallel_calls)
-
-    verify_fn(self, build_ds, num_outputs=100)
-
-  @combinations.generate(
-      combinations.times(test_base.default_test_combinations(),
-                         checkpoint_test_base.default_test_combinations()))
-  def testSparse(self, verify_fn):
-
-    def _map_fn(i):
-      return sparse_tensor.SparseTensorValue(
-          indices=[[0, 0], [1, 1]], values=(i * [1, -1]), dense_shape=[2, 2])
-
-    def _interleave_fn(x):
-      return dataset_ops.Dataset.from_tensor_slices(
-          sparse_ops.sparse_to_dense(x.indices, x.dense_shape, x.values))
-
-    def _build_dataset():
-      return dataset_ops.Dataset.range(10).map(_map_fn).interleave(
-          _interleave_fn, cycle_length=1)
-
-    verify_fn(self, _build_dataset, num_outputs=20)
 
 
 if __name__ == "__main__":

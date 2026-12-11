@@ -44,7 +44,7 @@ struct BucketizeFunctor<CPUDevice, T> {
       output(i) = first_bigger_it - boundaries_vector.begin();
     }
 
-    return OkStatus();
+    return Status::OK();
   }
 };
 
@@ -67,10 +67,8 @@ class BucketizeOp : public OpKernel {
     OP_REQUIRES_OK(context, context->allocate_output(0, input_tensor.shape(),
                                                      &output_tensor));
     auto output = output_tensor->template flat<int32>();
-    if (input.size() > 0) {
-      OP_REQUIRES_OK(context, functor::BucketizeFunctor<Device, T>::Compute(
-                                  context, input, boundaries_, output));
-    }
+    OP_REQUIRES_OK(context, functor::BucketizeFunctor<Device, T>::Compute(
+                                context, input, boundaries_, output));
   }
 
  private:
@@ -83,7 +81,7 @@ class BucketizeOp : public OpKernel {
       BucketizeOp<CPUDevice, T>);
 
 REGISTER_KERNEL(int32);
-REGISTER_KERNEL(int64_t);
+REGISTER_KERNEL(int64);
 REGISTER_KERNEL(float);
 REGISTER_KERNEL(double);
 #undef REGISTER_KERNEL
@@ -95,7 +93,7 @@ REGISTER_KERNEL(double);
       BucketizeOp<GPUDevice, T>);
 
 REGISTER_KERNEL(int32);
-REGISTER_KERNEL(int64_t);
+REGISTER_KERNEL(int64);
 REGISTER_KERNEL(float);
 REGISTER_KERNEL(double);
 #undef REGISTER_KERNEL

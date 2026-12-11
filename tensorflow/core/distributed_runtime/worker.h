@@ -23,13 +23,13 @@ limitations under the License.
 #include "tensorflow/core/distributed_runtime/recent_request_ids.h"
 #include "tensorflow/core/distributed_runtime/session_mgr.h"
 #include "tensorflow/core/distributed_runtime/worker_interface.h"
-#include "tensorflow/core/framework/cancellation.h"
 
 namespace tensorflow {
 
+class CancellationManager;
 class Device;
 struct WorkerEnv;
-class WorkerSession;
+struct WorkerSession;
 
 // A TensorFlow Worker runs registered graphs and supports worker-to-worker
 // Tensor transfer.
@@ -45,8 +45,8 @@ class Worker : public WorkerInterface {
   Worker(WorkerEnv* env);
   virtual ~Worker() {}
 
-  void GetStatusAsync(CallOptions* opts, const GetStatusRequest* request,
-                      GetStatusResponse* response, bool fail_fast,
+  void GetStatusAsync(const GetStatusRequest* request,
+                      GetStatusResponse* response,
                       StatusCallback done) override;
 
   void CreateWorkerSessionAsync(const CreateWorkerSessionRequest* request,
@@ -115,7 +115,7 @@ class Worker : public WorkerInterface {
   Status PrepareRecvTensor(const Rendezvous::ParsedKey& parsed,
                            Device** src_dev);
 
-  void AbortStep(int64_t);
+  void AbortStep(int64);
 
  private:
   PartialRunMgr partial_run_mgr_;

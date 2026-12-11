@@ -1,16 +1,15 @@
 package(
-    # copybara:uncomment default_applicable_licenses = ["//tensorflow:license"],
     default_visibility = ["//tensorflow:internal"],
-    licenses = ["notice"],
+    licenses = ["notice"],  # Apache 2.0
 )
 
 py_binary(
     name = "label_image",
     srcs = ["label_image.py"],
     main = "label_image.py",
-    python_version = "PY3",
-    srcs_version = "PY3",
+    python_version = "PY2",
+    srcs_version = "PY2AND3",
     deps = [
-        "//tensorflow:tensorflow_py",
+        "//tensorflow/lite/python:lite",
     ],
 )

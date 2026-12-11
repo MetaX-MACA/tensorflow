@@ -19,27 +19,13 @@ limitations under the License.
 #include "tensorflow/compiler/tf2xla/shape_util.h"
 #include "tensorflow/compiler/tf2xla/xla_helpers.h"
 #include "tensorflow/compiler/tf2xla/xla_op_registry.h"
-#include "tensorflow/compiler/xla/client/lib/slicing.h"
 #include "tensorflow/compiler/xla/client/xla_builder.h"
 #include "tensorflow/compiler/xla/literal.h"
 #include "tensorflow/core/framework/kernel_def_builder.h"
 #include "tensorflow/core/framework/types.h"
-#include "tensorflow/core/kernels/resource_variable_util.h"
-#include "tensorflow/core/kernels/scatter_nd_util.h"
 
 namespace tensorflow {
 namespace {
-
-Status ValidateAssignUpdateVariableOpShapes(XlaOpKernelContext* ctx) {
-  DataType variable_dtype;
-  TensorShape variable_shape;
-  TensorShape value_shape = ctx->InputShape(1);
-  TF_RETURN_IF_ERROR(
-      ctx->GetVariableTypeAndShape(0, &variable_dtype, &variable_shape));
-  TF_RETURN_IF_ERROR(
-      ValidateAssignUpdateVariableOpShapes(variable_shape, value_shape));
-  return OkStatus();
-}
 
 class VarIsInitializedOp : public XlaOpKernel {
  public:
@@ -72,8 +58,7 @@ class VariableShapeOp : public XlaOpKernel {
  private:
   DataType out_dtype_;
 };
-REGISTER_XLA_OP(Name("VariableShape").CompilationOnly().IsMetadataOp(),
-                VariableShapeOp);
+REGISTER_XLA_OP(Name("VariableShape").IsMetadataOp(), VariableShapeOp);
 
 class ReadVariableOp : public XlaOpKernel {
  public:
@@ -111,7 +96,6 @@ class AssignAddVariableOp : public XlaOpKernel {
     xla::XlaOp handle;
     OP_REQUIRES_OK(ctx,
                    ctx->ReadVariableInput(0, type, /*shape=*/nullptr, &handle));
-    OP_REQUIRES_OK(ctx, ValidateAssignUpdateVariableOpShapes(ctx));
     handle = xla::Add(handle, ctx->Input(1));
     OP_REQUIRES_OK(ctx, ctx->AssignVariable(0, type, handle));
   }
@@ -128,7 +112,6 @@ class AssignSubVariableOp : public XlaOpKernel {
     xla::XlaOp handle;
     OP_REQUIRES_OK(ctx,
                    ctx->ReadVariableInput(0, type, /*shape=*/nullptr, &handle));
-    OP_REQUIRES_OK(ctx, ValidateAssignUpdateVariableOpShapes(ctx));
     handle = xla::Sub(handle, ctx->Input(1));
     OP_REQUIRES_OK(ctx, ctx->AssignVariable(0, type, handle));
   }
@@ -139,24 +122,27 @@ REGISTER_XLA_OP(
 
 class ResourceGatherOp : public XlaOpKernel {
  public:
-  explicit ResourceGatherOp(OpKernelConstruction* ctx) : XlaOpKernel(ctx) {
-    OP_REQUIRES_OK(ctx, ctx->GetAttr("batch_dims", &batch_dims_));
-  }
+  explicit ResourceGatherOp(OpKernelConstruction* ctx) : XlaOpKernel(ctx) {}
   void Compile(XlaOpKernelContext* ctx) override {
+    xla::XlaBuilder* builder = ctx->builder();
+
     DataType type = ctx->expected_output_dtype(0);
 
-    TensorShape input_shape;
-    xla::XlaOp input;
-    OP_REQUIRES_OK(ctx, ctx->ReadVariableInput(0, type, &input_shape, &input));
+    TensorShape resource_shape;
+    xla::XlaOp resource_handle;
+    OP_REQUIRES_OK(ctx, ctx->ReadVariableInput(0, type, &resource_shape,
+                                               &resource_handle));
 
+    auto indices = ctx->Input(1);
+    auto indices_shape = ctx->InputShape(1);
+    DataType index_type = ctx->input_type(1);
     xla::XlaOp gather;
-    OP_REQUIRES_OK(ctx, XlaGatherWithBatchDimsOpImpl(ctx, input, input_shape,
-                                                     batch_dims_, &gather));
+    OP_REQUIRES_OK(
+        ctx, XlaGather(resource_handle, resource_shape, indices, indices_shape,
+                       /*axis=*/0, /*indices_are_nd=*/false, type, index_type,
+                       builder, &gather));
     ctx->SetOutput(0, gather);
   }
-
- private:
-  int32 batch_dims_;
 };
 REGISTER_XLA_OP(Name("ResourceGather"), ResourceGatherOp);
 
@@ -179,20 +165,15 @@ class ResourceScatterOp : public XlaOpKernel {
     xla::XlaOp var_value;
     OP_REQUIRES_OK(
         context, context->ReadVariableInput(0, dtype, &var_shape, &var_value));
-    // This check is only required for ScatterNdOps.
-    if (indices_are_vectors_) {
-      OP_REQUIRES_OK(context, ValidateScatterNdUpdateShape(
-                                  var_shape, context->InputShape(1),
-                                  context->InputShape(2)));
-    }
 
     const xla::XlaOp indices = context->Input(1);
     const xla::XlaOp updates = context->Input(2);
 
     auto result = XlaScatter(var_value, updates, indices, indices_are_vectors_,
-                             /*indices_are_sorted=*/false, combiner_, builder);
+                             combiner_, builder);
     OP_REQUIRES_OK(context, result.status());
-    OP_REQUIRES_OK(context, context->AssignVariable(0, dtype, result.value()));
+    OP_REQUIRES_OK(context,
+                   context->AssignVariable(0, dtype, result.ValueOrDie()));
   }
 
  private:

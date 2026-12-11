@@ -16,138 +16,35 @@ limitations under the License.
 #ifndef TENSORFLOW_COMPILER_XLA_CLIENT_XLA_BUILDER_H_
 #define TENSORFLOW_COMPILER_XLA_CLIENT_XLA_BUILDER_H_
 
-#include <cstdint>
-#include <deque>
-#include <functional>
 #include <map>
-#include <memory>
-#include <optional>
-#include <ostream>
 #include <string>
 #include <type_traits>
 #include <utility>
-#include <vector>
 
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
-#include "absl/functional/function_ref.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "tensorflow/compiler/xla/client/padding.h"
 #include "tensorflow/compiler/xla/client/xla_computation.h"
 #include "tensorflow/compiler/xla/comparison_util.h"
-#include "tensorflow/compiler/xla/hlo/ir/dynamic_parameter_binding.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_input_output_alias_config.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_opcode.h"
 #include "tensorflow/compiler/xla/literal.h"
 #include "tensorflow/compiler/xla/literal_util.h"
+#include "tensorflow/compiler/xla/service/dynamic_parameter_binding.h"
 #include "tensorflow/compiler/xla/service/hlo.pb.h"
+#include "tensorflow/compiler/xla/service/hlo_opcode.h"
 #include "tensorflow/compiler/xla/shape_util.h"
+#include "tensorflow/compiler/xla/status_macros.h"
 #include "tensorflow/compiler/xla/statusor.h"
+#include "tensorflow/compiler/xla/types.h"
 #include "tensorflow/compiler/xla/xla_data.pb.h"
-#include "tensorflow/tsl/platform/stacktrace.h"
+#include "tensorflow/core/platform/macros.h"
+#include "tensorflow/core/platform/stacktrace.h"
+#include "tensorflow/core/platform/types.h"
 
 namespace xla {
 
 class XlaBuilder;
-class XlaOp;
-class HloInstruction;
-
-namespace internal {
-
-struct XlaBuilderFriend {
-  static XlaOp BuildAddDependency(XlaBuilder* builder, XlaOp operand,
-                                  XlaOp token, const Shape& shape);
-
-  static std::pair<XlaOp, int64_t> BuildAsyncStart(
-      XlaBuilder* builder, absl::Span<const XlaOp> operands,
-      std::string execution_thread, int64_t group_id,
-      const XlaComputation& called_computation, const Shape& shape);
-  static std::pair<XlaOp, int64_t> BuildAsyncStart(
-      XlaBuilder* builder, absl::Span<const XlaOp> operands,
-      std::string execution_thread, const XlaComputation& called_computation,
-      const Shape& shape);
-  static XlaOp BuildAsyncUpdate(XlaBuilder* builder, const XlaOp operands,
-                                std::string execution_thread, int64_t group_id,
-                                int64_t called_computation, const Shape& shape);
-  static XlaOp BuildAsyncUpdate(XlaBuilder* builder, const XlaOp operands,
-                                std::string execution_thread,
-                                int64_t called_computation, const Shape& shape);
-  static XlaOp BuildAsyncDone(XlaBuilder* builder, const XlaOp operands,
-                              std::string execution_thread, int64_t group_id,
-                              int64_t called_computation, const Shape& shape);
-  static XlaOp BuildAsyncDone(XlaBuilder* builder, const XlaOp operands,
-                              std::string execution_thread,
-                              int64_t called_computation, const Shape& shape);
-
-  static XlaOp BuildAllGatherStart(
-      XlaBuilder* builder, XlaOp operand, int64_t all_gather_dimension,
-      int64_t shard_count, absl::Span<const ReplicaGroup> replica_groups = {},
-      const std::optional<ChannelHandle>& channel_id = std::nullopt,
-      const std::optional<Layout>& layout = std::nullopt,
-      const std::optional<bool> use_global_device_ids = std::nullopt);
-  static XlaOp BuildAllGatherDone(XlaBuilder* builder, const XlaOp operands,
-                                  const Shape& shape);
-
-  static XlaOp BuildAllReduceStart(
-      XlaBuilder* builder, XlaOp operand, const XlaComputation& computation,
-      absl::Span<const ReplicaGroup> replica_groups = {},
-      const std::optional<ChannelHandle>& channel_id = std::nullopt,
-      const std::optional<Shape>& layout = std::nullopt,
-      const std::optional<bool> use_global_device_ids = std::nullopt);
-  static XlaOp BuildAllReduceDone(XlaBuilder* builder, const XlaOp operands,
-                                  const Shape& shape);
-
-  static XlaOp BuildCollectivePermuteStart(
-      XlaBuilder* builder, XlaOp operand,
-      const std::vector<std::pair<int64_t, int64_t>>& source_target_pairs,
-      const std::optional<ChannelHandle>& channel_id = std::nullopt);
-  static XlaOp BuildCollectivePermuteDone(XlaBuilder* builder,
-                                          const XlaOp operands,
-                                          const Shape& shape);
-
-  static XlaOp BuildCopyStart(
-      XlaBuilder* builder, XlaOp operand,
-      std::optional<int> cross_program_prefetch_index = std::nullopt);
-  static XlaOp BuildCopyDone(XlaBuilder* builder, const XlaOp operand,
-                             const Shape& shape);
-
-  static XlaOp BuildFusion(
-      XlaBuilder* builder, absl::Span<const XlaOp> operands,
-      absl::string_view fusion_kind, const XlaComputation& fused_computation,
-      absl::Span<const std::pair<ShapeIndex, std::pair<int64_t, ShapeIndex>>>
-          output_operand_aliasing = {});
-
-  static XlaOp BuildBitcast(XlaBuilder* builder, XlaOp operand,
-                            const Shape& shape);
-
-  static XlaOp BuildPartitionId(XlaBuilder* builder, const Shape& shape);
-
-  static XlaOp BuildSend(XlaBuilder* builder, XlaOp operand, XlaOp token,
-                         const ChannelHandle& handle, bool is_host_transfer);
-  static XlaOp BuildSendDone(XlaBuilder* builder, XlaOp operand,
-                             const ChannelHandle& handle,
-                             bool is_host_transfer);
-
-  static XlaOp BuildRecv(XlaBuilder* builder, XlaOp token, const Shape& shape,
-                         const ChannelHandle& handle, bool is_host_transfer);
-  static XlaOp BuildRecvDone(XlaBuilder* builder, XlaOp token,
-                             const Shape& shape, const ChannelHandle& handle,
-                             bool is_host_transfer);
-
-  static XlaOp BuildDomain(XlaBuilder* builder, XlaOp operand,
-                           const OpSharding entry, const OpSharding exit,
-                           const Shape& shape);
-
-  static XlaOp BuildRngGetAndUpdateState(XlaBuilder* builder, int64_t delta,
-                                         const Shape& shape);
-
-  static HloInstructionProto* GetInstruction(XlaOp op);
-  static HloInstructionProto* GetInstructionByHandle(XlaBuilder* builder,
-                                                     int64_t handle);
-};
-
-}  // namespace internal
 
 // This represents an instruction that has been enqueued using the XlaBuilder.
 // This is used to pass to subsequent computations that depends upon the
@@ -181,29 +78,26 @@ class XlaOp {
   // not returned by a builder.
   bool IsUninitialized() const { return builder_ == nullptr; }
 
-  bool IsIdenticalTo(XlaOp rhs) const {
+  bool IsIdenticalTo(const XlaOp& rhs) const {
     return handle_ == rhs.handle_ && builder_ == rhs.builder_;
   }
 
-  friend std::ostream& operator<<(std::ostream& out, XlaOp op) {
+  friend std::ostream& operator<<(std::ostream& out, const XlaOp& op) {
     out << op.handle();
     return out;
   }
 
  private:
   explicit XlaOp(XlaBuilder* builder) : handle_(-1), builder_(builder) {}
-  XlaOp(int64_t handle, XlaBuilder* builder)
+  XlaOp(int64 handle, XlaBuilder* builder)
       : handle_(handle), builder_(builder) {}
 
-  int64_t handle() const { return handle_; }
+  int64 handle() const { return handle_; }
 
   friend class XlaBuilder;
-  friend class ValueInference;
-  friend class MlirHloBuilder;
-  friend struct internal::XlaBuilderFriend;
 
   // < 0 means "invalid handle".
-  int64_t handle_;
+  int64 handle_;
 
   // Not owned. Non-null for any handle returned by XlaBuilder, even if the
   // handle is invalid.
@@ -211,22 +105,22 @@ class XlaOp {
 };
 
 // Arithmetic operator overloads for the XlaOp type.
-XlaOp operator-(XlaOp x);
-XlaOp operator+(XlaOp x, XlaOp y);
-XlaOp operator-(XlaOp x, XlaOp y);
-XlaOp operator*(XlaOp x, XlaOp y);
-XlaOp operator/(XlaOp x, XlaOp y);
-XlaOp operator%(XlaOp x, XlaOp y);
+XlaOp operator-(const XlaOp& x);
+XlaOp operator+(const XlaOp& x, const XlaOp& y);
+XlaOp operator-(const XlaOp& x, const XlaOp& y);
+XlaOp operator*(const XlaOp& x, const XlaOp& y);
+XlaOp operator/(const XlaOp& x, const XlaOp& y);
+XlaOp operator%(const XlaOp& x, const XlaOp& y);
 
 // Bitwise operator overloads for the XlaOp type.
-XlaOp operator~(XlaOp x);
-XlaOp operator&(XlaOp x, XlaOp y);
-XlaOp operator|(XlaOp x, XlaOp y);
-XlaOp operator^(XlaOp x, XlaOp y);
-XlaOp operator<<(XlaOp x, XlaOp y);
+XlaOp operator~(const XlaOp& x);
+XlaOp operator&(const XlaOp& x, const XlaOp& y);
+XlaOp operator|(const XlaOp& x, const XlaOp& y);
+XlaOp operator^(const XlaOp& x, const XlaOp& y);
+XlaOp operator<<(const XlaOp& x, const XlaOp& y);
 // Performs a right arithmetic shift if 'x' is a signed type, otherwise performs
 // a right logical shift.
-XlaOp operator>>(XlaOp x, XlaOp y);
+XlaOp operator>>(const XlaOp& x, const XlaOp& y);
 
 // We don't overload the relational operators (==, !=, <, <=, >, >=) because the
 // semantics might be surprising since their result types are usually 'bool'.
@@ -240,37 +134,23 @@ XlaOp operator>>(XlaOp x, XlaOp y);
 class XlaBuilder {
  public:
   // computation_name: name to use for the built computation.
-  explicit XlaBuilder(const std::string& computation_name);
+  XlaBuilder(const string& computation_name);
 
   XlaBuilder(const XlaBuilder&) = delete;
   XlaBuilder& operator=(const XlaBuilder&) = delete;
 
-  virtual ~XlaBuilder();
+  ~XlaBuilder();
 
   // Returns the computation name.
-  const std::string& name() const { return name_; }
+  const string& name() const { return name_; }
 
   // Sets OpMetadata that will be added to all instructions until cleared.
   //
   // OpMetadata is often applied to a series of XLA HLO instructions. As a
-  // result, OpMetadata is set on the computation builder. All subsequent
-  // instructions generated via this computation builder will have the same
+  // result, OpMetadata is set on the Computation Builder. All subsequent
+  // instructions generated via this Computation Builder will have the same
   // OpMetadata attached until a call to ClearOpMetadata.
   void SetOpMetadata(OpMetadata metadata) { metadata_ = std::move(metadata); }
-
-  // Swaps the passed op metadata with the ones currently set.
-  //
-  // Returns the old op metadata.
-  OpMetadata SwapOpMetadata(OpMetadata metadata) {
-    OpMetadata old_metadata = std::move(metadata_);
-    metadata_ = std::move(metadata);
-    return old_metadata;
-  }
-
-  // Similar to SetOpMetadata, but only set the metadata for the next op.
-  void SetOneShotOpMetadata(OpMetadata metadata) {
-    one_shot_metadata_ = std::move(metadata);
-  }
 
   // Clears the HloMetadata state.
   void ClearOpMetadata() { metadata_.Clear(); }
@@ -278,42 +158,12 @@ class XlaBuilder {
   // Sets an OpSharding that will be attached to all instructions until cleared.
   void SetSharding(const OpSharding& sharding) { sharding_ = sharding; }
 
-  // Sets the FrontendAttributes that will be added to all instructions until
-  // cleared.
-  //
-  // FrontendAttributes are often applied to a series of XLA HLO instructions.
-  // As a result they are set on the computation builder and all the
-  // instructions generated via the computation builder will have the same
-  // frontend attributes attached to them.
-  virtual void SetFrontendAttributes(
-      const FrontendAttributes& frontend_attributes) {
-    frontend_attributes_ = frontend_attributes;
-  }
-
-  // Swap the passed FrontendAttributes with the ones currently set.
-  //
-  // Return the old attributes.
-  FrontendAttributes SwapFrontendAttributes(
-      const FrontendAttributes& frontend_attributes) {
-    FrontendAttributes old_attributes = std::move(frontend_attributes_);
-    frontend_attributes_ = frontend_attributes;
-    return old_attributes;
-  }
-
-  // Returns the FrontendAttributes that will be attached to all instructions.
-  const FrontendAttributes& frontend_attributes() const {
-    return frontend_attributes_;
-  }
-
-  // Clears all the frontend attributes.
-  void ClearFrontendAttributes() { frontend_attributes_.Clear(); }
-
   // Clears the sharding. Ops will be sharded according to the default placement
   // policy.
-  void ClearSharding() { sharding_ = std::nullopt; }
+  void ClearSharding() { sharding_ = absl::nullopt; }
 
   // Returns the OpSharding that will be attached to all instructions.
-  const std::optional<OpSharding>& sharding() const { return sharding_; }
+  const absl::optional<OpSharding>& sharding() const { return sharding_; }
 
   // Sets the builder to a mode where it will die immediately when an error is
   // encountered, rather than producing it in a deferred fashion when Build() is
@@ -323,14 +173,14 @@ class XlaBuilder {
   }
 
   // Default dimension numbers used for a 2D convolution.
-  static constexpr int64_t kConvBatchDimension = 0;
-  static constexpr int64_t kConvFeatureDimension = 1;
-  static constexpr int64_t kConvFirstSpatialDimension = 2;
-  static constexpr int64_t kConvSecondSpatialDimension = 3;
-  static constexpr int64_t kConvKernelOutputDimension = 0;
-  static constexpr int64_t kConvKernelInputDimension = 1;
-  static constexpr int64_t kConvKernelFirstSpatialDimension = 2;
-  static constexpr int64_t kConvKernelSecondSpatialDimension = 3;
+  static constexpr int64 kConvBatchDimension = 0;
+  static constexpr int64 kConvFeatureDimension = 1;
+  static constexpr int64 kConvFirstSpatialDimension = 2;
+  static constexpr int64 kConvSecondSpatialDimension = 3;
+  static constexpr int64 kConvKernelOutputDimension = 0;
+  static constexpr int64 kConvKernelInputDimension = 1;
+  static constexpr int64 kConvKernelFirstSpatialDimension = 2;
+  static constexpr int64 kConvKernelSecondSpatialDimension = 3;
 
   // Creates a default ConvolutionDimensionNumbers. For a 2D convolution, for
   // the input operand {batch, feature, height, width} = {0, 1, 2, 3} and for
@@ -345,8 +195,7 @@ class XlaBuilder {
   // Returns a new XlaBuilder whose resultant Computation is used only by this
   // XlaBuilder. The sub-XlaBuilder has the same die_immediately_on_error
   // behavior as the parent.
-  std::unique_ptr<XlaBuilder> CreateSubBuilder(
-      const std::string& computation_name);
+  std::unique_ptr<XlaBuilder> CreateSubBuilder(const string& computation_name);
 
   // Builds the computation with the requested operations, or returns a non-ok
   // status. Note that all ops that have been enqueued will be moved to the
@@ -354,17 +203,17 @@ class XlaBuilder {
   // added operation.
   //
   // `remove_dynamic_dimensions` tells the builder whether to remove the
-  // dynamic dimensions information in all ops.
+  // dyanmic dimensions information in all ops.
   //
   // TODO(b/121223198): Delete `remove_dynamic_dimensions` and keeps the
   // dynamic dimensions information when XLA backend can handle dynamic
   // dimensions.
-  StatusOr<XlaComputation> Build(bool remove_dynamic_dimensions = false);
+  StatusOr<XlaComputation> Build(bool remove_dynamic_dimensions = true);
 
   // Overload of Build which specifies a particular root instruction for the
   // computation.
   StatusOr<XlaComputation> Build(XlaOp root,
-                                 bool remove_dynamic_dimensions = false);
+                                 bool remove_dynamic_dimensions = true);
 
   // Builds the computation with the requested operations, or notes an error in
   // the parent XlaBuilder and returns an empty computation if building failed.
@@ -380,8 +229,7 @@ class XlaBuilder {
   // compile-time constant (see `IsConstant`), returns an error.
   //
   // This will copy the needed ops/computations to the subgraph.
-  StatusOr<XlaComputation> BuildConstantSubGraph(
-      XlaOp root_op, bool dynamic_dimension_is_minus_one = false);
+  StatusOr<XlaComputation> BuildConstantSubGraph(const XlaOp& root_op);
 
   // Returns the first error that was encountered while building the
   // computation. When an error is encountered, by default we return a vacuous
@@ -396,10 +244,7 @@ class XlaBuilder {
   Status GetCurrentStatus() const;
 
   // Returns the shape of the given op.
-  StatusOr<Shape> GetShape(XlaOp op) const;
-
-  // Returns the shape of the given op.
-  virtual StatusOr<const Shape*> GetShapePtr(XlaOp op) const;
+  StatusOr<Shape> GetShape(const XlaOp& op) const;
 
   // Returns the (inferred) result for the current computation's shape. This
   // assumes the root instruction is the last added instruction.
@@ -425,7 +270,7 @@ class XlaBuilder {
 
   // A helper function that runs a function that returns a StatusOr<XlaOp> and
   // returns an XlaOp.
-  XlaOp ReportErrorOrReturn(absl::FunctionRef<StatusOr<XlaOp>()> op_creator);
+  XlaOp ReportErrorOrReturn(const std::function<StatusOr<XlaOp>()>& op_creator);
 
   // Returns true if 'operand' is a compile-time constant. A compile-time
   // constant does not depend on any parameters, or on stateful operators such
@@ -433,7 +278,7 @@ class XlaBuilder {
   //
   // This tests whether a computation is a compile-time constant without
   // evaluating the computation.
-  StatusOr<bool> IsConstant(XlaOp operand) const;
+  StatusOr<bool> IsConstant(const XlaOp& operand) const;
 
   // Sets up binding which indicates that the `target_dim_num` in the subshape
   // `target_param_index` of parameter `target_param_num` is a dynamic dimension
@@ -446,27 +291,17 @@ class XlaBuilder {
   //
   // TODO(b/119520625): Remove this API once we have more dynamic shape infra
   // ready.
-  ABSL_DEPRECATED("Use SetDimensionSize to set a dynamic dimension.")
-  Status SetDynamicBinding(int64_t dynamic_size_param_num,
+  Status SetDynamicBinding(int64 dynamic_size_param_num,
                            ShapeIndex dynamic_size_param_index,
-                           int64_t target_param_num,
-                           ShapeIndex target_param_index,
-                           int64_t target_dim_num);
+                           int64 target_param_num,
+                           ShapeIndex target_param_index, int64 target_dim_num);
 
-  // Adds a new input/output alias. Since the input/output shape information are
-  // not available until the computation is built, any eventual error in the
+  // Adds a new input/output alias. Since the input/ouput shape information are
+  // not available until the computation is built, and eventual error in the
   // arguments of this API will be detected only at computation Build() time.
-  //
-  // Note: Except when 'must-alias' is true, alias is assumed to be 'may-alias'
-  // and only donated buffer at runtime will be aliased with output. If a buffer
-  // is not donated at runtime, a copy will be inserted by XLA to prevent buffer
-  // clobbering.
-  void SetUpAlias(const ShapeIndex& output_index, int64_t param_number,
-                  const ShapeIndex& param_index,
-                  HloInputOutputAliasConfig::AliasKind kind =
-                      HloInputOutputAliasConfig::AliasKind::kMayAlias) {
-    input_output_aliases_.push_back(
-        {output_index, param_number, param_index, kind});
+  void SetUpAlias(const ShapeIndex& output_index, int64 param_number,
+                  const ShapeIndex& param_index) {
+    input_output_aliases_.push_back({output_index, param_number, param_index});
   }
 
   // Describes an input/output alias as inserted by the SetUpAlias() API.
@@ -474,617 +309,341 @@ class XlaBuilder {
     // Specifies the index of the aliased buffer in the result tuple.
     ShapeIndex output_index;
     // Specifies the parameter containing the buffer to be aliased.
-    int64_t param_number;
+    int64 param_number;
     // Specifies the index of the aliased buffer in the parameter
     ShapeIndex param_index;
-    // Specifies if the alias is a must alias or may alias.
-    HloInputOutputAliasConfig::AliasKind kind;
   };
 
-  // Looks up the HloInstruction and sets the frontend attribute "attribute" to
-  // "value".
-  //
-  // If the attribute already existed then its value is updated.
-  //
-  // Note: the attribute is only added to the HloInstruction, not to the
-  // builder.
-  Status SetInstructionFrontendAttribute(XlaOp op, std::string attribute,
-                                         std::string value);
-
-  // Returns shapes for the operands.
-  StatusOr<std::vector<Shape>> GetOperandShapes(
-      absl::Span<const XlaOp> operands) const;
-
-  // Converts the op to string for the ease of debugging.
-  std::string OpToString(XlaOp op) const;
-
  private:
-  void ToStringHelper(std::string* out, int ident, int64_t op_handle) const;
-
   // Build helper which takes the id of the root operation..
-  StatusOr<XlaComputation> Build(int64_t root_id,
-                                 bool remove_dynamic_dimensions);
+  StatusOr<XlaComputation> Build(int64 root_id, bool remove_dynamic_dimensions);
 
   // Description for the methods below can be found in the corresponding public
   // functions section in this file.
 
-  XlaOp Parameter(int64_t parameter_number, const Shape& shape,
-                  const std::string& name,
+  XlaOp Parameter(int64 parameter_number, const Shape& shape,
+                  const string& name,
                   const std::vector<bool>& replicated_at_leaf_buffers);
-  XlaOp Parameter(int64_t parameter_number, const Shape& shape,
-                  const std::string& name) {
+  XlaOp Parameter(int64 parameter_number, const Shape& shape,
+                  const string& name) {
     std::vector<bool> empty_bools;
     return Parameter(parameter_number, shape, name, empty_bools);
   }
 
-  virtual XlaOp ConstantLiteral(const LiteralSlice& literal);
+  XlaOp ConstantLiteral(const LiteralSlice& literal);
 
-  XlaOp Broadcast(XlaOp operand, absl::Span<const int64_t> broadcast_sizes);
+  XlaOp Broadcast(const XlaOp& operand,
+                  absl::Span<const int64> broadcast_sizes);
 
-  XlaOp BroadcastInDim(XlaOp operand,
-                       const absl::Span<const int64_t> out_dim_size,
-                       const absl::Span<const int64_t> broadcast_dimensions);
+  XlaOp BroadcastInDim(const XlaOp& operand,
+                       const absl::Span<const int64> out_dim_size,
+                       const absl::Span<const int64> broadcast_dimensions);
 
-  XlaOp Pad(XlaOp operand, XlaOp padding_value,
+  XlaOp Pad(const XlaOp& operand, const XlaOp& padding_value,
             const PaddingConfig& padding_config);
-  XlaOp PadInDim(XlaOp operand, XlaOp padding_value, int64_t dimno,
-                 int64_t pad_lo, int64_t pad_hi);
 
-  virtual StatusOr<XlaOp> PadInternal(const Shape& shape, XlaOp operand,
-                                      XlaOp padding_value,
-                                      const PaddingConfig& padding_config);
+  XlaOp Reshape(const XlaOp& operand, absl::Span<const int64> dimensions,
+                absl::Span<const int64> new_sizes,
+                int64 inferred_dimension = -1);
 
-  XlaOp Reshape(XlaOp operand, absl::Span<const int64_t> dimensions,
-                absl::Span<const int64_t> new_sizes,
-                int64_t inferred_dimension = -1);
+  XlaOp Reshape(const XlaOp& operand, absl::Span<const int64> new_sizes,
+                int64 inferred_dimension = -1);
 
-  XlaOp Reshape(XlaOp operand, absl::Span<const int64_t> new_sizes,
-                int64_t inferred_dimension = -1);
+  XlaOp Collapse(const XlaOp& operand, absl::Span<const int64> dimensions);
 
-  XlaOp Reshape(const Shape& shape, XlaOp operand,
-                int64_t inferred_dimension = -1);
+  XlaOp Slice(const XlaOp& operand, absl::Span<const int64> start_indices,
+              absl::Span<const int64> limit_indices,
+              absl::Span<const int64> strides);
 
-  XlaOp DynamicReshape(XlaOp operand, absl::Span<const XlaOp> dim_sizes,
-                       absl::Span<const int64_t> new_size_bounds,
-                       const std::vector<bool>& dims_are_dynamic);
+  XlaOp SliceInDim(const XlaOp& operand, int64 start_index, int64 limit_index,
+                   int64 stride, int64 dimno);
 
-  XlaOp Collapse(XlaOp operand, absl::Span<const int64_t> dimensions);
+  ABSL_DEPRECATED("Use span-of-indices form instead")
+  XlaOp DynamicSlice(const XlaOp& operand, const XlaOp& start_indices,
+                     absl::Span<const int64> slice_sizes);
+  XlaOp DynamicSlice(const XlaOp& operand,
+                     absl::Span<const XlaOp> start_indices,
+                     absl::Span<const int64> slice_sizes);
 
-  XlaOp Slice(XlaOp operand, absl::Span<const int64_t> start_indices,
-              absl::Span<const int64_t> limit_indices,
-              absl::Span<const int64_t> strides);
-  virtual StatusOr<XlaOp> SliceInternal(const Shape& shape, XlaOp operand,
-                                        absl::Span<const int64_t> start_indices,
-                                        absl::Span<const int64_t> limit_indices,
-                                        absl::Span<const int64_t> strides);
-  virtual XlaOp SliceInDim(XlaOp operand, int64_t start_index,
-                           int64_t limit_index, int64_t stride, int64_t dimno);
-
-  XlaOp DynamicSlice(XlaOp operand, absl::Span<const XlaOp> start_indices,
-                     absl::Span<const int64_t> slice_sizes);
-  virtual StatusOr<XlaOp> DynamicSliceInternal(
-      const Shape& shape, XlaOp operand, absl::Span<const XlaOp> start_indices,
-      absl::Span<const int64_t> slice_sizes);
-
-  XlaOp DynamicUpdateSlice(XlaOp operand, XlaOp update,
+  ABSL_DEPRECATED("Use span-of-indices form instead")
+  XlaOp DynamicUpdateSlice(const XlaOp& operand, const XlaOp& update,
+                           const XlaOp& start_indices);
+  XlaOp DynamicUpdateSlice(const XlaOp& operand, const XlaOp& update,
                            absl::Span<const XlaOp> start_indices);
-  virtual StatusOr<XlaOp> DynamicUpdateSliceInternal(
-      const Shape& shape, XlaOp operand, XlaOp update,
-      absl::Span<const XlaOp> start_indices);
 
-  XlaOp ConcatInDim(absl::Span<const XlaOp> operands, int64_t dimension);
-  virtual StatusOr<XlaOp> ConcatInDimInternal(const Shape& shape,
-                                              absl::Span<const XlaOp> operands,
-                                              int64_t dimension);
+  XlaOp ConcatInDim(absl::Span<const XlaOp> operands, int64 dimension);
 
-  XlaOp Select(XlaOp pred, XlaOp on_true, XlaOp on_false);
+  void Trace(const string& tag, const XlaOp& operand);
+
+  XlaOp Select(const XlaOp& pred, const XlaOp& on_true, const XlaOp& on_false);
 
   XlaOp Tuple(absl::Span<const XlaOp> elements);
-  virtual StatusOr<XlaOp> TupleInternal(const Shape& shape,
-                                        absl::Span<const XlaOp> elements);
 
-  XlaOp GetTupleElement(XlaOp tuple_data, int64_t index);
-  virtual StatusOr<XlaOp> GetTupleElementInternal(const Shape& shape,
-                                                  XlaOp tuple_data,
-                                                  int64_t index);
+  XlaOp GetTupleElement(const XlaOp& tuple_data, int64 index);
 
-  XlaOp Dot(XlaOp lhs, XlaOp rhs,
-            const PrecisionConfig* precision_config = nullptr,
-            std::optional<PrimitiveType> preferred_element_type = std::nullopt);
+  XlaOp Dot(const XlaOp& lhs, const XlaOp& rhs,
+            const PrecisionConfig* precision_config = nullptr);
 
-  XlaOp DotGeneral(
-      XlaOp lhs, XlaOp rhs, const DotDimensionNumbers& dimension_numbers,
-      const PrecisionConfig* precision_config = nullptr,
-      std::optional<PrimitiveType> preferred_element_type = std::nullopt);
+  XlaOp DotGeneral(const XlaOp& lhs, const XlaOp& rhs,
+                   const DotDimensionNumbers& dimension_numbers,
+                   const PrecisionConfig* precision_config = nullptr);
 
-  XlaOp Conv(
-      XlaOp lhs, XlaOp rhs, absl::Span<const int64_t> window_strides,
-      Padding padding, int64_t feature_group_count = 1,
-      int64_t batch_group_count = 1,
-      const PrecisionConfig* precision_config = nullptr,
-      std::optional<PrimitiveType> preferred_element_type = std::nullopt);
+  XlaOp Conv(const XlaOp& lhs, const XlaOp& rhs,
+             absl::Span<const int64> window_strides, Padding padding,
+             int64 feature_group_count = 1, int64 batch_group_count = 1,
+             const PrecisionConfig* precision_config = nullptr);
 
   XlaOp ConvWithGeneralPadding(
-      XlaOp lhs, XlaOp rhs, absl::Span<const int64_t> window_strides,
-      absl::Span<const std::pair<int64_t, int64_t>> padding,
-      int64_t feature_group_count = 1, int64_t batch_group_count = 1,
-      const PrecisionConfig* precision_config = nullptr,
-      std::optional<PrimitiveType> preferred_element_type = std::nullopt);
+      const XlaOp& lhs, const XlaOp& rhs,
+      absl::Span<const int64> window_strides,
+      absl::Span<const std::pair<int64, int64>> padding,
+      int64 feature_group_count = 1, int64 batch_group_count = 1,
+      const PrecisionConfig* precision_config = nullptr);
 
   XlaOp ConvWithGeneralDimensions(
-      XlaOp lhs, XlaOp rhs, absl::Span<const int64_t> window_strides,
-      Padding padding, const ConvolutionDimensionNumbers& dimension_numbers,
-      int64_t feature_group_count = 1, int64_t batch_group_count = 1,
-      const PrecisionConfig* precision_config = nullptr,
-      std::optional<PrimitiveType> preferred_element_type = std::nullopt);
-
-  XlaOp ConvGeneral(
-      XlaOp lhs, XlaOp rhs, absl::Span<const int64_t> window_strides,
-      absl::Span<const std::pair<int64_t, int64_t>> padding,
+      const XlaOp& lhs, const XlaOp& rhs,
+      absl::Span<const int64> window_strides, Padding padding,
       const ConvolutionDimensionNumbers& dimension_numbers,
-      int64_t feature_group_count = 1, int64_t batch_group_count = 1,
-      const PrecisionConfig* precision_config = nullptr,
-      std::optional<PrimitiveType> preferred_element_type = std::nullopt);
+      int64 feature_group_count = 1, int64 batch_group_count = 1,
+      const PrecisionConfig* precision_config = nullptr);
 
-  XlaOp ConvGeneralDilated(
-      XlaOp lhs, XlaOp rhs, absl::Span<const int64_t> window_strides,
-      absl::Span<const std::pair<int64_t, int64_t>> padding,
-      absl::Span<const int64_t> lhs_dilation,
-      absl::Span<const int64_t> rhs_dilation,
-      const ConvolutionDimensionNumbers& dimension_numbers,
-      int64_t feature_group_count = 1, int64_t batch_group_count = 1,
-      const PrecisionConfig* precision_config = nullptr,
-      std::optional<PrimitiveType> preferred_element_type = std::nullopt,
-      std::optional<std::vector<bool>> window_reversal = std::nullopt);
+  XlaOp ConvGeneral(const XlaOp& lhs, const XlaOp& rhs,
+                    absl::Span<const int64> window_strides,
+                    absl::Span<const std::pair<int64, int64>> padding,
+                    const ConvolutionDimensionNumbers& dimension_numbers,
+                    int64 feature_group_count = 1, int64 batch_group_count = 1,
+                    const PrecisionConfig* precision_config = nullptr);
 
-  XlaOp DynamicConvForward(
-      XlaOp lhs, XlaOp rhs, absl::Span<const int64_t> window_strides,
-      absl::Span<const std::pair<int64_t, int64_t>> padding,
-      absl::Span<const int64_t> lhs_dilation,
-      absl::Span<const int64_t> rhs_dilation,
-      const ConvolutionDimensionNumbers& dimension_numbers,
-      int64_t feature_group_count, int64_t batch_group_count,
-      const PrecisionConfig* precision_config, PaddingType padding_type,
-      std::optional<PrimitiveType> preferred_element_type = std::nullopt);
+  XlaOp ConvGeneralDilated(const XlaOp& lhs, const XlaOp& rhs,
+                           absl::Span<const int64> window_strides,
+                           absl::Span<const std::pair<int64, int64>> padding,
+                           absl::Span<const int64> lhs_dilation,
+                           absl::Span<const int64> rhs_dilation,
+                           const ConvolutionDimensionNumbers& dimension_numbers,
+                           int64 feature_group_count = 1,
+                           int64 batch_group_count = 1,
+                           const PrecisionConfig* precision_config = nullptr);
 
-  XlaOp DynamicConvInputGrad(
-      XlaOp input_sizes, XlaOp lhs, XlaOp rhs,
-      absl::Span<const int64_t> window_strides,
-      absl::Span<const std::pair<int64_t, int64_t>> padding,
-      absl::Span<const int64_t> lhs_dilation,
-      absl::Span<const int64_t> rhs_dilation,
-      const ConvolutionDimensionNumbers& dimension_numbers,
-      int64_t feature_group_count, int64_t batch_group_count,
-      const PrecisionConfig* precision_config, PaddingType padding_type,
-      std::optional<PrimitiveType> preferred_element_type = std::nullopt);
+  XlaOp Fft(const XlaOp& operand, FftType fft_type,
+            absl::Span<const int64> fft_length);
 
-  XlaOp DynamicConvKernelGrad(
-      XlaOp activations, XlaOp gradients,
-      absl::Span<const int64_t> window_strides,
-      absl::Span<const std::pair<int64_t, int64_t>> padding,
-      absl::Span<const int64_t> lhs_dilation,
-      absl::Span<const int64_t> rhs_dilation,
-      const ConvolutionDimensionNumbers& dimension_numbers,
-      int64_t feature_group_count, int64_t batch_group_count,
-      const PrecisionConfig* precision_config, PaddingType padding_type,
-      std::optional<PrimitiveType> preferred_element_type = std::nullopt);
+  XlaOp Infeed(const Shape& shape, const string& config = "");
+  XlaOp InfeedWithToken(const XlaOp& token, const Shape& shape,
+                        const string& config = "");
 
-  StatusOr<HloInstructionProto> DynamicConvInstruction(
-      XlaOp lhs, XlaOp rhs, absl::Span<const int64_t> window_strides,
-      absl::Span<const std::pair<int64_t, int64_t>> padding,
-      absl::Span<const int64_t> lhs_dilation,
-      absl::Span<const int64_t> rhs_dilation,
-      const ConvolutionDimensionNumbers& dimension_numbers,
-      int64_t feature_group_count, int64_t batch_group_count,
-      const PrecisionConfig* precision_config, PaddingType padding_type,
-      std::optional<PrimitiveType> preferred_element_type = std::nullopt);
-
-  virtual StatusOr<XlaOp> ConvGeneralDilatedInternal(
-      const Shape& shape, XlaOp lhs, XlaOp rhs, const Window& window,
-      absl::Span<const int64_t> window_strides,
-      absl::Span<const std::pair<int64_t, int64_t>> padding,
-      absl::Span<const int64_t> lhs_dilation,
-      absl::Span<const int64_t> rhs_dilation,
-      const ConvolutionDimensionNumbers& dimension_numbers,
-      int64_t feature_group_count, int64_t batch_group_count,
-      const PrecisionConfig* precision_config);
-
-  XlaOp Fft(XlaOp operand, FftType fft_type,
-            absl::Span<const int64_t> fft_length);
-  virtual StatusOr<XlaOp> FftInternal(const Shape& shape, XlaOp operand,
-                                      FftType fft_type,
-                                      absl::Span<const int64_t> fft_length);
-
-  virtual StatusOr<XlaOp> TriangularSolveInternal(
-      const Shape& shape, XlaOp a, XlaOp b, TriangularSolveOptions options);
-
-  virtual StatusOr<XlaOp> CholeskyInternal(const Shape& shape, XlaOp a,
-                                           bool lower);
-
-  XlaOp Infeed(const Shape& shape, const std::string& config = "");
-  XlaOp InfeedWithToken(XlaOp token, const Shape& shape,
-                        const std::string& config);
-  virtual StatusOr<XlaOp> InfeedWithTokenInternal(
-      const Shape& infeed_instruction_shape, XlaOp token,
-      const std::string& config);
-
-  void Outfeed(XlaOp operand, const Shape& shape_with_layout,
-               const std::string& outfeed_config);
-  XlaOp OutfeedWithToken(XlaOp operand, XlaOp token,
+  void Outfeed(const XlaOp& operand, const Shape& shape_with_layout,
+               const string& outfeed_config);
+  XlaOp OutfeedWithToken(const XlaOp& operand, const XlaOp& token,
                          const Shape& shape_with_layout,
-                         const std::string& outfeed_config);
-  virtual StatusOr<XlaOp> OutfeedWithTokenInternal(
-      XlaOp operand, XlaOp token, const Shape& shape_with_layout,
-      const std::string& outfeed_config);
+                         const string& outfeed_config);
+
   XlaOp Call(const XlaComputation& computation,
              absl::Span<const XlaOp> operands);
 
   XlaOp CustomCall(
-      const std::string& call_target_name, absl::Span<const XlaOp> operands,
-      const Shape& shape_with_layout, const std::string& opaque,
-      std::optional<absl::Span<const Shape>> operand_shapes_with_layout,
-      bool has_side_effect,
-      absl::Span<const std::pair<ShapeIndex, std::pair<int64_t, ShapeIndex>>>
-          output_operand_aliasing,
-      const Literal* literal, std::optional<Window> window,
-      std::optional<ConvolutionDimensionNumbers> dnums,
-      CustomCallSchedule schedule, CustomCallApiVersion api_version);
+      const string& call_target_name, absl::Span<const XlaOp> operands,
+      const Shape& shape_with_layout, const string& opaque,
+      absl::optional<absl::Span<const Shape>> operand_shapes_with_layout);
 
-  // Internal version of CustomCall without computation that doesn't do op
-  // specific error handling and expects arguments to be legal. CustomCall
-  // method above calls this method after error handling.
-  virtual StatusOr<XlaOp> CustomCallInternal(
-      const std::string& call_target_name, absl::Span<const XlaOp> operands,
-      const XlaComputation* computation, const Shape& shape_with_layout,
-      const std::string& opaque,
-      std::optional<absl::Span<const Shape>> operand_shapes_with_layout,
-      bool has_side_effect,
-      absl::Span<const std::pair<ShapeIndex, std::pair<int64_t, ShapeIndex>>>
-          output_operand_aliasing,
-      const Literal* literal, std::optional<Window> window,
-      std::optional<ConvolutionDimensionNumbers> dnums,
-      CustomCallSchedule schedule, CustomCallApiVersion api_version);
-
-  // TODO(b/239474321) Remove this overload as it has simply led to code
-  // duplication.
-  XlaOp CustomCall(
-      const std::string& call_target_name, absl::Span<const XlaOp> operands,
-      const XlaComputation& computation, const Shape& shape_with_layout,
-      const std::string& opaque,
-      std::optional<absl::Span<const Shape>> operand_shapes_with_layout,
-      bool has_side_effect,
-      absl::Span<const std::pair<ShapeIndex, std::pair<int64_t, ShapeIndex>>>
-          output_operand_aliasing,
-      const Literal* literal, CustomCallSchedule schedule,
-      CustomCallApiVersion api_version);
-
-  XlaOp OptimizationBarrier(XlaOp operand);
-
-  XlaOp Reduce(XlaOp operand, XlaOp init_value,
+  XlaOp Reduce(const XlaOp& operand, const XlaOp& init_value,
                const XlaComputation& computation,
-               absl::Span<const int64_t> dimensions_to_reduce);
+               absl::Span<const int64> dimensions_to_reduce);
 
   XlaOp Reduce(absl::Span<const XlaOp> operands,
                absl::Span<const XlaOp> init_values,
                const XlaComputation& computation,
-               absl::Span<const int64_t> dimensions_to_reduce);
+               absl::Span<const int64> dimensions_to_reduce);
 
-  virtual StatusOr<XlaOp> ReduceInternal(
-      const Shape& shape, absl::Span<const XlaOp> all_operands,
-      const XlaComputation& computation,
-      absl::Span<const int64_t> dimensions_to_reduce);
-
-  XlaOp ReduceAll(XlaOp operand, XlaOp init_value,
+  XlaOp ReduceAll(const XlaOp& operand, const XlaOp& init_value,
                   const XlaComputation& computation);
 
-  XlaOp ReduceWindow(XlaOp operand, XlaOp init_value,
+  XlaOp ReduceWindow(const XlaOp& operand, const XlaOp& init_value,
                      const XlaComputation& computation,
-                     absl::Span<const int64_t> window_dimensions,
-                     absl::Span<const int64_t> window_strides, Padding padding);
-
-  XlaOp ReduceWindow(absl::Span<const XlaOp> operands,
-                     absl::Span<const XlaOp> init_values,
-                     const XlaComputation& computation,
-                     absl::Span<const int64_t> window_dimensions,
-                     absl::Span<const int64_t> window_strides, Padding padding);
+                     absl::Span<const int64> window_dimensions,
+                     absl::Span<const int64> window_strides, Padding padding);
 
   XlaOp ReduceWindowWithGeneralPadding(
-      absl::Span<const XlaOp> operands, absl::Span<const XlaOp> init_values,
+      const XlaOp& operand, const XlaOp& init_value,
       const XlaComputation& computation,
-      absl::Span<const int64_t> window_dimensions,
-      absl::Span<const int64_t> window_strides,
-      absl::Span<const int64_t> base_dilations,
-      absl::Span<const int64_t> window_dilations,
-      absl::Span<const std::pair<int64_t, int64_t>> padding);
-  StatusOr<HloInstructionProto> ReduceWindowInternal(
-      absl::Span<const XlaOp> operands, absl::Span<const XlaOp> init_values,
-      const XlaComputation& computation,
-      absl::Span<const int64_t> window_dimensions,
-      absl::Span<const int64_t> window_strides,
-      absl::Span<const int64_t> base_dilations,
-      absl::Span<const int64_t> window_dilations,
-      absl::Span<const std::pair<int64_t, int64_t>> padding);
-  virtual StatusOr<XlaOp> ReduceWindowInternal(
-      const Shape& shape, XlaOp operand, XlaOp init_value,
-      const XlaComputation& computation, Window window);
-  XlaOp CrossReplicaSum(XlaOp operand,
+      absl::Span<const int64> window_dimensions,
+      absl::Span<const int64> window_strides,
+      absl::Span<const int64> base_dilations,
+      absl::Span<const int64> window_dilations,
+      absl::Span<const std::pair<int64, int64>> padding);
+
+  XlaOp CrossReplicaSum(const XlaOp& operand,
                         absl::Span<const ReplicaGroup> replica_groups = {});
 
-  XlaOp AllGather(
-      XlaOp operand, int64_t all_gather_dimension, int64_t shard_count,
+  XlaOp CrossReplicaSum(
+      const XlaOp& operand, const XlaComputation& computation,
       absl::Span<const ReplicaGroup> replica_groups = {},
-      const std::optional<ChannelHandle>& channel_id = std::nullopt,
-      const std::optional<Layout>& layout = std::nullopt,
-      const std::optional<bool> use_global_device_ids = std::nullopt);
+      const absl::optional<ChannelHandle>& channel_id = absl::nullopt);
 
-  XlaOp AllReduce(
-      XlaOp operand, const XlaComputation& computation,
-      absl::Span<const ReplicaGroup> replica_groups = {},
-      const std::optional<ChannelHandle>& channel_id = std::nullopt,
-      const std::optional<Shape>& shape_with_layout = std::nullopt,
-      const std::optional<bool> use_global_device_ids = std::nullopt);
-
-  XlaOp ReduceScatter(
-      XlaOp operand, const XlaComputation& computation,
-      int64_t scatter_dimension, int64_t shard_count,
-      absl::Span<const ReplicaGroup> replica_groups = {},
-      const std::optional<ChannelHandle>& channel_id = std::nullopt,
-      const std::optional<Layout>& layout = std::nullopt,
-      const std::optional<bool> use_global_device_ids = std::nullopt);
-
-  XlaOp AllToAll(XlaOp operand, int64_t split_dimension,
-                 int64_t concat_dimension, int64_t split_count,
-                 absl::Span<const ReplicaGroup> replica_groups,
-                 const std::optional<Layout>& layout = std::nullopt,
-                 const std::optional<ChannelHandle>& channel_id = std::nullopt);
-
-  XlaOp AllToAllTuple(
-      absl::Span<const XlaOp> operands,
-      absl::Span<const ReplicaGroup> replica_groups,
-      const std::optional<Layout>& layout,
-      const std::optional<ChannelHandle>& channel_id = std::nullopt);
-
-  XlaOp AllToAllTuple(
-      XlaOp operand, int64_t split_dimension, int64_t concat_dimension,
-      int64_t split_count, absl::Span<const ReplicaGroup> replica_groups,
-      const std::optional<Layout>& layout,
-      const std::optional<ChannelHandle>& channel_id = std::nullopt);
+  XlaOp AllToAll(const XlaOp& operand, int64 split_dimension,
+                 int64 concat_dimension, int64 split_count,
+                 const std::vector<ReplicaGroup>& replica_groups);
 
   XlaOp CollectivePermute(
-      XlaOp operand,
-      const std::vector<std::pair<int64_t, int64_t>>& source_target_pairs,
-      const std::optional<ChannelHandle>& channel_id = std::nullopt);
+      const XlaOp& operand,
+      const std::vector<std::pair<int64, int64>>& source_target_pairs);
 
   XlaOp ReplicaId();
 
-  XlaOp SelectAndScatter(XlaOp operand, const XlaComputation& select,
-                         absl::Span<const int64_t> window_dimensions,
-                         absl::Span<const int64_t> window_strides,
-                         Padding padding, XlaOp source, XlaOp init_value,
+  XlaOp SelectAndScatter(const XlaOp& operand, const XlaComputation& select,
+                         absl::Span<const int64> window_dimensions,
+                         absl::Span<const int64> window_strides,
+                         Padding padding, const XlaOp& source,
+                         const XlaOp& init_value,
                          const XlaComputation& scatter);
 
   XlaOp SelectAndScatterWithGeneralPadding(
-      XlaOp operand, const XlaComputation& select,
-      absl::Span<const int64_t> window_dimensions,
-      absl::Span<const int64_t> window_strides,
-      absl::Span<const std::pair<int64_t, int64_t>> padding, XlaOp source,
-      XlaOp init_value, const XlaComputation& scatter);
+      const XlaOp& operand, const XlaComputation& select,
+      absl::Span<const int64> window_dimensions,
+      absl::Span<const int64> window_strides,
+      absl::Span<const std::pair<int64, int64>> padding, const XlaOp& source,
+      const XlaOp& init_value, const XlaComputation& scatter);
 
-  StatusOr<HloInstructionProto> SelectAndScatterInternal(
-      XlaOp operand, const XlaComputation& select,
-      absl::Span<const int64_t> window_dimensions,
-      absl::Span<const int64_t> window_strides,
-      absl::Span<const std::pair<int64_t, int64_t>> padding, XlaOp source,
-      XlaOp init_value, const XlaComputation& scatter);
+  XlaOp Iota(const Shape& shape, int64 iota_dimension);
 
-  virtual XlaOp Iota(const Shape& shape, int64_t iota_dimension);
+  XlaOp Iota(PrimitiveType type, int64 size);
 
-  XlaOp Iota(PrimitiveType type, int64_t size);
+  XlaOp ConvertElementType(const XlaOp& operand,
+                           PrimitiveType new_element_type);
 
-  XlaOp ConvertElementType(XlaOp operand, PrimitiveType new_element_type);
+  XlaOp BitcastConvertType(const XlaOp& operand,
+                           PrimitiveType new_element_type);
 
-  XlaOp BitcastConvertType(XlaOp operand, PrimitiveType new_element_type);
-  virtual StatusOr<XlaOp> BitcastConvertTypeInternal(const Shape& shape,
-                                                     XlaOp operand);
+  XlaOp Transpose(const XlaOp& operand, absl::Span<const int64> permutation);
 
-  XlaOp StochasticConvertType(XlaOp operand, XlaOp random,
-                              PrimitiveType new_element_type);
-
-  XlaOp Transpose(XlaOp operand, absl::Span<const int64_t> permutation);
-  virtual StatusOr<XlaOp> TransposeInternal(
-      const Shape& shape, XlaOp operand, absl::Span<const int64_t> permutation);
-
-  XlaOp Rev(XlaOp operand, absl::Span<const int64_t> dimensions);
-  virtual StatusOr<XlaOp> RevInternal(const Shape& shape, XlaOp operand,
-                                      absl::Span<const int64_t> dimensions);
+  XlaOp Rev(const XlaOp& operand, absl::Span<const int64> dimensions);
 
   XlaOp Sort(absl::Span<const XlaOp> operands, const XlaComputation& comparator,
-             int64_t dimension = -1, bool is_stable = false);
-  virtual StatusOr<XlaOp> SortInternal(const Shape& shape,
-                                       absl::Span<const XlaOp> operands,
-                                       const XlaComputation& comparator,
-                                       int64_t dimension, bool is_stable);
+             int64 dimension = -1, bool is_stable = false);
 
-  XlaOp Clamp(XlaOp min, XlaOp operand, XlaOp max);
+  XlaOp Clamp(const XlaOp& min, const XlaOp& operand, const XlaOp& max);
 
   XlaOp Map(absl::Span<const XlaOp> operands, const XlaComputation& computation,
-            absl::Span<const int64_t> dimensions,
+            absl::Span<const int64> dimensions,
             absl::Span<const XlaOp> static_operands = {});
 
-  XlaOp RngNormal(XlaOp mu, XlaOp sigma, const Shape& shape);
+  XlaOp RngNormal(const XlaOp& mu, const XlaOp& sigma, const Shape& shape);
 
-  XlaOp RngUniform(XlaOp a, XlaOp b, const Shape& shape);
-
-  XlaOp RngBitGenerator(RandomAlgorithm algorithm, XlaOp initial_state,
-                        const Shape& shape);
-  // Internal variant for the op with the full result shape containing both data
-  // and state shape as a tuple.
-  virtual StatusOr<XlaOp> RngBitGeneratorInternal(
-      const Shape& full_result_shape, RandomAlgorithm algorithm,
-      XlaOp initial_state);
+  XlaOp RngUniform(const XlaOp& a, const XlaOp& b, const Shape& shape);
 
   XlaOp While(const XlaComputation& condition, const XlaComputation& body,
-              XlaOp init);
-  virtual StatusOr<XlaOp> WhileInternal(const Shape& shape,
-                                        const XlaComputation& condition,
-                                        const XlaComputation& body, XlaOp init);
+              const XlaOp& init);
 
-  XlaOp Conditional(XlaOp predicate, XlaOp true_operand,
-                    const XlaComputation& true_computation, XlaOp false_operand,
+  XlaOp Conditional(const XlaOp& predicate, const XlaOp& true_operand,
+                    const XlaComputation& true_computation,
+                    const XlaOp& false_operand,
                     const XlaComputation& false_computation);
 
-  XlaOp Conditional(XlaOp branch_index,
+  XlaOp Conditional(const XlaOp& branch_index,
                     absl::Span<const XlaComputation* const> branch_computations,
                     absl::Span<const XlaOp> branch_operands);
 
-  XlaOp ReducePrecision(XlaOp operand, const int exponent_bits,
+  XlaOp ReducePrecision(const XlaOp& operand, const int exponent_bits,
                         const int mantissa_bits);
-  virtual StatusOr<XlaOp> ReducePrecisionInternal(const Shape& shape,
-                                                  XlaOp operand,
-                                                  const int exponent_bits,
-                                                  const int mantissa_bits);
 
-  XlaOp Gather(XlaOp input, XlaOp start_indices,
+  XlaOp Gather(const XlaOp& input, const XlaOp& start_indices,
                const GatherDimensionNumbers& dimension_numbers,
-               absl::Span<const int64_t> slice_sizes,
+               absl::Span<const int64> slice_sizes,
                bool indices_are_sorted = false);
 
-  virtual StatusOr<XlaOp> GatherInternal(
-      const Shape& shape, XlaOp input, XlaOp start_indices,
-      const GatherDimensionNumbers& dimension_numbers,
-      absl::Span<const int64_t> slice_sizes, bool indices_are_sorted);
-
-  XlaOp Scatter(XlaOp input, XlaOp scatter_indices, XlaOp updates,
-                const XlaComputation& update_computation,
+  XlaOp Scatter(const XlaOp& input, const XlaOp& scatter_indices,
+                const XlaOp& updates, const XlaComputation& update_computation,
                 const ScatterDimensionNumbers& dimension_numbers,
-                bool indices_are_sorted = false, bool unique_indices = false);
-  XlaOp Scatter(absl::Span<const XlaOp> inputs, XlaOp scatter_indices,
-                absl::Span<const XlaOp> updates,
-                const XlaComputation& update_computation,
-                const ScatterDimensionNumbers& dimension_numbers,
-                bool indices_are_sorted = false, bool unique_indices = false);
+                bool indices_are_sorted = false);
 
-  virtual StatusOr<XlaOp> ScatterInternal(
-      const Shape& shape, absl::Span<const XlaOp> inputs, XlaOp scatter_indices,
-      absl::Span<const XlaOp> updates, const XlaComputation& update_computation,
-      const ScatterDimensionNumbers& dimension_numbers, bool indices_are_sorted,
-      bool unique_indices);
+  void Send(const XlaOp& operand, const ChannelHandle& handle);
+  XlaOp SendWithToken(const XlaOp& operand, const XlaOp& token,
+                      const ChannelHandle& handle);
 
-  void Send(XlaOp operand, const ChannelHandle& handle);
-  XlaOp SendWithToken(XlaOp operand, XlaOp token, const ChannelHandle& handle);
+  XlaOp SendToHost(const XlaOp& operand, const XlaOp& token,
+                   const Shape& shape_with_layout, const ChannelHandle& handle);
 
-  XlaOp SendToHost(XlaOp operand, XlaOp token, const Shape& shape_with_layout,
-                   const ChannelHandle& handle);
-
-  XlaOp RecvFromHost(XlaOp token, const Shape& shape,
+  XlaOp RecvFromHost(const XlaOp& token, const Shape& shape,
                      const ChannelHandle& handle);
 
-  virtual XlaOp CreateToken();
+  XlaOp CreateToken();
 
   XlaOp AfterAll(absl::Span<const XlaOp> tokens);
 
   XlaOp Recv(const Shape& shape, const ChannelHandle& handle);
-  XlaOp RecvWithToken(XlaOp token, const Shape& shape,
+  XlaOp RecvWithToken(const XlaOp& token, const Shape& shape,
                       const ChannelHandle& handle);
 
-  XlaOp BatchNormTraining(XlaOp operand, XlaOp scale, XlaOp offset,
-                          float epsilon, int64_t feature_index);
+  XlaOp BatchNormTraining(const XlaOp& operand, const XlaOp& scale,
+                          const XlaOp& offset, float epsilon,
+                          int64 feature_index);
 
-  XlaOp BatchNormInference(XlaOp operand, XlaOp scale, XlaOp offset, XlaOp mean,
-                           XlaOp variance, float epsilon,
-                           int64_t feature_index);
+  XlaOp BatchNormInference(const XlaOp& operand, const XlaOp& scale,
+                           const XlaOp& offset, const XlaOp& mean,
+                           const XlaOp& variance, float epsilon,
+                           int64 feature_index);
 
-  XlaOp BatchNormGrad(XlaOp operand, XlaOp scale, XlaOp batch_mean,
-                      XlaOp batch_var, XlaOp grad_output, float epsilon,
-                      int64_t feature_index);
+  XlaOp BatchNormGrad(const XlaOp& operand, const XlaOp& scale,
+                      const XlaOp& batch_mean, const XlaOp& batch_var,
+                      const XlaOp& grad_output, float epsilon,
+                      int64 feature_index);
 
-  XlaOp GetDimensionSize(XlaOp operand, int64_t dimension);
+  XlaOp GetDimensionSize(const XlaOp& operand, int64 dimension);
 
-  XlaOp SetDimensionSize(XlaOp operand, XlaOp val, int64_t dimension);
-
-  virtual StatusOr<XlaOp> SetDimensionSizeInternal(const Shape& shape,
-                                                   XlaOp operand, XlaOp val,
-                                                   int64_t dimension);
-
-  XlaOp RemoveDynamicDimension(XlaOp operand, int64_t dimension);
-
-  virtual StatusOr<XlaOp> AddInstruction(HloInstructionProto&& instr,
-                                         HloOpcode opcode,
-                                         absl::Span<const XlaOp> operands);
-  StatusOr<XlaOp> AddInstruction(HloInstructionProto&& instr,
-                                 HloOpcode opcode) {
-    return AddInstruction(std::move(instr), opcode, /*operands=*/{});
-  }
+  StatusOr<XlaOp> AddInstruction(HloInstructionProto&& instr, HloOpcode opcode,
+                                 absl::Span<const XlaOp> operands = {});
 
   void AddCalledComputation(const XlaComputation& computation,
                             HloInstructionProto* instr);
 
-  StatusOr<const HloInstructionProto*> LookUpInstruction(XlaOp op) const;
+  StatusOr<const HloInstructionProto*> LookUpInstruction(const XlaOp& op) const;
   StatusOr<const HloInstructionProto*> LookUpInstructionByHandle(
-      int64_t handle) const;
-  StatusOr<HloInstructionProto*> LookUpMutableInstruction(XlaOp op);
-  StatusOr<HloInstructionProto*> LookUpMutableInstructionByHandle(
-      int64_t handle);
+      int64 handle) const;
 
   // Internal helper method that does the building for an arbitrary unary op.
-  virtual XlaOp UnaryOp(HloOpcode unop, XlaOp operand);
+  XlaOp UnaryOp(HloOpcode unop, const XlaOp& operand);
 
   // Internal helper method that does the building for an arbitrary binary op.
   // broadcast_dimensions specifies which dimensions to use for broadcasting
   // when the operation is between tensors of different ranks. The direction is
   // only used if opcode is kCompare.
-  XlaOp BinaryOp(HloOpcode binop, XlaOp lhs, XlaOp rhs,
-                 absl::Span<const int64_t> broadcast_dimensions,
-                 std::optional<ComparisonDirection> direction = std::nullopt,
-                 std::optional<Comparison::Type> type = std::nullopt);
-
-  StatusOr<XlaOp> Compare(const Shape& shape, XlaOp lhs, XlaOp rhs,
-                          ComparisonDirection direction);
-
-  // Internal helper method for binary op compare without broadcast dimensions.
-  virtual StatusOr<XlaOp> Compare(const Shape& shape, XlaOp lhs, XlaOp rhs,
-                                  ComparisonDirection direction,
-                                  Comparison::Type type);
-
-  // Internal helper method that does the building for an arbitrary binary op
-  // with same ranked operands that doesn't broadcast.
-  virtual XlaOp BinaryOpNoBroadcast(HloOpcode binop, const Shape& shape,
-                                    XlaOp lhs, XlaOp rhs);
+  XlaOp BinaryOp(HloOpcode binop, const XlaOp& lhs, const XlaOp& rhs,
+                 absl::Span<const int64> broadcast_dimensions,
+                 absl::optional<ComparisonDirection> direction = absl::nullopt);
 
   // Internal helper method that does the building for an arbitrary ternary op.
-  XlaOp TernaryOp(HloOpcode triop, XlaOp lhs, XlaOp rhs, XlaOp ehs);
+  XlaOp TernaryOp(HloOpcode triop, const XlaOp& lhs, const XlaOp& rhs,
+                  const XlaOp& ehs);
 
   XlaOp RngOp(RandomDistribution distribution,
               absl::Span<const XlaOp> parameters, const Shape& shape);
 
-  virtual StatusOr<XlaOp> RngOpInternal(RandomDistribution distribution,
-                                        absl::Span<const XlaOp> parameters,
-                                        const Shape& shape);
-
-  virtual StatusOr<XlaOp> InDimBroadcast(
-      const Shape& shape, XlaOp operand,
-      absl::Span<const int64_t> broadcast_dimensions);
+  StatusOr<XlaOp> InDimBroadcast(const Shape& shape, const XlaOp& operand,
+                                 absl::Span<const int64> broadcast_dimensions);
 
   // Internal helper method that creates a sequence of instructions that
   // performs an explicit broadcast of the operand to the target shape.
   StatusOr<XlaOp> AddBroadcastSequence(const Shape& output_shape,
-                                       XlaOp operand);
+                                       const XlaOp& operand);
 
   // Internal helper method for creating a Reshape op with the already inferred
   // shape.
-  virtual StatusOr<XlaOp> ReshapeInternal(const Shape& shape, XlaOp operand,
-                                          int64_t inferred_dimension);
+  StatusOr<XlaOp> Reshape(const Shape& shape, XlaOp operand,
+                          int64 inferred_dimension = -1);
 
   // Returns the (inferred) result for the program shape using the given root.
-  StatusOr<ProgramShape> GetProgramShape(int64_t root_id) const;
+  StatusOr<ProgramShape> GetProgramShape(int64 root_id) const;
+
+  // Returns shapes for the operands.
+  StatusOr<std::vector<Shape>> GetOperandShapes(
+      absl::Span<const XlaOp> operands) const;
 
   // A visitor which checks whether an operation is a compile-time constant,
   // meaning that it doesn't depend on any parameters, or on any stateful
   // operation such as `RngNormal` or `Infeed`. The visitor walks the
   // computation starting at a given operation and sets is_constant to false iff
   // a parameter or stateful operation is encountered.
-  void IsConstantVisitor(const int64_t op_handle, int depth,
-                         absl::flat_hash_set<int64_t>* visited,
+  void IsConstantVisitor(const int64 op_handle,
+                         absl::flat_hash_set<int64>* visited,
                          bool* is_constant) const;
 
   // Checks bounds for convolution parameters.
@@ -1092,7 +651,15 @@ class XlaBuilder {
       const Shape& lhs_shape, const Shape& rhs_shape,
       const ConvolutionDimensionNumbers& dimension_numbers) const;
 
-  int64_t GetNextId() { return ++next_id_; }
+  // Helper function for creating a Window proto from user-supplied data.
+  // Returns error if the user-supplied data was invalid.
+  StatusOr<Window> MakeWindow(absl::Span<const int64> window_dimensions,
+                              absl::Span<const int64> window_strides,
+                              absl::Span<const std::pair<int64, int64>> padding,
+                              absl::Span<const int64> lhs_dilation,
+                              absl::Span<const int64> rhs_dilation) const;
+
+  int64 GetNextId() { return ++next_id_; }
 
   // Populates the module with the input/output alias information stored within
   // the input_output_aliases vector.
@@ -1100,26 +667,21 @@ class XlaBuilder {
       HloModuleProto* module, const ProgramShape& program_shape,
       const std::vector<InputOutputAlias>& input_output_aliases);
 
-  std::string name_;  // Name to use for the built computation.
+  string name_;  // Name to use for the built computation.
 
   // The next sequential ID for every instruction/computation contained within
   // this computation.
-  int64_t next_id_ = 0;
+  int64 next_id_ = 0;
 
   // The first error encountered while building the computation.
   // This is OK until the first error is encountered.
   Status first_error_;
 
   // The saved stack trace from the point at which the first error occurred.
-  tsl::SavedStackTrace first_error_backtrace_;
+  tensorflow::SavedStackTrace first_error_backtrace_;
 
   // The instructions of this computation.
-  // Use a deque so pointers into this are stable, for example the return
-  // value of LookUpInstructionByHandle().
-  std::deque<HloInstructionProto> instructions_;
-  // A cache for the HloInstructionProto shapes, to avoid recreating Shape
-  // objects from protos and to support the GetShapePtr() API.
-  std::vector<std::unique_ptr<Shape>> instruction_shapes_;
+  std::vector<HloInstructionProto> instructions_;
 
   // Dynamic parameter configuration of this computation.
   DynamicParameterBinding dynamic_parameter_binding_;
@@ -1129,409 +691,267 @@ class XlaBuilder {
 
   // A map from XlaOp::Handle to the index in the instructions_ vector where the
   // instruction is held.
-  absl::flat_hash_map<int64_t, int64_t> handle_to_index_;
-
-  // Track imported instructions by their computation id and the position in
-  // their computation's instruction list.
-  struct ImportedInstruction {
-    int64_t computation_id;
-    int64_t instruction_index;
-  };
-
-  absl::flat_hash_map<int64_t, ImportedInstruction> handle_to_imported_index_;
+  absl::flat_hash_map<int64, int64> handle_to_index_;
 
   // The embedded computations used by this computation. Each computation was
   // the entry computation of some XlaComputation, the key is the unique id of
   // that XlaComputation.
-  std::map<int64_t, HloComputationProto> embedded_;
+  std::map<int64, HloComputationProto> embedded_;
 
   // The unique parameter numbers.
-  absl::flat_hash_set<int64_t> parameter_numbers_;
+  absl::flat_hash_set<int64> parameter_numbers_;
 
   // The metadata to attach to each op. This is structured as a "modal"-like
   // operation, in order to simplify client code (and not sprinkle this metadata
   // throughout the TensorFlow op kernel implementations).
   OpMetadata metadata_;
 
-  // A temporary metadata that will only be applied to the next op created.
-  std::optional<OpMetadata> one_shot_metadata_;
-
   // Sharding for this operator. This is structured as a "model"-like operation,
   // in order to simplify client code, similar to metadata_.
-  std::optional<OpSharding> sharding_;
+  absl::optional<OpSharding> sharding_;
 
   // Mode bit that indicates whether to die when a first error is encountered.
   bool die_immediately_on_error_ = false;
 
   XlaBuilder* parent_builder_{nullptr};
 
-  FrontendAttributes frontend_attributes_;
-
-  friend XlaOp Parameter(XlaBuilder* builder, int64_t parameter_number,
-                         const Shape& shape, const std::string& name,
+  friend XlaOp Parameter(XlaBuilder* builder, int64 parameter_number,
+                         const Shape& shape, const string& name,
                          const std::vector<bool>& replicated_at_leaf_buffers);
   friend XlaOp ConstantLiteral(XlaBuilder* builder,
                                const LiteralSlice& literal);
 
   friend XlaOp Broadcast(XlaOp operand,
-                         absl::Span<const int64_t> broadcast_sizes);
+                         absl::Span<const int64> broadcast_sizes);
 
   friend XlaOp BroadcastInDim(
-      XlaOp operand, const absl::Span<const int64_t> out_dim_size,
-      const absl::Span<const int64_t> broadcast_dimensions);
-
-  friend XlaOp Copy(XlaOp operand);
+      XlaOp operand, const absl::Span<const int64> out_dim_size,
+      const absl::Span<const int64> broadcast_dimensions);
 
   friend XlaOp Pad(XlaOp operand, XlaOp padding_value,
                    const PaddingConfig& padding_config);
 
-  friend XlaOp PadInDim(XlaOp operand, XlaOp padding_value, int64_t dimno,
-                        int64_t pad_lo, int64_t pad_hi);
+  friend XlaOp Reshape(XlaOp operand, absl::Span<const int64> dimensions,
+                       absl::Span<const int64> new_sizes);
 
-  friend XlaOp Reshape(XlaOp operand, absl::Span<const int64_t> dimensions,
-                       absl::Span<const int64_t> new_sizes);
+  friend XlaOp Reshape(XlaOp operand, absl::Span<const int64> new_sizes);
 
-  friend XlaOp Reshape(XlaOp operand, absl::Span<const int64_t> new_sizes);
+  friend XlaOp ReshapeWithInferredDimension(const XlaOp& operand,
+                                            absl::Span<const int64> new_sizes,
+                                            int64 inferred_dimension);
 
-  friend XlaOp Reshape(const Shape& shape, XlaOp operand);
+  friend XlaOp Collapse(XlaOp operand, absl::Span<const int64> dimensions);
 
-  friend XlaOp DynamicReshape(XlaOp operand, absl::Span<const XlaOp> dim_sizes,
-                              absl::Span<const int64_t> new_size_bounds,
-                              const std::vector<bool>& dims_are_dynamic);
+  friend XlaOp Slice(XlaOp operand, absl::Span<const int64> start_indices,
+                     absl::Span<const int64> limit_indices,
+                     absl::Span<const int64> strides);
 
-  friend XlaOp ReshapeWithInferredDimension(XlaOp operand,
-                                            absl::Span<const int64_t> new_sizes,
-                                            int64_t inferred_dimension);
+  friend XlaOp SliceInDim(XlaOp operand, int64 start_index, int64 limit_index,
+                          int64 stride, int64 dimno);
 
-  friend XlaOp Collapse(XlaOp operand, absl::Span<const int64_t> dimensions);
-
-  friend XlaOp Slice(XlaOp operand, absl::Span<const int64_t> start_indices,
-                     absl::Span<const int64_t> limit_indices,
-                     absl::Span<const int64_t> strides);
-
-  friend XlaOp SliceInDim(XlaOp operand, int64_t start_index,
-                          int64_t limit_index, int64_t stride, int64_t dimno);
-
+  friend XlaOp DynamicSlice(XlaOp operand, XlaOp start_indices,
+                            absl::Span<const int64> slice_sizes);
   friend XlaOp DynamicSlice(XlaOp operand,
                             absl::Span<const XlaOp> start_indices,
-                            absl::Span<const int64_t> slice_sizes);
+                            absl::Span<const int64> slice_sizes);
 
+  friend XlaOp DynamicUpdateSlice(XlaOp operand, XlaOp update,
+                                  XlaOp start_indices);
   friend XlaOp DynamicUpdateSlice(XlaOp operand, XlaOp update,
                                   absl::Span<const XlaOp> start_indices);
 
   friend XlaOp ConcatInDim(XlaBuilder* builder,
-                           absl::Span<const XlaOp> operands, int64_t dimension);
+                           absl::Span<const XlaOp> operands, int64 dimension);
+
+  friend void Trace(const string& tag, XlaOp operand);
 
   friend XlaOp Select(XlaOp pred, XlaOp on_true, XlaOp on_false);
   friend XlaOp Tuple(XlaBuilder* builder, absl::Span<const XlaOp> elements);
-  friend XlaOp GetTupleElement(XlaOp tuple_data, int64_t index);
+  friend XlaOp GetTupleElement(XlaOp tuple_data, int64 index);
+  friend XlaOp Eq(XlaOp lhs, XlaOp rhs,
+                  absl::Span<const int64> broadcast_dimensions);
+  friend XlaOp Ne(XlaOp lhs, XlaOp rhs,
+                  absl::Span<const int64> broadcast_dimensions);
+  friend XlaOp Ge(XlaOp lhs, XlaOp rhs,
+                  absl::Span<const int64> broadcast_dimensions);
+  friend XlaOp Gt(XlaOp lhs, XlaOp rhs,
+                  absl::Span<const int64> broadcast_dimensions);
+  friend XlaOp Lt(XlaOp lhs, XlaOp rhs,
+                  absl::Span<const int64> broadcast_dimensions);
+  friend XlaOp Le(XlaOp lhs, XlaOp rhs,
+                  absl::Span<const int64> broadcast_dimensions);
   friend XlaOp Compare(XlaOp lhs, XlaOp rhs,
-                       absl::Span<const int64_t> broadcast_dimensions,
+                       absl::Span<const int64> broadcast_dimensions,
                        ComparisonDirection direction);
-  friend XlaOp Compare(XlaOp lhs, XlaOp rhs,
-                       absl::Span<const int64_t> broadcast_dimensions,
-                       ComparisonDirection direction,
-                       Comparison::Type compare_type);
   friend XlaOp Dot(XlaOp lhs, XlaOp rhs,
-                   const PrecisionConfig* precision_config,
-                   std::optional<PrimitiveType> preferred_element_type);
+                   const PrecisionConfig* precision_config);
   friend XlaOp DotGeneral(XlaOp lhs, XlaOp rhs,
                           const DotDimensionNumbers& dimension_number,
-                          const PrecisionConfig* precision_config,
-                          std::optional<PrimitiveType> preferred_element_type);
-  virtual StatusOr<XlaOp> DotGeneralInternal(
-      const Shape& shape, XlaOp lhs, XlaOp rhs,
-      const DotDimensionNumbers& dimension_number,
-      const PrecisionConfig* precision_config);
+                          const PrecisionConfig* precision_config);
   friend XlaOp Conv(XlaOp lhs, XlaOp rhs,
-                    absl::Span<const int64_t> window_strides, Padding padding,
-                    int64_t feature_group_count, int64_t batch_group_count,
-                    const PrecisionConfig* precision_config,
-                    std::optional<PrimitiveType> preferred_element_type);
+                    absl::Span<const int64> window_strides, Padding padding,
+                    int64 feature_group_count, int64 batch_group_count,
+                    const PrecisionConfig* precision_config);
   friend XlaOp ConvWithGeneralPadding(
-      XlaOp lhs, XlaOp rhs, absl::Span<const int64_t> window_strides,
-      absl::Span<const std::pair<int64_t, int64_t>> padding,
-      int64_t feature_group_count, int64_t batch_group_count,
-      const PrecisionConfig* precision_config,
-      std::optional<PrimitiveType> preferred_element_type);
+      XlaOp lhs, XlaOp rhs, absl::Span<const int64> window_strides,
+      absl::Span<const std::pair<int64, int64>> padding,
+      int64 feature_group_count, int64 batch_group_count,
+      const PrecisionConfig* precision_config);
   friend XlaOp ConvWithGeneralDimensions(
-      XlaOp lhs, XlaOp rhs, absl::Span<const int64_t> window_strides,
+      XlaOp lhs, XlaOp rhs, absl::Span<const int64> window_strides,
       Padding padding, const ConvolutionDimensionNumbers& dimension_numbers,
-      int64_t feature_group_count, int64_t batch_group_count,
-      const PrecisionConfig* precision_config,
-      std::optional<PrimitiveType> preferred_element_type);
-  friend XlaOp ConvGeneral(
-      XlaOp lhs, XlaOp rhs, absl::Span<const int64_t> window_strides,
-      absl::Span<const std::pair<int64_t, int64_t>> padding,
-      const ConvolutionDimensionNumbers& dimension_numbers,
-      int64_t feature_group_count, int64_t batch_group_count,
-      const PrecisionConfig* precision_config,
-      std::optional<PrimitiveType> preferred_element_type);
-  friend XlaOp DynamicConvForward(
-      XlaOp lhs, XlaOp rhs, absl::Span<const int64_t> window_strides,
-      absl::Span<const std::pair<int64_t, int64_t>> padding,
-      absl::Span<const int64_t> lhs_dilation,
-      absl::Span<const int64_t> rhs_dilation,
-      const ConvolutionDimensionNumbers& dimension_numbers,
-      int64_t feature_group_count, int64_t batch_group_count,
-      const PrecisionConfig* precision_config, PaddingType padding_type,
-      std::optional<PrimitiveType> preferred_element_type);
-  friend XlaOp DynamicConvKernelGrad(
-      XlaOp activations, XlaOp gradients,
-      absl::Span<const int64_t> window_strides,
-      absl::Span<const std::pair<int64_t, int64_t>> padding,
-      absl::Span<const int64_t> lhs_dilation,
-      absl::Span<const int64_t> rhs_dilation,
-      const ConvolutionDimensionNumbers& dimension_numbers,
-      int64_t feature_group_count, int64_t batch_group_count,
-      const PrecisionConfig* precision_config, PaddingType padding_type,
-      std::optional<PrimitiveType> preferred_element_type);
-  friend XlaOp DynamicConvInputGrad(
-      XlaOp input_sizes, XlaOp lhs, XlaOp rhs,
-      absl::Span<const int64_t> window_strides,
-      absl::Span<const std::pair<int64_t, int64_t>> padding,
-      absl::Span<const int64_t> lhs_dilation,
-      absl::Span<const int64_t> rhs_dilation,
-      const ConvolutionDimensionNumbers& dimension_numbers,
-      int64_t feature_group_count, int64_t batch_group_count,
-      const PrecisionConfig* precision_config, PaddingType padding_type,
-      std::optional<PrimitiveType> preferred_element_type);
-
-  friend XlaOp ConvKernelGrad(
-      XlaOp lhs, XlaOp rhs, absl::Span<const int64_t> window_strides,
-      absl::Span<const std::pair<int64_t, int64_t>> padding,
-      absl::Span<const int64_t> lhs_dilation,
-      absl::Span<const int64_t> rhs_dilation,
-      const ConvolutionDimensionNumbers& dimension_numbers,
-      int64_t feature_group_count, int64_t batch_group_count,
-      const PrecisionConfig* precision_config,
-      std::optional<PrimitiveType> preferred_element_type);
-
+      int64 feature_group_count, int64 batch_group_count,
+      const PrecisionConfig* precision_config);
+  friend XlaOp ConvGeneral(XlaOp lhs, XlaOp rhs,
+                           absl::Span<const int64> window_strides,
+                           absl::Span<const std::pair<int64, int64>> padding,
+                           const ConvolutionDimensionNumbers& dimension_numbers,
+                           int64 feature_group_count, int64 batch_group_count,
+                           const PrecisionConfig* precision_config);
   friend XlaOp ConvGeneralDilated(
-      XlaOp lhs, XlaOp rhs, absl::Span<const int64_t> window_strides,
-      absl::Span<const std::pair<int64_t, int64_t>> padding,
-      absl::Span<const int64_t> lhs_dilation,
-      absl::Span<const int64_t> rhs_dilation,
+      XlaOp lhs, XlaOp rhs, absl::Span<const int64> window_strides,
+      absl::Span<const std::pair<int64, int64>> padding,
+      absl::Span<const int64> lhs_dilation,
+      absl::Span<const int64> rhs_dilation,
       const ConvolutionDimensionNumbers& dimension_numbers,
-      int64_t feature_group_count, int64_t batch_group_count,
-      const PrecisionConfig* precision_config,
-      std::optional<PrimitiveType> preferred_element_type,
-      std::optional<std::vector<bool>> window_reversal);
-
+      int64 feature_group_count, int64 batch_group_count,
+      const PrecisionConfig* precision_config);
   friend XlaOp Fft(XlaOp operand, FftType fft_type,
-                   absl::Span<const int64_t> fft_length);
+                   absl::Span<const int64> fft_length);
   friend XlaOp TriangularSolve(XlaOp a, XlaOp b, bool left_side, bool lower,
                                bool unit_diagonal,
                                TriangularSolveOptions::Transpose transpose_a);
   friend XlaOp Cholesky(XlaOp a, bool lower);
   friend XlaOp Infeed(XlaBuilder* builder, const Shape& shape,
-                      const std::string& config);
+                      const string& config);
   friend void Outfeed(XlaOp operand, const Shape& shape_with_layout,
-                      const std::string& outfeed_config);
+                      const string& outfeed_config);
   friend XlaOp Call(XlaBuilder* builder, const XlaComputation& computation,
                     absl::Span<const XlaOp> operands);
-  friend XlaOp CustomCall(
-      XlaBuilder* builder, const std::string& call_target_name,
-      absl::Span<const XlaOp> operands, const Shape& shape,
-      const std::string& opaque, bool has_side_effect,
-      absl::Span<const std::pair<ShapeIndex, std::pair<int64_t, ShapeIndex>>>
-          output_operand_aliasing,
-      const Literal* literal, CustomCallSchedule schedule,
-      CustomCallApiVersion api_version);
-  friend XlaOp CustomCallWithComputation(
-      XlaBuilder* builder, const std::string& call_target_name,
-      absl::Span<const XlaOp> operands, const XlaComputation& computation,
-      const Shape& shape, const std::string& opaque, bool has_side_effect,
-      absl::Span<const std::pair<ShapeIndex, std::pair<int64_t, ShapeIndex>>>
-          output_operand_aliasing,
-      const Literal* literal, CustomCallSchedule schedule,
-      CustomCallApiVersion api_version);
+  friend XlaOp CustomCall(XlaBuilder* builder, const string& call_target_name,
+                          absl::Span<const XlaOp> operands, const Shape& shape,
+                          const string& opaque);
   friend XlaOp CustomCallWithLayout(
-      XlaBuilder* builder, const std::string& call_target_name,
+      XlaBuilder* builder, const string& call_target_name,
       absl::Span<const XlaOp> operands, const Shape& shape_with_layout,
-      absl::Span<const Shape> operand_shapes_with_layout,
-      const std::string& opaque, bool has_side_effect,
-      absl::Span<const std::pair<ShapeIndex, std::pair<int64_t, ShapeIndex>>>
-          output_operand_aliasing,
-      const Literal* literal, CustomCallSchedule schedule,
-      CustomCallApiVersion api_version);
-  friend XlaOp CustomCallWithConvDnums(
-      XlaBuilder* builder, const std::string& call_target_name,
-      absl::Span<const XlaOp> operands, const Shape& shape,
-      absl::Span<const Shape> operand_shapes_with_layout,
-      const std::string& opaque, bool has_side_effect,
-      absl::Span<const std::pair<ShapeIndex, std::pair<int64_t, ShapeIndex>>>
-          output_operand_aliasing,
-      const Literal* literal, Window window, ConvolutionDimensionNumbers dnums,
-      CustomCallSchedule schedule, CustomCallApiVersion api_version);
-  friend XlaOp OptimizationBarrier(XlaOp operand);
+      absl::Span<const Shape> operand_shapes_with_layout, const string& opaque);
   friend XlaOp Complex(XlaOp real, XlaOp imag,
-                       absl::Span<const int64_t> broadcast_dimensions);
+                       absl::Span<const int64> broadcast_dimensions);
   friend XlaOp Conj(XlaOp operand);
   friend XlaOp Add(XlaOp lhs, XlaOp rhs,
-                   absl::Span<const int64_t> broadcast_dimensions);
+                   absl::Span<const int64> broadcast_dimensions);
   friend XlaOp Sub(XlaOp lhs, XlaOp rhs,
-                   absl::Span<const int64_t> broadcast_dimensions);
+                   absl::Span<const int64> broadcast_dimensions);
   friend XlaOp Mul(XlaOp lhs, XlaOp rhs,
-                   absl::Span<const int64_t> broadcast_dimensions);
+                   absl::Span<const int64> broadcast_dimensions);
   friend XlaOp Div(XlaOp lhs, XlaOp rhs,
-                   absl::Span<const int64_t> broadcast_dimensions);
+                   absl::Span<const int64> broadcast_dimensions);
   friend XlaOp Rem(XlaOp lhs, XlaOp rhs,
-                   absl::Span<const int64_t> broadcast_dimensions);
+                   absl::Span<const int64> broadcast_dimensions);
   friend XlaOp Max(XlaOp lhs, XlaOp rhs,
-                   absl::Span<const int64_t> broadcast_dimensions);
+                   absl::Span<const int64> broadcast_dimensions);
   friend XlaOp Min(XlaOp lhs, XlaOp rhs,
-                   absl::Span<const int64_t> broadcast_dimensions);
+                   absl::Span<const int64> broadcast_dimensions);
   friend XlaOp And(XlaOp lhs, XlaOp rhs,
-                   absl::Span<const int64_t> broadcast_dimensions);
+                   absl::Span<const int64> broadcast_dimensions);
   friend XlaOp Or(XlaOp lhs, XlaOp rhs,
-                  absl::Span<const int64_t> broadcast_dimensions);
+                  absl::Span<const int64> broadcast_dimensions);
   friend XlaOp Xor(XlaOp lhs, XlaOp rhs,
-                   absl::Span<const int64_t> broadcast_dimensions);
+                   absl::Span<const int64> broadcast_dimensions);
   friend XlaOp Not(XlaOp operand);
   friend XlaOp PopulationCount(XlaOp operand);
   friend XlaOp ShiftLeft(XlaOp lhs, XlaOp rhs,
-                         absl::Span<const int64_t> broadcast_dimensions);
+                         absl::Span<const int64> broadcast_dimensions);
   friend XlaOp ShiftRightArithmetic(
-      XlaOp lhs, XlaOp rhs, absl::Span<const int64_t> broadcast_dimensions);
-  friend XlaOp ShiftRightLogical(
-      XlaOp lhs, XlaOp rhs, absl::Span<const int64_t> broadcast_dimensions);
+      XlaOp lhs, XlaOp rhs, absl::Span<const int64> broadcast_dimensions);
+  friend XlaOp ShiftRightLogical(XlaOp lhs, XlaOp rhs,
+                                 absl::Span<const int64> broadcast_dimensions);
   friend XlaOp Reduce(XlaOp operand, XlaOp init_value,
                       const XlaComputation& computation,
-                      absl::Span<const int64_t> dimensions_to_reduce);
+                      absl::Span<const int64> dimensions_to_reduce);
   friend XlaOp Reduce(XlaBuilder* builder, absl::Span<const XlaOp> operands,
                       absl::Span<const XlaOp> init_values,
                       const XlaComputation& computation,
-                      absl::Span<const int64_t> dimensions_to_reduce);
+                      absl::Span<const int64> dimensions_to_reduce);
   friend XlaOp ReduceAll(XlaOp operand, XlaOp init_value,
                          const XlaComputation& computation);
   friend XlaOp ReduceWindow(XlaOp operand, XlaOp init_value,
                             const XlaComputation& computation,
-                            absl::Span<const int64_t> window_dimensions,
-                            absl::Span<const int64_t> window_strides,
-                            Padding padding);
-  friend XlaOp ReduceWindow(absl::Span<const XlaOp> operands,
-                            absl::Span<const XlaOp> init_values,
-                            const XlaComputation& computation,
-                            absl::Span<const int64_t> window_dimensions,
-                            absl::Span<const int64_t> window_strides,
+                            absl::Span<const int64> window_dimensions,
+                            absl::Span<const int64> window_strides,
                             Padding padding);
   friend XlaOp ReduceWindowWithGeneralPadding(
       XlaOp operand, XlaOp init_value, const XlaComputation& computation,
-      absl::Span<const int64_t> window_dimensions,
-      absl::Span<const int64_t> window_strides,
-      absl::Span<const int64_t> base_dilations,
-      absl::Span<const int64_t> window_dilations,
-      absl::Span<const std::pair<int64_t, int64_t>> padding);
-  friend XlaOp ReduceWindowWithGeneralPadding(
-      absl::Span<const XlaOp> operands, absl::Span<const XlaOp> init_values,
-      const XlaComputation& computation,
-      absl::Span<const int64_t> window_dimensions,
-      absl::Span<const int64_t> window_strides,
-      absl::Span<const int64_t> base_dilations,
-      absl::Span<const int64_t> window_dilations,
-      absl::Span<const std::pair<int64_t, int64_t>> padding);
-
+      absl::Span<const int64> window_dimensions,
+      absl::Span<const int64> window_strides,
+      absl::Span<const int64> base_dilations,
+      absl::Span<const int64> window_dilations,
+      absl::Span<const std::pair<int64, int64>> padding);
   friend XlaOp CrossReplicaSum(XlaOp operand,
                                absl::Span<const ReplicaGroup> replica_groups);
-  friend XlaOp AllGather(XlaOp operand, int64_t all_gather_dimension,
-                         int64_t shard_count,
-                         absl::Span<const ReplicaGroup> replica_groups,
-                         const std::optional<ChannelHandle>& channel_id,
-                         const std::optional<Layout>& layout,
-                         const std::optional<bool> use_global_device_ids);
-  friend XlaOp AllReduce(XlaOp operand, const XlaComputation& computation,
-                         absl::Span<const ReplicaGroup> replica_groups,
-                         const std::optional<ChannelHandle>& channel_id,
-                         const std::optional<Shape>& shape_with_layout,
-                         const std::optional<bool> use_global_device_ids);
-  friend XlaOp ReduceScatter(XlaOp operand, const XlaComputation& computation,
-                             int64_t scatter_dimension, int64_t shard_count,
-                             absl::Span<const ReplicaGroup> replica_groups,
-                             const std::optional<ChannelHandle>& channel_id,
-                             const std::optional<Layout>& layout,
-                             const std::optional<bool> use_global_device_ids);
-
-  friend XlaOp AllToAll(XlaOp operand, int64_t split_dimension,
-                        int64_t concat_dimension, int64_t split_count,
-                        absl::Span<const ReplicaGroup> replica_groups,
-                        const std::optional<Layout>& layout,
-                        const std::optional<ChannelHandle>& channel_id);
-  friend XlaOp AllToAllTuple(absl::Span<const XlaOp> operands,
-                             absl::Span<const ReplicaGroup> replica_groups,
-                             const std::optional<Layout>& layout,
-                             const std::optional<ChannelHandle>& channel_id);
-  friend XlaOp AllToAllTuple(XlaOp operand, int64_t split_dimension,
-                             int64_t concat_dimension, int64_t split_count,
-                             absl::Span<const ReplicaGroup> replica_groups,
-                             const std::optional<Layout>& layout,
-                             const std::optional<ChannelHandle>& channel_id);
+  friend XlaOp CrossReplicaSum(XlaOp operand, const XlaComputation& computation,
+                               absl::Span<const ReplicaGroup> replica_groups,
+                               const absl::optional<ChannelHandle>& channel_id);
+  friend XlaOp AllToAll(XlaOp operand, int64 split_dimension,
+                        int64 concat_dimension, int64 split_count,
+                        const std::vector<ReplicaGroup>& replica_groups);
   friend XlaOp CollectivePermute(
       XlaOp operand,
-      const std::vector<std::pair<int64_t, int64_t>>& source_target_pairs,
-      const std::optional<ChannelHandle>& channel_id);
+      const std::vector<std::pair<int64, int64>>& source_target_pairs);
   friend XlaOp ReplicaId(XlaBuilder* builder);
   friend XlaOp SelectAndScatter(XlaOp operand, const XlaComputation& select,
-                                absl::Span<const int64_t> window_dimensions,
-                                absl::Span<const int64_t> window_strides,
+                                absl::Span<const int64> window_dimensions,
+                                absl::Span<const int64> window_strides,
                                 Padding padding, XlaOp source, XlaOp init_value,
                                 const XlaComputation& scatter);
   friend XlaOp SelectAndScatterWithGeneralPadding(
       XlaOp operand, const XlaComputation& select,
-      absl::Span<const int64_t> window_dimensions,
-      absl::Span<const int64_t> window_strides,
-      absl::Span<const std::pair<int64_t, int64_t>> padding, XlaOp source,
+      absl::Span<const int64> window_dimensions,
+      absl::Span<const int64> window_strides,
+      absl::Span<const std::pair<int64, int64>> padding, XlaOp source,
       XlaOp init_value, const XlaComputation& scatter);
   friend XlaOp Abs(XlaOp operand);
   friend XlaOp Atan2(XlaOp y, XlaOp x,
-                     absl::Span<const int64_t> broadcast_dimensions);
+                     absl::Span<const int64> broadcast_dimensions);
   friend XlaOp Exp(XlaOp operand);
   friend XlaOp Expm1(XlaOp operand);
   friend XlaOp Floor(XlaOp operand);
   friend XlaOp Ceil(XlaOp operand);
   friend XlaOp Round(XlaOp operand);
-  friend XlaOp RoundNearestEven(XlaOp operand);
   friend XlaOp Log(XlaOp operand);
   friend XlaOp Log1p(XlaOp operand);
-  friend XlaOp Logistic(XlaOp operand);
   friend XlaOp Sign(XlaOp operand);
   friend XlaOp Clz(XlaOp operand);
   friend XlaOp Cos(XlaOp operand);
   friend XlaOp Sin(XlaOp operand);
-  friend XlaOp Tan(XlaOp operand);
   friend XlaOp Tanh(XlaOp operand);
   friend XlaOp Real(XlaOp operand);
   friend XlaOp Imag(XlaOp operand);
   friend XlaOp Sqrt(XlaOp operand);
   friend XlaOp Rsqrt(XlaOp operand);
-  friend XlaOp Cbrt(XlaOp operand);
   friend XlaOp Pow(XlaOp lhs, XlaOp rhs,
-                   absl::Span<const int64_t> broadcast_dimensions);
+                   absl::Span<const int64> broadcast_dimensions);
   friend XlaOp IsFinite(XlaOp operand);
   friend XlaOp Iota(XlaBuilder* builder, const Shape& shape,
-                    int64_t iota_dimension);
-  friend XlaOp Iota(XlaBuilder* builder, PrimitiveType type, int64_t size);
+                    int64 iota_dimension);
+  friend XlaOp Iota(XlaBuilder* builder, PrimitiveType type, int64 size);
   friend XlaOp ConvertElementType(XlaOp operand,
                                   PrimitiveType new_element_type);
   friend XlaOp BitcastConvertType(XlaOp operand,
                                   PrimitiveType new_element_type);
-  friend XlaOp StochasticConvertType(XlaOp operand, XlaOp random,
-                                     PrimitiveType new_element_type);
   friend XlaOp Neg(XlaOp operand);
-  friend XlaOp Transpose(XlaOp operand, absl::Span<const int64_t> permutation);
-  friend XlaOp Rev(XlaOp operand, absl::Span<const int64_t> dimensions);
+  friend XlaOp Transpose(XlaOp operand, absl::Span<const int64> permutation);
+  friend XlaOp Rev(XlaOp operand, absl::Span<const int64> dimensions);
   friend XlaOp Sort(absl::Span<const XlaOp> operands,
-                    const XlaComputation& comparator, int64_t dimension,
+                    const XlaComputation& comparator, int64 dimension,
                     bool is_stable);
   friend XlaOp Clamp(XlaOp min, XlaOp operand, XlaOp max);
   friend XlaOp Map(XlaBuilder* builder, absl::Span<const XlaOp> operands,
                    const XlaComputation& computation,
-                   absl::Span<const int64_t> dimensions,
+                   absl::Span<const int64> dimensions,
                    absl::Span<const XlaOp> static_operands);
   friend XlaOp RngNormal(XlaOp mu, XlaOp sigma, const Shape& shape);
   friend XlaOp RngUniform(XlaOp a, XlaOp b, const Shape& shape);
-  friend XlaOp RngBitGenerator(RandomAlgorithm algorithm, XlaOp initial_state,
-                               const Shape& shape);
   friend XlaOp While(const XlaComputation& condition,
                      const XlaComputation& body, XlaOp init);
   friend XlaOp Conditional(XlaOp predicate, XlaOp true_operand,
@@ -1543,35 +963,30 @@ class XlaBuilder {
       absl::Span<const XlaComputation* const> branch_computations,
       absl::Span<const XlaOp> branch_operands);
   friend XlaOp ConditionalImpl(
-      XlaOp branch_index,
+      const XlaOp& branch_index,
       absl::Span<const XlaComputation* const> branch_computations,
       absl::Span<const XlaOp> branch_operands);
   friend XlaOp ReducePrecision(XlaOp operand, const int exponent_bits,
                                const int mantissa_bits);
   friend XlaOp Gather(XlaOp input, XlaOp start_indices,
                       const GatherDimensionNumbers& dimension_numbers,
-                      absl::Span<const int64_t> slice_sizes,
+                      absl::Span<const int64> slice_sizes,
                       bool indices_are_sorted);
   friend XlaOp Scatter(XlaOp input, XlaOp scatter_indices, XlaOp updates,
                        const XlaComputation& update_computation,
                        const ScatterDimensionNumbers& dimension_numbers,
-                       bool indices_are_sorted, bool unique_indices);
-  friend XlaOp Scatter(absl::Span<const XlaOp> inputs, XlaOp scatter_indices,
-                       absl::Span<const XlaOp> updates,
-                       const XlaComputation& update_computation,
-                       const ScatterDimensionNumbers& dimension_numbers,
-                       bool indices_are_sorted, bool unique_indices);
+                       bool indices_are_sorted);
   friend void Send(XlaOp operand, const ChannelHandle& handle);
   friend XlaOp Recv(XlaBuilder* builder, const Shape& shape,
                     const ChannelHandle& handle);
   friend XlaOp BatchNormTraining(XlaOp operand, XlaOp scale, XlaOp offset,
-                                 float epsilon, int64_t feature_index);
+                                 float epsilon, int64 feature_index);
   friend XlaOp BatchNormInference(XlaOp operand, XlaOp scale, XlaOp offset,
                                   XlaOp mean, XlaOp variance, float epsilon,
-                                  int64_t feature_index);
+                                  int64 feature_index);
   friend XlaOp BatchNormGrad(XlaOp operand, XlaOp scale, XlaOp batch_mean,
                              XlaOp batch_var, XlaOp grad_output, float epsilon,
-                             int64_t feature_index);
+                             int64 feature_index);
   friend XlaOp SendWithToken(XlaOp operand, XlaOp token,
                              const ChannelHandle& handle);
   friend XlaOp RecvWithToken(XlaOp token, const Shape& shape,
@@ -1582,92 +997,20 @@ class XlaBuilder {
   friend XlaOp RecvFromHost(XlaOp token, const Shape& shape,
                             const ChannelHandle& handle);
   friend XlaOp InfeedWithToken(XlaOp token, const Shape& shape,
-                               const std::string& config);
+                               const string& config);
   friend XlaOp OutfeedWithToken(XlaOp operand, XlaOp token,
                                 const Shape& shape_with_layout,
-                                const std::string& outfeed_config);
+                                const string& outfeed_config);
   friend XlaOp CreateToken(XlaBuilder* builder);
   friend XlaOp AfterAll(XlaBuilder* builder, absl::Span<const XlaOp> tokens);
 
-  friend XlaOp GetDimensionSize(XlaOp operand, int64_t dimension);
-  friend XlaOp SetDimensionSize(XlaOp operand, XlaOp val, int64_t dimension);
-  friend XlaOp RemoveDynamicDimension(XlaOp operand, int64_t dimension);
-
- protected:
-  // Returns OK status if the given op was built using this builder. Otherwise,
-  // returns an error.
-  Status CheckOpBuilder(XlaOp op) const;
+  friend XlaOp GetDimensionSize(XlaOp operand, int64 dimension);
 
  private:
-  XlaOp AllGatherImpl(XlaOp operand, int64_t all_gather_dimension,
-                      int64_t shard_count,
-                      absl::Span<const ReplicaGroup> replica_groups,
-                      const std::optional<ChannelHandle>& channel_id,
-                      const std::optional<Layout>& layout,
-                      const std::optional<bool> use_global_device_ids,
-                      bool async);
-
-  XlaOp AllReduceImpl(XlaOp operand, const XlaComputation& computation,
-                      absl::Span<const ReplicaGroup> replica_groups,
-                      const std::optional<ChannelHandle>& channel_id,
-                      const std::optional<Shape>& layout,
-                      const std::optional<bool> use_global_device_ids,
-                      bool async);
-
-  XlaOp CollectivePermuteImpl(
-      XlaOp operand,
-      const std::vector<std::pair<int64_t, int64_t>>& source_target_pairs,
-      const std::optional<ChannelHandle>& channel_id, bool async);
-
   XlaOp ConditionalImpl(
-      XlaOp branch_index,
+      const XlaOp& branch_index,
       absl::Span<const XlaComputation* const> branch_computations,
       absl::Span<const XlaOp> branch_operands);
-
-  XlaOp AllToAllArray(
-      XlaOp operand, int64_t split_dimension, int64_t concat_dimension,
-      int64_t split_count, absl::Span<const ReplicaGroup> replica_groups,
-      const std::optional<ChannelHandle>& channel_id = std::nullopt);
-
-  // Creates an op with the given opcode and the output shape.
-  virtual StatusOr<XlaOp> AddOpWithShape(HloOpcode opcode, const Shape& shape,
-                                         absl::Span<const XlaOp> operands);
-
-  // Here, InstructionType is either const HloInstructionProto* or non-const
-  // HloInstructionProto*.
-  template <typename InstructionType>
-  StatusOr<InstructionType> LookUpInstructionByHandleInternal(
-      int64_t handle) const {
-    auto it = handle_to_index_.find(handle);
-    if (it == handle_to_index_.end()) {
-      // Try look for the instruction in the imported instructions.
-      auto imported_it = handle_to_imported_index_.find(handle);
-      if (imported_it != handle_to_imported_index_.end()) {
-        ImportedInstruction imported = imported_it->second;
-        return const_cast<InstructionType>(
-            &embedded_.at(imported.computation_id)
-                 .instructions(imported.instruction_index));
-      }
-      return InvalidArgument("No XlaOp with handle %d", handle);
-    }
-    return const_cast<InstructionType>(&instructions_.at(it->second));
-  }
-
-  // Here, InstructionType is either const HloInstructionProto* or non-const
-  // HloInstructionProto*.
-  //
-  // TODO(hinsu): Return const pointer within StatusOr and use
-  // absl::implicit_cast at callsites. This requires implicit_cast support in
-  // xla::StatusOr similar to absl::StatusOr.
-  template <typename InstructionType>
-  StatusOr<InstructionType> LookUpInstructionInternal(XlaOp op) const {
-    TF_RETURN_IF_ERROR(CheckOpBuilder(op));
-    return LookUpInstructionByHandleInternal<InstructionType>(op.handle());
-  }
-
-  friend struct internal::XlaBuilderFriend;
-
-  friend class ValueInference;
 };
 
 // RAII-style object: sets the current sharding assignment in builder on
@@ -1675,7 +1018,7 @@ class XlaBuilder {
 class XlaScopedShardingAssignment {
  public:
   XlaScopedShardingAssignment(xla::XlaBuilder* builder,
-                              std::optional<OpSharding> sharding)
+                              absl::optional<OpSharding> sharding)
       : builder_(builder), prev_sharding_(builder->sharding()) {
     SetSharding(sharding);
   }
@@ -1687,7 +1030,7 @@ class XlaScopedShardingAssignment {
   ~XlaScopedShardingAssignment() { SetSharding(prev_sharding_); }
 
  private:
-  void SetSharding(const std::optional<OpSharding>& sharding) {
+  void SetSharding(const absl::optional<OpSharding>& sharding) {
     if (sharding.has_value()) {
       builder_->SetSharding(sharding.value());
     } else {
@@ -1696,52 +1039,7 @@ class XlaScopedShardingAssignment {
   }
 
   xla::XlaBuilder* const builder_;
-  std::optional<OpSharding> prev_sharding_;
-};
-
-// RAII-style object: save the current builder's frontend attributes, and merge
-// them with the new ones on construction.
-// Restore the original attributes on destruction.
-class XlaScopedFrontendAttributesAssignment {
- public:
-  XlaScopedFrontendAttributesAssignment(xla::XlaBuilder* builder,
-                                        FrontendAttributes attributes)
-      : builder_(builder) {
-    saved_ = builder_->SwapFrontendAttributes(attributes);
-  }
-
-  ~XlaScopedFrontendAttributesAssignment() {
-    builder_->SetFrontendAttributes(saved_);
-  }
-
- private:
-  xla::XlaBuilder* const builder_;
-  FrontendAttributes saved_;
-
-  XlaScopedFrontendAttributesAssignment(
-      const XlaScopedFrontendAttributesAssignment&) = delete;
-  XlaScopedFrontendAttributesAssignment& operator=(
-      const XlaScopedFrontendAttributesAssignment&) = delete;
-};
-
-// RAII-style object: sets the current op metadata in builder on construction,
-// and sets back to the previous assignment on destruction.
-class XlaScopedOpMetadataAssignment {
- public:
-  XlaScopedOpMetadataAssignment(xla::XlaBuilder* builder, OpMetadata metadata)
-      : builder_(builder) {
-    saved_ = builder_->SwapOpMetadata(metadata);
-  }
-
-  ~XlaScopedOpMetadataAssignment() { builder_->SwapOpMetadata(saved_); }
-
- private:
-  xla::XlaBuilder* const builder_;
-  OpMetadata saved_;
-
-  XlaScopedOpMetadataAssignment(const XlaScopedOpMetadataAssignment&) = delete;
-  XlaScopedOpMetadataAssignment& operator=(
-      const XlaScopedOpMetadataAssignment&) = delete;
+  absl::optional<OpSharding> prev_sharding_;
 };
 
 // Free functions for building XlaOps. The intention is that these will
@@ -1751,12 +1049,12 @@ class XlaScopedOpMetadataAssignment {
 
 // Enqueues a "retrieve parameter value" instruction for a parameter that was
 // passed to the computation.
-XlaOp Parameter(XlaBuilder* builder, int64_t parameter_number,
-                const Shape& shape, const std::string& name);
+XlaOp Parameter(XlaBuilder* builder, int64 parameter_number, const Shape& shape,
+                const string& name);
 
 // Same as above, but with leaf buffer replication annotation.
-XlaOp Parameter(XlaBuilder* builder, int64_t parameter_number,
-                const Shape& shape, const std::string& name,
+XlaOp Parameter(XlaBuilder* builder, int64 parameter_number, const Shape& shape,
+                const string& name,
                 const std::vector<bool>& replicated_at_leaf_buffers);
 
 // Enqueues a constant with the value of the given literal onto the
@@ -1770,10 +1068,10 @@ XlaOp ConstantLiteral(XlaBuilder* builder, const LiteralSlice& literal);
 //  Native Type   PrimitiveType
 // -----------------------------
 //   bool           PRED
-//   int32_t        S32
-//   int64_t        S64
-//   uint32_t       U32
-//   uint64_t       U64
+//   int32          S32
+//   int64          S64
+//   uint32         U32
+//   uint64         U64
 //   float          F32
 //   double         F64
 //
@@ -1783,7 +1081,7 @@ template <typename NativeT>
 XlaOp ConstantR0(XlaBuilder* builder, NativeT value);
 template <typename NativeT>
 XlaOp ConstantR1(XlaBuilder* builder, absl::Span<const NativeT> values);
-XlaOp ConstantR1(XlaBuilder* builder, const tsl::core::Bitmap& values);
+XlaOp ConstantR1(XlaBuilder* builder, const tensorflow::core::Bitmap& values);
 template <typename NativeT>
 XlaOp ConstantR2(XlaBuilder* builder,
                  std::initializer_list<std::initializer_list<NativeT>> values);
@@ -1819,7 +1117,7 @@ XlaOp ConstantR4FromArray4D(XlaBuilder* builder,
 // computation. The vector has size 'length' and every element has the value
 // 'value'.
 template <typename NativeT>
-XlaOp ConstantR1(XlaBuilder* builder, int64_t length, NativeT value);
+XlaOp ConstantR1(XlaBuilder* builder, int64 length, NativeT value);
 
 // Adds dimensions to an array by duplicating the data in the array.
 //
@@ -1831,7 +1129,7 @@ XlaOp ConstantR1(XlaBuilder* builder, int64_t length, NativeT value);
 // The new dimensions index into copies of the operand, i.e.
 //
 //   output[i0, ..., iN, j0, ..., jM] = operand[j0, ..., jM]
-XlaOp Broadcast(XlaOp operand, absl::Span<const int64_t> broadcast_sizes);
+XlaOp Broadcast(XlaOp operand, absl::Span<const int64> broadcast_sizes);
 
 // This op broadcasts the `operand` to an output with the given `shape`.
 // `broadcast_dimensions` are the dimensions to be broadcasting into, i.e., the
@@ -1841,34 +1139,15 @@ XlaOp Broadcast(XlaOp operand, absl::Span<const int64_t> broadcast_sizes);
 //
 // For example, say operand = {1, 2}, i.e., a 1D tensor in shape s32[2]; the
 // output shape is s32[2,2]:
-// - Specifying {1} as broadcast_dimension will generate output
+// - Specifying {1} as brodcast_dimension will generate output
 //   {{1, 2},
 //    {1, 2}}
 // - On the other hand, specifying {0} as broadcast_dimension
 //   will generate output
 //   {{1 , 1},
 //    {2 , 2}}
-XlaOp BroadcastInDim(XlaOp operand,
-                     const absl::Span<const int64_t> out_dim_size,
-                     const absl::Span<const int64_t> broadcast_dimensions);
-
-// Copies the input operand to the output. This operation is for internal
-// purpose and is only used by the compiler for optimization purposes or to
-// ensure correctness. The XLA client should never have to generate this
-// instruction.
-//
-// Copy has two potential use cases:
-//
-// * Create a copy of the operand with a new layout.
-//
-// * Create a copy of the operand in a separately allocated buffer. This is
-//   necessary for some backends if the operand is a parameter or constant and
-//   the operand is returned within a tuple. In this case, the lifetime of the
-//   operand buffer must be the same as the lifetime of the output result.
-//   However, the lifetimes of parameters and constants are managed separately
-//   from the lifetime of the output result. Creating a separate copy of the
-//   parameter or constant buffer resolves this issue.
-XlaOp Copy(XlaOp operand);
+XlaOp BroadcastInDim(XlaOp operand, const absl::Span<const int64> out_dim_size,
+                     const absl::Span<const int64> broadcast_dimensions);
 
 // Enqueues a pad operation onto the computation that pads the given value on
 // the edges as well as between the elements of the input. padding_config
@@ -1876,41 +1155,26 @@ XlaOp Copy(XlaOp operand);
 XlaOp Pad(XlaOp operand, XlaOp padding_value,
           const PaddingConfig& padding_config);
 
-// Enqueues a pad operation in a given dimension, taking all other
-// dimensions as they are.
-XlaOp PadInDim(XlaOp operand, XlaOp padding_value, int64_t dimno,
-               int64_t pad_lo, int64_t pad_hi);
-
 // Enqueues an operation onto the computation that flattens the operand based
 // on the dimension order (major/slowest-varying to minor/fastest-varying)
 // given, followed by reshaping it into the shape with the given dimension
 // sizes (also major to minor). Conceptually, this is a limited form of
 // "shape casting".
-XlaOp Reshape(XlaOp operand, absl::Span<const int64_t> dimensions,
-              absl::Span<const int64_t> new_sizes);
+XlaOp Reshape(XlaOp operand, absl::Span<const int64> dimensions,
+              absl::Span<const int64> new_sizes);
 
-// Enqueues a dynamic reshape operation. The dynamic reshape takes additional
-// XlaOps as sizes for the result dimension. The result dim i is a dynamic
-// dimension dimension if dims_are_dynamic[i] is true.
-XlaOp DynamicReshape(XlaOp operand, absl::Span<const XlaOp> dim_sizes,
-                     absl::Span<const int64_t> new_size_bounds,
-                     const std::vector<bool>& dims_are_dynamic);
-
-// Enqueues an operation onto the computation that collapses the operand,
-// from first to last dimension (C order), then reshapes it to the given
-// dimension sizes. Conceptually, this is a limited form of "shape casting".
-XlaOp Reshape(XlaOp operand, absl::Span<const int64_t> new_sizes);
-
-// Enqueues a Reshape op that uses an explicit target shape.
-XlaOp Reshape(const Shape& shape, XlaOp operand);
+// Enqueues an operation onto the computation that collapses the operand, from
+// first to last dimension (C order), then reshapes it to the given dimension
+// sizes. Conceptually, this is a limited form of "shape casting".
+XlaOp Reshape(XlaOp operand, absl::Span<const int64> new_sizes);
 
 // `inferred_dimension` represents the output dimension that's inferred by
 // upper-level framework by dividing the input element count by the known
 // output element count. While an inferred_dimension can be static, if there
 // is a dynamic dimension in the output, it must be the inferred dimension.
-XlaOp ReshapeWithInferredDimension(XlaOp operand,
-                                   absl::Span<const int64_t> new_sizes,
-                                   int64_t inferred_dimension);
+XlaOp ReshapeWithInferredDimension(const XlaOp& operand,
+                                   absl::Span<const int64> new_sizes,
+                                   int64 inferred_dimension);
 
 // Wrapper for Reshape.
 // Enqueues an operation to collapse the provided dimensions; e.g. an
@@ -1930,7 +1194,7 @@ XlaOp ReshapeWithInferredDimension(XlaOp operand,
 //
 // This could potentially cause data to be moved -- it provides a more
 // structured form of reshaping than an arbitrary Reshape operation.
-XlaOp Collapse(XlaOp operand, absl::Span<const int64_t> dimensions);
+XlaOp Collapse(XlaOp operand, absl::Span<const int64> dimensions);
 
 // Enqueues a slice operation onto the computation that slices the operand
 // from the start indices to the limit indices; e.g.
@@ -1943,9 +1207,9 @@ XlaOp Collapse(XlaOp operand, absl::Span<const int64_t> dimensions);
 // Note that "limit" means up-to-but-not-including; i.e. [start, limit) in 1D
 // range notation.
 // The strides parameter determines the stride over the slice
-XlaOp Slice(XlaOp operand, absl::Span<const int64_t> start_indices,
-            absl::Span<const int64_t> limit_indices,
-            absl::Span<const int64_t> strides);
+XlaOp Slice(XlaOp operand, absl::Span<const int64> start_indices,
+            absl::Span<const int64> limit_indices,
+            absl::Span<const int64> strides);
 
 // Enqueues a slice operation in a given dimension, taking all other
 // dimensions as they are; e.g. if dimno is 1 from start_index 2 to
@@ -1953,8 +1217,8 @@ XlaOp Slice(XlaOp operand, absl::Span<const int64_t> start_indices,
 // for:
 //
 //  array[:, 2:4:1, :]
-XlaOp SliceInDim(XlaOp operand, int64_t start_index, int64_t limit_index,
-                 int64_t stride, int64_t dimno);
+XlaOp SliceInDim(XlaOp operand, int64 start_index, int64 limit_index,
+                 int64 stride, int64 dimno);
 
 // Enqueues a slice operation onto the computation that slices the 'operand'
 // from dynamic start indices which are passed in 'start_indices'.
@@ -1967,7 +1231,11 @@ XlaOp SliceInDim(XlaOp operand, int64_t start_index, int64_t limit_index,
 // Slice index calculations are computed modulo input dimension sizes to
 // prevent dynamic start indices from generating out-of-bound array accesses.
 XlaOp DynamicSlice(XlaOp operand, absl::Span<const XlaOp> start_indices,
-                   absl::Span<const int64_t> slice_sizes);
+                   absl::Span<const int64> slice_sizes);
+
+ABSL_DEPRECATED("Use span-of-indices form instead")
+XlaOp DynamicSlice(XlaOp operand, XlaOp start_indices,
+                   absl::Span<const int64> slice_sizes);
 
 // Enqueues a dynamic update slice operation onto the computation, which
 // updates a slice of 'operand' with 'update' at dynamic 'start_indices'.
@@ -1989,10 +1257,17 @@ XlaOp DynamicSlice(XlaOp operand, absl::Span<const XlaOp> start_indices,
 XlaOp DynamicUpdateSlice(XlaOp operand, XlaOp update,
                          absl::Span<const XlaOp> start_indices);
 
+ABSL_DEPRECATED("Use span-of-indices form instead")
+XlaOp DynamicUpdateSlice(XlaOp operand, XlaOp update, XlaOp start_indices);
+
 // Enqueues a concatenate instruction onto the computation. 'operands' must
 // have >= 1 entry.
 XlaOp ConcatInDim(XlaBuilder* builder, absl::Span<const XlaOp> operands,
-                  int64_t dimension);
+                  int64 dimension);
+
+// Enqueue a tracing operation onto the computation; the computation will emit
+// a logging message with the operand.
+void Trace(const string& tag, XlaOp operand);
 
 // Enqueues a conditional-move-like select operation onto the computation;
 // predicated on pred, selects between on_true and on_false.
@@ -2002,150 +1277,93 @@ XlaOp Select(XlaOp pred, XlaOp on_true, XlaOp on_false);
 XlaOp Tuple(XlaBuilder* builder, absl::Span<const XlaOp> elements);
 
 // Enqueues a tuple-element-get instruction onto the computation.
-XlaOp GetTupleElement(XlaOp tuple_data, int64_t index);
+XlaOp GetTupleElement(XlaOp tuple_data, int64 index);
 
 // Enqueues an equal-to comparison instruction onto the computation.
 XlaOp Eq(XlaOp lhs, XlaOp rhs,
-         absl::Span<const int64_t> broadcast_dimensions = {});
-XlaOp EqTotalOrder(XlaOp lhs, XlaOp rhs,
-                   absl::Span<const int64_t> broadcast_dimensions = {});
+         absl::Span<const int64> broadcast_dimensions = {});
 
 // Enqueues a not-equal comparison instruction onto the computation.
 XlaOp Ne(XlaOp lhs, XlaOp rhs,
-         absl::Span<const int64_t> broadcast_dimensions = {});
-XlaOp NeTotalOrder(XlaOp lhs, XlaOp rhs,
-                   absl::Span<const int64_t> broadcast_dimensions = {});
+         absl::Span<const int64> broadcast_dimensions = {});
 
 // Enqueues a greater-or-equal comparison instruction onto the computation.
 XlaOp Ge(XlaOp lhs, XlaOp rhs,
-         absl::Span<const int64_t> broadcast_dimensions = {});
-XlaOp GeTotalOrder(XlaOp lhs, XlaOp rhs,
-                   absl::Span<const int64_t> broadcast_dimensions = {});
+         absl::Span<const int64> broadcast_dimensions = {});
 
 // Enqueues a greater-than comparison instruction onto the computation.
 XlaOp Gt(XlaOp lhs, XlaOp rhs,
-         absl::Span<const int64_t> broadcast_dimensions = {});
-XlaOp GtTotalOrder(XlaOp lhs, XlaOp rhs,
-                   absl::Span<const int64_t> broadcast_dimensions = {});
+         absl::Span<const int64> broadcast_dimensions = {});
 
 // Enqueues a less-than comparison instruction onto the computation.
 XlaOp Lt(XlaOp lhs, XlaOp rhs,
-         absl::Span<const int64_t> broadcast_dimensions = {});
-XlaOp LtTotalOrder(XlaOp lhs, XlaOp rhs,
-                   absl::Span<const int64_t> broadcast_dimensions = {});
+         absl::Span<const int64> broadcast_dimensions = {});
 
 // Enqueues a less-or-equal comparison instruction onto the computation.
 XlaOp Le(XlaOp lhs, XlaOp rhs,
-         absl::Span<const int64_t> broadcast_dimensions = {});
-XlaOp LeTotalOrder(XlaOp lhs, XlaOp rhs,
-                   absl::Span<const int64_t> broadcast_dimensions = {});
+         absl::Span<const int64> broadcast_dimensions = {});
 
-// Enqueues a comparison instruction onto the computation (optionally without
-// broadcast_dimensions for consistency with others).
+// Enqueues a comparison instruction onto the computation.
 XlaOp Compare(XlaOp lhs, XlaOp rhs,
-              absl::Span<const int64_t> broadcast_dimensions,
-              ComparisonDirection direction, Comparison::Type compare_type);
-XlaOp Compare(XlaOp lhs, XlaOp rhs,
-              absl::Span<const int64_t> broadcast_dimensions,
+              absl::Span<const int64> broadcast_dimensions,
               ComparisonDirection direction);
-XlaOp Compare(XlaOp lhs, XlaOp rhs, ComparisonDirection direction);
 
 // Enqueues a dot instruction onto the computation.
 XlaOp Dot(XlaOp lhs, XlaOp rhs,
-          const PrecisionConfig* precision_config = nullptr,
-          std::optional<PrimitiveType> preferred_element_type = std::nullopt);
+          const PrecisionConfig* precision_config = nullptr);
 
 // Enqueues a general dot instruction onto the computation.
-XlaOp DotGeneral(
-    XlaOp lhs, XlaOp rhs, const DotDimensionNumbers& dimension_numbers,
-    const PrecisionConfig* precision_config = nullptr,
-    std::optional<PrimitiveType> preferred_element_type = std::nullopt);
+XlaOp DotGeneral(XlaOp lhs, XlaOp rhs,
+                 const DotDimensionNumbers& dimension_numbers,
+                 const PrecisionConfig* precision_config = nullptr);
 
 // Enqueues a convolution instruction onto the computation, which uses the
 // default convolution dimension numbers.
-XlaOp Conv(XlaOp lhs, XlaOp rhs, absl::Span<const int64_t> window_strides,
-           Padding padding, int64_t feature_group_count = 1,
-           int64_t batch_group_count = 1,
-           const PrecisionConfig* precision_config = nullptr,
-           std::optional<PrimitiveType> preferred_element_type = std::nullopt);
+XlaOp Conv(XlaOp lhs, XlaOp rhs, absl::Span<const int64> window_strides,
+           Padding padding, int64 feature_group_count = 1,
+           int64 batch_group_count = 1,
+           const PrecisionConfig* precision_config = nullptr);
 
 // Enqueues a convolution instruction onto the computation, with the caller
 // provided padding configuration in the format returned by MakePadding().
-XlaOp ConvWithGeneralPadding(
-    XlaOp lhs, XlaOp rhs, absl::Span<const int64_t> window_strides,
-    absl::Span<const std::pair<int64_t, int64_t>> padding,
-    int64_t feature_group_count = 1, int64_t batch_group_count = 1,
-    const PrecisionConfig* precision_config = nullptr,
-    std::optional<PrimitiveType> preferred_element_type = std::nullopt);
+XlaOp ConvWithGeneralPadding(XlaOp lhs, XlaOp rhs,
+                             absl::Span<const int64> window_strides,
+                             absl::Span<const std::pair<int64, int64>> padding,
+                             int64 feature_group_count = 1,
+                             int64 batch_group_count = 1,
+                             const PrecisionConfig* precision_config = nullptr);
 
 // Enqueues a convolution instruction onto the computation, with the caller
 // provided dimension numbers configuration.
 XlaOp ConvWithGeneralDimensions(
-    XlaOp lhs, XlaOp rhs, absl::Span<const int64_t> window_strides,
+    XlaOp lhs, XlaOp rhs, absl::Span<const int64> window_strides,
     Padding padding, const ConvolutionDimensionNumbers& dimension_numbers,
-    int64_t feature_group_count = 1, int64_t batch_group_count = 1,
-    const PrecisionConfig* precision_config = nullptr,
-    std::optional<PrimitiveType> preferred_element_type = std::nullopt);
+    int64 feature_group_count = 1, int64 batch_group_count = 1,
+    const PrecisionConfig* precision_config = nullptr);
 
 // Enqueues a convolution instruction onto the computation, with the caller
 // provided padding configuration as well as the dimension numbers.
-XlaOp ConvGeneral(
-    XlaOp lhs, XlaOp rhs, absl::Span<const int64_t> window_strides,
-    absl::Span<const std::pair<int64_t, int64_t>> padding,
-    const ConvolutionDimensionNumbers& dimension_numbers,
-    int64_t feature_group_count = 1, int64_t batch_group_count = 1,
-    const PrecisionConfig* precision_config = nullptr,
-    std::optional<PrimitiveType> preferred_element_type = std::nullopt);
+XlaOp ConvGeneral(XlaOp lhs, XlaOp rhs, absl::Span<const int64> window_strides,
+                  absl::Span<const std::pair<int64, int64>> padding,
+                  const ConvolutionDimensionNumbers& dimension_numbers,
+                  int64 feature_group_count = 1, int64 batch_group_count = 1,
+                  const PrecisionConfig* precision_config = nullptr);
 
 // Enqueues a convolution instruction onto the computation, with the caller
 // provided padding configuration, dilation factors and dimension numbers.
-XlaOp ConvGeneralDilated(
-    XlaOp lhs, XlaOp rhs, absl::Span<const int64_t> window_strides,
-    absl::Span<const std::pair<int64_t, int64_t>> padding,
-    absl::Span<const int64_t> lhs_dilation,
-    absl::Span<const int64_t> rhs_dilation,
-    const ConvolutionDimensionNumbers& dimension_numbers,
-    int64_t feature_group_count = 1, int64_t batch_group_count = 1,
-    const PrecisionConfig* precision_config = nullptr,
-    std::optional<PrimitiveType> preferred_element_type = std::nullopt,
-    std::optional<std::vector<bool>> window_reversal = std::nullopt);
-
-XlaOp DynamicConvForward(
-    XlaOp lhs, XlaOp rhs, absl::Span<const int64_t> window_strides,
-    absl::Span<const std::pair<int64_t, int64_t>> padding,
-    absl::Span<const int64_t> lhs_dilation,
-    absl::Span<const int64_t> rhs_dilation,
-    const ConvolutionDimensionNumbers& dimension_numbers,
-    int64_t feature_group_count, int64_t batch_group_count,
-    const PrecisionConfig* precision_config, PaddingType padding_type,
-    std::optional<PrimitiveType> preferred_element_type = std::nullopt);
-
-XlaOp DynamicConvInputGrad(
-    XlaOp input_sizes, XlaOp lhs, XlaOp rhs,
-    absl::Span<const int64_t> window_strides,
-    absl::Span<const std::pair<int64_t, int64_t>> padding,
-    absl::Span<const int64_t> lhs_dilation,
-    absl::Span<const int64_t> rhs_dilation,
-    const ConvolutionDimensionNumbers& dimension_numbers,
-    int64_t feature_group_count, int64_t batch_group_count,
-    const PrecisionConfig* precision_config, PaddingType padding_type,
-    std::optional<PrimitiveType> preferred_element_type = std::nullopt);
-
-XlaOp DynamicConvKernelGrad(
-    XlaOp activations, XlaOp gradients,
-    absl::Span<const int64_t> window_strides,
-    absl::Span<const std::pair<int64_t, int64_t>> padding,
-    absl::Span<const int64_t> lhs_dilation,
-    absl::Span<const int64_t> rhs_dilation,
-    const ConvolutionDimensionNumbers& dimension_numbers,
-    int64_t feature_group_count, int64_t batch_group_count,
-    const PrecisionConfig* precision_config, PaddingType padding_type,
-    std::optional<PrimitiveType> preferred_element_type = std::nullopt);
+XlaOp ConvGeneralDilated(XlaOp lhs, XlaOp rhs,
+                         absl::Span<const int64> window_strides,
+                         absl::Span<const std::pair<int64, int64>> padding,
+                         absl::Span<const int64> lhs_dilation,
+                         absl::Span<const int64> rhs_dilation,
+                         const ConvolutionDimensionNumbers& dimension_numbers,
+                         int64 feature_group_count = 1,
+                         int64 batch_group_count = 1,
+                         const PrecisionConfig* precision_config = nullptr);
 
 // Enqueues an FFT instruction onto the computation, of the given type and
 // with the given FFT length.
-XlaOp Fft(XlaOp operand, FftType fft_type,
-          absl::Span<const int64_t> fft_length);
+XlaOp Fft(XlaOp operand, FftType fft_type, absl::Span<const int64> fft_length);
 
 // Solves systems of linear equations with lower or upper triangular coefficient
 // matrices by forward- or back-substitution. Broadcasting along leading
@@ -2178,7 +1396,7 @@ XlaOp TriangularSolve(XlaOp a, XlaOp b, bool left_side, bool lower,
 // two minor dimensions equal.
 // If `lower` is true, the data from the lower triangle is used; if false, the
 // upper triangle is used. The input data in the other triangle of the input
-// does not affect the output. Returns the output in the same lower/upper
+// does not affect the output. Returns the output in the same lower/uppper
 // triangle. The data returned in the other output triangle is arbitrary and
 // implementation-defined.
 //
@@ -2188,14 +1406,14 @@ XlaOp Cholesky(XlaOp a, bool lower);
 // Enqueues an infeed instruction onto the computation, which writes data of
 // the given shape to the infeed buffer of the device.
 XlaOp Infeed(XlaBuilder* builder, const Shape& shape,
-             const std::string& config = "");
+             const string& config = "");
 
 // Variant of Infeed which takes a token-shaped operand and produces a
 // two-element tuple containing the data value and a token-shaped value.
 // Tokens are used for ordering side-effecting operations.
 // TODO(b/110532604): Replace all uses of the non-token form with this variant.
 XlaOp InfeedWithToken(XlaOp token, const Shape& shape,
-                      const std::string& config = "");
+                      const string& config = "");
 
 // Enqueues an outfeed instruction onto the computation. This instruction
 // generates outgoing data transfers for the given data.
@@ -2204,14 +1422,14 @@ XlaOp InfeedWithToken(XlaOp token, const Shape& shape,
 // -- if !ShapeUtil::Compatible(GetShape(operand), shape_with_layout) an error
 // will occur.
 void Outfeed(XlaOp operand, const Shape& shape_with_layout,
-             const std::string& outfeed_config);
+             const string& outfeed_config);
 
 // Variant of Outfeed which takes a token-shaped operand and produces a
 // token-shaped value. Tokens are used for ordering side-effecting operations.
 // TODO(b/110532604): Replace all uses of the non-token form with this variant.
 XlaOp OutfeedWithToken(XlaOp operand, XlaOp token,
                        const Shape& shape_with_layout,
-                       const std::string& outfeed_config);
+                       const string& outfeed_config);
 
 // Enqueues a call instruction onto the computation.
 XlaOp Call(XlaBuilder* builder, const XlaComputation& computation,
@@ -2224,69 +1442,21 @@ XlaOp Call(XlaBuilder* builder, const XlaComputation& computation,
 // backend, a call instruction is emitted which targets a symbol with the name
 // |call_target_name|.  |call_target_name| and |opaque| can arbitrary strings,
 // but |call_target_name| should be short as it may be used in labels. |opaque|
-// can encode arbitrarily large amounts of information. |has_side_effect|
-// specifies whether the instruction can have side effects.
-// |output_operand_aliasing| specifies a list of output/operand buffer pairs
-// that alias each other, where the output buffer is represented as a
-// ShapeIndex, and the operand buffer is represented as the operand index and
-// the ShapeIndex.
-XlaOp CustomCall(
-    XlaBuilder* builder, const std::string& call_target_name,
-    absl::Span<const XlaOp> operands, const Shape& shape,
-    const std::string& opaque = "", bool has_side_effect = false,
-    absl::Span<const std::pair<ShapeIndex, std::pair<int64_t, ShapeIndex>>>
-        output_operand_aliasing = {},
-    const Literal* literal = nullptr,
-    CustomCallSchedule schedule = CustomCallSchedule::SCHEDULE_NONE,
-    CustomCallApiVersion api_version = API_VERSION_ORIGINAL);
-
-// Overload which constructs a custom call that applies an Xla computation.
-XlaOp CustomCallWithComputation(
-    XlaBuilder* builder, const std::string& call_target_name,
-    absl::Span<const XlaOp> operands, const XlaComputation& computation,
-    const Shape& shape, const std::string& opaque = "",
-    bool has_side_effect = false,
-    absl::Span<const std::pair<ShapeIndex, std::pair<int64_t, ShapeIndex>>>
-        output_operand_aliasing = {},
-    const Literal* literal = nullptr,
-    CustomCallSchedule schedule = CustomCallSchedule::SCHEDULE_NONE,
-    CustomCallApiVersion api_version = API_VERSION_ORIGINAL);
+// can encode arbitrarily large amounts of information.
+XlaOp CustomCall(XlaBuilder* builder, const string& call_target_name,
+                 absl::Span<const XlaOp> operands, const Shape& shape,
+                 const string& opaque = "");
 
 // Overload which constructs a custom call with fixed layouts. The operands will
 // have the layouts specified by |operand_shapes_with_layout| when provided to
 // external code, and the external code is expected to produce a result with the
 // layout specified by |shape_with_layout|. All shapes in |shape_with_layout|
 // and |operand_shapes_with_layout| must have layouts.
-XlaOp CustomCallWithLayout(
-    XlaBuilder* builder, const std::string& call_target_name,
-    absl::Span<const XlaOp> operands, const Shape& shape_with_layout,
-    absl::Span<const Shape> operand_shapes_with_layout,
-    const std::string& opaque = "", bool has_side_effect = false,
-    absl::Span<const std::pair<ShapeIndex, std::pair<int64_t, ShapeIndex>>>
-        output_operand_aliasing = {},
-    const Literal* literal = nullptr,
-    CustomCallSchedule schedule = CustomCallSchedule::SCHEDULE_NONE,
-    CustomCallApiVersion api_version = API_VERSION_ORIGINAL);
-
-// Overload which annotates a custom call with the given Window and
-// ConvolutionDimensionNumbers.  Useful for custom-calls which represent
-// convolutions.
-//
-// This sets the layout of its operands if operand_shapes_with_layout is
-// nonempty, and it sets the layout of its result if `shape` has a layout.
-XlaOp CustomCallWithConvDnums(
-    XlaBuilder* builder, const std::string& call_target_name,
-    absl::Span<const XlaOp> operands, const Shape& shape,
-    absl::Span<const Shape> operand_shapes_with_layout,
-    const std::string& opaque, bool has_side_effect,
-    absl::Span<const std::pair<ShapeIndex, std::pair<int64_t, ShapeIndex>>>
-        output_operand_aliasing,
-    const Literal* literal, Window window, ConvolutionDimensionNumbers dnums,
-    CustomCallSchedule schedule = CustomCallSchedule::SCHEDULE_NONE,
-    CustomCallApiVersion api_version = API_VERSION_ORIGINAL);
-
-// Enqueues an optimization barrier onto the computation.
-XlaOp OptimizationBarrier(XlaOp operand);
+XlaOp CustomCallWithLayout(XlaBuilder* builder, const string& call_target_name,
+                           absl::Span<const XlaOp> operands,
+                           const Shape& shape_with_layout,
+                           absl::Span<const Shape> operand_shapes_with_layout,
+                           const string& opaque = "");
 
 // The following methods enqueue element-wise binary arithmetic operations
 // onto the computation. The shapes of the operands have to match unless one
@@ -2295,42 +1465,42 @@ XlaOp OptimizationBarrier(XlaOp operand);
 
 // Enqueues a complex compose instruction onto the computation.
 XlaOp Complex(XlaOp real, XlaOp imag,
-              absl::Span<const int64_t> broadcast_dimensions = {});
+              absl::Span<const int64> broadcast_dimensions = {});
 
 // Enqueues a complex conjugate instruction onto the computation.
 XlaOp Conj(XlaOp operand);
 
 // Enqueues an add instruction onto the computation.
 XlaOp Add(XlaOp lhs, XlaOp rhs,
-          absl::Span<const int64_t> broadcast_dimensions = {});
+          absl::Span<const int64> broadcast_dimensions = {});
 
 // Enqueues a subtract instruction onto the computation.
 XlaOp Sub(XlaOp lhs, XlaOp rhs,
-          absl::Span<const int64_t> broadcast_dimensions = {});
+          absl::Span<const int64> broadcast_dimensions = {});
 
 // Enqueues a multiply instruction onto the computation.
 XlaOp Mul(XlaOp lhs, XlaOp rhs,
-          absl::Span<const int64_t> broadcast_dimensions = {});
+          absl::Span<const int64> broadcast_dimensions = {});
 
 // Enqueues a divide instruction onto the computation.
 XlaOp Div(XlaOp lhs, XlaOp rhs,
-          absl::Span<const int64_t> broadcast_dimensions = {});
+          absl::Span<const int64> broadcast_dimensions = {});
 
 // Enqueues a remainder instruction onto the computation.
 XlaOp Rem(XlaOp lhs, XlaOp rhs,
-          absl::Span<const int64_t> broadcast_dimensions = {});
+          absl::Span<const int64> broadcast_dimensions = {});
 
 // Enqueues a max instruction onto the computation.
 XlaOp Max(XlaOp lhs, XlaOp rhs,
-          absl::Span<const int64_t> broadcast_dimensions = {});
+          absl::Span<const int64> broadcast_dimensions = {});
 
 // Enqueues a min instruction onto the computation.
 XlaOp Min(XlaOp lhs, XlaOp rhs,
-          absl::Span<const int64_t> broadcast_dimensions = {});
+          absl::Span<const int64> broadcast_dimensions = {});
 
 // Element-wise logical operators
 XlaOp And(XlaOp lhs, XlaOp rhs,
-          absl::Span<const int64_t> broadcast_dimensions = {});
+          absl::Span<const int64> broadcast_dimensions = {});
 
 // Overload to call And with 3 or more operands.  We need the following somewhat
 // convoluted overload set to disambiguate with the overload that takes the
@@ -2344,7 +1514,7 @@ XlaOp And(XlaOp op1, XlaOp op2, XlaOp op3, const XlaOpTs&... operands) {
 }
 
 XlaOp Or(XlaOp lhs, XlaOp rhs,
-         absl::Span<const int64_t> broadcast_dimensions = {});
+         absl::Span<const int64> broadcast_dimensions = {});
 
 // Overload to call Or with 3 or more operands.  As with `And`, we need the
 // following complicated overload set to handle the default arg in the `Or`
@@ -2358,29 +1528,30 @@ XlaOp Or(XlaOp op1, XlaOp op2, XlaOp op3, const XlaOpTs&... operands) {
 }
 
 XlaOp Xor(XlaOp lhs, XlaOp rhs,
-          absl::Span<const int64_t> broadcast_dimensions = {});
+          absl::Span<const int64> broadcast_dimensions = {});
 
 XlaOp Not(XlaOp operand);
 
 XlaOp PopulationCount(XlaOp operand);
 
 XlaOp ShiftLeft(XlaOp lhs, XlaOp rhs,
-                absl::Span<const int64_t> broadcast_dimensions = {});
+                absl::Span<const int64> broadcast_dimensions = {});
 XlaOp ShiftRightArithmetic(XlaOp lhs, XlaOp rhs,
-                           absl::Span<const int64_t> broadcast_dimensions = {});
+                           absl::Span<const int64> broadcast_dimensions = {});
 XlaOp ShiftRightLogical(XlaOp lhs, XlaOp rhs,
-                        absl::Span<const int64_t> broadcast_dimensions = {});
+                        absl::Span<const int64> broadcast_dimensions = {});
+
 // Reduces an array among the provided dimensions, given "computation" as a
 // reduction operator.
 XlaOp Reduce(XlaOp operand, XlaOp init_value, const XlaComputation& computation,
-             absl::Span<const int64_t> dimensions_to_reduce);
+             absl::Span<const int64> dimensions_to_reduce);
 
 // Reduces several arrays simultaneously among the provided dimensions, given
 // "computation" as a reduction operator.
 XlaOp Reduce(XlaBuilder* builder, absl::Span<const XlaOp> operands,
              absl::Span<const XlaOp> init_values,
              const XlaComputation& computation,
-             absl::Span<const int64_t> dimensions_to_reduce);
+             absl::Span<const int64> dimensions_to_reduce);
 
 // Convenience wrapper around the above that reduces all the dimensions in the
 // operand shape.
@@ -2390,45 +1561,24 @@ XlaOp ReduceAll(XlaOp operand, XlaOp init_value,
 // Enqueues a windowed reduce instruction onto the computation.
 XlaOp ReduceWindow(XlaOp operand, XlaOp init_value,
                    const XlaComputation& computation,
-                   absl::Span<const int64_t> window_dimensions,
-                   absl::Span<const int64_t> window_strides, Padding padding);
-
-XlaOp ReduceWindow(absl::Span<const XlaOp> operands,
-                   absl::Span<const XlaOp> init_values,
-                   const XlaComputation& computation,
-                   absl::Span<const int64_t> window_dimensions,
-                   absl::Span<const int64_t> window_strides, Padding padding);
+                   absl::Span<const int64> window_dimensions,
+                   absl::Span<const int64> window_strides, Padding padding);
 
 // As ReduceWindow(), but the padding is given in the format
 // returned by MakePadding().
 XlaOp ReduceWindowWithGeneralPadding(
     XlaOp operand, XlaOp init_value, const XlaComputation& computation,
-    absl::Span<const int64_t> window_dimensions,
-    absl::Span<const int64_t> window_strides,
-    absl::Span<const int64_t> base_dilations,
-    absl::Span<const int64_t> window_dilations,
-    absl::Span<const std::pair<int64_t, int64_t>> padding);
-XlaOp ReduceWindowWithGeneralPadding(
-    absl::Span<const XlaOp> operands, absl::Span<const XlaOp> init_values,
-    const XlaComputation& computation,
-    absl::Span<const int64_t> window_dimensions,
-    absl::Span<const int64_t> window_strides,
-    absl::Span<const int64_t> base_dilations,
-    absl::Span<const int64_t> window_dilations,
-    absl::Span<const std::pair<int64_t, int64_t>> padding);
+    absl::Span<const int64> window_dimensions,
+    absl::Span<const int64> window_strides,
+    absl::Span<const int64> base_dilations,
+    absl::Span<const int64> window_dilations,
+    absl::Span<const std::pair<int64, int64>> padding);
 
 // Returns the sum of the operand value within each subgroup of replicas. All
 // replicas supply one input to the sum and all replicas receive the resulting
 // sum for each subgroup.
 XlaOp CrossReplicaSum(XlaOp operand,
                       absl::Span<const ReplicaGroup> replica_groups = {});
-
-XlaOp AllGather(XlaOp operand, int64_t all_gather_dimension,
-                int64_t shard_count,
-                absl::Span<const ReplicaGroup> replica_groups = {},
-                const std::optional<ChannelHandle>& channel_id = std::nullopt,
-                const std::optional<Layout>& layout = std::nullopt,
-                const std::optional<bool> use_global_device_ids = std::nullopt);
 
 // Enqueues an operation that do an AllReduce of the operand cross cores. Here
 // AllReduce means doing a reduction on the input operand cross cores and then
@@ -2443,46 +1593,19 @@ XlaOp AllGather(XlaOp operand, int64_t all_gather_dimension,
 // means, replica 0 and 2 are in subgroup 0, replica 1 and 3 are in subgroup 1.
 //
 // - `channel_id`: for Allreduce nodes from different modules, if they have the
-// same channel_id, they will be 'AllReduce'd. If empty, AllReduce will not be
+// same channel_id, they will be 'Allreduce'd. If empty, Allreduce will not be
 // applied cross modules.
 //
-// - `shape_with_layout`: forces the layout of the AllReduce to the given
-// layout. This is used to guarantee the same layout for a group of AllReduce
-// ops compiled separately.
-XlaOp AllReduce(XlaOp operand, const XlaComputation& computation,
-                absl::Span<const ReplicaGroup> replica_groups = {},
-                const std::optional<ChannelHandle>& channel_id = std::nullopt,
-                const std::optional<Shape>& shape_with_layout = std::nullopt,
-                const std::optional<bool> use_global_device_ids = std::nullopt);
-
-XlaOp ReduceScatter(
-    XlaOp operand, const XlaComputation& computation, int64_t scatter_dimension,
-    int64_t shard_count, absl::Span<const ReplicaGroup> replica_groups = {},
-    const std::optional<ChannelHandle>& channel_id = std::nullopt,
-    const std::optional<Layout>& layout = std::nullopt,
-    const std::optional<bool> use_global_device_ids = std::nullopt);
+// TODO(b/117564385): Rename this to AllReduce when it's ready to use.
+XlaOp CrossReplicaSum(
+    XlaOp operand, const XlaComputation& computation,
+    absl::Span<const ReplicaGroup> replica_groups = {},
+    const absl::optional<ChannelHandle>& channel_id = absl::nullopt);
 
 // Enqueues an operation that do an Alltoall of the operand cross cores.
-// An optional `layout` can be specified to force the layout of the instruction.
-// This is used to guarantee the same layout for a group of AllToAll ops
-// compiled separately.
-XlaOp AllToAll(XlaOp operand, int64_t split_dimension, int64_t concat_dimension,
-               int64_t split_count,
-               absl::Span<const ReplicaGroup> replica_groups = {},
-               const std::optional<Layout>& layout = std::nullopt,
-               const std::optional<ChannelHandle>& channel_id = std::nullopt);
-
-XlaOp AllToAllTuple(
-    absl::Span<const XlaOp> operand,
-    absl::Span<const ReplicaGroup> replica_groups = {},
-    const std::optional<Layout>& layout = std::nullopt,
-    const std::optional<ChannelHandle>& channel_id = std::nullopt);
-
-XlaOp AllToAllTuple(
-    XlaOp operand, int64_t split_dimension, int64_t concat_dimension,
-    int64_t split_count, absl::Span<const ReplicaGroup> replica_groups = {},
-    const std::optional<Layout>& layout = std::nullopt,
-    const std::optional<ChannelHandle>& channel_id = std::nullopt);
+XlaOp AllToAll(XlaOp operand, int64 split_dimension, int64 concat_dimension,
+               int64 split_count,
+               const std::vector<ReplicaGroup>& replica_groups = {});
 
 // Enqueues an collective operation that sends and receives data cross replicas.
 //
@@ -2494,8 +1617,7 @@ XlaOp AllToAllTuple(
 // consists of 0(s) with the same shape as the input.
 XlaOp CollectivePermute(
     XlaOp operand,
-    const std::vector<std::pair<int64_t, int64_t>>& source_target_pairs,
-    const std::optional<ChannelHandle>& channel_id = std::nullopt);
+    const std::vector<std::pair<int64, int64>>& source_target_pairs);
 
 // Enqueues an operation that returns the replica ID.
 XlaOp ReplicaId(XlaBuilder* builder);
@@ -2503,18 +1625,18 @@ XlaOp ReplicaId(XlaBuilder* builder);
 // Enqueues an operation that scatters the `source` array to the selected
 // indices of each window.
 XlaOp SelectAndScatter(XlaOp operand, const XlaComputation& select,
-                       absl::Span<const int64_t> window_dimensions,
-                       absl::Span<const int64_t> window_strides,
-                       Padding padding, XlaOp source, XlaOp init_value,
+                       absl::Span<const int64> window_dimensions,
+                       absl::Span<const int64> window_strides, Padding padding,
+                       XlaOp source, XlaOp init_value,
                        const XlaComputation& scatter);
 
 // As SelectAndScatter(), but the padding is given in the format
 // returned by MakePadding().
 XlaOp SelectAndScatterWithGeneralPadding(
     XlaOp operand, const XlaComputation& select,
-    absl::Span<const int64_t> window_dimensions,
-    absl::Span<const int64_t> window_strides,
-    absl::Span<const std::pair<int64_t, int64_t>> padding, XlaOp source,
+    absl::Span<const int64> window_dimensions,
+    absl::Span<const int64> window_strides,
+    absl::Span<const std::pair<int64, int64>> padding, XlaOp source,
     XlaOp init_value, const XlaComputation& scatter);
 
 // Enqueues an abs instruction onto the computation.
@@ -2522,7 +1644,7 @@ XlaOp Abs(XlaOp operand);
 
 // Enqueues a atan2 instruction onto the computation.
 XlaOp Atan2(XlaOp y, XlaOp x,
-            absl::Span<const int64_t> broadcast_dimensions = {});
+            absl::Span<const int64> broadcast_dimensions = {});
 
 // Enqueues an exp instruction onto the computation.
 XlaOp Exp(XlaOp operand);
@@ -2536,21 +1658,15 @@ XlaOp Floor(XlaOp operand);
 // Enqueues a ceil instruction onto the computation.
 XlaOp Ceil(XlaOp operand);
 
-// Enqueues a round instruction onto the computation,
+// Enqueues a round instruction onto the computation, rounding to nearest even
 // with half-way cases rounding away from zero.
 XlaOp Round(XlaOp operand);
-
-// Enqueues a round instruction onto the computation, rounding to nearest even
-XlaOp RoundNearestEven(XlaOp operand);
 
 // Enqueues an log instruction (natural logarithm) onto the computation.
 XlaOp Log(XlaOp operand);
 
 // Enqueues an log1p instruction (log(x+1)) onto the computation.
 XlaOp Log1p(XlaOp operand);
-
-// Enqueues a logistic instruction onto the computation.
-XlaOp Logistic(XlaOp operand);
 
 // Enqueues a sign instruction onto the computation.
 XlaOp Sign(XlaOp operand);
@@ -2564,9 +1680,6 @@ XlaOp Cos(XlaOp operand);
 // Enqueues a sine instruction onto the computation.
 XlaOp Sin(XlaOp operand);
 
-// Enqueues a tan instruction onto the computation.
-XlaOp Tan(XlaOp operand);
-
 // Enqueues a tanh instruction onto the computation.
 XlaOp Tanh(XlaOp operand);
 
@@ -2579,15 +1692,12 @@ XlaOp Imag(XlaOp operand);
 // Enqueues a sqrt computation onto the computation.
 XlaOp Sqrt(XlaOp operand);
 
-// Enqueues a cbrt computation onto the computation.
-XlaOp Cbrt(XlaOp operand);
-
 // Enqueues a rsqrt computation onto the computation.
 XlaOp Rsqrt(XlaOp operand);
 
 // Enqueues a lhs^rhs computation onto the computation.
 XlaOp Pow(XlaOp lhs, XlaOp rhs,
-          absl::Span<const int64_t> broadcast_dimensions = {});
+          absl::Span<const int64> broadcast_dimensions = {});
 
 // Enqueues an operator that tests if the operand's values are finite, i.e., not
 // +/-Inf or NaN.  Returns an array of booleans with the same shape where
@@ -2600,10 +1710,10 @@ XlaOp Pow(XlaOp lhs, XlaOp rhs,
 XlaOp IsFinite(XlaOp operand);
 
 // Enqueues an iota operation onto the computation.
-XlaOp Iota(XlaBuilder* builder, const Shape& shape, int64_t iota_dimension);
+XlaOp Iota(XlaBuilder* builder, const Shape& shape, int64 iota_dimension);
 
 // Enqueues a rank-1 iota operation onto the computation.
-XlaOp Iota(XlaBuilder* builder, PrimitiveType type, int64_t size);
+XlaOp Iota(XlaBuilder* builder, PrimitiveType type, int64 size);
 
 // Enqueues a convert instruction onto the computation that changes the
 // element type of the operand array to primitive_type.
@@ -2615,22 +1725,16 @@ XlaOp ConvertElementType(XlaOp operand, PrimitiveType new_element_type);
 // identical.
 XlaOp BitcastConvertType(XlaOp operand, PrimitiveType new_element_type);
 
-// Enqueues a stochastic convert instruction onto the computation that changes
-// the element type of the operand array with stochastic rounding to
-// primitive_type.
-XlaOp StochasticConvertType(XlaOp operand, XlaOp random,
-                            PrimitiveType new_element_type);
-
 // Enqueues a negate instruction onto the computation.
 XlaOp Neg(XlaOp operand);
 
 // Enqueues a transpose instruction onto the computation.
-XlaOp Transpose(XlaOp operand, absl::Span<const int64_t> permutation);
+XlaOp Transpose(XlaOp operand, absl::Span<const int64> permutation);
 
 // Enqueues a reverse instruction onto the computation. The order of the
 // elements in the given dimensions is reversed (i.e., the element at index i
 // is moved to index dimension_size - 1 - i).
-XlaOp Rev(XlaOp operand, absl::Span<const int64_t> dimensions);
+XlaOp Rev(XlaOp operand, absl::Span<const int64> dimensions);
 
 // Enqueues a sort instruction onto the computation, using 'comparator' for
 // comparisons. 'comparator' needs to define a strict weak order. 'is_stable'
@@ -2659,15 +1763,14 @@ XlaOp Rev(XlaOp operand, absl::Span<const int64_t> dimensions);
 //   two index positions.
 // Default comparator computations can be found in lib/comparators.h
 XlaOp Sort(absl::Span<const XlaOp> operands, const XlaComputation& comparator,
-           int64_t dimension = -1, bool is_stable = false);
+           int64 dimension = -1, bool is_stable = false);
 
 // Enqueues a clamp instruction onto the computation.
 XlaOp Clamp(XlaOp min, XlaOp operand, XlaOp max);
 
 // Enqueues a map instruction onto the computation.
 XlaOp Map(XlaBuilder* builder, absl::Span<const XlaOp> operands,
-          const XlaComputation& computation,
-          absl::Span<const int64_t> dimensions,
+          const XlaComputation& computation, absl::Span<const int64> dimensions,
           absl::Span<const XlaOp> static_operands = {});
 
 // Enqueues a N(mu, sigma) random number generation instruction onto the
@@ -2677,11 +1780,6 @@ XlaOp RngNormal(XlaOp mu, XlaOp sigma, const Shape& shape);
 // Enqueues a U(a, b) random number generation instruction onto the
 // computation. Returns values in the semi-open interval [a, b).
 XlaOp RngUniform(XlaOp a, XlaOp b, const Shape& shape);
-
-// Enqueues a B(initial_state) random bit generation instruction onto the
-// computation. Returns the new key and random bits with the specified shape.
-XlaOp RngBitGenerator(RandomAlgorithm algorithm, XlaOp initial_state,
-                      const Shape& shape);
 
 // Enqueues a while node onto the computation.
 XlaOp While(const XlaComputation& condition, const XlaComputation& body,
@@ -2708,19 +1806,14 @@ XlaOp ReducePrecision(XlaOp operand, const int exponent_bits,
 // Enqueues a Gather node onto the computation.
 XlaOp Gather(XlaOp input, XlaOp start_indices,
              const GatherDimensionNumbers& dimension_numbers,
-             absl::Span<const int64_t> slice_sizes,
+             absl::Span<const int64> slice_sizes,
              bool indices_are_sorted = false);
 
 // Enqueues a Scatter node onto the computation.
 XlaOp Scatter(XlaOp input, XlaOp scatter_indices, XlaOp updates,
               const XlaComputation& update_computation,
               const ScatterDimensionNumbers& dimension_numbers,
-              bool indices_are_sorted = false, bool unique_indices = false);
-XlaOp Scatter(absl::Span<const XlaOp> inputs, XlaOp scatter_indices,
-              absl::Span<const XlaOp> updates,
-              const XlaComputation& update_computation,
-              const ScatterDimensionNumbers& dimension_numbers,
-              bool indices_are_sorted = false, bool unique_indices = false);
+              bool indices_are_sorted = false);
 
 // Enqueues a Send node onto the computation for device-to-device
 // communication. This operation sends the given operand to
@@ -2780,7 +1873,7 @@ XlaOp AfterAll(XlaBuilder* builder, absl::Span<const XlaOp> tokens);
 // is the normalized result and batch_mean and batch_var are the mean and
 // variance, respectively, across batch for the operand.
 XlaOp BatchNormTraining(XlaOp operand, XlaOp scale, XlaOp offset, float epsilon,
-                        int64_t feature_index);
+                        int64 feature_index);
 
 // Normalizes operand across spatial and batch dimensions for each feature.
 //
@@ -2793,7 +1886,7 @@ XlaOp BatchNormTraining(XlaOp operand, XlaOp scale, XlaOp offset, float epsilon,
 // The output has the same shape as `operand`, and contains the normalized
 // values for each batch.
 XlaOp BatchNormInference(XlaOp operand, XlaOp scale, XlaOp offset, XlaOp mean,
-                         XlaOp variance, float epsilon, int64_t feature_index);
+                         XlaOp variance, float epsilon, int64 feature_index);
 
 // Calculates the gradients of a batch norm op.
 //
@@ -2806,16 +1899,11 @@ XlaOp BatchNormInference(XlaOp operand, XlaOp scale, XlaOp offset, XlaOp mean,
 //   - grad_scale: Gradient with respect to input `scale`
 XlaOp BatchNormGrad(XlaOp operand, XlaOp scale, XlaOp batch_mean,
                     XlaOp batch_var, XlaOp grad_output, float epsilon,
-                    int64_t feature_index);
+                    int64 feature_index);
 
 // Returns the size of the given dimension of the operand. The operand must be
 // array shaped.
-XlaOp GetDimensionSize(XlaOp operand, int64_t dimension);
-
-XlaOp SetDimensionSize(XlaOp operand, XlaOp val, int64_t dimension);
-
-// Returns the same op but with dynamic dimension removed.
-XlaOp RemoveDynamicDimension(XlaOp operand, int64_t dimension);
+XlaOp GetDimensionSize(XlaOp operand, int64 dimension);
 
 // Implementation details below this point.
 //
@@ -2832,19 +1920,20 @@ XlaOp ConstantR1(XlaBuilder* builder, absl::Span<const NativeT> values) {
   BorrowingLiteral literal(
       reinterpret_cast<const char*>(values.begin()),
       ShapeUtil::MakeShape(primitive_util::NativeToPrimitiveType<NativeT>(),
-                           {static_cast<int64_t>(values.size())}));
+                           {static_cast<int64>(values.size())}));
   return ConstantLiteral(builder, literal);
 }
 
 template <typename NativeT>
-XlaOp ConstantR1(XlaBuilder* builder, int64_t length, NativeT value) {
+XlaOp ConstantR1(XlaBuilder* builder, int64 length, NativeT value) {
   Literal literal(ShapeUtil::MakeShape(
       primitive_util::NativeToPrimitiveType<NativeT>(), {length}));
   literal.PopulateWithValue(value);
   return ConstantLiteral(builder, literal);
 }
 
-inline XlaOp ConstantR1(XlaBuilder* builder, const tsl::core::Bitmap& values) {
+inline XlaOp ConstantR1(XlaBuilder* builder,
+                        const tensorflow::core::Bitmap& values) {
   return ConstantLiteral(builder, LiteralUtil::CreateR1(values));
 }
 
@@ -2910,22 +1999,6 @@ XlaOp ConstantR4FromArray4D(XlaBuilder* builder,
                             const Array4D<NativeT>& values) {
   return ConstantFromArray(builder, values);
 }
-
-// Switches from automatic SPMD partitioning to manual partitioning. Converts a
-// full-shaped tensor (to be automatically partitioned by SPMD partitioner) to a
-// shard-shaped tensor to be consumed by manually partitioned ops.
-StatusOr<xla::XlaOp> ConvertSpmdFullToShardShape(
-    xla::XlaBuilder* builder, xla::XlaOp input, int single_dim,
-    const xla::OpSharding& manual_sharding,
-    absl::Span<const int64_t> unspecified_dims);
-
-// Switches from manual partitioning to automatic SPMD partitioning. Converts a
-// shard-shaped tensor (manually partitioned in SPMD-style) to a full-shaped
-// tensor to be partitioned automatically by the SPMD partitioner.
-StatusOr<xla::XlaOp> ConvertSpmdShardToFullShape(
-    xla::XlaBuilder* builder, xla::XlaOp input, const xla::Shape& output_shape,
-    int single_dim, const xla::OpSharding& manual_sharding,
-    absl::Span<const int64_t> unspecified_dims);
 
 }  // namespace xla
 

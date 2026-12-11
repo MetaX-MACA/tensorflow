@@ -1,22 +1,9 @@
 package(
-    # copybara:uncomment default_applicable_licenses = ["//tensorflow:license"],
-    licenses = ["notice"],
+    licenses = ["notice"],  # Apache 2.0
 )
 
 filegroup(
     name = "gpu_delegate",
-    srcs = [
-        "GpuDelegateFactory.java",
-    ],
-    visibility = ["//visibility:public"],
-)
-
-filegroup(
-    name = "gpu_delegate_impl",
-    srcs = [
-        "CompatibilityList.java",
-        "GpuDelegate.java",
-        "GpuDelegateNative.java",
-    ],
+    srcs = ["GpuDelegate.java"],
     visibility = ["//visibility:public"],
 )

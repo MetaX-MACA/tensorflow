@@ -12,16 +12,11 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
-#include <stdint.h>
-
-#include <initializer_list>
-#include <type_traits>
-#include <vector>
-
-#include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "tensorflow/lite/interpreter.h"
+#include "tensorflow/lite/kernels/register.h"
 #include "tensorflow/lite/kernels/test_util.h"
-#include "tensorflow/lite/schema/schema_generated.h"
+#include "tensorflow/lite/model.h"
 
 namespace tflite {
 namespace {
@@ -62,7 +57,7 @@ TEST(PackOpTest, FloatThreeInputs) {
   model.SetInput(0, {1, 4});
   model.SetInput(1, {2, 5});
   model.SetInput(2, {3, 6});
-  ASSERT_EQ(model.Invoke(), kTfLiteOk);
+  model.Invoke();
   EXPECT_THAT(model.GetOutputShape(), ElementsAre(3, 2));
   EXPECT_THAT(model.GetOutput(), ElementsAreArray({1, 4, 2, 5, 3, 6}));
 }
@@ -72,7 +67,7 @@ TEST(PackOpTest, FloatThreeInputsDifferentAxis) {
   model.SetInput(0, {1, 4});
   model.SetInput(1, {2, 5});
   model.SetInput(2, {3, 6});
-  ASSERT_EQ(model.Invoke(), kTfLiteOk);
+  model.Invoke();
   EXPECT_THAT(model.GetOutputShape(), ElementsAre(2, 3));
   EXPECT_THAT(model.GetOutput(), ElementsAreArray({1, 2, 3, 4, 5, 6}));
 }
@@ -82,7 +77,7 @@ TEST(PackOpTest, FloatThreeInputsNegativeAxis) {
   model.SetInput(0, {1, 4});
   model.SetInput(1, {2, 5});
   model.SetInput(2, {3, 6});
-  ASSERT_EQ(model.Invoke(), kTfLiteOk);
+  model.Invoke();
   EXPECT_THAT(model.GetOutputShape(), ElementsAre(2, 3));
   EXPECT_THAT(model.GetOutput(), ElementsAreArray({1, 2, 3, 4, 5, 6}));
 }
@@ -91,7 +86,7 @@ TEST(PackOpTest, FloatMultilDimensions) {
   PackOpModel<float> model({TensorType_FLOAT32, {2, 3}}, 1, 2);
   model.SetInput(0, {1, 2, 3, 4, 5, 6});
   model.SetInput(1, {7, 8, 9, 10, 11, 12});
-  ASSERT_EQ(model.Invoke(), kTfLiteOk);
+  model.Invoke();
   EXPECT_THAT(model.GetOutputShape(), ElementsAre(2, 2, 3));
   EXPECT_THAT(model.GetOutput(),
               ElementsAreArray({1, 2, 3, 7, 8, 9, 4, 5, 6, 10, 11, 12}));
@@ -102,7 +97,7 @@ TEST(PackOpTest, FloatFiveDimensions) {
   model.SetInput(0, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16});
   model.SetInput(
       1, {17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32});
-  ASSERT_EQ(model.Invoke(), kTfLiteOk);
+  model.Invoke();
   EXPECT_THAT(model.GetOutputShape(), ElementsAre(2, 2, 2, 2, 2));
   EXPECT_THAT(model.GetOutput(),
               ElementsAreArray({1,  2,  3,  4,  5,  6,  7,  8,  17, 18, 19,
@@ -116,7 +111,7 @@ TEST(PackOpTest, Int32ThreeInputs) {
   model.SetInput(0, {1, 4});
   model.SetInput(1, {2, 5});
   model.SetInput(2, {3, 6});
-  ASSERT_EQ(model.Invoke(), kTfLiteOk);
+  model.Invoke();
   EXPECT_THAT(model.GetOutputShape(), ElementsAre(3, 2));
   EXPECT_THAT(model.GetOutput(), ElementsAreArray({1, 4, 2, 5, 3, 6}));
 }
@@ -126,7 +121,7 @@ TEST(PackOpTest, Int32ThreeInputsDifferentAxis) {
   model.SetInput(0, {1, 4});
   model.SetInput(1, {2, 5});
   model.SetInput(2, {3, 6});
-  ASSERT_EQ(model.Invoke(), kTfLiteOk);
+  model.Invoke();
   EXPECT_THAT(model.GetOutputShape(), ElementsAre(2, 3));
   EXPECT_THAT(model.GetOutput(), ElementsAreArray({1, 2, 3, 4, 5, 6}));
 }
@@ -136,7 +131,7 @@ TEST(PackOpTest, Int32ThreeInputsNegativeAxis) {
   model.SetInput(0, {1, 4});
   model.SetInput(1, {2, 5});
   model.SetInput(2, {3, 6});
-  ASSERT_EQ(model.Invoke(), kTfLiteOk);
+  model.Invoke();
   EXPECT_THAT(model.GetOutputShape(), ElementsAre(2, 3));
   EXPECT_THAT(model.GetOutput(), ElementsAreArray({1, 2, 3, 4, 5, 6}));
 }
@@ -145,7 +140,7 @@ TEST(PackOpTest, Int32MultilDimensions) {
   PackOpModel<int32_t> model({TensorType_INT32, {2, 3}}, 1, 2);
   model.SetInput(0, {1, 2, 3, 4, 5, 6});
   model.SetInput(1, {7, 8, 9, 10, 11, 12});
-  ASSERT_EQ(model.Invoke(), kTfLiteOk);
+  model.Invoke();
   EXPECT_THAT(model.GetOutputShape(), ElementsAre(2, 2, 3));
   EXPECT_THAT(model.GetOutput(),
               ElementsAreArray({1, 2, 3, 7, 8, 9, 4, 5, 6, 10, 11, 12}));
@@ -157,7 +152,7 @@ TEST(PackOpTest, Int64ThreeInputs) {
   model.SetInput(0, {1LL << 33, 4});
   model.SetInput(1, {2, 5});
   model.SetInput(2, {3, -(1LL << 34)});
-  ASSERT_EQ(model.Invoke(), kTfLiteOk);
+  model.Invoke();
   EXPECT_THAT(model.GetOutputShape(), ElementsAre(3, 2));
   EXPECT_THAT(model.GetOutput(),
               ElementsAreArray({1LL << 33, 4LL, 2LL, 5LL, 3LL, -(1LL << 34)}));
@@ -168,7 +163,7 @@ TEST(PackOpTest, Int64ThreeInputsDifferentAxis) {
   model.SetInput(0, {1LL << 33, 4});
   model.SetInput(1, {2, 5});
   model.SetInput(2, {3, -(1LL << 34)});
-  ASSERT_EQ(model.Invoke(), kTfLiteOk);
+  model.Invoke();
   EXPECT_THAT(model.GetOutputShape(), ElementsAre(2, 3));
   EXPECT_THAT(model.GetOutput(),
               ElementsAreArray({1LL << 33, 2LL, 3LL, 4LL, 5LL, -(1LL << 34)}));
@@ -179,7 +174,7 @@ TEST(PackOpTest, Int64ThreeInputsNegativeAxis) {
   model.SetInput(0, {1LL << 33, 4});
   model.SetInput(1, {2, 5});
   model.SetInput(2, {3, -(1LL << 34)});
-  ASSERT_EQ(model.Invoke(), kTfLiteOk);
+  model.Invoke();
   EXPECT_THAT(model.GetOutputShape(), ElementsAre(2, 3));
   EXPECT_THAT(model.GetOutput(),
               ElementsAreArray({1LL << 33, 2LL, 3LL, 4LL, 5LL, -(1LL << 34)}));
@@ -189,65 +184,90 @@ TEST(PackOpTest, Int64MultilDimensions) {
   PackOpModel<int64_t> model({TensorType_INT64, {2, 3}}, 1, 2);
   model.SetInput(0, {1LL << 33, 2, 3, 4, 5, 6});
   model.SetInput(1, {7, 8, -(1LL << 34), 10, 11, 12});
-  ASSERT_EQ(model.Invoke(), kTfLiteOk);
+  model.Invoke();
   EXPECT_THAT(model.GetOutputShape(), ElementsAre(2, 2, 3));
   EXPECT_THAT(model.GetOutput(),
               ElementsAreArray({1LL << 33, 2LL, 3LL, 7LL, 8LL, -(1LL << 34),
                                 4LL, 5LL, 6LL, 10LL, 11LL, 12LL}));
 }
 
-template <typename InputType>
-struct PackOpTestInt : public ::testing::Test {
-  using TypeToTest = InputType;
-  TensorType TENSOR_TYPE =
-      (std::is_same<InputType, int16_t>::value
-           ? TensorType_INT16
-           : (std::is_same<InputType, uint8_t>::value ? TensorType_UINT8
-                                                      : TensorType_INT8));
-};
-
-using TestTypes = testing::Types<int8_t, uint8_t, int16_t>;
-TYPED_TEST_CASE(PackOpTestInt, TestTypes);
-
-TYPED_TEST(PackOpTestInt, ThreeInputs) {
-  PackOpModel<typename TestFixture::TypeToTest> model(
-      {TestFixture::TENSOR_TYPE, {2}}, 0, 3);
+// uint8
+TEST(PackOpTest, Uint8ThreeInputs) {
+  PackOpModel<uint8_t> model({TensorType_UINT8, {2}}, 0, 3);
   model.SetInput(0, {1, 4});
   model.SetInput(1, {2, 5});
   model.SetInput(2, {3, 6});
-  ASSERT_EQ(model.Invoke(), kTfLiteOk);
+  model.Invoke();
   EXPECT_THAT(model.GetOutputShape(), ElementsAre(3, 2));
   EXPECT_THAT(model.GetOutput(), ElementsAreArray({1, 4, 2, 5, 3, 6}));
 }
 
-TYPED_TEST(PackOpTestInt, ThreeInputsDifferentAxis) {
-  PackOpModel<typename TestFixture::TypeToTest> model(
-      {TestFixture::TENSOR_TYPE, {2}}, 1, 3);
+TEST(PackOpTest, Uint8ThreeInputsDifferentAxis) {
+  PackOpModel<uint8_t> model({TensorType_UINT8, {2}}, 1, 3);
   model.SetInput(0, {1, 4});
   model.SetInput(1, {2, 5});
   model.SetInput(2, {3, 6});
-  ASSERT_EQ(model.Invoke(), kTfLiteOk);
+  model.Invoke();
   EXPECT_THAT(model.GetOutputShape(), ElementsAre(2, 3));
   EXPECT_THAT(model.GetOutput(), ElementsAreArray({1, 2, 3, 4, 5, 6}));
 }
 
-TYPED_TEST(PackOpTestInt, ThreeInputsNegativeAxis) {
-  PackOpModel<typename TestFixture::TypeToTest> model(
-      {TestFixture::TENSOR_TYPE, {2}}, -1, 3);
+TEST(PackOpTest, Uint8ThreeInputsNegativeAxis) {
+  PackOpModel<uint8_t> model({TensorType_UINT8, {2}}, -1, 3);
   model.SetInput(0, {1, 4});
   model.SetInput(1, {2, 5});
   model.SetInput(2, {3, 6});
-  ASSERT_EQ(model.Invoke(), kTfLiteOk);
+  model.Invoke();
   EXPECT_THAT(model.GetOutputShape(), ElementsAre(2, 3));
   EXPECT_THAT(model.GetOutput(), ElementsAreArray({1, 2, 3, 4, 5, 6}));
 }
 
-TYPED_TEST(PackOpTestInt, MultilDimensions) {
-  PackOpModel<typename TestFixture::TypeToTest> model(
-      {TestFixture::TENSOR_TYPE, {2, 3}}, 1, 2);
+TEST(PackOpTest, Uint8MultilDimensions) {
+  PackOpModel<uint8_t> model({TensorType_UINT8, {2, 3}}, 1, 2);
   model.SetInput(0, {1, 2, 3, 4, 5, 6});
   model.SetInput(1, {7, 8, 9, 10, 11, 12});
-  ASSERT_EQ(model.Invoke(), kTfLiteOk);
+  model.Invoke();
+  EXPECT_THAT(model.GetOutputShape(), ElementsAre(2, 2, 3));
+  EXPECT_THAT(model.GetOutput(),
+              ElementsAreArray({1, 2, 3, 7, 8, 9, 4, 5, 6, 10, 11, 12}));
+}
+
+// int8
+TEST(PackOpTest, Int8ThreeInputs) {
+  PackOpModel<int8_t> model({TensorType_INT8, {2}}, 0, 3);
+  model.SetInput(0, {1, 4});
+  model.SetInput(1, {2, 5});
+  model.SetInput(2, {3, 6});
+  model.Invoke();
+  EXPECT_THAT(model.GetOutputShape(), ElementsAre(3, 2));
+  EXPECT_THAT(model.GetOutput(), ElementsAreArray({1, 4, 2, 5, 3, 6}));
+}
+
+TEST(PackOpTest, Int8ThreeInputsDifferentAxis) {
+  PackOpModel<int8_t> model({TensorType_INT8, {2}}, 1, 3);
+  model.SetInput(0, {1, 4});
+  model.SetInput(1, {2, 5});
+  model.SetInput(2, {3, 6});
+  model.Invoke();
+  EXPECT_THAT(model.GetOutputShape(), ElementsAre(2, 3));
+  EXPECT_THAT(model.GetOutput(), ElementsAreArray({1, 2, 3, 4, 5, 6}));
+}
+
+TEST(PackOpTest, Int8ThreeInputsNegativeAxis) {
+  PackOpModel<int8_t> model({TensorType_INT8, {2}}, -1, 3);
+  model.SetInput(0, {1, 4});
+  model.SetInput(1, {2, 5});
+  model.SetInput(2, {3, 6});
+  model.Invoke();
+  EXPECT_THAT(model.GetOutputShape(), ElementsAre(2, 3));
+  EXPECT_THAT(model.GetOutput(), ElementsAreArray({1, 2, 3, 4, 5, 6}));
+}
+
+TEST(PackOpTest, Int8MultilDimensions) {
+  PackOpModel<int8_t> model({TensorType_INT8, {2, 3}}, 1, 2);
+  model.SetInput(0, {1, 2, 3, 4, 5, 6});
+  model.SetInput(1, {7, 8, 9, 10, 11, 12});
+  model.Invoke();
   EXPECT_THAT(model.GetOutputShape(), ElementsAre(2, 2, 3));
   EXPECT_THAT(model.GetOutput(),
               ElementsAreArray({1, 2, 3, 7, 8, 9, 4, 5, 6, 10, 11, 12}));

@@ -70,7 +70,6 @@ except ImportError:
   from distutils.spawn import find_executable as which
 # pylint: enable=g-import-not-at-top
 
-cubridge_home=os.environ["CUBRIDGE_HOME"]
 
 class ConfigError(Exception):
   pass
@@ -124,7 +123,7 @@ def _at_least_version(actual_version, required_version):
 def _get_header_version(path, name):
   """Returns preprocessor defines in C header file."""
   for line in io.open(path, "r", encoding="utf-8").readlines():
-    match = re.match("\s*#\s*define %s\s+(\d+)" % name, line)
+    match = re.match("#define %s +(\d+)" % name, line)
     if match:
       return match.group(1)
   return ""
@@ -166,8 +165,8 @@ def _get_default_cuda_paths(cuda_version):
             "C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v%s\\" %
             cuda_version)
     ]
-  return ["/usr/local/cuda-%s" % cuda_version, "/usr/local/cuda", "/usr",
-         "/usr/local/cudnn"] + _get_ld_config_paths()
+  return ["/usr/local/cuda-%s" % cuda_version, "/usr/local/cuda", "/usr"
+         ] + _get_ld_config_paths()
 
 
 def _header_paths():
@@ -179,7 +178,6 @@ def _header_paths():
       "include/*-linux-gnu",
       "extras/CUPTI/include",
       "include/cuda/CUPTI",
-      "local/cuda/extras/CUPTI/include",
   ]
 
 
@@ -192,8 +190,6 @@ def _library_paths():
       "lib/*-linux-gnu",
       "lib/x64",
       "extras/CUPTI/*",
-      "local/cuda/lib64",
-      "local/cuda/extras/CUPTI/lib64",
   ]
 
 
@@ -220,26 +216,24 @@ def _find_library(base_paths, library_name, required_version):
     filepattern = "%s*.dylib" % (".".join(["lib" + library_name] +
                                           required_version.split(".")[:1]))
   else:
-    # filepattern = ".".join(["lib" + library_name, "so"] +
-    #                        required_version.split(".")[:1]) + "*"
+    #filepattern = ".".join(["lib" + library_name, "so"] +
+    #                       required_version.split(".")[:1]) + "*"
+    #if required_version == "":
     filepattern = ".".join(["lib" + library_name, "so"]) # skip version after .so(suffix)
   return _find_file(base_paths, _library_paths(), filepattern)
 
 
-def _find_versioned_file(base_paths, relative_paths, filepatterns,
+def _find_versioned_file(base_paths, relative_paths, filepattern,
                          required_version, get_version):
   """Returns first valid path to a file that matches the requested version."""
-  if type(filepatterns) not in [list, tuple]:
-    filepatterns = [filepatterns]
   for path in _cartesian_product(base_paths, relative_paths):
-    for filepattern in filepatterns:
-      for file in glob.glob(os.path.join(path, filepattern)):
-        actual_version = get_version(file)
-        if _matches_version(actual_version, required_version):
-          return file, actual_version
+    for file in glob.glob(os.path.join(path, filepattern)):
+      actual_version = get_version(file)
+      if _matches_version(actual_version, required_version):
+        return file, actual_version
   raise _not_found_error(
       base_paths, relative_paths,
-      ", ".join(filepatterns) + " matching version '%s'" % required_version)
+      filepattern + " matching version '%s'" % required_version)
 
 
 def _find_header(base_paths, header_name, required_version, get_version):
@@ -247,12 +241,39 @@ def _find_header(base_paths, header_name, required_version, get_version):
   return _find_versioned_file(base_paths, _header_paths(), header_name,
                               required_version, get_version)
 
+def _find_header_noversion(base_paths, header_name):
+  return _find_file(base_paths, _header_paths(), header_name)
 
 def _find_cuda_config(base_paths, required_version):
+
+  def get_header_version(path):
+    version = _get_header_version(path, "CUDA_VERSION")
+    if not version:
+      return ""
+    version = int(version)
+    return "%d.%d" % (version // 1000, version % 1000 // 10)
+
+  cuda_header_path = _find_header_noversion(base_paths, "cuda.h")
+  header_version = ""
+  cuda_version = header_version  # x.y, see above.
+
+  cuda_library_path = _find_library(base_paths, "cudart", cuda_version)
+
+  def get_nvcc_version(path):
+    pattern = "Cuda compilation tools, release \d+\.\d+, V(\d+\.\d+\.\d+)"
+    for line in subprocess.check_output([path, "--version"]).splitlines():
+      match = re.match(pattern, line.decode("ascii"))
+      if match:
+        return match.group(1)
+    return None
+
   nvcc_name = "nvcc.exe" if _is_windows() else "nvcc"
   nvcc_path = _find_file(base_paths, ["", "bin"], nvcc_name)
-  cuda_library_path = os.path.join(cubridge_home,'cu-bridge/CUDA_DIR/lib64/libcudart.so')
+
   nvvm_path = cuda_library_path
+
+  cupti_header_path = _find_file(base_paths, _header_paths(), "cupti.h")
+  cupti_library_path = _find_library(base_paths, "cupti", required_version)
 
   cuda_binary_dir = os.path.dirname(nvcc_path)
   nvvm_library_dir = os.path.dirname(nvvm_path)
@@ -267,13 +288,8 @@ def _find_cuda_config(base_paths, required_version):
     raise ConfigError("Inconsistent CUDA toolkit path: %s vs %s" %
                       cuda_toolkit_paths)
 
-
-  cuda_version = '11.8'
-
-  cuda_header_path = os.path.join(cubridge_home,'cu-bridge/CUDA_DIR/include/cuda.h')
-  cuda_binary_dir = os.path.join(cubridge_home,'cu-bridge/CUDA_DIR/bin')
-  cupti_header_path = os.path.join(cubridge_home,'cu-bridge/CUDA_DIR/include/cupti.h')
-  cupti_library_path = os.path.join(cubridge_home,'cu-bridge/CUDA_DIR/lib64/libcupti.so')
+  ### Fake versions
+  cuda_version = "10.0"
   return {
       "cuda_version": cuda_version,
       "cuda_include_dir": os.path.dirname(cuda_header_path),
@@ -287,54 +303,35 @@ def _find_cuda_config(base_paths, required_version):
 
 
 def _find_cublas_config(base_paths, required_version, cuda_version):
-  header_version = '11.11.3'
-  header_path = os.path.join(cubridge_home,'cu-bridge/CUDA_DIR/include/cublas_api.h')
-  library_path = os.path.join(cubridge_home,'cu-bridge/CUDA_DIR/lib64/libcublas.so')
+  # There is no version info available before CUDA 10.1, just find the file.
+  header_path = _find_file(base_paths, _header_paths(), "cublas_api.h")
+    # cuBLAS version is the same as CUDA version (x.y).
+  cublas_version = required_version
+
+  library_path = _find_library(base_paths, "cublas", cublas_version)
+
   return {
-      "cublas_version": header_version,
       "cublas_include_dir": os.path.dirname(header_path),
       "cublas_library_dir": os.path.dirname(library_path),
   }
 
 
-def _find_cusolver_config(base_paths, required_version, cuda_version):
-  header_version = '11.4.1'
-  header_path = os.path.join(cubridge_home,'cu-bridge/CUDA_DIR/include/cusolver_common.h')
-  library_path = os.path.join(cubridge_home,'cu-bridge/CUDA_DIR/lib64/libcusolver.so')
-  return {
-      "cusolver_version": header_version,
-      "cusolver_include_dir": os.path.dirname(header_path),
-      "cusolver_library_dir": os.path.dirname(library_path),
-  }
-
-
-def _find_curand_config(base_paths, required_version, cuda_version):
-  header_version = '10.3.0'
-  header_path = os.path.join(cubridge_home,'cu-bridge/CUDA_DIR/include/curand.h')
-  library_path = os.path.join(cubridge_home,'cu-bridge/CUDA_DIR/lib64/libcurand.so')
-  return {
-      "curand_version": header_version,
-      "curand_include_dir": os.path.dirname(header_path),
-      "curand_library_dir": os.path.dirname(library_path),
-  }
-
-
-def _find_cufft_config(base_paths, required_version, cuda_version):
-  header_version = '10.9.0'
-  header_path = os.path.join(cubridge_home,'cu-bridge/CUDA_DIR/include/cufft.h')
-  library_path = os.path.join(cubridge_home,'cu-bridge/CUDA_DIR/lib64/libcufft.so')
-  
-  return {
-      "cufft_version": header_version,
-      "cufft_include_dir": os.path.dirname(header_path),
-      "cufft_library_dir": os.path.dirname(library_path),
-  }
-
-
 def _find_cudnn_config(base_paths, required_version):
-  cudnn_version = '8.6.0'
-  header_path = os.path.join(cubridge_home,'cu-bridge/CUDA_DIR/include/cudnn_version.h')
-  library_path = os.path.join(cubridge_home,'cu-bridge/CUDA_DIR/lib64/libcudnn.so')
+
+  def get_header_version(path):
+    version = (
+        _get_header_version(path, name)
+        for name in ("CUDNN_MAJOR", "CUDNN_MINOR", "CUDNN_PATCHLEVEL"))
+    return ".".join(version)
+
+  header_path = _find_header_noversion(base_paths, "cudnn.h")
+  header_version = ""
+  cudnn_version = header_version.split(".")[0]
+
+  library_path = _find_library(base_paths, "cudnn", cudnn_version)
+
+  ### fake dnn version
+  cudnn_version = "7"
   return {
       "cudnn_version": cudnn_version,
       "cudnn_include_dir": os.path.dirname(header_path),
@@ -342,24 +339,21 @@ def _find_cudnn_config(base_paths, required_version):
   }
 
 
-def _find_cusparse_config(base_paths, required_version, cuda_version):
-  header_version = '11.7.5'
-  header_path = os.path.join(cubridge_home,'cu-bridge/CUDA_DIR/include/cusparse.h')
-  library_path = os.path.join(cubridge_home,'cu-bridge/CUDA_DIR/lib64/libcusparse.so')
-
-
-  return {
-      "cusparse_version": header_version,
-      "cusparse_include_dir": os.path.dirname(header_path),
-      "cusparse_library_dir": os.path.dirname(library_path),
-  }
-
-
 def _find_nccl_config(base_paths, required_version):
-  nccl_version = '2'
-  header_path = os.path.join(cubridge_home,'cu-bridge/CUDA_DIR/include/nccl.h')
-  library_path = os.path.join(cubridge_home,'cu-bridge/CUDA_DIR/lib64/libnccl.so')
 
+  def get_header_version(path):
+    version = (
+        _get_header_version(path, name)
+        for name in ("NCCL_MAJOR", "NCCL_MINOR", "NCCL_PATCH"))
+    return ".".join(version)
+
+  header_path = _find_header_noversion(base_paths, "nccl.h")
+  header_version = ""
+  nccl_version = header_version.split(".")[0]
+
+  library_path = _find_library(base_paths, "nccl", "")
+
+  nccl_version = "2" # fake as 2
   return {
       "nccl_version": nccl_version,
       "nccl_include_dir": os.path.dirname(header_path),
@@ -381,9 +375,15 @@ def _find_tensorrt_config(base_paths, required_version):
       return None  # Versions not found, make _matches_version returns False.
     return ".".join(version)
 
-  header_path, header_version = _find_header(base_paths, "NvInferVersion.h",
-                                             required_version,
-                                             get_header_version)
+  try:
+    header_path, header_version = _find_header(base_paths, "NvInfer.h",
+                                               required_version,
+                                               get_header_version)
+  except ConfigError:
+    # TensorRT 6 moved the version information to NvInferVersion.h.
+    header_path, header_version = _find_header(base_paths, "NvInferVersion.h",
+                                               required_version,
+                                               get_header_version)
 
   tensorrt_version = header_version.split(".")[0]
   library_path = _find_library(base_paths, "nvinfer", tensorrt_version)
@@ -418,7 +418,7 @@ def _get_legacy_path(env_name, default=[]):
 
 def _normalize_path(path):
   """Returns normalized path, with forward slashes on Windows."""
-  path = os.path.realpath(path)
+  path = os.path.normpath(path)
   if _is_windows():
     path = path.replace("\\", "/")
   return path
@@ -439,39 +439,9 @@ def find_cuda_config():
 
     cuda_version = result["cuda_version"]
     cublas_paths = base_paths
-    if tuple(int(v) for v in cuda_version.split(".")) < (10, 1):
-      # Before CUDA 10.1, cuBLAS was in the same directory as the toolkit.
-      cublas_paths = cuda_paths
     cublas_version = os.environ.get("TF_CUBLAS_VERSION", "")
     result.update(
         _find_cublas_config(cublas_paths, cublas_version, cuda_version))
-
-    cusolver_paths = base_paths
-    if tuple(int(v) for v in cuda_version.split(".")) < (11, 0):
-      cusolver_paths = cuda_paths
-    cusolver_version = os.environ.get("TF_CUSOLVER_VERSION", "")
-    result.update(
-        _find_cusolver_config(cusolver_paths, cusolver_version, cuda_version))
-
-    curand_paths = base_paths
-    if tuple(int(v) for v in cuda_version.split(".")) < (11, 0):
-      curand_paths = cuda_paths
-    curand_version = os.environ.get("TF_CURAND_VERSION", "")
-    result.update(
-        _find_curand_config(curand_paths, curand_version, cuda_version))
-
-    cufft_paths = base_paths
-    if tuple(int(v) for v in cuda_version.split(".")) < (11, 0):
-      cufft_paths = cuda_paths
-    cufft_version = os.environ.get("TF_CUFFT_VERSION", "")
-    result.update(_find_cufft_config(cufft_paths, cufft_version, cuda_version))
-
-    cusparse_paths = base_paths
-    if tuple(int(v) for v in cuda_version.split(".")) < (11, 0):
-      cusparse_paths = cuda_paths
-    cusparse_version = os.environ.get("TF_CUSPARSE_VERSION", "")
-    result.update(
-        _find_cusparse_config(cusparse_paths, cusparse_version, cuda_version))
 
   if "cudnn" in libraries:
     cudnn_paths = _get_legacy_path("CUDNN_INSTALL_PATH", base_paths)
@@ -498,9 +468,11 @@ def find_cuda_config():
 def main():
   try:
     for key, value in sorted(find_cuda_config().items()):
+      if value is None or value == "":
+        value = "-"
       print("%s: %s" % (key, value))
   except ConfigError as e:
-    sys.stderr.write(str(e) + '\n')
+    sys.stderr.write(str(e))
     sys.exit(1)
 
 

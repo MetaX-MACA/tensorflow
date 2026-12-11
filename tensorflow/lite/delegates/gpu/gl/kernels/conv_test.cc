@@ -15,7 +15,6 @@ limitations under the License.
 
 #include "tensorflow/lite/delegates/gpu/gl/kernels/conv.h"
 
-#include <utility>
 #include <vector>
 
 #include <gmock/gmock.h>

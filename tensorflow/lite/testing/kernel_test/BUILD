@@ -5,11 +5,10 @@ load(
 )
 
 package(
-    # copybara:uncomment default_applicable_licenses = ["//tensorflow:license"],
     default_visibility = [
         "//visibility:public",
     ],
-    licenses = ["notice"],
+    licenses = ["notice"],  # Apache 2.0
 )
 
 cc_library(
@@ -17,7 +16,7 @@ cc_library(
     hdrs = ["util.h"],
     deps = [
         ":input_generator",
-        "//tensorflow/lite/core/c:common",
+        "//tensorflow/lite/c:c_api_internal",
         "//tensorflow/lite/testing:split",
         "//tensorflow/lite/testing:tflite_driver",
     ] + select({
@@ -26,7 +25,7 @@ cc_library(
             "//tensorflow/core:lib",
         ],
         "//tensorflow:android": [
-            "//tensorflow/core:portable_tensorflow_lib",
+            "//tensorflow/core:android_tensorflow_lib",
         ],
     }),
 )
@@ -36,8 +35,11 @@ tf_cc_test(
     size = "small",
     srcs = ["util_test.cc"],
     data = [
-        ":testdata/test_input.csv",
         "//tensorflow/lite:testdata/add.bin",
+        "//tensorflow/lite:testdata/test_input.csv",
+    ],
+    tags = [
+        "no_oss",
     ],
     deps = [
         ":util",
@@ -70,10 +72,8 @@ cc_library(
     deps = [
         "//tensorflow/lite:framework",
         "//tensorflow/lite:string",
-        "//tensorflow/lite/core:framework",
-        "//tensorflow/lite/core/c:c_api_types",
-        "//tensorflow/lite/core/c:common",
-        "//tensorflow/lite/core/kernels:builtin_ops",
+        "//tensorflow/lite/c:c_api_internal",
+        "//tensorflow/lite/kernels:builtin_ops",
         "//tensorflow/lite/testing:join",
         "//tensorflow/lite/testing:split",
     ],
@@ -84,8 +84,11 @@ cc_test(
     size = "small",
     srcs = ["input_generator_test.cc"],
     data = [
-        ":testdata/test_input.csv",
         "//tensorflow/lite:testdata/multi_add.bin",
+        "//tensorflow/lite:testdata/test_input.csv",
+    ],
+    tags = [
+        "no_oss",
     ],
     deps = [
         ":input_generator",
@@ -99,8 +102,7 @@ cc_library(
     hdrs = ["diff_analyzer.h"],
     deps = [
         "//tensorflow/lite:string",
-        "//tensorflow/lite/core/c:c_api_types",
-        "//tensorflow/lite/core/c:common",
+        "//tensorflow/lite/c:c_api_internal",
         "//tensorflow/lite/testing:split",
     ],
 )
@@ -110,7 +112,10 @@ tf_cc_test(
     size = "small",
     srcs = ["diff_analyzer_test.cc"],
     data = [
-        ":testdata/test_input.csv",
+        "//tensorflow/lite:testdata/test_input.csv",
+    ],
+    tags = [
+        "no_oss",
     ],
     deps = [
         ":diff_analyzer",

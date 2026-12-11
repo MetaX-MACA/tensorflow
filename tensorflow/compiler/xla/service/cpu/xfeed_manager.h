@@ -27,6 +27,7 @@ limitations under the License.
 #include "tensorflow/compiler/xla/statusor.h"
 #include "tensorflow/compiler/xla/types.h"
 #include "tensorflow/compiler/xla/xla_data.pb.h"
+#include "tensorflow/core/platform/mutex.h"
 
 namespace xla {
 namespace cpu {
@@ -38,7 +39,7 @@ class XfeedBuffer {
  public:
   virtual ~XfeedBuffer() = default;
 
-  virtual int32_t length() = 0;
+  virtual int32 length() = 0;
   virtual void* data() = 0;
 
   // The 'shape' parameter reflects what shape the embedded program was
@@ -50,7 +51,7 @@ class XfeedBuffer {
 // Reusable component for managing the infeed and outfeed queue state.
 class XfeedQueueManager {
  public:
-  XfeedQueueManager(std::string queue_name) : queue_name_(queue_name) {}
+  XfeedQueueManager(string queue_name) : queue_name_(queue_name) {}
 
   // Calls the completion callback for any enqueued buffers that have
   // not been dequeued by the runtime, and empties the
@@ -82,16 +83,16 @@ class XfeedQueueManager {
   // error status. In the case of outfeed, this indicates the layout of the
   // shape that has been outfed. In the case of infeed, this can be used for
   // sanity checking purposes.
-  void ReleaseCurrentBuffer(int32_t length, void* data, StatusOr<Shape> shape);
+  void ReleaseCurrentBuffer(int32 length, void* data, StatusOr<Shape> shape);
 
  private:
-  const std::string queue_name_;
+  const string queue_name_;
 
-  absl::Mutex mu_;
+  tensorflow::mutex mu_;
 
   // Condition variable that is signaled every time a buffer is
   // enqueued to an empty queue.
-  absl::CondVar cv_;
+  tensorflow::condition_variable cv_;
 
   // XfeedBuffer* queue contents are not owned, but buffer->Done must
   // be called when the buffer is no longer needed by the runtime.
@@ -116,8 +117,6 @@ class XfeedManager {
   XfeedQueueManager infeed_ = {"infeed"};
   XfeedQueueManager outfeed_ = {"outfeed"};
 };
-
-int64_t GetByteSizeRequirement(const Shape& shape, int64_t pointer_size);
 
 }  // namespace runtime
 }  // namespace cpu

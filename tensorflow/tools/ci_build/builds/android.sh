@@ -18,24 +18,27 @@ set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/builds_common.sh"
-# To setup Android via `configure` script.
-export TF_SET_ANDROID_WORKSPACE=1
-yes "" | ./configure
+configure_android_workspace
 
-# The Bazel builds are intentionally built for x86 and arm64 to maximize build
-# coverage while minimizing compilation time. For full build coverage and
-# exposed binaries, see android_full.sh
+# The Bazel Android demo and Makefile builds are intentionally built for x86_64
+# and armeabi-v7a respectively to maximize build coverage while minimizing
+# compilation time. For full build coverage and exposed binaries, see
+# android_full.sh
 
-echo "========== TensorFlow Basic Build Test =========="
+echo "========== TensorFlow Demo Build Test =========="
 TARGETS=
-# Building the Eager Runtime ensures compatibility with Android for the
+TARGETS+=" //tensorflow/examples/android:tensorflow_demo"
+# Also build the Eager Runtime so it remains compatible with Android for the
 # benefits of clients like TensorFlow Lite. For now it is enough to build only
-# :execute, which what TF Lite needs. Note that this does *not* build the
-# full set of mobile ops/kernels, as that can be prohibitively expensive.
+# :execute, which what TF Lite needs.
 TARGETS+=" //tensorflow/core/common_runtime/eager:execute"
+# Enable sandboxing so that zip archives don't get incorrectly packaged
+# in assets/ dir (see https://github.com/bazelbuild/bazel/issues/2334)
+# TODO(gunan): remove extra flags once sandboxing is enabled for all builds.
 bazel --bazelrc=/dev/null build \
-    --compilation_mode=opt --cxxopt=-std=c++17 \
-    --config=android_arm64 --fat_apk_cpu=x86,arm64-v8a \
+    --compilation_mode=opt --cxxopt=-std=c++11 --fat_apk_cpu=x86_64 \
+    --spawn_strategy=sandboxed --genrule_strategy=sandboxed \
+    --define=grpc_no_ares=true \
     ${TARGETS}
 
 # TODO(b/122377443): Restore Makefile builds after resolving r18b build issues.

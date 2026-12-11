@@ -13,9 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 #include "tensorflow/lite/toco/import_tensorflow.h"
-
-#include <memory>
-#include <string>
+#include "tensorflow/lite/toco/toco_port.h"
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -27,7 +25,6 @@ limitations under the License.
 #include "tensorflow/core/framework/tensor_shape.pb.h"
 #include "tensorflow/core/lib/core/status.h"
 #include "tensorflow/lite/testing/util.h"
-#include "tensorflow/lite/toco/toco_port.h"
 
 namespace toco {
 
@@ -40,8 +37,6 @@ using tensorflow::DT_INT64;
 using tensorflow::DT_INVALID;
 using tensorflow::DT_QUINT8;
 using tensorflow::DT_STRING;
-using tensorflow::DT_UINT16;
-using tensorflow::DT_UINT32;
 using tensorflow::NodeDef;
 using tensorflow::Status;
 using ::testing::ElementsAre;
@@ -132,11 +127,6 @@ void BuildConstNode(std::initializer_list<int64_t> shape,
         t.add_int_val(i % std::numeric_limits<int>::max() + 1);
       }
       break;
-    case DT_UINT32:
-      for (int64_t i = 0; i < num_elements; ++i) {
-        t.add_int_val(i % std::numeric_limits<uint32_t>::max() + 1);
-      }
-      break;
     case DT_QUINT8:
       for (int64_t i = 0; i < num_elements; ++i) {
         t.add_int_val(i % std::numeric_limits<uint8_t>::max() + 1);
@@ -145,11 +135,6 @@ void BuildConstNode(std::initializer_list<int64_t> shape,
     case DT_INT64:
       for (int64_t i = 0; i < num_elements; ++i) {
         t.add_int64_val(i + 1);
-      }
-      break;
-    case DT_UINT16:
-      for (int64_t i = 0; i < num_elements; ++i) {
-        t.add_int_val(i % std::numeric_limits<uint16_t>::max() + 1);
       }
       break;
     case DT_STRING:
@@ -178,7 +163,7 @@ void BuildConstNode(std::initializer_list<int64_t> shape,
 TEST(FlexImportTest, ConditionalConst) {
   Model model;
   auto build_and_import_node =
-      [&model](const std::string& name, std::initializer_list<int64_t> shape,
+      [&model](const string& name, std::initializer_list<int64_t> shape,
                tensorflow::DataType dtype, int64_t num_elements) {
         NodeDef node;
         BuildConstNode(shape, dtype, num_elements, &node);
@@ -201,43 +186,6 @@ TEST(FlexImportTest, ConditionalConst) {
   EXPECT_FALSE(model.HasArray("BadType"));
 }
 
-TEST(FlexImportTest, SoftmaxWithBeta) {
-  NodeDef node;
-  node.set_op("Softmax");
-  node.set_name("softmax");
-  node.add_input();
-  node.set_input(0, "logits");
-
-  AttrValue dtype_attr;
-  SetAttrValue(0.5, &dtype_attr);
-  (*node.mutable_attr())["_softmax_beta"] = dtype_attr;
-  Model model;
-  EXPECT_TRUE(ImportNode(node, &model).ok());
-
-  ASSERT_THAT(model.operators.size(), ::testing::Ge(1));
-  ASSERT_EQ(model.operators[0]->type, OperatorType::kSoftmax);
-  const SoftmaxOperator* op =
-      static_cast<const SoftmaxOperator*>(model.operators[0].get());
-  EXPECT_EQ(op->beta, 0.5);
-}
-
-TEST(FlexImportTest, SoftmaxWithoutBeta) {
-  NodeDef node;
-  node.set_op("Softmax");
-  node.set_name("softmax");
-  node.add_input();
-  node.set_input(0, "logits");
-
-  Model model;
-  EXPECT_TRUE(ImportNode(node, &model).ok());
-
-  ASSERT_THAT(model.operators.size(), ::testing::Ge(1));
-  ASSERT_EQ(model.operators[0]->type, OperatorType::kSoftmax);
-  const SoftmaxOperator* op =
-      static_cast<const SoftmaxOperator*>(model.operators[0].get());
-  EXPECT_EQ(op->beta, 1.0);
-}
-
 class ShapeImportTest : public ::testing::TestWithParam<tensorflow::DataType> {
 };
 
@@ -246,7 +194,7 @@ TEST_P(ShapeImportTest, ShapeElementIsNegative) {
   BuildConstNode({1, -2, 10}, GetParam(), 0, &node);
   auto status = ImportNode(node);
   EXPECT_EQ(
-      status.message(),
+      status.error_message(),
       "Tensor shape should not include negative values\n\t (while processing "
       "node 'Node1')");
 }
@@ -282,7 +230,7 @@ TEST_P(ShapeImportTest, ShapeElementTooLarge) {
   NodeDef node;
   BuildConstNode({3000000000}, GetParam(), 0, &node);
   auto status = ImportNode(node);
-  EXPECT_EQ(status.message(),
+  EXPECT_EQ(status.error_message(),
             "Shape element overflows\n\t (while processing node 'Node1')");
 }
 
@@ -290,8 +238,19 @@ TEST_P(ShapeImportTest, ShapeTooLarge) {
   NodeDef node;
   BuildConstNode({1000000, 2000000, 2000000, 2000000}, GetParam(), 0, &node);
   auto status = ImportNode(node);
-  EXPECT_EQ(status.message(),
+  EXPECT_EQ(status.error_message(),
             "Tensor shape is too large\n\t (while processing node 'Node1')");
+}
+
+TEST_P(ShapeImportTest, ValidShapeButZeroElements) {
+  NodeDef node;
+  BuildConstNode({1, 2, 2, 2}, GetParam(), 0, &node);
+  auto status = ImportNode(node);
+  EXPECT_THAT(status.error_message(),
+              ::testing::MatchesRegex(
+                  "Neither input_content .0. nor .*_val .0. have the right "
+                  "dimensions .8. for this .* tensor\n\t .while processing "
+                  "node 'Node1'."));
 }
 
 std::vector<tensorflow::DataType> TestTypes() {
@@ -307,7 +266,7 @@ class ContentImportTest : public ::testing::Test {
   std::vector<DataType<T>> ImportAndGetData(const NodeDef& node) {
     Model model;
     auto status = ImportNode(node, &model);
-    CHECK(status.ok()) << status.message();
+    CHECK(status.ok()) << status.error_message();
     const auto& array = model.GetArray("Node1");
     return array.GetBuffer<T>().data;
   }
@@ -336,8 +295,6 @@ TEST_F(ContentImportTest, Int32) {
   EXPECT_THAT(ImportAndGetData<kType>(node), ElementsAre(1, 2, 3, 4, 5, 5));
   RemoveTrailingElements(&node, 4);
   EXPECT_THAT(ImportAndGetData<kType>(node), ElementsAre(1, 1, 1, 1, 1, 1));
-  RemoveTrailingElements(&node, 1);
-  EXPECT_THAT(ImportAndGetData<kType>(node), ElementsAre(0, 0, 0, 0, 0, 0));
 }
 
 TEST_F(ContentImportTest, Int64) {
@@ -351,8 +308,6 @@ TEST_F(ContentImportTest, Int64) {
   EXPECT_THAT(ImportAndGetData<kType>(node), ElementsAre(1, 2, 3, 4, 5, 5));
   RemoveTrailingElements(&node, 4);
   EXPECT_THAT(ImportAndGetData<kType>(node), ElementsAre(1, 1, 1, 1, 1, 1));
-  RemoveTrailingElements(&node, 1);
-  EXPECT_THAT(ImportAndGetData<kType>(node), ElementsAre(0, 0, 0, 0, 0, 0));
 }
 
 TEST_F(ContentImportTest, Quint8) {
@@ -366,8 +321,6 @@ TEST_F(ContentImportTest, Quint8) {
   EXPECT_THAT(ImportAndGetData<kType>(node), ElementsAre(1, 2, 3, 4, 5, 5));
   RemoveTrailingElements(&node, 4);
   EXPECT_THAT(ImportAndGetData<kType>(node), ElementsAre(1, 1, 1, 1, 1, 1));
-  RemoveTrailingElements(&node, 1);
-  EXPECT_THAT(ImportAndGetData<kType>(node), ElementsAre(0, 0, 0, 0, 0, 0));
 }
 
 TEST_F(ContentImportTest, Bool) {
@@ -381,8 +334,6 @@ TEST_F(ContentImportTest, Bool) {
   EXPECT_THAT(ImportAndGetData<kType>(node), ElementsAre(1, 0, 1, 0, 1, 1));
   RemoveTrailingElements(&node, 4);
   EXPECT_THAT(ImportAndGetData<kType>(node), ElementsAre(1, 1, 1, 1, 1, 1));
-  RemoveTrailingElements(&node, 1);
-  EXPECT_THAT(ImportAndGetData<kType>(node), ElementsAre(0, 0, 0, 0, 0, 0));
 }
 
 TEST_F(ContentImportTest, Float) {
@@ -399,9 +350,6 @@ TEST_F(ContentImportTest, Float) {
   RemoveTrailingElements(&node, 4);
   EXPECT_THAT(ImportAndGetData<kType>(node),
               ElementsAre(1.0000, 1.0000, 1.0000, 1.0000, 1.0000, 1.0000));
-  RemoveTrailingElements(&node, 1);
-  EXPECT_THAT(ImportAndGetData<kType>(node),
-              ElementsAre(0.0000, 0.0000, 0.0000, 0.0000, 0.0000, 0.0000));
 }
 
 TEST_F(ContentImportTest, Complex64) {
@@ -429,13 +377,6 @@ TEST_F(ContentImportTest, Complex64) {
       ElementsAre(std::complex<float>(1.0000, -1.0000), cplx(1.0000, -1.0000),
                   cplx(1.0000, -1.0000), cplx(1.0000, -1.0000),
                   cplx(1.0000, -1.0000), cplx(1.0000, -1.0000)));
-
-  RemoveTrailingElements(&node, 1);
-  EXPECT_THAT(
-      ImportAndGetData<kType>(node),
-      ElementsAre(std::complex<float>(0.0000, 0.0000), cplx(0.0000, 0.0000),
-                  cplx(0.0000, 0.0000), cplx(0.0000, 0.0000),
-                  cplx(0.0000, 0.0000), cplx(0.0000, 0.0000)));
 }
 
 std::vector<std::pair<tensorflow::DataType, ArrayDataType>> UnaryTestTypes() {
@@ -450,7 +391,7 @@ class TensorContentTest : public ::testing::Test {
   std::vector<DataType<T>> ImportAndGetData(const NodeDef& node) {
     Model model;
     auto status = ImportNode(node, &model);
-    CHECK(status.ok()) << status.message();
+    CHECK(status.ok()) << status.error_message();
     const auto& nodearray = model.GetArray("Node1");
     return nodearray.GetBuffer<T>().data;
   }
@@ -466,7 +407,7 @@ class TensorContentTest : public ::testing::Test {
     SetAttrValue(dtype, &dtype_attr);
     (*node->mutable_attr())["dtype"] = dtype_attr;
 
-    auto allocated_content = std::make_unique<T[]>(num_elements);
+    auto allocated_content = absl::make_unique<T[]>(num_elements);
 
     // An attribute describing the content of this const node.
     tensorflow::TensorProto t;
@@ -508,8 +449,8 @@ class TensorContentTest : public ::testing::Test {
         break;
     }
     t.set_tensor_content(
-        std::string(reinterpret_cast<const char*>(allocated_content.get()),
-                    num_elements * sizeof(T)));
+        string(reinterpret_cast<const char*>(allocated_content.get()),
+               num_elements * sizeof(T)));
 
     AttrValue value_attr;
     SetAttrValue(t, &value_attr);

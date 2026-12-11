@@ -14,6 +14,10 @@
 # ==============================================================================
 """critical section tests."""
 
+from __future__ import absolute_import
+from __future__ import division
+from __future__ import print_function
+
 import itertools
 
 from absl.testing import parameterized
@@ -25,13 +29,10 @@ from tensorflow.python.eager import def_function
 from tensorflow.python.framework import ops
 from tensorflow.python.framework import test_util
 from tensorflow.python.ops import array_ops
-from tensorflow.python.ops import cond
-from tensorflow.python.ops import control_flow_assert
 from tensorflow.python.ops import control_flow_ops
 from tensorflow.python.ops import control_flow_v2_toggles
 from tensorflow.python.ops import critical_section_ops
 from tensorflow.python.ops import resource_variable_ops
-from tensorflow.python.ops import while_loop
 from tensorflow.python.platform import test
 from tensorflow.python.platform import tf_logging as logging
 # TODO(ebrevdo): Re-enable once CriticalSection is in core.
@@ -81,16 +82,16 @@ class CriticalSectionTest(test.TestCase, parameterized.TestCase):
           nv = v.assign_add(a * b)
           with ops.control_dependencies([nv]):
             return array_ops.identity(c)
-      return cond.cond(
+      return control_flow_ops.cond(
           array_ops.identity(inner_cond), true_fn, lambda: c)
 
     def execute():
       return cs.execute(lambda: fn(1.0, 2.0))
 
     r = [
-        cond.cond(array_ops.identity(outer_cond),
-                  execute,
-                  v.read_value)
+        control_flow_ops.cond(array_ops.identity(outer_cond),
+                              execute,
+                              v.read_value)
         for _ in range(num_concurrent)
     ]
     # pylint: enable=cell-var-from-loop
@@ -112,7 +113,7 @@ class CriticalSectionTest(test.TestCase, parameterized.TestCase):
     v = resource_variable_ops.ResourceVariable(0.0, name="v")
 
     def fn(i):
-      error = control_flow_assert.Assert((i % 2) == 1, ["Error"])
+      error = control_flow_ops.Assert((i % 2) == 1, ["Error"])
       with ops.control_dependencies([error]):
         return v.read_value()
 
@@ -169,6 +170,7 @@ class CriticalSectionTest(test.TestCase, parameterized.TestCase):
         [signature.op for signature in
          ops.get_collection(critical_section_ops.CRITICAL_SECTION_EXECUTIONS)])
 
+  @test_util.run_v1_only("b/123955885 Can't identify deadlocks in eager mode")
   def testRecursiveCriticalSectionAccessIsIllegal(self):
     # This does not work properly in eager mode.  Eager users will
     # just hit a deadlock if they do this.  But at least it'll be easier
@@ -178,8 +180,10 @@ class CriticalSectionTest(test.TestCase, parameterized.TestCase):
     def fn(x):
       return cs.execute(lambda: add(x))
 
-    with self.assertRaisesRegex(
-        ValueError, r"Attempting to lock a CriticalSection .* in which we are"):
+    with self.assertRaisesRegexp(
+        ValueError,
+        r"attempts to directly access the CriticalSection in which it "
+        r"would be running"):
       cs.execute(lambda: fn(1.0))
 
   def testRecursiveCriticalSectionAccessViaCapturedTensorIsProtected(self):
@@ -220,10 +224,10 @@ class CriticalSectionTest(test.TestCase, parameterized.TestCase):
       ex_3 = cs.execute(lambda: fn_captures_dependency(1.0))
 
     # Ensure there's no actual deadlock on to_execute.
-    self.assertEqual(2.0, self.evaluate(ex_0))
-    self.assertEqual(2.0, self.evaluate(ex_1))
-    self.assertEqual(2.0, self.evaluate(ex_2))
-    self.assertEqual(2.0, self.evaluate(ex_3))
+    self.assertEquals(2.0, self.evaluate(ex_0))
+    self.assertEquals(2.0, self.evaluate(ex_1))
+    self.assertEquals(2.0, self.evaluate(ex_2))
+    self.assertEquals(2.0, self.evaluate(ex_3))
 
   def testRecursiveCriticalSectionAccessWithinLoopIsProtected(self):
     cs = critical_section_ops.CriticalSection(shared_name="cs")
@@ -238,9 +242,10 @@ class CriticalSectionTest(test.TestCase, parameterized.TestCase):
       fn = lambda: j + 1
       return (i + 1, cs.execute(fn))
 
-    (i_n, j_n) = while_loop.while_loop(
+    (i_n, j_n) = control_flow_ops.while_loop(
         lambda i, _: i < 1000,
-        body_implicit_capture, [0, 0],
+        body_implicit_capture,
+        [0, 0],
         parallel_iterations=25)
     # For consistency between eager and graph mode.
     i_n = array_ops.identity(i_n)
@@ -249,7 +254,7 @@ class CriticalSectionTest(test.TestCase, parameterized.TestCase):
         "'testRecursiveCriticalSectionAccessWithinLoopDoesNotDeadlock "
         "body_implicit_capture'\n"
         "==============\n")
-    self.assertEqual((1000, 1000), self.evaluate((i_n, j_n)))
+    self.assertEquals((1000, 1000), self.evaluate((i_n, j_n)))
     logging.warn(
         "\n==============\nSuccessfully finished running "
         "'testRecursiveCriticalSectionAccessWithinLoopDoesNotDeadlock "
@@ -264,9 +269,10 @@ class CriticalSectionTest(test.TestCase, parameterized.TestCase):
       with ops.control_dependencies([j]):
         return (i + 1, cs.execute(fn))
 
-    (i_n, j_n) = while_loop.while_loop(
+    (i_n, j_n) = control_flow_ops.while_loop(
         lambda i, _: i < 1000,
-        body_implicit_capture_protected, [0, 0],
+        body_implicit_capture_protected,
+        [0, 0],
         parallel_iterations=25)
     # For consistency between eager and graph mode.
     i_n = array_ops.identity(i_n)
@@ -275,7 +281,7 @@ class CriticalSectionTest(test.TestCase, parameterized.TestCase):
         "'testRecursiveCriticalSectionAccessWithinLoopDoesNotDeadlock "
         "body_implicit_capture_protected'\n"
         "==============\n")
-    self.assertEqual((1000, 1000), self.evaluate((i_n, j_n)))
+    self.assertEquals((1000, 1000), self.evaluate((i_n, j_n)))
     logging.warn(
         "\n==============\nSuccessfully finished running "
         "'testRecursiveCriticalSectionAccessWithinLoopDoesNotDeadlock "
@@ -288,9 +294,10 @@ class CriticalSectionTest(test.TestCase, parameterized.TestCase):
       fn = lambda x: x + 1
       return (i + 1, cs.execute(lambda: fn(j)))
 
-    (i_n, j_n) = while_loop.while_loop(
+    (i_n, j_n) = control_flow_ops.while_loop(
         lambda i, _: i < 1000,
-        body_args_capture, [0, 0],
+        body_args_capture,
+        [0, 0],
         parallel_iterations=25)
     # For consistency between eager and graph mode.
     i_n = array_ops.identity(i_n)
@@ -299,13 +306,14 @@ class CriticalSectionTest(test.TestCase, parameterized.TestCase):
         "'testRecursiveCriticalSectionAccessWithinLoopDoesNotDeadlock "
         "body_args_capture'\n"
         "==============\n")
-    self.assertEqual((1000, 1000), self.evaluate((i_n, j_n)))
+    self.assertEquals((1000, 1000), self.evaluate((i_n, j_n)))
     logging.warn(
         "\n==============\nSuccessfully finished running "
         "'testRecursiveCriticalSectionAccessWithinLoopDoesNotDeadlock "
         "body_args_capture'\n"
         "==============\n")
 
+  @test_util.run_v1_only("b/123955885 Can't identify deadlocks in eager mode")
   def testRecursiveCriticalSectionAccessIsIllegalSameSharedName(self):
     # This does not work properly in eager mode.  Eager users will
     # just hit a deadlock if they do this.  But at least it'll be easier
@@ -315,13 +323,13 @@ class CriticalSectionTest(test.TestCase, parameterized.TestCase):
     add = lambda x: x + 1
     def fn(x):
       return cs_same.execute(lambda: add(x))
-
-    with self.assertRaisesRegex(
-        ValueError, r"Attempting to lock a CriticalSection .* in which we are"):
+    with self.assertRaisesRegexp(
+        ValueError,
+        r"attempts to directly access the CriticalSection in which it "
+        r"would be running"):
       cs.execute(lambda: fn(1.0))
 
-  @test_util.run_v1_only(
-      "b/123955885 Can't identify consumed resources in eager mode")
+  @test_util.run_v1_only("b/123955885 Can't identify deadlocks in eager mode")
   def testMultipleCSExecutionsRequestSameResource(self):
     cs0 = critical_section_ops.CriticalSection()
     cs1 = critical_section_ops.CriticalSection()
@@ -331,12 +339,12 @@ class CriticalSectionTest(test.TestCase, parameterized.TestCase):
     cs0.execute(lambda: v - 1)
     # It's *not* OK for a different CriticalSection to access it by
     # default.
-    with self.assertRaisesRegex(ValueError,
-                                "requested exclusive resource access"):
+    with self.assertRaisesRegexp(
+        ValueError, "requested exclusive resource access"):
       cs1.execute(lambda: v + 1)
     # It's not even OK if the second call doesn't request exclusive access.
-    with self.assertRaisesRegex(ValueError,
-                                "requested exclusive resource access"):
+    with self.assertRaisesRegexp(
+        ValueError, "requested exclusive resource access"):
       cs1.execute(lambda: v + 1, exclusive_resource_access=False)
 
     v2 = resource_variable_ops.ResourceVariable(0.0, name="v2")
@@ -344,10 +352,10 @@ class CriticalSectionTest(test.TestCase, parameterized.TestCase):
     # It's OK if neither requests exclusive resource access.
     cs1.execute(lambda: v2 + 1, exclusive_resource_access=False)
 
-    # It's not OK if the second request requires exclusive resource
+    # It's not OK if the second request requires exlusive resource
     # access.
-    with self.assertRaisesRegex(ValueError,
-                                "requested exclusive resource access"):
+    with self.assertRaisesRegexp(
+        ValueError, "requested exclusive resource access"):
       cs1.execute(lambda: v2 + 1)
 
   def testControlDependencyFromOutsideWhileLoopMixedWithInsideLoop(self):
@@ -362,8 +370,8 @@ class CriticalSectionTest(test.TestCase, parameterized.TestCase):
     def body(i):
       add_j = lambda j: v + j + 1
       return cs.execute(lambda: add_j(i))
-
-    out = while_loop.while_loop(lambda i: i < 10, body, [0])
+    out = control_flow_ops.while_loop(
+        lambda i: i < 10, body, [0])
     self.evaluate(v.initializer)
     self.assertEqual(10, self.evaluate(out))
 
@@ -388,12 +396,38 @@ class CriticalSectionTest(test.TestCase, parameterized.TestCase):
 
     def get_first():
       if context.executing_eagerly():
-        return self.evaluate(dataset_ops.make_one_shot_iterator(ds).get_next())
-      itr = dataset_ops.make_initializable_iterator(ds)
+        return self.evaluate(ds.make_one_shot_iterator().get_next())
+      itr = ds.make_initializable_iterator()
       self.evaluate([v.initializer, itr.initializer])
       return self.evaluate(itr.get_next())
 
     self.assertEqual(1, get_first())
+
+  # TODO(ebrevdo): Re-enable once CriticalSection is in core.
+  #
+  # def testCriticalSectionAndExecuteOpSaverRoundTrip(self):
+  #   cs = critical_section_ops.CriticalSection()
+  #   r = cs.execute(lambda x: x + 1, 1.0)
+  #   graph = ops.get_default_graph()
+  #   meta_graph = saver_lib.export_meta_graph(
+  #       graph=graph, collection_list=graph.get_all_collection_keys())
+  #   graph_copy = ops.Graph()
+  #   with graph_copy.as_default():
+  #     _ = saver_lib.import_meta_graph(meta_graph, import_scope="imported")
+  #     restored_cs = ops.get_collection(critical_section_ops.CRITICAL_SECTIONS)
+  #     restored_exec = ops.get_collection(
+  #         critical_section_ops.CRITICAL_SECTION_EXECUTIONS)
+  #     self.assertEqual(1, len(restored_cs))
+  #     self.assertEqual(1, len(restored_exec))
+  #     self.assertEqual(restored_cs[0].name, "imported/%s" % cs.name)
+  #     self.assertEqual(restored_exec[0].op.name, "imported/%s" % r.op.name)
+
+  # def testToProto(self):
+  #   cs = critical_section_ops.CriticalSection(shared_name="cs")
+  #   proto = cs.to_proto()
+  #   self.assertEqual(proto.critical_section_name, cs._handle.name)
+  #   cs_copy = critical_section_ops.CriticalSection.from_proto(proto)
+  #   self.assertEqual(cs_copy._handle, cs._handle)
 
 
 if __name__ == "__main__":

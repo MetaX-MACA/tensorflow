@@ -16,11 +16,10 @@ limitations under the License.
 #ifndef TENSORFLOW_COMPILER_XLA_SERVICE_HLO_DOMAIN_REMOVER_H_
 #define TENSORFLOW_COMPILER_XLA_SERVICE_HLO_DOMAIN_REMOVER_H_
 
-#include "tensorflow/compiler/xla/hlo/ir/hlo_domain_metadata.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_instruction.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_module.h"
+#include "tensorflow/compiler/xla/service/hlo_domain_metadata.h"
+#include "tensorflow/compiler/xla/service/hlo_module.h"
 #include "tensorflow/compiler/xla/service/hlo_pass_interface.h"
-#include "tensorflow/tsl/platform/status.h"
+#include "tensorflow/core/lib/core/status.h"
 
 namespace xla {
 
@@ -44,20 +43,12 @@ class HloDomainRemover : public HloModulePass {
 
   absl::string_view name() const override { return "domain_remover"; }
 
-  // Remove domains of a given kind which are used as users of a specific
-  // instruction.
-  static StatusOr<int64_t> RemoveExitDomains(HloInstruction* instruction,
-                                             absl::string_view domain_kind);
-
-  using HloPassInterface::Run;
-  StatusOr<bool> Run(
-      HloModule* module,
-      const absl::flat_hash_set<absl::string_view>& execution_threads) override;
+  StatusOr<bool> Run(HloModule* module) override;
 
  private:
   class RunContext;
 
-  std::string kind_;
+  string kind_;
   std::function<Status(const DomainMetadata::Domain&,
                        const DomainMetadata* metadata)>
       normalizer_;

@@ -19,16 +19,14 @@ limitations under the License.
 #include "tensorflow/compiler/tf2xla/xla_op_kernel.h"
 #include "tensorflow/compiler/tf2xla/xla_op_registry.h"
 #include "tensorflow/compiler/xla/client/lib/constants.h"
-#include "tensorflow/compiler/xla/client/value_inference.h"
 #include "tensorflow/compiler/xla/client/xla_builder.h"
 
 namespace tensorflow {
 namespace {
 
-class SegmentReduce : public XlaOpKernel {
+class UnsortedSegmentReduce : public XlaOpKernel {
  public:
-  explicit SegmentReduce(OpKernelConstruction* ctx, bool indices_are_sorted)
-      : XlaOpKernel(ctx), indices_are_sorted_(indices_are_sorted) {
+  explicit UnsortedSegmentReduce(OpKernelConstruction* ctx) : XlaOpKernel(ctx) {
     DataType dtype;
     OP_REQUIRES_OK(ctx, ctx->GetAttr("T", &dtype));
     OP_REQUIRES_OK(ctx, DataTypeToPrimitiveType(dtype, &type_));
@@ -47,9 +45,7 @@ class SegmentReduce : public XlaOpKernel {
     //    output[i] == 0 if i does not appear in indices
     //
     // Contrast with segment_sum(), which assumes indices are sorted and that
-    // max(indices)+1 is the desired size of the output. Note that
-    // segment_sum_v2 also takes num_segments as an input and can be supported
-    // similarly.
+    // max(indices)+1 is the desired size of the output.
     //
     // The returned output tensor has the same type as data, and the same shape
     // as data with the first indices.rank dimensions are replaced
@@ -60,10 +56,9 @@ class SegmentReduce : public XlaOpKernel {
     auto indices = ctx->Input(1);
     TensorShape indices_shape = ctx->InputShape(1);
 
-    int64_t num_segments;
-    OP_REQUIRES_OK(ctx,
-                   ctx->ConstantInputAsIntScalar(
-                       2, &num_segments, xla::ValueInferenceMode::kUpperBound));
+    int64 num_segments;
+    OP_REQUIRES_OK(ctx, ctx->ConstantInputAsIntScalar(2, &num_segments));
+
     OP_REQUIRES(ctx, data_shape.dims() >= indices_shape.dims(),
                 errors::InvalidArgument(type_string(),
                                         " requires that indices' rank be"
@@ -79,64 +74,29 @@ class SegmentReduce : public XlaOpKernel {
                                   " vs. ", indices_shape.dim_size(d)));
     }
     xla::XlaBuilder* builder = ctx->builder();
-    // data shape = [indices_shape, segment_shape]
-    // buffer shape = [num_segment, segment_shape]
-    // We now create the buffer shape by reverse enginerring data shape into
-    // indices shape and segment shape.
     TensorShape buffer_shape = data_shape;
     buffer_shape.RemoveDimRange(0, indices_shape.dims());
     buffer_shape.InsertDim(0, num_segments);
-
     auto buffer =
         xla::Broadcast(InitialValue(builder), buffer_shape.dim_sizes());
-
-    // Build dynamic dim sizes for buffer, as well as whether each dimension
-    // size is dynamic or static. We build two parts: num_sgement part and
-    // segment_shape part.
-    std::vector<xla::XlaOp> buffer_dims;
-    std::vector<bool> buffer_dims_are_dynamic;
-    // Build the "num_segment" part.
-    bool num_segments_is_dynamic;
-    OP_REQUIRES_OK(
-        ctx, ctx->ResolveInputDynamismIntoPred(2, &num_segments_is_dynamic));
-
-    buffer_dims.insert(buffer_dims.begin(), ctx->Input(2));
-    buffer_dims_are_dynamic.insert(buffer_dims_are_dynamic.begin(),
-                                   num_segments_is_dynamic);
-    // Build the segment shape part.
-    for (int64_t i = indices_shape.dims(); i < data_shape.dims(); ++i) {
-      buffer_dims.push_back(xla::GetDimensionSize(data, i));
-      buffer_dims_are_dynamic.push_back(
-          ctx->InputXlaShape(0)->is_dynamic_dimension(i));
-    }
-
-    for (int64_t i = 0; i < buffer_dims.size(); ++i) {
-      if (buffer_dims_are_dynamic[i]) {
-        // For each dynamic dimension, call set-dimension-size on it.
-        buffer = xla::SetDimensionSize(buffer, buffer_dims[i], i);
-      }
-    }
 
     auto combiner = [this](xla::XlaOp a, xla::XlaOp b,
                            xla::XlaBuilder* builder) { return Combine(a, b); };
 
     auto result = XlaScatter(buffer, /*updates=*/data, indices,
-                             /*indices_are_vectors=*/false, indices_are_sorted_,
-                             combiner, builder);
+                             /*indices_are_vectors=*/false, combiner, builder);
     OP_REQUIRES_OK(ctx, result.status());
-    ctx->SetOutput(0, result.value());
+    ctx->SetOutput(0, result.ValueOrDie());
   }
 
  protected:
   xla::PrimitiveType type_;
-  bool indices_are_sorted_;
 };
 
-template <bool indices_are_sorted>
-class SegmentSum : public SegmentReduce {
+class UnsortedSegmentSum : public UnsortedSegmentReduce {
  public:
-  explicit SegmentSum(OpKernelConstruction* ctx)
-      : SegmentReduce(ctx, indices_are_sorted) {}
+  explicit UnsortedSegmentSum(OpKernelConstruction* ctx)
+      : UnsortedSegmentReduce(ctx) {}
 
   xla::XlaOp InitialValue(xla::XlaBuilder* builder) override {
     return xla::Zero(builder, type_);
@@ -144,17 +104,14 @@ class SegmentSum : public SegmentReduce {
   xla::XlaOp Combine(xla::XlaOp a, xla::XlaOp b) override { return a + b; };
 };
 
-REGISTER_XLA_OP(Name("SegmentSumV2").CompileTimeConstantInput("num_segments"),
-                SegmentSum</*indices_are_sorted=*/true>);
 REGISTER_XLA_OP(
     Name("UnsortedSegmentSum").CompileTimeConstantInput("num_segments"),
-    SegmentSum</*indices_are_sorted=*/false>);
+    UnsortedSegmentSum);
 
-template <bool indices_are_sorted>
-class SegmentProd : public SegmentReduce {
+class UnsortedSegmentProd : public UnsortedSegmentReduce {
  public:
-  explicit SegmentProd(OpKernelConstruction* ctx)
-      : SegmentReduce(ctx, indices_are_sorted) {}
+  explicit UnsortedSegmentProd(OpKernelConstruction* ctx)
+      : UnsortedSegmentReduce(ctx) {}
 
   xla::XlaOp InitialValue(xla::XlaBuilder* builder) override {
     return xla::One(builder, type_);
@@ -164,15 +121,12 @@ class SegmentProd : public SegmentReduce {
 
 REGISTER_XLA_OP(
     Name("UnsortedSegmentProd").CompileTimeConstantInput("num_segments"),
-    SegmentProd</*indices_are_sorted=*/false>);
-REGISTER_XLA_OP(Name("SegmentProdV2").CompileTimeConstantInput("num_segments"),
-                SegmentProd</*indices_are_sorted=*/true>);
+    UnsortedSegmentProd);
 
-template <bool indices_are_sorted>
-class SegmentMin : public SegmentReduce {
+class UnsortedSegmentMin : public UnsortedSegmentReduce {
  public:
-  explicit SegmentMin(OpKernelConstruction* ctx)
-      : SegmentReduce(ctx, indices_are_sorted) {}
+  explicit UnsortedSegmentMin(OpKernelConstruction* ctx)
+      : UnsortedSegmentReduce(ctx) {}
 
   xla::XlaOp InitialValue(xla::XlaBuilder* builder) override {
     return xla::MaxFiniteValue(builder, type_);
@@ -184,15 +138,12 @@ class SegmentMin : public SegmentReduce {
 
 REGISTER_XLA_OP(
     Name("UnsortedSegmentMin").CompileTimeConstantInput("num_segments"),
-    SegmentMin</*indices_are_sorted=*/false>);
-REGISTER_XLA_OP(Name("SegmentMinV2").CompileTimeConstantInput("num_segments"),
-                SegmentMin</*indices_are_sorted=*/true>);
+    UnsortedSegmentMin);
 
-template <bool indices_are_sorted>
-class SegmentMax : public SegmentReduce {
+class UnsortedSegmentMax : public UnsortedSegmentReduce {
  public:
-  explicit SegmentMax(OpKernelConstruction* ctx)
-      : SegmentReduce(ctx, indices_are_sorted) {}
+  explicit UnsortedSegmentMax(OpKernelConstruction* ctx)
+      : UnsortedSegmentReduce(ctx) {}
 
   xla::XlaOp InitialValue(xla::XlaBuilder* builder) override {
     return xla::MinFiniteValue(builder, type_);
@@ -204,9 +155,7 @@ class SegmentMax : public SegmentReduce {
 
 REGISTER_XLA_OP(
     Name("UnsortedSegmentMax").CompileTimeConstantInput("num_segments"),
-    SegmentMax</*indices_are_sorted=*/false>);
-REGISTER_XLA_OP(Name("SegmentMaxV2").CompileTimeConstantInput("num_segments"),
-                SegmentMax</*indices_are_sorted=*/true>);
+    UnsortedSegmentMax);
 
 }  // namespace
 }  // namespace tensorflow

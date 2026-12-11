@@ -18,26 +18,24 @@ limitations under the License.
 
 #include <map>
 #include <memory>
-#include <string>
 #include <vector>
 
-#include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "tensorflow/compiler/xla/client/client_library.h"
 #include "tensorflow/compiler/xla/client/local_client.h"
 #include "tensorflow/compiler/xla/client/xla_computation.h"
-#include "tensorflow/compiler/xla/service/hlo_module_config.h"
 #include "tensorflow/compiler/xla/service/local_service.h"
 #include "tensorflow/compiler/xla/service/platform_util.h"
 #include "tensorflow/compiler/xla/service/shaped_buffer.h"
 #include "tensorflow/compiler/xla/service/transfer_manager.h"
 #include "tensorflow/compiler/xla/statusor.h"
-#include "tensorflow/compiler/xla/stream_executor/device_memory_allocator.h"
-#include "tensorflow/compiler/xla/stream_executor/stream_executor.h"
 #include "tensorflow/compiler/xla/tests/client_library_test_base.h"
-#include "tensorflow/compiler/xla/tests/manifest_checking_test.h"
-#include "tensorflow/compiler/xla/tests/verified_hlo_module.h"
 #include "tensorflow/compiler/xla/xla_data.pb.h"
+#include "tensorflow/core/platform/mutex.h"
+#include "tensorflow/core/platform/stream_executor_no_cuda.h"
+#include "tensorflow/core/platform/thread_annotations.h"
+#include "tensorflow/core/platform/types.h"
+#include "tensorflow/stream_executor/device_memory_allocator.h"
 
 namespace xla {
 
@@ -45,36 +43,35 @@ class TestAllocator : public se::StreamExecutorMemoryAllocator {
  public:
   explicit TestAllocator(se::Platform* platform)
       : se::StreamExecutorMemoryAllocator(
-            platform, PlatformUtil::GetStreamExecutors(platform).value()) {}
+            platform, PlatformUtil::GetStreamExecutors(platform).ValueOrDie()) {
+  }
 
-  StatusOr<se::OwningDeviceMemory> Allocate(int device_ordinal, uint64_t size,
-                                            bool retry_on_failure,
-                                            int64_t memory_space) override;
+  StatusOr<se::OwningDeviceMemory> Allocate(int device_ordinal, uint64 size,
+                                            bool retry_on_failure) override;
   Status Deallocate(int device_ordinal, se::DeviceMemoryBase mem) override;
 
   // Return the number of allocations that have been performed.
-  int64_t allocation_count() const;
-  int64_t allocation_count(int device_ordinal) const;
+  int64 allocation_count() const;
+  int64 allocation_count(int device_ordinal) const;
 
   // Return the number of deallocations that have been performed.
-  int64_t deallocation_count() const;
-  int64_t deallocation_count(int device_ordinal) const;
+  int64 deallocation_count() const;
+  int64 deallocation_count(int device_ordinal) const;
 
  private:
-  mutable absl::Mutex count_mutex_;
+  mutable tensorflow::mutex count_mutex_;
 
   // Global counts of allocations and deallocations.
-  int64_t allocation_count_ ABSL_GUARDED_BY(count_mutex_) = 0;
-  int64_t deallocation_count_ ABSL_GUARDED_BY(count_mutex_) = 0;
+  int64 allocation_count_ GUARDED_BY(count_mutex_) = 0;
+  int64 deallocation_count_ GUARDED_BY(count_mutex_) = 0;
 
   // Per-device counts of allocations and deallocations.
-  std::map<int, int64_t> device_allocation_count_ ABSL_GUARDED_BY(count_mutex_);
-  std::map<int, int64_t> device_deallocation_count_
-      ABSL_GUARDED_BY(count_mutex_);
+  std::map<int, int64> device_allocation_count_ GUARDED_BY(count_mutex_);
+  std::map<int, int64> device_deallocation_count_ GUARDED_BY(count_mutex_);
 };
 
 // A base class for tests which exercise the LocalClient interface.
-class LocalClientTestBase : public ManifestCheckingTest {
+class LocalClientTestBase : public ::testing::Test {
  protected:
   struct EigenThreadPoolWrapper;
   explicit LocalClientTestBase(se::Platform* platform = nullptr);
@@ -111,12 +108,6 @@ class LocalClientTestBase : public ManifestCheckingTest {
       const ExecutableBuildOptions& build_options,
       const ExecutableRunOptions& run_options);
 
-  // Parses the given string and returns module as a VerifiedHloModule.
-  StatusOr<std::unique_ptr<VerifiedHloModule>> ParseAndReturnVerifiedModule(
-      absl::string_view hlo_text);
-  StatusOr<std::unique_ptr<VerifiedHloModule>> ParseAndReturnVerifiedModule(
-      absl::string_view hlo_text, const HloModuleConfig& config);
-
   // Returns a default set of execute options.
   ExecutableBuildOptions DefaultExecutableBuildOptions() const;
 
@@ -124,7 +115,7 @@ class LocalClientTestBase : public ManifestCheckingTest {
   // as the allocator.
   ExecutableRunOptions DefaultExecutableRunOptions() const;
 
-  std::string TestName() const {
+  string TestName() const {
     return ::testing::UnitTest::GetInstance()->current_test_info()->name();
   }
 

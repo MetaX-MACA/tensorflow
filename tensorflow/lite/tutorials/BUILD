@@ -1,10 +1,11 @@
 # Example Estimator model
 
 package(
-    # copybara:uncomment default_applicable_licenses = ["//tensorflow:license"],
     default_visibility = ["//visibility:public"],
-    licenses = ["notice"],
+    licenses = ["notice"],  # Apache 2.0
 )
+
+exports_files(["LICENSE"])
 
 py_binary(
     name = "mnist_tflite",
@@ -12,7 +13,7 @@ py_binary(
         "dataset.py",
         "mnist_tflite.py",
     ],
-    python_version = "PY3",
+    python_version = "PY2",
     deps = [
         "//tensorflow:tensorflow_py",
     ],

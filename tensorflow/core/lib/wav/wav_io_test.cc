@@ -17,11 +17,11 @@ limitations under the License.
 
 #include <string>
 
+#include "tensorflow/core/lib/core/error_codes.pb.h"
 #include "tensorflow/core/lib/core/status_test_util.h"
 #include "tensorflow/core/lib/strings/str_util.h"
 #include "tensorflow/core/platform/test.h"
 #include "tensorflow/core/platform/types.h"
-#include "tensorflow/core/protobuf/error_codes.pb.h"
 
 namespace tensorflow {
 namespace wav {
@@ -34,15 +34,12 @@ Status ReadString(const string& data, int expected_length, string* value,
 
 TEST(WavIO, BadArguments) {
   float audio[] = {0.0f, 0.1f, 0.2f, 0.3f, 0.4f, 0.5f};
-  tstring result;
+  string result;
 
   EXPECT_EQ(error::INVALID_ARGUMENT,
             EncodeAudioAsS16LEWav(nullptr, 44100, 2, 3, &result).code());
-  TF_EXPECT_OK(EncodeAudioAsS16LEWav(nullptr, 44100, 2, 0, &result));
-
-  EXPECT_EQ(
-      error::INVALID_ARGUMENT,
-      EncodeAudioAsS16LEWav(audio, 44100, 2, 3, (tstring*)nullptr).code());
+  EXPECT_EQ(error::INVALID_ARGUMENT,
+            EncodeAudioAsS16LEWav(audio, 44100, 2, 3, nullptr).code());
 
   const size_t kuint32max_plus_one = static_cast<size_t>(kuint32max) + 1;
   const size_t kuint16max_plus_one = static_cast<size_t>(kuint16max) + 1;
@@ -52,6 +49,8 @@ TEST(WavIO, BadArguments) {
             EncodeAudioAsS16LEWav(audio, 0, 2, 3, &result).code());
   EXPECT_EQ(error::INVALID_ARGUMENT,
             EncodeAudioAsS16LEWav(audio, 44100, 0, 3, &result).code());
+  EXPECT_EQ(error::INVALID_ARGUMENT,
+            EncodeAudioAsS16LEWav(audio, 44100, 2, 0, &result).code());
 
   // Sample rates 2^32 and greater are invalid.
   EXPECT_EQ(
@@ -205,8 +204,8 @@ TEST(WavIO, ChunkSizeOverflow) {
       wav_data_string, &decoded_audio, &decoded_sample_count,
       &decoded_channel_count, &decoded_sample_rate);
   EXPECT_FALSE(decode_status.ok());
-  EXPECT_TRUE(absl::StrContains(decode_status.message(), "too large"))
-      << decode_status.message();
+  EXPECT_TRUE(absl::StrContains(decode_status.error_message(), "too large"))
+      << decode_status.error_message();
 }
 
 TEST(WavIO, IncrementOffset) {
@@ -285,7 +284,7 @@ TEST(WavIO, ReadValueInt8) {
   string test_string(test_data.begin(), test_data.end());
 
   int offset = 0;
-  int8_t read_value;
+  int8 read_value;
   TF_EXPECT_OK(ReadValue(test_string, &read_value, &offset));
   EXPECT_EQ(0, read_value);
   EXPECT_EQ(1, offset);
@@ -343,7 +342,7 @@ TEST(WavIO, ReadValueInt16) {
   string test_string(test_data.begin(), test_data.end());
 
   int offset = 0;
-  int16_t read_value;
+  int16 read_value;
   TF_EXPECT_OK(ReadValue(test_string, &read_value, &offset));
   EXPECT_EQ(0, read_value);
   EXPECT_EQ(2, offset);
@@ -415,7 +414,7 @@ TEST(WavIO, ReadValueInt32) {
   string test_string(test_data.begin(), test_data.end());
 
   int offset = 0;
-  int32_t read_value;
+  int32 read_value;
   TF_EXPECT_OK(ReadValue(test_string, &read_value, &offset));
   EXPECT_EQ(0, read_value);
   EXPECT_EQ(4, offset);

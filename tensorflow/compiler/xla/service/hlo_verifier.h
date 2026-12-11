@@ -16,130 +16,22 @@ limitations under the License.
 #ifndef TENSORFLOW_COMPILER_XLA_SERVICE_HLO_VERIFIER_H_
 #define TENSORFLOW_COMPILER_XLA_SERVICE_HLO_VERIFIER_H_
 
-#include <functional>
 #include <memory>
-#include <string>
-#include <utility>
-
-#include "absl/strings/string_view.h"
-#include "tensorflow/compiler/xla/hlo/ir/dfs_hlo_visitor_with_default.h"
 #include "tensorflow/compiler/xla/service/hlo_pass_interface.h"
+
+#include "absl/memory/memory.h"
+#include "tensorflow/compiler/xla/service/shape_inference.h"
 
 namespace xla {
 
-// Callback to return shape size, in bytes.
-using ShapeSizeFn = std::function<int64_t(const Shape&)>;
-
-struct HloVerifierOpts {
-  HloVerifierOpts&& MakeLayoutSensitive() {
-    layout_sensitive = true;
-    return std::move(*this);
-  }
-
-  HloVerifierOpts&& WithLayoutSensitive(bool layout_sensitive_p) {
-    layout_sensitive = layout_sensitive_p;
-    return std::move(*this);
-  }
-
-  HloVerifierOpts&& WithAllowMixedPrecision(bool allow_mixed_precision_p) {
-    allow_mixed_precision = allow_mixed_precision_p;
-    return std::move(*this);
-  }
-
-  HloVerifierOpts&& AllowMixedPrecision() {
-    allow_mixed_precision = true;
-    return std::move(*this);
-  }
-
-  HloVerifierOpts&& VerifyBroadcastDimensionsOrder() {
-    verify_broadcast_dimensions_order = true;
-    return std::move(*this);
-  }
-
-  HloVerifierOpts&& VerifyReshapeIsBitcast() {
-    verify_reshape_is_bitcast = true;
-    return std::move(*this);
-  }
-
-  HloVerifierOpts&& VerifyCustomCallNestedComputationThreadName() {
-    verify_custom_call_nested_computation_thread_name = true;
-    return std::move(*this);
-  }
-
-  HloVerifierOpts&& WithAllowBitcastToHaveDifferentSize(bool allow) {
-    allow_bitcast_to_have_different_size = allow;
-    return std::move(*this);
-  }
-
-  HloVerifierOpts&& WithInstructionCanChangeLayout(
-      const HloPredicate& instruction_can_change_layout_p) {
-    instruction_can_change_layout = instruction_can_change_layout_p;
-    return std::move(*this);
-  }
-
-  HloVerifierOpts&& WithCustomShapeSize(const ShapeSizeFn& shape_size_p) {
-    shape_size = shape_size_p;
-    return std::move(*this);
-  }
-
-  HloVerifierOpts&& WithVerifyShardingDeviceNumbers(bool verify) {
-    verify_sharding_device_numbers = verify;
-    return std::move(*this);
-  }
-
-  bool IsLayoutSensitive() const { return layout_sensitive; }
-
-  bool AllowMixedPrecision() const { return allow_mixed_precision; }
-
-  const HloPredicate& InstructionCanChangeLayout() const {
-    return instruction_can_change_layout;
-  }
-
-  bool InstructionCanChangeLayout(const HloInstruction* instruction) const {
-    return !instruction_can_change_layout ||
-           instruction_can_change_layout(instruction);
-  }
-
-  int64_t ShapeSize(const Shape& shape) const { return shape_size(shape); }
-
-  // If the verifier is layout-sensitive, shapes must be equal to what's
-  // expected.  Otherwise, the shapes must simply be compatible.
-  bool layout_sensitive = false;
-
-  // Whether the inputs and output of an instruction can contain both F32s and
-  // BF16s. Tuples that include both F32s and BF16s are allowed regardless of
-  // this flag.
-  bool allow_mixed_precision = false;
-
-  // Check that `dimensions` attribute of broadcast is sorted.
-  bool verify_broadcast_dimensions_order = false;
-
-  // Check that reshape is a physical bitcast.
-  bool verify_reshape_is_bitcast = false;
-
-  // Check that custom call's called computations have same thread name as
-  // parent computation.
-  bool verify_custom_call_nested_computation_thread_name = true;
-
-  // Check device numbers in sharding verification.
-  bool verify_sharding_device_numbers = true;
-
-  // Whether bitcast should have the same size, including all paddings.
-  bool allow_bitcast_to_have_different_size = false;
-
-  HloPredicate instruction_can_change_layout;
-
-  // Returns a target-specific shape size.
-  ShapeSizeFn shape_size = [](const Shape& shape) {
-    return ShapeUtil::ByteSizeOf(shape);
-  };
-};
-
 // Visitor which verifies that the output shape is correctly set. Verifies
 // against the inferred shape for the instruction.
+// TODO(b/26024837): Check output shape for all instruction types.
 class ShapeVerifier : public DfsHloVisitor {
  public:
-  explicit ShapeVerifier(const HloVerifierOpts& opts) : opts_(opts) {}
+  ShapeVerifier(bool layout_sensitive, bool allow_mixed_precision)
+      : layout_sensitive_(layout_sensitive),
+        allow_mixed_precision_(allow_mixed_precision) {}
 
   // Verifies that entry computation layout matches parameters and root shape of
   // the module's entry computation.
@@ -151,45 +43,35 @@ class ShapeVerifier : public DfsHloVisitor {
   Status HandleElementwiseBinary(HloInstruction* hlo) override;
   Status HandleClamp(HloInstruction* clamp) override;
   Status HandleSelect(HloInstruction* select) override;
+  Status HandleTupleSelect(HloInstruction* tuple_select) override;
   Status HandleConcatenate(HloInstruction* concatenate) override;
-  Status HandleIota(HloInstruction* hlo) override;
+  Status HandleIota(HloInstruction* iota) override;
   Status HandleConvert(HloInstruction* convert) override;
   Status HandleBitcastConvert(HloInstruction* convert) override;
-  Status HandleStochasticConvert(HloInstruction* convert) override;
   Status HandleCopy(HloInstruction* copy) override;
   Status HandleDot(HloInstruction* dot) override;
   Status HandleConvolution(HloInstruction* convolution) override;
   Status HandleFft(HloInstruction* fft) override;
   Status HandleCholesky(HloInstruction* hlo) override;
   Status HandleTriangularSolve(HloInstruction* hlo) override;
-  Status HandleAllGather(HloInstruction* hlo) override;
-  Status HandleAllGatherStart(HloInstruction* hlo) override;
-  Status HandleAllGatherDone(HloInstruction* hlo) override;
-  Status HandleAllReduce(HloInstruction* hlo) override;
-  Status HandleAllReduceStart(HloInstruction* hlo) override;
-  Status HandleAllReduceDone(HloInstruction* hlo) override;
+  Status HandleAllReduce(HloInstruction* crs) override;
   Status HandleAllToAll(HloInstruction* hlo) override;
   Status HandleCollectivePermute(HloInstruction* hlo) override;
-  Status HandleCollectivePermuteStart(HloInstruction* hlo) override;
-  Status HandleCollectivePermuteDone(HloInstruction* hlo) override;
   Status HandlePartitionId(HloInstruction* hlo) override;
   Status HandleReplicaId(HloInstruction* hlo) override;
   Status HandleReducePrecision(HloInstruction* reduce_precision) override;
   Status HandleInfeed(HloInstruction*) override;
-  Status HandleOptimizationBarrier(HloInstruction* hlo) override;
   Status HandleOutfeed(HloInstruction*) override;
   Status HandleRng(HloInstruction*) override;
-  Status HandleRngBitGenerator(HloInstruction*) override;
   Status HandleRngGetAndUpdateState(HloInstruction*) override;
   Status HandleReverse(HloInstruction* reverse) override;
-  Status HandleSort(HloInstruction* hlo) override;
+  Status HandleSort(HloInstruction* sort) override;
   Status HandleConstant(HloInstruction* constant) override;
   Status HandleGetTupleElement(HloInstruction* get_tuple_element) override;
   Status HandleReduce(HloInstruction* reduce) override;
   Status HandleBitcast(HloInstruction* bitcast) override;
   Status HandleBroadcast(HloInstruction* broadcast) override;
   Status HandleReshape(HloInstruction* reshape) override;
-  Status HandleDynamicReshape(HloInstruction* dynamic_reshape) override;
   Status HandleTranspose(HloInstruction* transpose) override;
   Status HandleParameter(HloInstruction*) override;
   Status HandleFusion(HloInstruction*) override;
@@ -201,15 +83,11 @@ class ShapeVerifier : public DfsHloVisitor {
       HloInstruction* dynamic_update_slice) override;
   Status HandleTuple(HloInstruction* tuple) override;
   Status HandleMap(HloInstruction* map) override;
-  Status HandleReduceScatter(HloInstruction* hlo) override;
   Status HandleReduceWindow(HloInstruction* reduce_window) override;
   Status HandleSelectAndScatter(HloInstruction* instruction) override;
   Status HandleWhile(HloInstruction* xla_while) override;
   Status HandleConditional(HloInstruction* conditional) override;
   Status HandlePad(HloInstruction* pad) override;
-  Status HandleAsyncStart(HloInstruction* async_start) override;
-  Status HandleAsyncUpdate(HloInstruction* async_update) override;
-  Status HandleAsyncDone(HloInstruction* async_done) override;
   Status HandleCopyStart(HloInstruction* copy_start) override;
   Status HandleCopyDone(HloInstruction* copy_done) override;
   Status HandleSend(HloInstruction* send) override;
@@ -224,10 +102,9 @@ class ShapeVerifier : public DfsHloVisitor {
   Status HandleScatter(HloInstruction* scatter) override;
   Status HandleAfterAll(HloInstruction* token) override;
   Status HandleGetDimensionSize(HloInstruction* get_size) override;
-  Status HandleSetDimensionSize(HloInstruction* set_size) override;
   Status HandleAddDependency(HloInstruction* add_dependency) override;
 
-  Status FinishVisit(HloInstruction*) override { return OkStatus(); }
+  Status FinishVisit(HloInstruction*) override { return Status::OK(); }
 
  protected:
   // Check the instruction's shape against the shape given by ShapeInference
@@ -249,15 +126,11 @@ class ShapeVerifier : public DfsHloVisitor {
  private:
   // Helpers that switch on layout_sensitive_.
   bool ShapesSame(const Shape& a, const Shape& b,
-                  bool minor_to_major_only = false,
-                  bool ignore_memory_space = false) {
-    if (!opts_.layout_sensitive) {
+                  bool minor_to_major_only = false) {
+    if (!layout_sensitive_) {
       return ShapeUtil::Compatible(a, b);
     }
     Shape::Equal equal;
-    if (ignore_memory_space) {
-      equal.IgnoreMemorySpaceInLayout();
-    }
     if (minor_to_major_only) {
       equal.MinorToMajorOnlyInLayout();
     }
@@ -266,7 +139,7 @@ class ShapeVerifier : public DfsHloVisitor {
 
   bool ShapesSameIgnoringFpPrecision(const Shape& a, const Shape& b,
                                      bool minor_to_major_only = false) {
-    if (!opts_.layout_sensitive) {
+    if (!layout_sensitive_) {
       return ShapeUtil::CompatibleIgnoringFpPrecision(a, b);
     }
     Shape::Equal equal;
@@ -277,28 +150,28 @@ class ShapeVerifier : public DfsHloVisitor {
     return equal(a, b);
   }
 
-  std::string StringifyShape(const Shape& s) {
-    return opts_.layout_sensitive ? ShapeUtil::HumanStringWithLayout(s)
-                                  : ShapeUtil::HumanString(s);
+  string StringifyShape(const Shape& s) {
+    return layout_sensitive_ ? ShapeUtil::HumanStringWithLayout(s)
+                             : ShapeUtil::HumanString(s);
   }
 
   // Helpers that switch on allow_mixed_precision_.
   bool SameElementType(const Shape& a, const Shape& b) {
-    return opts_.allow_mixed_precision
+    return allow_mixed_precision_
                ? ShapeUtil::SameElementTypeIgnoringFpPrecision(a, b)
                : ShapeUtil::SameElementType(a, b);
   }
 
   // Checks that the given operand of the given instruction is of type TOKEN.
   Status CheckIsTokenOperand(const HloInstruction* instruction,
-                             int64_t operand_no);
+                             int64 operand_no);
 
   // Checks that the shape of the given operand of the given instruction matches
   // the given parameter of the given computation.
   Status CheckOperandAndParameter(const HloInstruction* instruction,
-                                  int64_t operand_number,
+                                  int64 operand_number,
                                   const HloComputation* computation,
-                                  int64_t parameter_number);
+                                  int64 parameter_number);
 
   // Returns true if the shapes of the two operands have the same element type,
   // and the result shape either has the same element type as the operand shapes
@@ -307,114 +180,98 @@ class ShapeVerifier : public DfsHloVisitor {
   bool HasCompatibleElementTypes(const Shape& shape_0, const Shape& shape_1,
                                  const Shape& result_shape);
 
-  const HloVerifierOpts& opts_;
+  // If the verifier is layout-sensitive, shapes must be equal to what's
+  // expected.  Otherwise, the shapes must simply be compatible.
+  bool layout_sensitive_;
+
+  // Whether the inputs and output of an instruction can contain both F32s and
+  // BF16s. Tuples that include both F32s and BF16s are allowed regardless of
+  // this flag.
+  bool allow_mixed_precision_;
 };
 
 // An interface used to encapsulate target-specific verification quirks.
 class TargetVerifierMetadata {
  public:
-  explicit TargetVerifierMetadata(HloVerifierOpts&& opts) : opts_(opts) {
-    CHECK(opts.instruction_can_change_layout == nullptr ||
-          opts.layout_sensitive);
+  TargetVerifierMetadata(std::function<int64(const Shape&)> shape_size_function)
+      : shape_size_function_(shape_size_function) {}
+
+  // Returns a target-specific shape size.
+  int64 ShapeSize(const Shape& shape) const {
+    return shape_size_function_(shape);
   }
 
   virtual std::unique_ptr<ShapeVerifier> GetVerifier() const = 0;
 
-  TargetVerifierMetadata() = default;
-  virtual ~TargetVerifierMetadata() = default;
+  TargetVerifierMetadata() {}
+  virtual ~TargetVerifierMetadata() {}
 
   TargetVerifierMetadata(const TargetVerifierMetadata&) = delete;
   TargetVerifierMetadata& operator=(const TargetVerifierMetadata&) = delete;
 
-  const HloVerifierOpts& GetVerifierOpts() const { return opts_; }
-
  private:
-  HloVerifierOpts opts_;
+  // Returns a target-specific shape size.
+  std::function<int64(const Shape&)> shape_size_function_;
 };
 
 // The default implementation of TargetVerifierMetadata, used unless the target
 // needs to override it.
 class DefaultVerifierMetadata : public TargetVerifierMetadata {
  public:
-  explicit DefaultVerifierMetadata(HloVerifierOpts&& opts)
-      : TargetVerifierMetadata(std::move(opts)) {}
+  DefaultVerifierMetadata(
+      bool layout_sensitive, bool allow_mixed_precision,
+      std::function<int64(const Shape&)> shape_size_function)
+      : TargetVerifierMetadata(shape_size_function),
+        layout_sensitive_(layout_sensitive),
+        allow_mixed_precision_(allow_mixed_precision) {}
 
   // Creates a ShapeVerifier that checks that shapes match inferred
   // expectations. This creates a new verifier every time because ShapeVerifier,
   // being a DfsHloVisitor, is stateful. We want a clean object for each run of
   // the verifier.
   std::unique_ptr<ShapeVerifier> GetVerifier() const override {
-    return std::make_unique<ShapeVerifier>(GetVerifierOpts());
+    return absl::make_unique<ShapeVerifier>(layout_sensitive_,
+                                            allow_mixed_precision_);
   }
+
+ private:
+  bool layout_sensitive_;
+  bool allow_mixed_precision_;
 };
 
 // HLO pass that verifies invariants of HLO instructions for each computation in
 // the module.
 class HloVerifier : public HloModulePass {
  public:
-  HloVerifier(
+  explicit HloVerifier(
       bool layout_sensitive, bool allow_mixed_precision,
-      HloPredicate instruction_can_change_layout_func = {},
-      std::function<int64_t(const Shape&)> shape_size_func =
+      std::function<bool(const HloInstruction*)>
+          instruction_can_change_layout_func = {},
+      std::function<int64(const Shape&)> shape_size_func =
           [](const Shape& shape) { return ShapeUtil::ByteSizeOf(shape); })
-      : HloVerifier(HloVerifierOpts{}
-                        .WithLayoutSensitive(layout_sensitive)
-                        .WithAllowMixedPrecision(allow_mixed_precision)
-                        .WithInstructionCanChangeLayout(
-                            instruction_can_change_layout_func)
-                        .WithCustomShapeSize(shape_size_func)) {}
-
-  explicit HloVerifier(HloVerifierOpts&& opts)
-      : target_metadata_(
-            std::make_unique<DefaultVerifierMetadata>(std::move(opts))),
-        context_("Unknown") {}
+      : target_metadata_(absl::make_unique<DefaultVerifierMetadata>(
+            layout_sensitive, allow_mixed_precision, shape_size_func)),
+        instruction_can_change_layout_func_(
+            std::move(instruction_can_change_layout_func)) {
+    CHECK(instruction_can_change_layout_func_ == nullptr || layout_sensitive);
+  }
 
   // Uses custom target metadata
-  explicit HloVerifier(std::unique_ptr<TargetVerifierMetadata> target_metadata,
-                       absl::string_view context = "Unknown")
-      : target_metadata_(std::move(target_metadata)), context_(context) {}
+  explicit HloVerifier(std::unique_ptr<TargetVerifierMetadata> target_metadata)
+      : target_metadata_(std::move(target_metadata)) {}
 
   ~HloVerifier() override = default;
-  absl::string_view name() const override { return "hlo-verifier"; }
+  absl::string_view name() const override { return "verifier"; }
 
   // Never returns true; no instructions are ever modified by this pass.
-  using HloPassInterface::Run;
-  using HloPassInterface::RunOnModuleGroup;
-  StatusOr<bool> Run(
-      HloModule* module,
-      const absl::flat_hash_set<absl::string_view>& execution_threads) override;
+  StatusOr<bool> Run(HloModule* module) override;
 
  private:
-  // Owns verifier config.
   std::unique_ptr<TargetVerifierMetadata> target_metadata_;
 
-  // The hlo pass when the verifier is invoked.
-  std::string context_;
-};
-
-// Tracks debug metadata coverage on HLO Ops and reports the results as an INFO
-// log starting with a `prefix` passed to the ctor.
-// TODO(b/261216447): Remove once the work on debug metadata is finished.
-class MetadataTracker : public DfsHloVisitorWithDefault {
- public:
-  explicit MetadataTracker(absl::string_view prefix);
-  ~MetadataTracker() override;
-  Status DefaultAction(HloInstruction* instruction) override;
-  void HandleMetadata(const OpMetadata& metadata);
-
- private:
-  const std::string prefix_;
-  int64_t instruction_count_ = 0;
-  int64_t has_op_type_count_ = 0;
-  int64_t has_op_name_count_ = 0;
-  int64_t has_source_file_count_ = 0;
-  int64_t has_dummy_source_file_count_ = 0;
-  int64_t has_source_line_count_ = 0;
-  int64_t has_creation_pass_id_count_ = 0;
-  int64_t has_logical_creation_pass_id_count_ = 0;
-  int64_t has_size_of_generated_code_in_bytes_count_ = 0;
-  int64_t has_size_of_memory_working_set_in_bytes_count_ = 0;
-  int64_t has_profile_info_count_ = 0;
+  // Determines whether an instruction can change layouts.
+  std::function<bool(const HloInstruction*)>
+      instruction_can_change_layout_func_;
 };
 
 }  // namespace xla

@@ -1,5 +1,3 @@
-// 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
-
 /* Copyright 2015 The TensorFlow Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -36,15 +34,11 @@ typedef Eigen::ThreadPoolDevice CPUDevice;
 // NOTE: Due to inlining done by the compiler, you may need to add
 // explicit instantiation of the functor in random_op.cc.  See example
 // functor::FillPhiloxRandom<CPUDevice, random::UniformDistribution>.
-//
-// This functor can take the PhiloxRandom input from either device memory `key`
-// and `counter` or a stack value `gen`. If both `key` and `counter` are not
-// nullptr, they provide the input; otherwise `gen` provides the input.
 template <class Distribution>
 struct FillPhiloxRandom<CPUDevice, Distribution> {
-  void operator()(OpKernelContext* ctx, const CPUDevice& d, const uint64* key,
-                  const uint64* counter, random::PhiloxRandom gen,
-                  typename Distribution::ResultElementType* data, int64_t size,
+  void operator()(OpKernelContext* ctx, const CPUDevice& d,
+                  random::PhiloxRandom gen,
+                  typename Distribution::ResultElementType* data, int64 size,
                   Distribution dist);
 };
 
@@ -53,18 +47,24 @@ typedef Eigen::GpuDevice GPUDevice;
 // Declares the partially GPU-specialized functor struct.
 template <class Distribution>
 struct FillPhiloxRandom<GPUDevice, Distribution> {
-  void operator()(OpKernelContext* ctx, const GPUDevice& d, const uint64* key,
-                  const uint64* counter, random::PhiloxRandom gen,
-                  typename Distribution::ResultElementType* data, int64_t size,
+  void operator()(OpKernelContext* ctx, const GPUDevice& d,
+                  random::PhiloxRandom gen,
+                  typename Distribution::ResultElementType* data, int64 size,
                   Distribution dist);
-
-  void operator()(OpKernelContext* ctx, const GPUDevice& d, const uint64* key,
-                  const uint64* counter, random::PhiloxRandom gen,
-                  typename Distribution::ResultElementType* data, int64_t size,
-                  Distribution dist, random::PhiloxRandom::Key key_local, random::PhiloxRandom::ResultType counter_local);
 };
-
 #endif  // GOOGLE_CUDA || TENSORFLOW_USE_ROCM
+
+#if TENSORFLOW_USE_SYCL
+typedef Eigen::SyclDevice SYCLDevice;
+// Declares the partially SYCL-specialized functor struct.
+template <class Distribution>
+struct FillPhiloxRandom<SYCLDevice, Distribution> {
+  void operator()(OpKernelContext* ctx, const SYCLDevice& d,
+                  random::PhiloxRandom gen,
+                  typename Distribution::ResultElementType* data, int64 size,
+                  Distribution dist);
+};
+#endif  // TENSORFLOW_USE_SYCL
 
 }  // namespace functor
 }  // namespace tensorflow

@@ -1,5 +1,3 @@
-// 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
-
 /* Copyright 2017 The TensorFlow Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -18,19 +16,15 @@ limitations under the License.
 #ifndef TENSORFLOW_COMPILER_XLA_SERVICE_GPU_THUNK_H_
 #define TENSORFLOW_COMPILER_XLA_SERVICE_GPU_THUNK_H_
 
-#include <functional>
 #include <memory>
-#include <optional>
-#include <ostream>
-#include <string>
 #include <vector>
 
-#include "mlir/IR/Operation.h"  // from @llvm-project
+#include "tensorflow/compiler/xla/executable_run_options.h"
 #include "tensorflow/compiler/xla/service/gpu/buffer_allocations.h"
-#include "tensorflow/compiler/xla/service/gpu/gpu_executable_run_options.h"
-#include "tensorflow/compiler/xla/service/service_executable_run_options.h"
-#include "tensorflow/compiler/xla/stream_executor/stream_executor.h"
-#include "tensorflow/tsl/platform/status.h"
+#include "tensorflow/compiler/xla/service/gpu/hlo_execution_profiler.h"
+#include "tensorflow/compiler/xla/service/hlo_instruction.h"
+#include "tensorflow/core/lib/core/status.h"
+#include "tensorflow/core/platform/stream_executor_no_cuda.h"
 
 namespace xla {
 namespace gpu {
@@ -50,69 +44,40 @@ class Thunk {
  public:
   enum Kind {
     kCholesky,
+    kCollectivePermute,
     kConditional,
     kConvolution,
-    kConvolutionReorder,
     kCopy,
-    kCublasLtMatmul,
+    kCudnnBatchNormBackward,
+    kCudnnBatchNormForwardInference,
+    kCudnnBatchNormForwardTraining,
     kCustomCall,
     kFft,
-    kFor,
     kGemm,
     kInfeed,
     kKernel,
-    kMemset8BitValue,
     kMemset32BitValue,
     kMemzero,
-    kNcclAllGather,
-    kNcclAllGatherStart,
-    kNcclAllGatherDone,
     kNcclAllReduce,
-    kNcclAllReduceStart,
-    kNcclAllReduceDone,
-    kNcclCollectivePermute,
-    kNcclCollectivePermuteStart,
-    kNcclCollectivePermuteDone,
-    kNcclReduceScatter,
-    kNcclReduceScatterStart,
-    kNcclReduceScatterDone,
-    kNcclAllToAll,
-    kNcclAllToAllStart,
-    kNcclAllToAllDone,
     kOutfeed,
     kReplicaId,
-    kPartitionId,
     kSequential,
     kTriangularSolve,
+    kTuple,
     kWhile,
-  };
-
-  struct ThunkInfo {
-    explicit ThunkInfo(mlir::Operation* op) : op(op) {}
-    std::optional<int64_t> profile_index;
-    std::string profile_annotation;
-    mlir::Operation* op;
   };
 
   // The hlo_instruction argument is meant to be the instruction this thunk was
   // generated from, but Thunk never uses this argument other than to save it
   // to Thunk::hlo_instruction, so it can be null.
-  Thunk(Kind kind, ThunkInfo thunk_info)
-      : kind_(kind),
-        profile_index_(thunk_info.profile_index),
-        profile_annotation_(thunk_info.profile_annotation),
-        op_(thunk_info.op) {}
-  virtual ~Thunk() = default;
+  explicit Thunk(Kind kind, const HloInstruction* hlo_instruction)
+      : kind_(kind), hlo_instruction_(hlo_instruction) {}
+  virtual ~Thunk() {}
   Thunk(const Thunk&) = delete;
   Thunk& operator=(const Thunk&) = delete;
 
-  virtual std::string ToStringExtra(int indent) const { return ""; }
   Kind kind() const { return kind_; }
-  std::string profile_annotation() const { return profile_annotation_; }
-  // Only valid during compilation, i.e., lowering thunks to kernel-launch
-  // related XLA runtime custom calls). nullptr at runtime. MLIR codegen will
-  // cease the practice of lowering thunks to XLA runtime custom calls.
-  mlir::Operation* op() { return op_; }
+  const HloInstruction* hlo_instruction() const { return hlo_instruction_; }
 
   // Prepares the thunk for execution on the given StreamExecutor.
   //
@@ -121,20 +86,18 @@ class Thunk {
   // time spent initializing doesn't count towards our execution profile.
   virtual Status Initialize(const GpuExecutable& /*executable*/,
                             se::StreamExecutor* /*executor*/) {
-    return OkStatus();
+    return Status::OK();
   }
 
   // Parameters passed to ExecuteOnStream.  Encapsulated in a struct so that
   // when we add something we don't have to change every subclass of Thunk.
   struct ExecuteParams {
-    ExecuteParams(const ServiceExecutableRunOptions& run_options,
-                  const BufferAllocations& buffer_allocations,
-                  se::Stream* stream, se::Stream* async_comms_stream);
-
     const BufferAllocations* buffer_allocations;  // never null
     se::Stream* stream;
-    se::Stream* async_comms_stream;
-    NcclExecuteParams nccl_params;
+    RunId run_id;
+    HloExecutionProfiler* profiler;                               // never null
+    const DeviceAssignment* device_assn;                          // never null
+    std::vector<std::function<void()>>* deferred_host_callbacks;  // never null
   };
 
   // Execute the kernel for the thunk on the given stream. This method must be
@@ -144,41 +107,34 @@ class Thunk {
   // Precondition: Initialize(stream->parent()) has been called.
   virtual Status ExecuteOnStream(const ExecuteParams& params) = 0;
 
-  // Clears metadata that is only valid during compile time.
-  virtual void ClearCompileTimeInfo() { op_ = nullptr; }
-
-  static absl::string_view KindToString(Thunk::Kind kind);
-
  protected:
-  std::optional<int64_t> profile_index() const { return profile_index_; }
+  const HloModuleConfig& GetModuleConfig() const {
+    return hlo_instruction()->GetModule()->config();
+  }
+
+  // Safely copies the given buffer to the GPU, deleting it on the host only
+  // after the copy has completed.
+  template <typename T>
+  void SafeH2DMemcpy(
+      se::DeviceMemory<T> dest, std::unique_ptr<T[]> buf, int64 count,
+      se::Stream* stream,
+      std::vector<std::function<void()>>* deferred_host_callbacks) {
+    stream->ThenMemcpy(&dest, buf.get(), count * sizeof(T));
+    auto* buf_raw = buf.release();
+    deferred_host_callbacks->push_back([buf_raw] { delete[] buf_raw; });
+  }
 
  private:
   Kind kind_;
-  std::optional<int64_t> profile_index_;
-  std::string profile_annotation_;
-  mlir::Operation* op_;
+  const HloInstruction* hlo_instruction_;
 };
 
 // A sequence of thunks.
-class ThunkSequence : public std::vector<std::unique_ptr<Thunk>> {
- public:
-  std::string ToString(int indent = 0,
-                       std::function<std::string(const Thunk*)>
-                           get_thunk_annotation = nullptr) const;
-};
+using ThunkSequence = std::vector<std::unique_ptr<Thunk>>;
 
+absl::string_view ThunkKindToString(Thunk::Kind);
 std::ostream& operator<<(std::ostream& os, Thunk::Kind kind);
 
-// A struct that defines a shaped slice, i.e., a BufferAllocation::Slice and its
-// shape.
-struct ShapedSlice {
-  BufferAllocation::Slice slice;
-  Shape shape;
-};
-
-// Returns if the thunk implements a reduction collective (all-reduce or
-// reduce-scatter).
-bool IsReductionCollective(Thunk::Kind kind);
 }  // namespace gpu
 }  // namespace xla
 

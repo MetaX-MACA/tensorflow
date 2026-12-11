@@ -13,13 +13,11 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include <initializer_list>
-#include <vector>
-
-#include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "tensorflow/lite/interpreter.h"
+#include "tensorflow/lite/kernels/register.h"
 #include "tensorflow/lite/kernels/test_util.h"
-#include "tensorflow/lite/schema/schema_generated.h"
+#include "tensorflow/lite/model.h"
 
 namespace tflite {
 namespace {
@@ -50,7 +48,7 @@ class CeilOpModel : public SingleOpModel {
 TEST(CeilOpTest, SingleDim) {
   CeilOpModel model({2}, TensorType_FLOAT32);
   model.PopulateTensor<float>(model.input(), {8.5, 0.0});
-  ASSERT_EQ(model.Invoke(), kTfLiteOk);
+  model.Invoke();
   EXPECT_THAT(model.GetOutput(), ElementsAreArray({9, 0}));
   EXPECT_THAT(model.GetOutputShape(), ElementsAreArray({2}));
 }
@@ -69,7 +67,7 @@ TEST(CeilOpTest, MultiDims) {
                                                  -9.9999,
                                                  -0.5,
                                              });
-  ASSERT_EQ(model.Invoke(), kTfLiteOk);
+  model.Invoke();
   EXPECT_THAT(model.GetOutput(),
               ElementsAreArray({1, 9, 1, 10, 1, 0, -8, 0, -9, 0}));
   EXPECT_THAT(model.GetOutputShape(), ElementsAreArray({2, 1, 1, 5}));

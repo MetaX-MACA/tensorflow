@@ -1,16 +1,24 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
+
 """Loads a lightweight subset of the ICU library for Unicode processing."""
 
-load("//third_party:repo.bzl", "tf_http_archive", "tf_mirror_urls")
+load("//third_party:repo.bzl", "third_party_http_archive")
 
-# NOTE: If you upgrade this, generate the data files by following the
-# instructions in third_party/icu/data/BUILD
+# Sanitize a dependency so that it works correctly from code that includes
+# TensorFlow as a submodule.
+def clean_dep(dep):
+    return str(Label(dep))
+
 def repo():
-    tf_http_archive(
+    third_party_http_archive(
         name = "icu",
-        strip_prefix = "icu-release-69-1",
-        sha256 = "3144e17a612dda145aa0e4acb3caa27a5dae4e26edced64bc351c43d5004af53",
-        urls = tf_mirror_urls("https://github.com/unicode-org/icu/archive/release-69-1.zip"),
-        build_file = "//third_party/icu:icu.BUILD",
+        strip_prefix = "icu-release-62-1",
+        sha256 = "86b85fbf1b251d7a658de86ce5a0c8f34151027cc60b01e1b76f167379acf181",
+        urls = [
+            "http://repo.sha-dc01.metax-tech.com/_/res/pkg/tf_115/release-62-1.tar.gz",
+            "https://storage.googleapis.com/mirror.tensorflow.org/github.com/unicode-org/icu/archive/release-62-1.tar.gz",
+        ],
+        build_file = "//third_party/icu:BUILD.bazel",
         system_build_file = "//third_party/icu:BUILD.system",
-        patch_file = ["//third_party/icu:udata.patch"],
+        patch_file = clean_dep("//third_party/icu:udata.patch"),
     )

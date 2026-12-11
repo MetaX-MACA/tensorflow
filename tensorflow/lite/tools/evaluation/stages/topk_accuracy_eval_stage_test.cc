@@ -181,7 +181,8 @@ TEST(TopkAccuracyEvalStage, InvalidGroundTruth) {
   float array[kNumCategories];
   float* tensor = ResetOutputArray(array);
   tensor[0] = 0.8;
-  stage.SetEvalInputs(tensor, /*ground_truth_label=*/nullptr);
+  std::string ground_truth = "XYZ";
+  stage.SetEvalInputs(tensor, &ground_truth);
   EXPECT_EQ(stage.Run(), kTfLiteError);
 }
 

@@ -18,10 +18,11 @@ limitations under the License.
 #include <functional>
 #include <utility>
 
+#include "tensorflow/compiler/xla/service/hlo_parser.h"
 #include "tensorflow/compiler/xla/service/llvm_ir/llvm_util.h"
 #include "tensorflow/compiler/xla/tests/filecheck.h"
-#include "tensorflow/tsl/lib/core/status_test_util.h"
-#include "tensorflow/tsl/platform/test.h"
+#include "tensorflow/core/lib/core/status_test_util.h"
+#include "tensorflow/core/platform/test.h"
 
 namespace xla {
 
@@ -47,35 +48,31 @@ void LlvmIrGenTestBase::ResetIrHook() {
 }
 
 void LlvmIrGenTestBase::CompileAndVerifyIr(
-    std::unique_ptr<HloModule> hlo_module, const std::string& pattern,
-    bool match_optimized_ir, bool run_optimization_passes) {
+    std::unique_ptr<HloModule> hlo_module, const string& pattern,
+    bool match_optimized_ir) {
   SetIrHook(match_optimized_ir);
-  Status status =
-      CompileToExecutable(std::move(hlo_module), run_optimization_passes)
-          .status();
+  Status status = CompileToExecutable(std::move(hlo_module)).status();
   ResetIrHook();
   TF_ASSERT_OK(status);
 
   StatusOr<bool> filecheck_result = RunFileCheck(ir_, pattern);
   TF_ASSERT_OK(filecheck_result.status());
-  EXPECT_TRUE(filecheck_result.value()) << "Full IR: " << ir_;
+  EXPECT_TRUE(filecheck_result.ValueOrDie());
 }
 
-void LlvmIrGenTestBase::CompileAndVerifyIr(const std::string& hlo_text,
-                                           const std::string& expected_llvm_ir,
-                                           bool match_optimized_ir,
-                                           bool run_optimization_passes) {
+void LlvmIrGenTestBase::CompileAndVerifyIr(const string& hlo_text,
+                                           const string& expected_llvm_ir,
+                                           bool match_optimized_ir) {
   HloModuleConfig config;
   config.set_debug_options(GetDebugOptionsForTest());
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
-                          ParseAndReturnVerifiedModule(hlo_text, config));
-  CompileAndVerifyIr(std::move(module), expected_llvm_ir, match_optimized_ir,
-                     run_optimization_passes);
+                          ParseAndReturnUnverifiedModule(hlo_text, config));
+  CompileAndVerifyIr(std::move(module), expected_llvm_ir, match_optimized_ir);
 }
 
 void LlvmIrGenTestBase::CompileAheadOfTimeAndVerifyIr(
     std::unique_ptr<HloModule> hlo_module, const AotCompilationOptions& options,
-    const std::string& pattern, bool match_optimized_ir) {
+    const string& pattern, bool match_optimized_ir) {
   SetIrHook(match_optimized_ir);
   Status status =
       CompileToAotCompilationResult(std::move(hlo_module), options).status();
@@ -84,7 +81,7 @@ void LlvmIrGenTestBase::CompileAheadOfTimeAndVerifyIr(
 
   StatusOr<bool> filecheck_result = RunFileCheck(ir_, pattern);
   ASSERT_TRUE(filecheck_result.ok());
-  EXPECT_TRUE(filecheck_result.value()) << "Full IR: " << ir_;
+  EXPECT_TRUE(filecheck_result.ValueOrDie());
 }
 
 LLVMCompiler* LlvmIrGenTestBase::GetLLVMCompiler() {
@@ -92,8 +89,8 @@ LLVMCompiler* LlvmIrGenTestBase::GetLLVMCompiler() {
 }
 
 Status LlvmIrGenTestBase::IrHook(const llvm::Module& module) {
-  ir_ = llvm_ir::DumpToString(&module);
-  return OkStatus();
+  ir_ = llvm_ir::DumpModuleToString(module);
+  return Status::OK();
 }
 
 }  // namespace xla

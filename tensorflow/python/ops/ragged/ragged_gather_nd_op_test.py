@@ -14,6 +14,10 @@
 # ==============================================================================
 """Tests for ragged_gather_ops.gather_nd."""
 
+from __future__ import absolute_import
+from __future__ import division
+from __future__ import print_function
+
 from absl.testing import parameterized
 import numpy as np
 
@@ -206,10 +210,10 @@ class RaggedGatherNdOpTest(test_util.TensorFlowTestCase,
     indices1 = array_ops.placeholder(dtypes.int32, shape=None)
     indices2 = array_ops.placeholder(dtypes.int32, shape=[None])
 
-    with self.assertRaisesRegex(ValueError,
-                                'indices.rank be statically known.'):
+    with self.assertRaisesRegexp(ValueError,
+                                 'indices.rank be statically known.'):
       ragged_gather_ops.gather_nd(params, indices1)
-    with self.assertRaisesRegex(
+    with self.assertRaisesRegexp(
         ValueError, r'indices.shape\[-1\] must be statically known.'):
       ragged_gather_ops.gather_nd(params, indices2)
 
@@ -232,7 +236,7 @@ class RaggedGatherNdOpTest(test_util.TensorFlowTestCase,
                                     indices,
                                     message=None,
                                     error=ValueError):
-    with self.assertRaisesRegex(error, message):
+    with self.assertRaisesRegexp(error, message):
       ragged_gather_ops.gather_nd(params, indices)
 
 

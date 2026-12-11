@@ -15,507 +15,436 @@ limitations under the License.
 
 #include "tensorflow/lite/delegates/gpu/cl/tensor.h"
 
-#include <cstdint>
-#include <cstring>
-#include <memory>
-#include <utility>
-#include <vector>
-
 #include "absl/strings/str_cat.h"
-#include "tensorflow/lite/delegates/gpu/cl/buffer.h"
 #include "tensorflow/lite/delegates/gpu/cl/cl_image_format.h"
-#include "tensorflow/lite/delegates/gpu/common/data_type.h"
 #include "tensorflow/lite/delegates/gpu/common/status.h"
-#include "tensorflow/lite/delegates/gpu/common/task/tensor_desc.h"
 
 namespace tflite {
 namespace gpu {
 namespace cl {
-namespace {
-absl::Status AllocateTensorMemoryInternal(const CLContext& context,
-                                          const TensorDescriptor& descriptor,
-                                          CLMemory* result) {
-  cl_mem_flags mem_flags = CL_MEM_READ_WRITE;
-  const uint8_t* data_ptr = nullptr;
-  if (!descriptor.GetData().empty()) {
-    data_ptr = descriptor.GetData().data();
-    mem_flags |= CL_MEM_COPY_HOST_PTR;
-  }
-  std::vector<uint64_t> storage_dims = descriptor.GetStorageDims();
-  switch (descriptor.GetStorageType()) {
-    case TensorStorageType::BUFFER:
-    case TensorStorageType::IMAGE_BUFFER: {
-      const size_t data_size = storage_dims[0] * descriptor.GetElementSize() *
-                               SizeOf(descriptor.GetDataType());
-      cl_int error_code;
-      cl_mem memory =
-          clCreateBuffer(context.context(), mem_flags, data_size,
-                         const_cast<uint8_t*>(data_ptr), &error_code);
-      if (!memory) {
-        return absl::UnknownError(
-            absl::StrCat("Failed to allocate device memory (clCreateBuffer): ",
-                         CLErrorCodeToString(error_code)));
-      }
-      *result = CLMemory(memory, true);
-      return absl::OkStatus();
-    }
-    case TensorStorageType::TEXTURE_2D: {
-      cl_image_desc desc;
-      desc.image_type = CL_MEM_OBJECT_IMAGE2D;
-      desc.image_width = storage_dims[0];
-      desc.image_height = storage_dims[1];
-      desc.image_depth = 0;
-      desc.image_row_pitch = 0;
-      desc.image_slice_pitch = 0;
-      desc.num_mip_levels = 0;
-      desc.num_samples = 0;
-      desc.buffer = nullptr;
 
-      cl_image_format format;
-      format.image_channel_order = CL_RGBA;
-      format.image_channel_data_type =
-          DataTypeToChannelType(descriptor.GetDataType());
-
-      cl_int error_code;
-      cl_mem memory =
-          CreateImage2DLegacy(context.context(), mem_flags, &format, &desc,
-                              const_cast<uint8_t*>(data_ptr), &error_code);
-      if (error_code != CL_SUCCESS) {
-        return absl::UnknownError(
-            absl::StrCat("Failed to create 2D texture (clCreateImage): ",
-                         CLErrorCodeToString(error_code)));
-      }
-
-      *result = CLMemory(memory, true);
-      return absl::OkStatus();
-    }
-    case TensorStorageType::TEXTURE_3D: {
-      cl_image_desc desc;
-      desc.image_type = CL_MEM_OBJECT_IMAGE3D;
-      desc.image_width = storage_dims[0];
-      desc.image_height = storage_dims[1];
-      desc.image_depth = storage_dims[2];
-      desc.image_row_pitch = 0;
-      desc.image_slice_pitch = 0;
-      desc.num_mip_levels = 0;
-      desc.num_samples = 0;
-      desc.buffer = nullptr;
-
-      cl_image_format format;
-      format.image_channel_order = CL_RGBA;
-      format.image_channel_data_type =
-          DataTypeToChannelType(descriptor.GetDataType());
-
-      cl_int error_code;
-      cl_mem memory =
-          CreateImage3DLegacy(context.context(), mem_flags, &format, &desc,
-                              const_cast<uint8_t*>(data_ptr), &error_code);
-      if (error_code != CL_SUCCESS) {
-        return absl::UnknownError(
-            absl::StrCat("Failed to create 3D texture (clCreateImage): ",
-                         CLErrorCodeToString(error_code)));
-      }
-
-      *result = CLMemory(memory, true);
-      return absl::OkStatus();
-    }
-    case TensorStorageType::TEXTURE_ARRAY: {
-      cl_image_desc desc;
-      desc.image_type = CL_MEM_OBJECT_IMAGE2D_ARRAY;
-      desc.image_width = storage_dims[0];
-      desc.image_height = storage_dims[1];
-      desc.image_depth = 0;
-      desc.image_array_size = storage_dims[2];
-      desc.image_row_pitch = 0;
-      desc.image_slice_pitch = 0;
-      desc.num_mip_levels = 0;
-      desc.num_samples = 0;
-      desc.buffer = nullptr;
-
-      cl_image_format format;
-      format.image_channel_order = CL_RGBA;
-      format.image_channel_data_type =
-          DataTypeToChannelType(descriptor.GetDataType());
-
-      cl_int error_code;
-      cl_mem memory =
-          clCreateImage(context.context(), mem_flags, &format, &desc,
-                        const_cast<uint8_t*>(data_ptr), &error_code);
-      if (error_code != CL_SUCCESS) {
-        return absl::UnknownError(
-            absl::StrCat("Failed to create 2D texture array (clCreateImage): ",
-                         CLErrorCodeToString(error_code)));
-      }
-
-      *result = CLMemory(memory, true);
-      return absl::OkStatus();
-    }
-
-    case TensorStorageType::SINGLE_TEXTURE_2D: {
-      const int element_size = descriptor.GetElementSize();
-      if (element_size > 4) {
-        return absl::InvalidArgumentError(absl::StrCat(
-            "SINGLE_TEXTURE_2D support only channels in range [1-4], but ",
-            element_size, "was provided"));
-      }
-      cl_image_desc desc;
-      desc.image_type = CL_MEM_OBJECT_IMAGE2D;
-      desc.image_width = storage_dims[0];
-      desc.image_height = storage_dims[1];
-      desc.image_depth = 0;
-      desc.image_row_pitch = 0;
-      desc.image_slice_pitch = 0;
-      desc.num_mip_levels = 0;
-      desc.num_samples = 0;
-      desc.buffer = nullptr;
-
-      cl_image_format format;
-      if (context.IsFloatTexture2DSupported(element_size,
-                                            descriptor.GetDataType())) {
-        format.image_channel_order = ToChannelOrder(element_size);
-        format.image_channel_data_type =
-            DataTypeToChannelType(descriptor.GetDataType());
-      } else {
-        return absl::InvalidArgumentError(
-            absl::StrCat("This device doesn't support ", element_size,
-                         "-channel textures."));
-      }
-
-      cl_int error_code;
-      cl_mem memory =
-          CreateImage2DLegacy(context.context(), mem_flags, &format, &desc,
-                              const_cast<uint8_t*>(data_ptr), &error_code);
-      if (error_code != CL_SUCCESS) {
-        return absl::UnknownError(
-            absl::StrCat("Failed to create single 2D texture (clCreateImage): ",
-                         CLErrorCodeToString(error_code)));
-      }
-
-      *result = CLMemory(memory, true);
-      return absl::OkStatus();
-    }
-
-    default:
-      return absl::InternalError("Unsupported tensor storage type");
-  }
-}
-
-absl::Status CreateImageBufferFromBuffer(const CLContext& context,
-                                         cl_mem memory, DataType data_type,
-                                         int width, cl_mem* result) {
-  cl_image_format format;
-  cl_image_desc desc;
-  std::memset(&desc, 0, sizeof(desc));
-  desc.image_type = CL_MEM_OBJECT_IMAGE1D_BUFFER;
-  desc.image_width = width;
-  desc.mem_object = memory;
-
-  format.image_channel_data_type = DataTypeToChannelType(data_type);
-  format.image_channel_order = CL_RGBA;
-
-  cl_int error_code;
-  *result = clCreateImage(context.context(), CL_MEM_READ_WRITE, &format, &desc,
-                          nullptr, &error_code);
-  if (error_code != CL_SUCCESS) {
-    return absl::UnknownError(
-        absl::StrCat("Failed to create Image from Buffer (clCreateImage): ",
-                     CLErrorCodeToString(error_code)));
-  }
-  return absl::OkStatus();
-}
-
-absl::Status CreateImage2DFromBuffer(const CLContext& context, cl_mem memory,
-                                     DataType data_type, int width, int height,
-                                     int channels, int width_pixel_alignment,
-                                     cl_mem* result) {
-  if (!context.IsFloatTexture2DSupported(channels, data_type)) {
-    return absl::InvalidArgumentError(absl::StrCat(
-        "This device doesn't support ", channels, "-channel textures."));
-  }
-
-  cl_image_desc desc;
-  desc.image_type = CL_MEM_OBJECT_IMAGE2D;
-  desc.image_width = width;
-  desc.image_height = height;
-  desc.image_depth = 0;
-  const size_t width_aligned = AlignByN(width, width_pixel_alignment);
-  desc.image_row_pitch = width_aligned * channels * SizeOf(data_type);
-  desc.image_slice_pitch = 0;
-  desc.num_mip_levels = 0;
-  desc.num_samples = 0;
-  desc.mem_object = memory;
-
-  cl_image_format format;
-  format.image_channel_order = ToChannelOrder(channels);
-  format.image_channel_data_type = DataTypeToChannelType(data_type);
-
-  cl_int error_code;
-  *result = CreateImage2DLegacy(context.context(), CL_MEM_READ_WRITE, &format,
-                                &desc, nullptr, &error_code);
-  if (error_code != CL_SUCCESS) {
-    return absl::UnknownError(
-        absl::StrCat("Failed to create Image2D from Buffer (clCreateImage): ",
-                     CLErrorCodeToString(error_code)));
-  }
-  return absl::OkStatus();
-}
-}  // namespace
-
-Tensor::Tensor(cl_mem memory, bool memory_owner,
-               const TensorDescriptor& descriptor)
+Tensor::Tensor(cl_mem memory, int width, int height, int channels,
+               enum DataType data_type, TensorStorageType storage_type)
     : memory_(memory),
-      image_buffer_memory_(nullptr),
-      memory_owner_(memory_owner),
-      descriptor_(descriptor) {}
-
-Tensor::Tensor(cl_mem memory, bool memory_owner, cl_mem image_buffer_memory,
-               const TensorDescriptor& descriptor)
-    : memory_(memory),
-      image_buffer_memory_(image_buffer_memory),
-      memory_owner_(memory_owner),
-      descriptor_(descriptor) {
-  if (image_buffer_memory &&
-      (descriptor.GetStorageType() == TensorStorageType::TEXTURE_2D ||
-       descriptor.GetStorageType() == TensorStorageType::SINGLE_TEXTURE_2D)) {
-    buffer_based_ = true;
-  }
-}
+      width_(width),
+      height_(height),
+      channels_(channels),
+      data_type_(data_type),
+      storage_type_(storage_type) {}
 
 Tensor::Tensor(Tensor&& tensor)
     : memory_(tensor.memory_),
-      image_buffer_memory_(tensor.image_buffer_memory_),
-      memory_owner_(tensor.memory_owner_),
-      buffer_based_(tensor.buffer_based_),
-      descriptor_(std::move(tensor.descriptor_)),
-      aligned_texture_width_(tensor.aligned_texture_width_) {
+      width_(tensor.width_),
+      height_(tensor.height_),
+      channels_(tensor.channels_),
+      data_type_(tensor.data_type_),
+      storage_type_(tensor.storage_type_) {
   tensor.memory_ = nullptr;
-  tensor.image_buffer_memory_ = nullptr;
 }
 
 Tensor& Tensor::operator=(Tensor&& tensor) {
   if (this != &tensor) {
     Release();
     std::swap(memory_, tensor.memory_);
-    std::swap(image_buffer_memory_, tensor.image_buffer_memory_);
-    std::swap(memory_owner_, tensor.memory_owner_);
-    std::swap(buffer_based_, tensor.buffer_based_);
-    descriptor_ = std::move(tensor.descriptor_);
-    std::swap(aligned_texture_width_, tensor.aligned_texture_width_);
+    std::swap(width_, tensor.width_);
+    std::swap(height_, tensor.height_);
+    std::swap(channels_, tensor.channels_);
+    std::swap(data_type_, tensor.data_type_);
+    std::swap(storage_type_, tensor.storage_type_);
   }
   return *this;
 }
 
 void Tensor::Release() {
-  // image_buffer_memory_ always owned by object
-  if (image_buffer_memory_) {
-    clReleaseMemObject(image_buffer_memory_);
-    image_buffer_memory_ = nullptr;
-  }
-  if (memory_owner_ && memory_) {
+  if (memory_) {
     clReleaseMemObject(memory_);
     memory_ = nullptr;
   }
 }
 
-absl::Status Tensor::GetGPUResources(const GPUObjectDescriptor* obj_ptr,
-                                     GPUResourcesWithValue* resources) const {
-  const auto* buffer_desc = dynamic_cast<const BufferDescriptor*>(obj_ptr);
-  if (buffer_desc) {
-    if (descriptor_.GetStorageType() != TensorStorageType::BUFFER &&
-        descriptor_.GetStorageType() != TensorStorageType::IMAGE_BUFFER) {
-      return absl::InvalidArgumentError(
-          "Tensor can be used with BufferDescriptor only with "
-          "TensorStorageType::BUFFER/TensorStorageType::IMAGE_BUFFER.");
-    }
-    resources->buffers.push_back({"buffer", memory_});
-    return absl::OkStatus();
+int3 Tensor::GetFullTensorRegion() const {
+  switch (storage_type_) {
+    case TensorStorageType::BUFFER:
+    case TensorStorageType::TEXTURE_ARRAY:
+      return {width_, height_, Depth()};
+    case TensorStorageType::TEXTURE_2D:
+      return {width_, height_ * Depth(), 1};
+    case TensorStorageType::SINGLE_TEXTURE_2D:
+      return {width_, height_, 1};
+    case TensorStorageType::UNKNOWN:
+      return {-1, -1, -1};
   }
-  const auto* tensor_desc = dynamic_cast<const TensorDescriptor*>(obj_ptr);
-  if (!tensor_desc) {
-    return absl::InvalidArgumentError("Expected TensorDescriptor on input.");
-  }
-  tensor_desc->GetGpuResources(descriptor_.GetBHWDCShape(),
-                               &resources->generic);
-
-  if (descriptor_.GetStorageType() == TensorStorageType::BUFFER) {
-    resources->buffers.push_back({"buffer", memory_});
-  } else if (descriptor_.GetStorageType() == TensorStorageType::TEXTURE_2D ||
-             descriptor_.GetStorageType() ==
-                 TensorStorageType::SINGLE_TEXTURE_2D) {
-    if (obj_ptr->GetAccess() == AccessType::WRITE &&
-        tensor_desc->GetUseBufferForWriteOnlyTexture2d()) {
-      resources->AddInt("aligned_texture_width", aligned_texture_width_);
-      resources->buffers.push_back({"buffer", memory_});
-    } else {
-      cl_mem mem = buffer_based_ ? image_buffer_memory_ : memory_;
-      resources->images2d.push_back({"image2d", mem});
-    }
-  } else if (descriptor_.GetStorageType() == TensorStorageType::TEXTURE_ARRAY) {
-    resources->image2d_arrays.push_back({"image2d_array", memory_});
-  } else if (descriptor_.GetStorageType() == TensorStorageType::TEXTURE_3D) {
-    resources->images3d.push_back({"image3d", memory_});
-  } else if (descriptor_.GetStorageType() == TensorStorageType::IMAGE_BUFFER) {
-    if (obj_ptr->GetAccess() == AccessType::WRITE &&
-        tensor_desc->GetUseBufferForWriteOnlyImageBuffer()) {
-      resources->buffers.push_back({"buffer", memory_});
-    } else {
-      resources->image_buffers.push_back(
-          {"image_buffer", image_buffer_memory_});
-    }
-  }
-
-  return absl::OkStatus();
 }
 
-cl_mem Tensor::GetMemoryPtr() const {
-  if (buffer_based_) {
-    return image_buffer_memory_;
+Status Tensor::IsValid(const BHWC& shape) const {
+  if (shape.b != 1) {
+    return InvalidArgumentError("Batch is not equal to 1.");
+  }
+  if (shape.w != width_) {
+    return InvalidArgumentError("Shape width does not match tensor width");
+  }
+  if (shape.h != height_) {
+    return InvalidArgumentError("Shape height does not match tensor height");
+  }
+  if (shape.c != channels_) {
+    return InvalidArgumentError(
+        "Shape channels does not match tensor channels");
+  }
+  return OkStatus();
+}
+
+Status Tensor::WriteDataBHWC(absl::Span<const float> in,
+                             CLCommandQueue* queue) {
+  if (in.size() != channels_ * width_ * height_) {
+    return InvalidArgumentError("Input data size not match expected size");
+  }
+
+  void* data_ptr = nullptr;
+  int channels = storage_type_ == TensorStorageType::SINGLE_TEXTURE_2D
+                     ? channels_
+                     : AlignByN(channels_, 4);
+  const int elements_count = width_ * height_ * channels;
+
+  const size_t data_size = elements_count * SizeOf(data_type_);
+  std::vector<float> data_f;
+  std::vector<half> data_h;
+  if (data_type_ == DataType::FLOAT32) {
+    data_f.resize(elements_count);
+    data_ptr = data_f.data();
+    DataFromBHWC(in, absl::MakeSpan(data_f.data(), data_f.size()));
   } else {
-    return descriptor_.GetStorageType() == TensorStorageType::IMAGE_BUFFER
-               ? image_buffer_memory_
-               : memory_;
+    data_h.resize(elements_count);
+    data_ptr = data_h.data();
+    DataFromBHWC(in, absl::MakeSpan(data_h.data(), data_h.size()));
   }
+
+  switch (storage_type_) {
+    case TensorStorageType::BUFFER: {
+      RETURN_IF_ERROR(queue->EnqueueWriteBuffer(memory_, data_size, data_ptr));
+      break;
+    }
+    case TensorStorageType::TEXTURE_ARRAY:
+    case TensorStorageType::TEXTURE_2D:
+    case TensorStorageType::SINGLE_TEXTURE_2D:
+      RETURN_IF_ERROR(
+          queue->EnqueueWriteImage(memory_, GetFullTensorRegion(), data_ptr));
+      break;
+    default:
+      return InternalError("Unsupported tensor storage type");
+  }
+
+  return OkStatus();
 }
 
-cl_mem Tensor::GetMemoryPtrForWriting() const {
-  if (buffer_based_) {
-    return image_buffer_memory_;
+Status Tensor::WriteData(CLCommandQueue* queue, const TensorFloat32& src) {
+  RETURN_IF_ERROR(IsValid(src.shape));
+  return WriteDataBHWC(absl::MakeConstSpan(src.data), queue);
+}
+
+Status Tensor::ReadDataBHWC(absl::Span<float> out,
+                            CLCommandQueue* queue) const {
+  if (out.size() != channels_ * width_ * height_) {
+    return InvalidArgumentError("Output data size not match expected size");
+  }
+
+  void* data_ptr = nullptr;
+  int channels = storage_type_ == TensorStorageType::SINGLE_TEXTURE_2D
+                     ? channels_
+                     : AlignByN(channels_, 4);
+  const int elements_count = width_ * height_ * channels;
+  const size_t data_size = elements_count * SizeOf(data_type_);
+  std::vector<float> data_f;
+  std::vector<half> data_h;
+  if (data_type_ == DataType::FLOAT32) {
+    data_f.resize(elements_count);
+    data_ptr = data_f.data();
   } else {
-    return memory_;
+    data_h.resize(elements_count);
+    data_ptr = data_h.data();
   }
+
+  switch (storage_type_) {
+    case TensorStorageType::BUFFER:
+      RETURN_IF_ERROR(queue->EnqueueReadBuffer(memory_, data_size, data_ptr));
+      break;
+    case TensorStorageType::TEXTURE_ARRAY:
+    case TensorStorageType::TEXTURE_2D:
+    case TensorStorageType::SINGLE_TEXTURE_2D:
+      RETURN_IF_ERROR(
+          queue->EnqueueReadImage(memory_, GetFullTensorRegion(), data_ptr));
+      break;
+    default:
+      return InternalError("Unsupported tensor storage type");
+  }
+
+  if (data_type_ == DataType::FLOAT32) {
+    DataToBHWC(absl::MakeConstSpan(data_f.data(), data_f.size()), out);
+  } else {
+    DataToBHWC(absl::MakeConstSpan(data_h.data(), data_h.size()), out);
+  }
+
+  return OkStatus();
 }
 
-absl::Status Tensor::CreateFromDescriptor(const TensorDescriptor& desc,
-                                          CLContext* context) {
-  desc.CopyWithoutData(&descriptor_);
-  memory_owner_ = true;
+Status Tensor::ReadData(CLCommandQueue* queue, TensorFloat32* dst) const {
+  RETURN_IF_ERROR(IsValid(dst->shape));
+  return ReadDataBHWC(absl::MakeSpan(dst->data), queue);
+}
+
+Status CreateTensor(const CLContext& context, const CLDevice& device, int width,
+                    int height, int channels, DataType data_type,
+                    TensorStorageType storage_type, Tensor* result) {
   CLMemory memory;
-  RETURN_IF_ERROR(AllocateTensorMemoryInternal(*context, desc, &memory));
-  memory_ = memory.Release();
-  if (desc.GetStorageType() == TensorStorageType::IMAGE_BUFFER) {
-    std::vector<uint64_t> storage_dims = descriptor_.GetStorageDims();
-    RETURN_IF_ERROR(
-        CreateImageBufferFromBuffer(*context, memory_, desc.GetDataType(),
-                                    storage_dims[0], &image_buffer_memory_));
-  }
-  return absl::OkStatus();
+  RETURN_IF_ERROR(AllocateTensorMemory(context, device, width, height, channels,
+                                       data_type, storage_type, &memory));
+  *result = Tensor(memory.Release(), width, height, channels, data_type,
+                   storage_type);
+  return OkStatus();
 }
 
-absl::Status Tensor::UploadDescriptorData(const TensorDescriptor& desc,
-                                          CLCommandQueue* queue) {
-  return WriteData(desc.GetData().data(), queue);
-}
-
-absl::Status Tensor::ToDescriptor(TensorDescriptor* desc,
-                                  CLCommandQueue* queue) const {
-  *desc = descriptor_;
-  std::vector<uint8_t> data(GetMemorySizeInBytes());
-  RETURN_IF_ERROR(ReadData(data.data(), queue));
-  desc->SetData(std::move(data));
-  return absl::OkStatus();
-}
-
-absl::Status Tensor::WriteData(const void* ptr, CLCommandQueue* queue) {
-  switch (descriptor_.GetStorageType()) {
-    case TensorStorageType::BUFFER:
-    case TensorStorageType::IMAGE_BUFFER:
-      RETURN_IF_ERROR(
-          queue->EnqueueWriteBuffer(memory_, GetMemorySizeInBytes(), ptr));
-      break;
-    case TensorStorageType::TEXTURE_ARRAY:
-    case TensorStorageType::TEXTURE_2D:
-    case TensorStorageType::TEXTURE_3D:
-    case TensorStorageType::SINGLE_TEXTURE_2D: {
-      cl_mem mem = buffer_based_ ? image_buffer_memory_ : memory_;
-      RETURN_IF_ERROR(queue->EnqueueWriteImage(
-          mem, descriptor_.GetFullTensorRegion(), ptr));
-      break;
+Status AllocateTensorMemory(const CLContext& context, const CLDevice& device,
+                            int width, int height, int channels,
+                            DataType data_type, TensorStorageType storage_type,
+                            CLMemory* result) {
+  switch (storage_type) {
+    case TensorStorageType::BUFFER: {
+      const size_t data_size =
+          width * height * AlignByN(channels, 4) * SizeOf(data_type);
+      cl_int error_code;
+      cl_mem memory = clCreateBuffer(context.context(), CL_MEM_READ_WRITE,
+                                     data_size, nullptr, &error_code);
+      if (!memory) {
+        return UnknownError(
+            absl::StrCat("Failed to allocate device memory with clCreateBuffer",
+                         CLErrorCodeToString(error_code)));
+      }
+      *result = CLMemory(memory, true);
+      return OkStatus();
     }
-    default:
-      return absl::InternalError("Unsupported tensor storage type");
-  }
-  return absl::OkStatus();
-}
+    case TensorStorageType::TEXTURE_2D: {
+      cl_image_desc desc;
+      desc.image_type = CL_MEM_OBJECT_IMAGE2D;
+      desc.image_width = width;
+      desc.image_height = height * IntegralDivideRoundUp(channels, 4);
+      desc.image_depth = 0;
+      desc.image_row_pitch = 0;
+      desc.image_slice_pitch = 0;
+      desc.num_mip_levels = 0;
+      desc.num_samples = 0;
+      desc.buffer = nullptr;
 
-absl::Status Tensor::ReadData(void* ptr, CLCommandQueue* queue) const {
-  switch (descriptor_.GetStorageType()) {
-    case TensorStorageType::BUFFER:
-    case TensorStorageType::IMAGE_BUFFER:
-      RETURN_IF_ERROR(
-          queue->EnqueueReadBuffer(memory_, GetMemorySizeInBytes(), ptr));
-      break;
-    case TensorStorageType::TEXTURE_ARRAY:
-    case TensorStorageType::TEXTURE_2D:
-    case TensorStorageType::TEXTURE_3D:
-    case TensorStorageType::SINGLE_TEXTURE_2D: {
-      cl_mem mem = buffer_based_ ? image_buffer_memory_ : memory_;
-      RETURN_IF_ERROR(
-          queue->EnqueueReadImage(mem, descriptor_.GetFullTensorRegion(), ptr));
-      break;
+      cl_image_format format;
+      format.image_channel_order = CL_RGBA;
+      format.image_channel_data_type = ToImageChannelType(data_type);
+
+      cl_int error_code;
+      cl_mem memory = CreateImage2DLegacy(context.context(), CL_MEM_READ_WRITE,
+                                          &format, &desc, nullptr, &error_code);
+      if (error_code != CL_SUCCESS) {
+        return UnknownError(
+            absl::StrCat("Failed to create Texture2D (clCreateImage)",
+                         CLErrorCodeToString(error_code)));
+      }
+
+      *result = CLMemory(memory, true);
+      return OkStatus();
     }
+    case TensorStorageType::TEXTURE_ARRAY: {
+      cl_image_desc desc;
+      desc.image_type = CL_MEM_OBJECT_IMAGE2D_ARRAY;
+      desc.image_width = width;
+      desc.image_height = height;
+      desc.image_depth = 0;
+      int layers_count = IntegralDivideRoundUp(channels, 4);
+      // Adreno bug. b/131099086
+      if (layers_count == 1 && !device.SupportsOneLayerTextureArray()) {
+        layers_count = 2;
+      }
+      desc.image_array_size = layers_count;
+      desc.image_row_pitch = 0;
+      desc.image_slice_pitch = 0;
+      desc.num_mip_levels = 0;
+      desc.num_samples = 0;
+      desc.buffer = nullptr;
+
+      cl_image_format format;
+      format.image_channel_order = CL_RGBA;
+      format.image_channel_data_type = ToImageChannelType(data_type);
+
+      cl_int error_code;
+      cl_mem memory = clCreateImage(context.context(), CL_MEM_READ_WRITE,
+                                    &format, &desc, nullptr, &error_code);
+      if (error_code != CL_SUCCESS) {
+        return UnknownError(
+            absl::StrCat("Failed to create TextureArray (clCreateImage)",
+                         CLErrorCodeToString(error_code)));
+      }
+
+      *result = CLMemory(memory, true);
+      return OkStatus();
+    }
+
+    case TensorStorageType::SINGLE_TEXTURE_2D: {
+      if (IntegralDivideRoundUp(channels, 4) != 1) {
+        return InvalidArgumentError(absl::StrCat(
+            "SINGLE_TEXTURE_2D support only cnannels in range [1-4], but ",
+            channels, "was provided"));
+      }
+      cl_image_desc desc;
+      desc.image_type = CL_MEM_OBJECT_IMAGE2D;
+      desc.image_width = width;
+      desc.image_height = height;
+      desc.image_depth = 0;
+      desc.image_row_pitch = 0;
+      desc.image_slice_pitch = 0;
+      desc.num_mip_levels = 0;
+      desc.num_samples = 0;
+      desc.buffer = nullptr;
+
+      cl_image_format format;
+      if (context.IsFloatTexture2DSupported(channels, data_type)) {
+        format.image_channel_order = ToChannelOrder(channels);
+        format.image_channel_data_type = ToImageChannelType(data_type);
+      } else {
+        return InvalidArgumentError(absl::StrCat(
+            "This device doesn't support ", channels, "-channel textures."));
+      }
+
+      cl_int error_code;
+      cl_mem memory = CreateImage2DLegacy(context.context(), CL_MEM_READ_WRITE,
+                                          &format, &desc, nullptr, &error_code);
+      if (error_code != CL_SUCCESS) {
+        return UnknownError(
+            absl::StrCat("Failed to create Texture2D (clCreateImage)",
+                         CLErrorCodeToString(error_code)));
+      }
+
+      *result = CLMemory(memory, true);
+      return OkStatus();
+    }
+
     default:
-      return absl::InternalError("Unsupported tensor storage type");
+      return InternalError("Unsupported tensor storage type");
   }
-  return absl::OkStatus();
 }
 
-absl::Status CreateTensor(const CLContext& context,
-                          const TensorDescriptor& descriptor, Tensor* result) {
-  CLMemory mem;
-  RETURN_IF_ERROR(AllocateTensorMemoryInternal(context, descriptor, &mem));
-  cl_mem memory = mem.Release();
-  if (descriptor.GetStorageType() == TensorStorageType::IMAGE_BUFFER) {
-    std::vector<uint64_t> storage_dims = descriptor.GetStorageDims();
-    cl_mem image_memory;
-    RETURN_IF_ERROR(
-        CreateImageBufferFromBuffer(context, memory, descriptor.GetDataType(),
-                                    storage_dims[0], &image_memory));
-    *result = Tensor(memory, /*memory_owner*/ true, image_memory, descriptor);
-  } else {
-    *result = Tensor(memory, /*memory_owner*/ true, descriptor);
+template <typename T>
+void Tensor::DataFromBHWC(absl::Span<const float> src,
+                          absl::Span<T> dst) const {
+  int channels =
+      storage_type_ == TensorStorageType::SINGLE_TEXTURE_2D ? channels_ : 4;
+  BHWC src_shape;
+  src_shape.b = 1;
+  src_shape.h = height_;
+  src_shape.w = width_;
+  src_shape.c = channels_;
+  for (int d = 0; d < Depth(); ++d) {
+    for (int y = 0; y < height_; ++y) {
+      for (int x = 0; x < width_; ++x) {
+        for (int c = 0; c < channels; ++c) {
+          float value;
+          if (d * 4 + c < channels_) {
+            const int cpu_index = src_shape.LinearIndex({0, y, x, d * 4 + c});
+            value = src[cpu_index];
+          } else {
+            value = 0.0f;
+          }
+          const int gpu_index = GetLinearIndex(x, y, d, c);
+          dst[gpu_index] = value;
+        }
+      }
+    }
   }
-  return absl::OkStatus();
 }
 
-absl::Status CreateTensorShared(const CLContext& context, cl_mem memory,
-                                const TensorDescriptor& descriptor,
-                                Tensor* result) {
-  const bool memory_owner = false;
-  if (descriptor.GetStorageType() == TensorStorageType::IMAGE_BUFFER) {
-    std::vector<uint64_t> storage_dims = descriptor.GetStorageDims();
-    cl_mem image_memory;
-    RETURN_IF_ERROR(
-        CreateImageBufferFromBuffer(context, memory, descriptor.GetDataType(),
-                                    storage_dims[0], &image_memory));
-    *result = Tensor(memory, memory_owner, image_memory, descriptor);
-  } else {
-    *result = Tensor(memory, memory_owner, descriptor);
+template void Tensor::DataFromBHWC<float>(absl::Span<const float> src,
+                                          absl::Span<float> dst) const;
+template void Tensor::DataFromBHWC<half>(absl::Span<const float> src,
+                                         absl::Span<half> dst) const;
+
+template <typename T>
+void Tensor::DataToBHWC(absl::Span<const T> src, absl::Span<float> dst) const {
+  int channels =
+      storage_type_ == TensorStorageType::SINGLE_TEXTURE_2D ? channels_ : 4;
+  BHWC dst_shape;
+  dst_shape.b = 1;
+  dst_shape.h = height_;
+  dst_shape.w = width_;
+  dst_shape.c = channels_;
+  for (int d = 0; d < Depth(); ++d) {
+    for (int y = 0; y < height_; ++y) {
+      for (int x = 0; x < width_; ++x) {
+        for (int c = 0; c < channels; ++c) {
+          if (d * 4 + c >= channels_) continue;
+
+          const int cpu_index = dst_shape.LinearIndex({0, y, x, d * 4 + c});
+          const int gpu_index = GetLinearIndex(x, y, d, c);
+          dst[cpu_index] = src[gpu_index];
+        }
+      }
+    }
   }
-  return absl::OkStatus();
 }
 
-absl::Status CreateTensorSharedImage2DBuffer(const CLContext& context,
-                                             cl_mem memory,
-                                             const TensorDescriptor& descriptor,
-                                             int width_pixel_alignment,
-                                             Tensor* result) {
-  std::vector<uint64_t> storage_dims = descriptor.GetStorageDims();
-  const int width = storage_dims[0];
-  const int height = storage_dims[1];
-  const int channels = descriptor.GetElementSize();
-  cl_mem image_memory;
-  RETURN_IF_ERROR(CreateImage2DFromBuffer(
-      context, memory, descriptor.GetDataType(), width, height, channels,
-      width_pixel_alignment, &image_memory));
-  *result = Tensor(memory, false, image_memory, descriptor);
-  result->aligned_texture_width_ = AlignByN(width, width_pixel_alignment);
-  return absl::OkStatus();
+template void Tensor::DataToBHWC<float>(absl::Span<const float> src,
+                                        absl::Span<float> dst) const;
+template void Tensor::DataToBHWC<half>(absl::Span<const half> src,
+                                       absl::Span<float> dst) const;
+
+TensorBHWC::TensorBHWC(TensorBHWC&& tensor)
+    : Tensor(std::move(tensor)), owner_(tensor.owner_) {}
+
+TensorBHWC& TensorBHWC::operator=(TensorBHWC&& tensor) {
+  if (this != &tensor) {
+    ReleaseBHWC();
+    owner_ = tensor.owner_;
+    Tensor::operator=(std::move(tensor));
+  }
+  return *this;
 }
 
-absl::Status AllocateTensorMemory(const CLContext& context,
-                                  const TensorDescriptor& descriptor,
-                                  CLMemory* result) {
-  return AllocateTensorMemoryInternal(context, descriptor, result);
+void TensorBHWC::ReleaseBHWC() {
+  // Base class is handling deletion if we are not owners
+  if (!owner_ && memory_) {
+    memory_ = nullptr;
+  }
+}
+
+Status CreateTensorBHWC(const CLContext& context, const HWC& shape,
+                        DataType data_type, void* data, Tensor* result) {
+  const size_t data_size = shape.w * shape.h * shape.c * SizeOf(data_type);
+  cl_int error_code;
+  int flags =
+      data ? (CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR) : CL_MEM_READ_WRITE;
+  cl_mem memory =
+      clCreateBuffer(context.context(), flags, data_size, data, &error_code);
+  if (!memory) {
+    return UnknownError(
+        absl::StrCat("Failed to allocate device memory with clCreateBuffer",
+                     CLErrorCodeToString(error_code)));
+  }
+
+  *result = TensorBHWC(memory, shape.w, shape.h, shape.c, data_type,
+                       TensorStorageType::BUFFER);
+  return OkStatus();
+}
+
+Status CreateTensorBHWCFromOpenGlObject(const CLContext& context,
+                                        cl_int ssbo_id, const HWC& shape,
+                                        bool is_readonly, TensorBHWC* tensor) {
+  cl_int error_code;
+  auto cl_buffer = clCreateFromGLBuffer(
+      context.context(), is_readonly ? CL_MEM_READ_ONLY : CL_MEM_READ_WRITE,
+      ssbo_id, &error_code);
+  if (error_code != CL_SUCCESS) {
+    return ResourceExhaustedError(
+        absl::StrCat("Unable to create CL buffer from GL buffer.",
+                     CLErrorCodeToString(error_code)));
+  }
+  *tensor = TensorBHWC(cl_buffer, shape.w, shape.h, shape.c, DataType::FLOAT32,
+                       TensorStorageType::BUFFER);
+  tensor->owner_ = false;
+  return OkStatus();
 }
 
 }  // namespace cl

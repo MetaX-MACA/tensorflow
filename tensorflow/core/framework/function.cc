@@ -15,8 +15,6 @@ limitations under the License.
 
 #include "tensorflow/core/framework/function.h"
 
-#include <ctype.h>
-
 #include <map>
 #include <unordered_map>
 #include <utility>
@@ -28,7 +26,7 @@ limitations under the License.
 #include "absl/strings/str_join.h"
 #include "tensorflow/core/framework/allocator.h"
 #include "tensorflow/core/framework/common_shape_fns.h"
-#include "tensorflow/core/framework/function.pb.h"
+#include "tensorflow/core/framework/function.pb_text.h"
 #include "tensorflow/core/framework/graph.pb.h"
 #include "tensorflow/core/framework/node_def.pb.h"
 #include "tensorflow/core/framework/node_def_util.h"
@@ -37,12 +35,8 @@ limitations under the License.
 #include "tensorflow/core/lib/core/errors.h"
 #include "tensorflow/core/lib/gtl/inlined_vector.h"
 #include "tensorflow/core/lib/gtl/map_util.h"
-#include "tensorflow/core/lib/strings/proto_serialization.h"
-#include "tensorflow/core/platform/fingerprint.h"
-#include "tensorflow/core/platform/refcount.h"
 #include "tensorflow/core/util/device_name_utils.h"
 #include "tensorflow/core/util/equal_graph_def.h"
-#include "tensorflow/tsl/platform/errors.h"
 
 namespace tensorflow {
 
@@ -74,24 +68,24 @@ Status ArgNumType(AttrSlice attrs, const OpDef::ArgDef& arg_def,
                   bool* is_type_list, DataTypeVector* dtypes) {
   dtypes->clear();
   if (!arg_def.type_list_attr().empty()) {
-    const AttrValue* v = attrs.FindByString(arg_def.type_list_attr());
+    const AttrValue* v = attrs.Find(arg_def.type_list_attr());
     if (v == nullptr) {
-      return errors::NotFound("type list attr not found: ",
+      return errors::NotFound("type attr not found: ",
                               arg_def.type_list_attr());
     }
     *is_type_list = true;
     for (int i = 0; i < v->list().type_size(); ++i) {
       dtypes->push_back(v->list().type(i));
     }
-    return OkStatus();
+    return Status::OK();
   }
 
   *is_type_list = false;
   int num = 1;
   if (!arg_def.number_attr().empty()) {
-    const AttrValue* v = attrs.FindByString(arg_def.number_attr());
+    const AttrValue* v = attrs.Find(arg_def.number_attr());
     if (v == nullptr) {
-      return errors::NotFound("number attr not found: ", arg_def.number_attr());
+      return errors::NotFound("type attr not found: ", arg_def.type_attr());
     }
     num = v->i();
   }
@@ -102,14 +96,14 @@ Status ArgNumType(AttrSlice attrs, const OpDef::ArgDef& arg_def,
   } else if (arg_def.type_attr().empty()) {
     dtype = DT_INVALID;
   } else {
-    const AttrValue* v = attrs.FindByString(arg_def.type_attr());
+    const AttrValue* v = attrs.Find(arg_def.type_attr());
     if (v == nullptr) {
       return errors::NotFound("type attr not found: ", arg_def.type_attr());
     }
     dtype = v->type();
   }
   dtypes->resize(num, dtype);
-  return OkStatus();
+  return Status::OK();
 }
 
 namespace {
@@ -120,19 +114,17 @@ void AddAttr(const string& name, const T& val, NodeDef* ndef) {
 }
 
 Status ValidateSignatureWithAttrs(const OpDef& sig, AttrSlice attr_values) {
-  // attr_values should specify all attrs defined in fdef, except for those
-  // which have a default value
-  for (const auto& attr : sig.attr()) {
-    const AttrValue* attr_value = attr_values.FindByString(attr.name());
-    if (attr_value) {
-      Status status = AttrValueHasType(*attr_value, attr.type());
-      if (!status.ok()) {
-        errors::AppendToMessage(&status, "for attr '", attr.name(), "'");
-        return status;
-      }
-    } else if (!attr.has_default_value()) {
-      return errors::NotFound("Attr ", attr.name(), " is not found from ",
+  // attr_values should specify all attrs defined in fdef.
+  for (const auto& a : sig.attr()) {
+    const AttrValue* v = attr_values.Find(a.name());
+    if (!v) {
+      return errors::NotFound("Attr ", a.name(), " is not found from ",
                               SummarizeOpDef(sig));
+    }
+    Status status = AttrValueHasType(*v, a.type());
+    if (!status.ok()) {
+      errors::AppendToMessage(&status, "for attr '", a.name(), "'");
+      return status;
     }
   }
 
@@ -159,7 +151,7 @@ Status ValidateSignatureWithAttrs(const OpDef& sig, AttrSlice attr_values) {
   }
 #endif
 
-  return OkStatus();
+  return Status::OK();
 }
 
 // A helper class for instantiating functions. This contains shared information
@@ -173,19 +165,13 @@ class FunctionInstantiationHelper {
   }
 
   // Builds index for nodes that can be used as node's input arguments.
-  // `resource_arg_unique_id`: if non-negative, will be populated to the
-  // "_resource_arg_unique_id" attribute of the arg node.
   Status BuildInputArgIndex(const OpDef::ArgDef& arg_def, AttrSlice attr_values,
-                            const FunctionDef::ArgAttrs* arg_attrs,
-                            bool ints_on_device,
-                            int64_t resource_arg_unique_id) {
+                            bool ints_on_device) {
     bool is_type_list;
     DataTypeVector dtypes;
     TF_RETURN_IF_ERROR(
         ArgNumType(attr_values, arg_def, &is_type_list, &dtypes));
-    if (dtypes.size() < size_t{1}) {
-      return errors::Internal("Expected a list of at least one dtype");
-    }
+    CHECK_GE(dtypes.size(), size_t{1});
     int arg_index = result_.nodes.size();
     TF_RETURN_IF_ERROR(
         AddItem(arg_def.name(), {true, arg_index, 0, is_type_list, dtypes}));
@@ -193,11 +179,7 @@ class FunctionInstantiationHelper {
     for (size_t i = 0; i < dtypes.size(); ++i) {
       TF_RETURN_IF_ERROR(AddItem(strings::StrCat(arg_def.name(), ":", i),
                                  {true, arg_index, 0, false, {dtypes[i]}}));
-      if (arg_index != result_.nodes.size()) {
-        return errors::Internal(
-            "Expected arg_index to be equal to the number of nodes in result.",
-            " Got ", arg_index, " and ", result_.nodes.size());
-      }
+      DCHECK_EQ(arg_index, result_.nodes.size());
       string name = arg_def.name();
       if (dtypes.size() > 1) {
         strings::StrAppend(&name, "_", i);
@@ -211,18 +193,10 @@ class FunctionInstantiationHelper {
       DataType dtype = arg_def.is_ref() ? MakeRefType(dtypes[i]) : dtypes[i];
       AddAttr("T", dtype, gnode);
       AddAttr("index", arg_index, gnode);
-      if (resource_arg_unique_id >= 0) {
-        AddAttr("_resource_arg_unique_id", resource_arg_unique_id, gnode);
-      }
-      if (arg_attrs) {
-        for (const auto& arg_attr : arg_attrs->attr()) {
-          AddAttr(arg_attr.first, arg_attr.second, gnode->mutable_attr());
-        }
-      }
       result_.arg_types.push_back(dtypes[i]);
       ++arg_index;
     }
-    return OkStatus();
+    return Status::OK();
   }
 
   Status BuildNodeOutputIndex(const NodeDef& node, AttrSlice attrs,
@@ -252,7 +226,7 @@ class FunctionInstantiationHelper {
       }
       start += dtypes.size();
     }
-    return OkStatus();
+    return Status::OK();
   }
 
   Status InstantiateNode(const NodeDef& fnode, AttrSlice attrs) {
@@ -344,19 +318,7 @@ class FunctionInstantiationHelper {
       (*gnode->mutable_attr())[p.first] = p.second;
     }
 
-    // Experimental_debug_info.
-    if (fnode.has_experimental_debug_info()) {
-      gnode->mutable_experimental_debug_info()->MergeFrom(
-          fnode.experimental_debug_info());
-    }
-
-    // Tye info.
-    // TODO(mdan): Might this need adjustment at instantiation?
-    if (fnode.has_experimental_type()) {
-      *gnode->mutable_experimental_type() = fnode.experimental_type();
-    }
-
-    return OkStatus();
+    return Status::OK();
   }
 
   Status AddReturnNode(
@@ -399,7 +361,7 @@ class FunctionInstantiationHelper {
       AddAttr("index", (*ret_index)++, gnode);
       result_.ret_types.push_back(dtypes[i]);
     }
-    return OkStatus();
+    return Status::OK();
   }
 
   // Adds the actual node inputs to the result graph by converting indexes to
@@ -445,7 +407,7 @@ class FunctionInstantiationHelper {
                           " name: "),
           name);
     }
-    return OkStatus();
+    return Status::OK();
   }
 
   const NameInfoItem* GetItemOrNull(const string& name) const {
@@ -524,11 +486,7 @@ string Print(const OpDef::ArgDef& arg) {
 }
 
 // TODO(josh11b): Merge this with SummarizeAttrValue().
-// When hash_string_attrs = true, string attributes are hashed instead of being
-// truncated with ellipses. This is done to reduce the chance of collisions when
-// looking up functions using the canonical representation.
-string Print(const AttrValue& attr_value,
-             const bool hash_string_attrs = false) {
+string Print(const AttrValue& attr_value) {
   if (attr_value.value_case() == AttrValue::kType) {
     return DataTypeString(attr_value.type());
   } else if ((attr_value.value_case() == AttrValue::kList) &&
@@ -545,14 +503,12 @@ string Print(const AttrValue& attr_value,
       return attr_value.func().name();
     }
     std::vector<string> entries;
-    for (const auto& p : attr_value.func().attr()) {
+    for (auto p : attr_value.func().attr()) {
       entries.push_back(strings::StrCat(p.first, "=", Print(p.second)));
     }
     std::sort(entries.begin(), entries.end());
     return strings::StrCat(attr_value.func().name(), "[",
                            absl::StrJoin(entries, ", "), "]");
-  } else if (attr_value.value_case() == AttrValue::kS && hash_string_attrs) {
-    return strings::StrCat(Fingerprint64(attr_value.s()));
   }
   return SummarizeAttrValue(attr_value);
 }
@@ -731,71 +687,39 @@ Status AddDefaultAttrs(const string& op,
       }
     }
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 }  // end namespace
 
+// TODO(shikharagarwal): Transmit original node names correctly in file.
 Status InstantiateFunction(const FunctionDef& fdef, AttrSlice attr_values,
                            GetFunctionSignature get_function,
                            InstantiationResult* result) {
-  if (VLOG_IS_ON(5)) {
-    const auto& signature = fdef.signature();
-    VLOG(5) << "Instantiate function definition: name=" << signature.name()
-            << " #input_args=" << signature.input_arg_size()
-            << " #output_args=" << signature.output_arg_size()
-            << " #control_output=" << signature.control_output_size();
-    for (const auto& line : str_util::Split(Print(fdef), '\n')) {
-      VLOG(5) << "|| " << line;
-    }
-  }
+  VLOG(4) << "Instantiation Function: " << Print(fdef);
 
   const OpDef& sig = fdef.signature();
   TF_RETURN_IF_ERROR(ValidateSignatureWithAttrs(sig, attr_values));
 
-  const AttrValue* attr_values_ints_on_device =
-      attr_values.Find(FunctionLibraryDefinition::kIntsOnDeviceAttr);
   bool ints_on_device =
-      (fdef.attr().count(FunctionLibraryDefinition::kIntsOnDeviceAttr) != 0 &&
-       fdef.attr().at(FunctionLibraryDefinition::kIntsOnDeviceAttr).b()) ||
-      (attr_values_ints_on_device != nullptr &&
-       attr_values_ints_on_device->b());
+      fdef.attr().count(FunctionLibraryDefinition::kIntsOnDeviceAttr) != 0 &&
+      fdef.attr().at(FunctionLibraryDefinition::kIntsOnDeviceAttr).b();
 
   FunctionInstantiationHelper helper(get_function, result);
   Status s;
-  for (int i = 0, e = sig.input_arg_size(); i < e; ++i) {
-    const OpDef::ArgDef& arg_def = sig.input_arg(i);
-    auto it = fdef.arg_attr().find(i);
-    const FunctionDef::ArgAttrs* arg_attrs =
-        it != fdef.arg_attr().end() ? &it->second : nullptr;
-    auto resource_id_it = fdef.resource_arg_unique_id().find(i);
-    int64_t resource_arg_unique_id =
-        resource_id_it != fdef.resource_arg_unique_id().end()
-            ? resource_id_it->second
-            : -1LL;
-    s = helper.BuildInputArgIndex(arg_def, attr_values, arg_attrs,
-                                  ints_on_device, resource_arg_unique_id);
-
+  for (const OpDef::ArgDef& arg_def : sig.input_arg()) {
+    s = helper.BuildInputArgIndex(arg_def, attr_values, ints_on_device);
     if (!s.ok()) {
       errors::AppendToMessage(&s, "In ", Print(arg_def));
       return s;
     }
   }
 
-  auto substitute = [attr_values, &sig](const string& name, AttrValue* val) {
-    // Look for a specified value...
-    if (const AttrValue* v = attr_values.FindByString(name)) {
+  auto substitute = [attr_values](StringPiece name, AttrValue* val) {
+    if (const AttrValue* v = attr_values.Find(name)) {
       *val = *v;
       return true;
     }
-    // .. and if not, then check for a default value.
-    if (const OpDef::AttrDef* attr = FindAttr(name, sig)) {
-      if (attr->has_default_value()) {
-        *val = attr->default_value();
-        return true;
-      }
-    }
-    // No luck finding a substitution.
     return false;
   };
 
@@ -850,7 +774,7 @@ Status InstantiateFunction(const FunctionDef& fdef, AttrSlice attr_values,
   // Adds the actual node inputs using the input indexes.
   helper.AddNodeInputs();
 
-  return OkStatus();
+  return Status::OK();
 }
 
 string DebugString(const FunctionDef& func_def) { return Print(func_def); }
@@ -890,7 +814,7 @@ namespace {
 // and adds an unset attr to the map.
 std::map<string, AttrValue> GetSetAttrs(const FunctionDef& fdef) {
   std::map<string, AttrValue> set_attrs;
-  for (const auto& pair : fdef.attr()) {
+  for (auto pair : fdef.attr()) {
     if (pair.second.value_case() != AttrValue::VALUE_NOT_SET) {
       set_attrs[pair.first] = pair.second;
     }
@@ -906,7 +830,7 @@ bool FunctionDefsEqual(const FunctionDef& f1, const FunctionDef& f2) {
   std::map<string, AttrValue> f1_attrs = GetSetAttrs(f1);
   std::map<string, AttrValue> f2_attrs = GetSetAttrs(f2);
   if (f1_attrs.size() != f2_attrs.size()) return false;
-  for (const auto& iter1 : f1_attrs) {
+  for (auto iter1 : f1_attrs) {
     auto iter2 = f2_attrs.find(iter1.first);
     if (iter2 == f2_attrs.end()) return false;
     if (!AreAttrValuesEqual(iter1.second, iter2->second)) return false;
@@ -975,159 +899,60 @@ string FunctionLibraryRuntime::ExecutorType(const InstantiateOptions& options,
   }
 }
 
-namespace {
-class AttrKeyAndValue {
- public:
-  enum ValueRepresentationOp {
-    kRaw,
-    kCEscape,
-  };
-  AttrKeyAndValue(absl::string_view key_name, int key_suffix, string value,
-                  ValueRepresentationOp value_op = kRaw)
-      : key_name_(key_name),
-        key_suffix_(key_suffix),
-        value_op_(value_op),
-        value_(std::move(value)) {}
-
-  bool operator<(const AttrKeyAndValue& b) const {
-    if (key_name_ != b.key_name_) {
-      return key_name_ < b.key_name_;
-    } else if (key_suffix_ != b.key_suffix_) {
-      return key_suffix_ < b.key_suffix_;
-    } else {
-      return value_ < b.value_;
-    }
-  }
-
-  void AppendTo(bool first, string* s) const {
-    absl::string_view v;
-    bool add_escaped = false;
-    if ((value_op_ == kCEscape) && NeedsEscaping(value_)) {
-      // Use CEscape call below
-      add_escaped = true;
-    } else {
-      // Add raw value contents directly
-      v = value_;
-    }
-    if (key_suffix_ >= 0) {
-      strings::StrAppend(s, first ? "" : ",", key_name_, key_suffix_, "=", v);
-    } else {
-      strings::StrAppend(s, first ? "" : ",", key_name_, "=", v);
-    }
-    if (add_escaped) {
-      strings::StrAppend(s, absl::CEscape(value_));
-    }
-  }
-
- private:
-  static bool NeedsEscaping(const string& s) {
-    for (auto c : s) {
-      if (!isalnum(c) && (c != ' ')) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  absl::string_view key_name_;
-  int key_suffix_;  // -1 if missing
-  ValueRepresentationOp value_op_;
-  string value_;
-};
-}  // namespace
-
-string GetFunctionResourceInputDevice(
-    const Tensor& input, const int arg_index, const FunctionDef& function_def,
-    absl::flat_hash_map<string, std::vector<string>>* composite_devices) {
-  const auto& handles = input.flat<ResourceHandle>();
-  const ResourceHandle& handle0 = handles(0);
-  string composite_device;
-  auto iter = function_def.arg_attr().find(arg_index);
-  if (iter != function_def.arg_attr().end()) {
-    auto arg_attr = iter->second.attr().find("_composite_device");
-    if (arg_attr != iter->second.attr().end()) {
-      composite_device = arg_attr->second.s();
-    }
-  }
-  if (!composite_device.empty()) {
-    if (composite_devices->find(composite_device) == composite_devices->end()) {
-      for (int i = 0; i < handles.size(); ++i) {
-        (*composite_devices)[composite_device].push_back(handles(i).device());
-      }
-    }
-    return composite_device;
-  } else {
-    return handle0.device();
-  }
-}
-
 string Canonicalize(const string& funcname, AttrSlice attrs,
                     const FunctionLibraryRuntime::InstantiateOptions& options) {
-  absl::InlinedVector<AttrKeyAndValue, 8> entries;
-  entries.reserve(attrs.size() + static_cast<int>(!options.target.empty()) +
+  std::vector<string> entries;
+  entries.reserve(attrs.size() + static_cast<int>(options.target.empty()) +
                   options.input_devices.size());
-  for (const auto& p : attrs) {
+  for (auto p : attrs) {
     if (p.first != kExecutorAttr) {
-      entries.push_back(AttrKeyAndValue(
-          p.first, -1, Print(p.second, /*hash_string_attrs=*/true)));
+      entries.push_back(strings::StrCat(p.first, "=", Print(p.second)));
     }
   }
   if (!options.target.empty()) {
-    entries.push_back(AttrKeyAndValue("_target", -1, options.target,
-                                      AttrKeyAndValue::kCEscape));
+    entries.push_back(
+        strings::StrCat("_target", "=", absl::CEscape(options.target)));
   }
   for (int i = 0; i < options.input_devices.size(); ++i) {
-    entries.push_back(AttrKeyAndValue("_input_dev", i, options.input_devices[i],
-                                      AttrKeyAndValue::kCEscape));
+    entries.push_back(strings::StrCat("_input_dev", i, "=",
+                                      absl::CEscape(options.input_devices[i])));
   }
   for (int i = 0; i < options.output_devices.size(); ++i) {
-    entries.push_back(AttrKeyAndValue("_output_dev", i,
-                                      options.output_devices[i],
-                                      AttrKeyAndValue::kCEscape));
+    entries.push_back(strings::StrCat(
+        "_output_dev", i, "=", absl::CEscape(options.output_devices[i])));
+  }
+  for (const auto& iter : options.input_tensor_shapes) {
+    entries.push_back(
+        strings::StrCat("_input_tensor_shape", iter.first, "=",
+                        absl::CEscape(iter.second.DebugString())));
   }
   for (const auto& iter : options.input_resource_dtypes_and_shapes) {
-    entries.push_back(AttrKeyAndValue("_input_resource_dtype", iter.first,
+    entries.push_back(strings::StrCat("_input_resource_dtype", iter.first, "=",
                                       DataTypeString(iter.second.dtype)));
-    entries.push_back(AttrKeyAndValue("_input_resource_shape", iter.first,
-                                      iter.second.shape.DebugString(),
-                                      AttrKeyAndValue::kCEscape));
+    entries.push_back(
+        strings::StrCat("_input_resource_shape", iter.first, "=",
+                        absl::CEscape(iter.second.shape.DebugString())));
   }
   if (options.lib_def) {
-    entries.push_back(AttrKeyAndValue(
-        "_lib_def", -1,
-        absl::StrCat("", reinterpret_cast<uintptr_t>(options.lib_def))));
+    entries.push_back(strings::StrCat(
+        "_lib_def", "=", reinterpret_cast<uintptr_t>(options.lib_def)));
   }
   if (!options.state_handle.empty()) {
     entries.push_back(
-        AttrKeyAndValue("_state_handle", -1, options.state_handle));
+        strings::StrCat("_state_handle", "=", options.state_handle));
   }
   string executor_type = FunctionLibraryRuntime::ExecutorType(options, attrs);
   if (!executor_type.empty()) {
-    entries.push_back(AttrKeyAndValue(kExecutorAttr, -1, executor_type));
+    entries.push_back(strings::StrCat(kExecutorAttr, "=", executor_type));
   }
-  if (options.config_proto.ByteSize() > 0) {
-    string config_proto_serialized;
-    SerializeToStringDeterministic(options.config_proto,
-                                   &config_proto_serialized);
-    entries.push_back(AttrKeyAndValue("_config_proto", -1,
-                                      config_proto_serialized,
-                                      AttrKeyAndValue::kCEscape));
+  string config_proto_serialized;
+  options.config_proto.SerializeToString(&config_proto_serialized);
+  if (!config_proto_serialized.empty()) {
+    entries.push_back(strings::StrCat("_config_proto", "=",
+                                      absl::CEscape(config_proto_serialized)));
   }
   std::sort(entries.begin(), entries.end());
-  string result = strings::StrCat(funcname, "[");
-  bool first = true;
-  for (const auto& entry : entries) {
-    entry.AppendTo(first, &result);
-    first = false;
-  }
-  result += "]";
-  return result;
-}
-
-string Canonicalize(const string& funcname, AttrSlice attrs) {
-  static const FunctionLibraryRuntime::InstantiateOptions* kEmptyOptions =
-      new FunctionLibraryRuntime::InstantiateOptions;
-  return Canonicalize(funcname, attrs, *kEmptyOptions);
+  return strings::StrCat(funcname, "[", absl::StrJoin(entries, ","), "]");
 }
 
 FunctionCallFrame::FunctionCallFrame(DataTypeSlice arg_types,
@@ -1155,7 +980,7 @@ Status FunctionCallFrame::SetArgs(gtl::ArraySlice<Tensor> args) {
     }
     args_[i] = args[i];
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 Status FunctionCallFrame::GetRetvals(std::vector<Tensor>* rets) const {
@@ -1169,7 +994,7 @@ Status FunctionCallFrame::GetRetvals(std::vector<Tensor>* rets) const {
       return errors::Internal("Retval[", i, "] does not have value");
     }
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 Status FunctionCallFrame::ConsumeRetvals(std::vector<Tensor>* rets,
@@ -1185,16 +1010,16 @@ Status FunctionCallFrame::ConsumeRetvals(std::vector<Tensor>* rets,
       return errors::Internal("Retval[", i, "] does not have value");
     }
   }
-  return OkStatus();
+  return Status::OK();
 }
 
-Status FunctionCallFrame::GetArg(int index, const Tensor** val) {
+Status FunctionCallFrame::GetArg(int index, Tensor* val) const {
   if (index < 0 || static_cast<size_t>(index) >= args_.size()) {
     return errors::InvalidArgument("GetArg ", index, " is not within [0, ",
                                    args_.size(), ")");
   }
-  *val = &args_[index];
-  return OkStatus();
+  *val = args_[index];
+  return Status::OK();
 }
 
 Status FunctionCallFrame::SetRetval(int index, const Tensor& val) {
@@ -1214,213 +1039,160 @@ Status FunctionCallFrame::SetRetval(int index, const Tensor& val) {
   } else {
     return errors::Internal("Retval[", index, "] has already been set.");
   }
-  return OkStatus();
+  return Status::OK();
 }
 
-FunctionRecord::FunctionRecord(const FunctionDef& fdef,
-                               const StackTracesMap& stack_traces,
-                               bool finalized)
-    : FunctionRecord(FunctionDef(fdef), stack_traces, finalized) {}
-
-FunctionRecord::FunctionRecord(FunctionDef&& fdef,
-                               const StackTracesMap& stack_traces,
-                               bool finalized)
-    : finalized_(finalized),
-      fdef_(std::move(fdef)),
-      stack_traces_(stack_traces),
+FunctionLibraryDefinition::FunctionDefAndOpRegistration::
+    FunctionDefAndOpRegistration(const FunctionDef& fdef_in)
+    : fdef(fdef_in),
       // Exact shape inference for functions is handled by ShapeRefiner.
       // Here we pass a dummy shape inference function for legacy code paths.
-      op_registration_data_(fdef_.signature(), shape_inference::UnknownShape,
-                            true /* is_function */) {}
-
-void FunctionRecord::finalize() {
-  if (!finalized_) {
-    finalized_ = true;
-  }
-}
-
-StatusOr<FunctionDef*> FunctionRecord::mutable_fdef() {
-  if (finalized_) {
-    return Status(absl::StatusCode::kPermissionDenied,
-                  "Can not mutate FunctionDef after finalization.");
-  }
-
-  return &fdef_;
-}
-
-const FunctionDef& FunctionRecord::fdef() const { return fdef_; }
-
-const StackTracesMap& FunctionRecord::stack_traces() const {
-  return stack_traces_;
-}
-
-const OpRegistrationData& FunctionRecord::op_registration_data() const {
-  return op_registration_data_;
-}
-
-const bool FunctionRecord::finalized() const { return finalized_; }
+      op_registration_data(fdef.signature(), shape_inference::UnknownShape,
+                           true /* is_function */) {}
 
 FunctionLibraryDefinition::FunctionLibraryDefinition(
     const FunctionLibraryDefinition& other)
     : default_registry_(other.default_registry_) {
   tf_shared_lock l(other.mu_);
-  records_ = other.records_;
-  // Increment the Refs.
-  for (const auto& key_value_pair : records_) {
-    key_value_pair.second->Ref();
-  }
+  function_defs_ = other.function_defs_;
   func_grad_ = other.func_grad_;
-  optimized_function_graph_map_ = other.optimized_function_graph_map_;
 }
 
 FunctionLibraryDefinition::FunctionLibraryDefinition(
     const OpRegistryInterface* default_registry,
     const FunctionDefLibrary& def_lib)
-    : default_registry_(default_registry), records_(def_lib.function_size()) {
+    : default_registry_(default_registry),
+      function_defs_(def_lib.function_size()) {
   for (const auto& fdef : def_lib.function()) {
     // The latter function definition wins.
-    auto iter = records_.find(fdef.signature().name());
-    if (iter != records_.end()) {
-      iter->second->Unref();
-      records_.erase(iter);
-    }
-    records_.insert(
-        {fdef.signature().name(), new FunctionRecord(fdef, {}, true)});
+    auto& ptr = function_defs_[fdef.signature().name()];
+    ptr.reset(new FunctionDefAndOpRegistration(fdef));
   }
   for (const auto& grad : def_lib.gradient()) {
     func_grad_[grad.function_name()] = grad.gradient_func();
   }
 }
 
-FunctionLibraryDefinition::~FunctionLibraryDefinition() {
-  // Drop Ref Count for each FunctionRecord.
-  for (const auto& [function_name, record] : records_) {
-    DCHECK(record->finalized());
-    record->Unref();
-  }
-}
-
-FunctionLibraryDefinition& FunctionLibraryDefinition::operator=(
-    FunctionLibraryDefinition&& other) {
-  mutex_lock other_l(other.mu_);
-  mutex_lock this_l(mu_);
-  default_registry_ = std::move(other.default_registry_);
-  records_ = std::move(other.records_);
-  func_grad_ = std::move(other.func_grad_);
-  optimized_function_graph_map_ =
-      std::move(other.optimized_function_graph_map_);
-  return *this;
-}
+FunctionLibraryDefinition::~FunctionLibraryDefinition() {}
 
 bool FunctionLibraryDefinition::Contains(const string& func) const {
   tf_shared_lock l(mu_);
-  return records_.find(func) != records_.end();
+  return function_defs_.find(func) != function_defs_.end();
 }
 
 const FunctionDef* FunctionLibraryDefinition::Find(const string& func) const {
   tf_shared_lock l(mu_);
   auto result = FindHelper(func);
   if (result) {
-    return &result->fdef();
+    return &result->fdef;
   } else {
     return nullptr;
   }
 }
 
-core::RefCountPtr<FunctionRecord> FunctionLibraryDefinition::FindRecord(
-    const string& func) const {
-  tf_shared_lock l(mu_);
-  return FindHelper(func);
-}
-
-core::RefCountPtr<FunctionRecord> FunctionLibraryDefinition::FindHelper(
-    const string& func) const {
-  auto iter = records_.find(func);
-  if (iter == records_.end()) {
+std::shared_ptr<FunctionLibraryDefinition::FunctionDefAndOpRegistration>
+FunctionLibraryDefinition::FindHelper(const string& func) const {
+  auto iter = function_defs_.find(func);
+  if (iter == function_defs_.end()) {
     return nullptr;
   } else {
-    DCHECK(iter->second->finalized());
-    // Return a new Ref.
-    iter->second->Ref();
-    return core::RefCountPtr<FunctionRecord>(iter->second);
+    return iter->second;
   }
 }
 
-Status FunctionLibraryDefinition::AddFunctionDef(
-    const FunctionDef& fdef, const StackTracesMap& stack_traces) {
+Status FunctionLibraryDefinition::AddFunctionDef(const FunctionDef& fdef) {
   mutex_lock l(mu_);
   bool added;
-  FunctionRecord* record = new FunctionRecord(fdef, stack_traces, true);
-  core::ScopedUnref scoped_unref(record);
-  Status status = AddHelper(record, &added);
-  return status;
+  return AddFunctionDefHelper(fdef, &added);
 }
 
-Status FunctionLibraryDefinition::AddFunctionDefHelper(
-    FunctionDef&& fdef, const StackTracesMap& stack_traces, bool* added) {
-  FunctionRecord* record =
-      new FunctionRecord(std::move(fdef), stack_traces, true);
-  core::ScopedUnref scoped_unref(record);
-  Status status = AddHelper(record, added);
-  return status;
-}
-
-Status FunctionLibraryDefinition::AddHelper(FunctionRecord* registration,
-                                            bool* added) {
+Status FunctionLibraryDefinition::AddFunctionDefHelper(const FunctionDef& fdef,
+                                                       bool* added) {
   *added = false;
-  auto iter = records_.find(registration->fdef().signature().name());
-  if (iter != records_.end()) {
-    if (!FunctionDefsEqual(iter->second->fdef(), registration->fdef())) {
+  std::shared_ptr<FunctionDefAndOpRegistration>& entry =
+      function_defs_[fdef.signature().name()];
+  if (entry) {
+    if (!FunctionDefsEqual(entry->fdef, fdef)) {
       return errors::InvalidArgument(
-          "Cannot add function '", registration->fdef().signature().name(),
+          "Cannot add function '", fdef.signature().name(),
           "' because a different function with the same name already "
           "exists.");
     }
     // Ignore duplicate FunctionDefs.
-    return OkStatus();
+    return Status::OK();
   }
   const OpDef* op_def;
-  if (default_registry_
-          ->LookUpOpDef(registration->fdef().signature().name(), &op_def)
-          .ok()) {
+  if (default_registry_->LookUpOpDef(fdef.signature().name(), &op_def).ok()) {
     return errors::InvalidArgument(
-        "Cannot add function '", registration->fdef().signature().name(),
+        "Cannot add function '", fdef.signature().name(),
         "' because an op with the same name already exists.");
   }
-  registration->Ref();
-  registration->finalize();
-  records_.insert({registration->fdef().signature().name(), registration});
+  entry = std::make_shared<FunctionDefAndOpRegistration>(fdef);
   *added = true;
-  return OkStatus();
+  return Status::OK();
 }
 
-Status FunctionLibraryDefinition::CopyFunctionDefFrom(
-    const string& name, const FunctionLibraryDefinition& other) {
-  if (default_registry() != other.default_registry()) {
-    return errors::InvalidArgument(
-        "Cannot copy function '", name,
-        "' because CopyFunctionDefFrom() requires that both libraries have the "
-        "same default registry.");
-  }
-  core::RefCountPtr<FunctionRecord> other_record = other.FindRecord(name);
-  if (!other_record) {
-    return errors::InvalidArgument(
-        "Cannot copy function '", name,
-        "' because no function with that name exists in the other library.");
-  }
-  core::RefCountPtr<FunctionRecord> self_record = FindRecord(name);
-  if (self_record) {
-    if (!FunctionDefsEqual(self_record->fdef(), other_record->fdef())) {
+Status FunctionLibraryDefinition::AddHelper(
+    std::shared_ptr<FunctionDefAndOpRegistration> registration, bool* added) {
+  *added = false;
+  std::shared_ptr<FunctionDefAndOpRegistration>& entry =
+      function_defs_[registration->fdef.signature().name()];
+  if (entry) {
+    if (!FunctionDefsEqual(entry->fdef, registration->fdef)) {
       return errors::InvalidArgument(
-          "Cannot copy function '", name,
+          "Cannot add function '", registration->fdef.signature().name(),
           "' because a different function with the same name already "
           "exists.");
     }
-  } else {
-    TF_RETURN_IF_ERROR(
-        AddFunctionDef(other_record->fdef(), other_record->stack_traces()));
+    // Ignore duplicate FunctionDefs.
+    return Status::OK();
   }
-  return OkStatus();
+  const OpDef* op_def;
+  if (default_registry_
+          ->LookUpOpDef(registration->fdef.signature().name(), &op_def)
+          .ok()) {
+    return errors::InvalidArgument(
+        "Cannot add function '", registration->fdef.signature().name(),
+        "' because an op with the same name already exists.");
+  }
+  entry = std::move(registration);
+  *added = true;
+  return Status::OK();
+}
+
+Status FunctionLibraryDefinition::CopyFunctionDefFrom(
+    const string& func, const FunctionLibraryDefinition& other) {
+  if (default_registry_ != other.default_registry_) {
+    return errors::InvalidArgument(
+        "Cannot copy function '", func,
+        "' because CopyFunctionDefFrom() requires that both libraries have the "
+        "same default registry.");
+  }
+  std::shared_ptr<FunctionDefAndOpRegistration> function_def;
+  {
+    tf_shared_lock l(other.mu_);
+    function_def = other.FindHelper(func);
+  }
+  if (!function_def) {
+    return errors::InvalidArgument(
+        "Cannot copy function '", func,
+        "' because no function with that name exists in the other library.");
+  }
+  {
+    mutex_lock l(mu_);
+    std::shared_ptr<FunctionDefAndOpRegistration>& entry = function_defs_[func];
+    if (entry) {
+      if (!FunctionDefsEqual(entry->fdef, function_def->fdef)) {
+        return errors::InvalidArgument(
+            "Cannot copy function '", func,
+            "' because a different function with the same name already "
+            "exists.");
+      }
+    } else {
+      entry = std::move(function_def);
+    }
+  }
+  return Status::OK();
 }
 
 Status FunctionLibraryDefinition::AddGradientDef(const GradientDef& grad) {
@@ -1441,78 +1213,54 @@ Status FunctionLibraryDefinition::AddGradientDefHelper(const GradientDef& grad,
           "'", *entry, "'");
     }
     // Ignore duplicate GradientDefs
-    return OkStatus();
+    return Status::OK();
   }
   *entry = grad.gradient_func();
   *added = true;
-  return OkStatus();
+  return Status::OK();
 }
 
 Status FunctionLibraryDefinition::AddLibrary(
     const FunctionLibraryDefinition& other) {
   // Clone `other` to ensure thread-safety (grabbing `other`'s lock for
   // the duration of the function could lead to deadlock).
-  return AddLibrary(FunctionLibraryDefinition(other));
-}
-
-Status FunctionLibraryDefinition::AddLibrary(
-    FunctionLibraryDefinition&& other) {
+  FunctionLibraryDefinition clone(other);
   mutex_lock l(mu_);
-  mutex_lock l2(other.mu_);
+  mutex_lock l2(clone.mu_);
   // Remember the funcs and grads that we added successfully so that
   // we can roll them back on error.
   std::vector<string> funcs;
   std::vector<string> funcs_with_grads;
   Status s;
   bool added;
-  for (const auto& [name, record] : other.records_) {
-    s = AddHelper(record, &added);
+  for (auto iter : clone.function_defs_) {
+    s = AddHelper(iter.second, &added);
     if (!s.ok()) {
-      Status remove_status = Remove(funcs, funcs_with_grads);
-      if (!remove_status.ok()) {
-        return remove_status;
-      }
+      Remove(funcs, funcs_with_grads);
       return s;
     }
     if (added) {
-      funcs.push_back(record->fdef().signature().name());
+      funcs.push_back(iter.second->fdef.signature().name());
     }
   }
-  for (auto iter : other.func_grad_) {
+  for (auto iter : clone.func_grad_) {
     GradientDef grad;
     grad.set_function_name(iter.first);
     grad.set_gradient_func(iter.second);
     s = AddGradientDefHelper(grad, &added);
     if (!s.ok()) {
-      Status remove_status = Remove(funcs, funcs_with_grads);
-      if (!remove_status.ok()) {
-        return remove_status;
-      }
+      Remove(funcs, funcs_with_grads);
       return s;
     }
     if (added) {
       funcs_with_grads.push_back(grad.function_name());
     }
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 Status FunctionLibraryDefinition::AddLibrary(
     const FunctionDefLibrary& lib_def) {
-  return AddLibrary(FunctionDefLibrary(lib_def), /*stack_traces=*/{});
-}
-
-Status FunctionLibraryDefinition::AddLibrary(FunctionDefLibrary&& lib_def) {
-  return AddLibrary(std::move(lib_def), /*stack_traces=*/{});
-}
-
-Status FunctionLibraryDefinition::AddLibrary(
-    const FunctionDefLibrary& lib_def, const StackTracesMap& stack_traces) {
-  return AddLibrary(FunctionDefLibrary(lib_def), stack_traces);
-}
-
-Status FunctionLibraryDefinition::AddLibrary(
-    FunctionDefLibrary&& lib_def, const StackTracesMap& stack_traces) {
   // Remember the funcs and grads that we added successfully so that
   // we can roll them back on error.
   mutex_lock l(mu_);
@@ -1520,45 +1268,36 @@ Status FunctionLibraryDefinition::AddLibrary(
   std::vector<string> funcs_with_grads;
   Status s;
   bool added;
-  for (FunctionDef& fdef : *lib_def.mutable_function()) {
-    string name = fdef.signature().name();
-    s = AddFunctionDefHelper(std::move(fdef), stack_traces, &added);
+  for (const FunctionDef& fdef : lib_def.function()) {
+    s = AddFunctionDefHelper(fdef, &added);
     if (!s.ok()) {
-      Status remove_status = Remove(funcs, funcs_with_grads);
-      if (!remove_status.ok()) {
-        return remove_status;
-      }
+      Remove(funcs, funcs_with_grads);
       return s;
     }
     if (added) {
-      funcs.push_back(std::move(name));
+      funcs.push_back(fdef.signature().name());
     }
   }
   for (const GradientDef& grad : lib_def.gradient()) {
     s = AddGradientDefHelper(grad, &added);
     if (!s.ok()) {
-      Status remove_status = Remove(funcs, funcs_with_grads);
-      if (!remove_status.ok()) {
-        return remove_status;
-      }
+      Remove(funcs, funcs_with_grads);
       return s;
     }
     if (added) {
       funcs_with_grads.push_back(grad.function_name());
     }
   }
-  return OkStatus();
+  return Status::OK();
 }
 
-Status FunctionLibraryDefinition::ReplaceFunction(
-    const string& func, const FunctionDef& fdef,
-    const StackTracesMap& stack_traces) {
+Status FunctionLibraryDefinition::ReplaceFunction(const string& func,
+                                                  const FunctionDef& fdef) {
   mutex_lock l(mu_);
   bool added;
   TF_RETURN_IF_ERROR(RemoveFunctionHelper(func));
-  TF_RETURN_IF_ERROR(
-      AddFunctionDefHelper(FunctionDef(fdef), stack_traces, &added));
-  return OkStatus();
+  TF_RETURN_IF_ERROR(AddFunctionDefHelper(fdef, &added));
+  return Status::OK();
 }
 
 Status FunctionLibraryDefinition::ReplaceGradient(const GradientDef& grad) {
@@ -1566,34 +1305,23 @@ Status FunctionLibraryDefinition::ReplaceGradient(const GradientDef& grad) {
   bool added;
   TF_RETURN_IF_ERROR(RemoveGradient(grad.function_name()));
   TF_RETURN_IF_ERROR(AddGradientDefHelper(grad, &added));
-  return OkStatus();
+  return Status::OK();
 }
 
 Status FunctionLibraryDefinition::RemoveFunction(const string& func) {
   mutex_lock l(mu_);
   TF_RETURN_IF_ERROR(RemoveFunctionHelper(func));
-  return OkStatus();
+  return Status::OK();
 }
 
 Status FunctionLibraryDefinition::RemoveFunctionHelper(const string& func) {
-  auto iter = records_.find(func);
-  if (iter == records_.end()) {
+  const auto& i = function_defs_.find(func);
+  if (i == function_defs_.end()) {
     return errors::InvalidArgument("Tried to remove non-existent function '",
                                    func, "'.");
   }
-  iter->second->Unref();
-  records_.erase(iter);
-  return OkStatus();
-}
-
-void FunctionLibraryDefinition::Clear() {
-  mutex_lock l(mu_);
-  // Drop Ref Count for each FunctionRecord.
-  for (const auto& [name, record] : records_) {
-    record->Unref();
-  }
-  records_.clear();
-  func_grad_.clear();
+  function_defs_.erase(i);
+  return Status::OK();
 }
 
 Status FunctionLibraryDefinition::RemoveGradient(const string& func) {
@@ -1603,26 +1331,20 @@ Status FunctionLibraryDefinition::RemoveGradient(const string& func) {
                                    func, "'.");
   }
   func_grad_.erase(i);
-  return OkStatus();
+  return Status::OK();
 }
 
-Status FunctionLibraryDefinition::Remove(
+void FunctionLibraryDefinition::Remove(
     const std::vector<string>& funcs,
     const std::vector<string>& funcs_with_grads) {
-  Status s;
   for (const string& f : funcs) {
-    s = RemoveFunctionHelper(f);
-    if (!s.ok()) {
-      return s;
-    }
+    Status s = RemoveFunctionHelper(f);
+    DCHECK(s.ok());
   }
   for (const string& f : funcs_with_grads) {
-    s = RemoveGradient(f);
-    if (!s.ok()) {
-      return s;
-    }
+    Status s = RemoveGradient(f);
+    DCHECK(s.ok());
   }
-  return OkStatus();
 }
 
 string FunctionLibraryDefinition::FindGradient(const string& func) const {
@@ -1637,10 +1359,10 @@ string FunctionLibraryDefinition::FindGradientHelper(const string& func) const {
 Status FunctionLibraryDefinition::LookUp(
     const string& op, const OpRegistrationData** op_reg_data) const {
   tf_shared_lock l(mu_);
-  auto iter = records_.find(op);
-  if (iter != records_.end()) {
-    *op_reg_data = &iter->second->op_registration_data();
-    return OkStatus();
+  auto iter = function_defs_.find(op);
+  if (iter != function_defs_.end()) {
+    *op_reg_data = &iter->second->op_registration_data;
+    return Status::OK();
   }
   return default_registry_->LookUp(op, op_reg_data);
 }
@@ -1649,7 +1371,7 @@ string FunctionLibraryDefinition::UniqueFunctionName(StringPiece prefix) const {
   tf_shared_lock l(mu_);
   int index = 0;
   string name = strings::StrCat(prefix, index);
-  while (records_.find(name) != records_.end()) {
+  while (function_defs_.find(name) != function_defs_.end()) {
     ++index;
     name = strings::StrCat(prefix, index);
   }
@@ -1671,29 +1393,24 @@ const FunctionDef* FunctionLibraryDefinition::GetAttrImpl(
     return nullptr;
   }
   const string& func_name = forward_func_attrs->name();
-  const string& grad_name = FindGradient(func_name);
-  // If 'func' has a user-defined gradient function, uses the grad
-  // function's attrs to see if noinline is specified. Otherwise,
-  // uses func's attrs.
-  if (!grad_name.empty()) {
-    if (const auto record = FindRecord(grad_name)) {
-      return &(record->fdef());
-    } else {
-      return nullptr;
+  {
+    tf_shared_lock l(mu_);
+    const string& grad_name = FindGradientHelper(func_name);
+    // If 'func' has a user-defined gradient function, uses the grad
+    // function's attrs to see if noinline is specified. Otherwise,
+    // uses func's attrs.
+    if (!grad_name.empty()) {
+      return &(FindHelper(grad_name)->fdef);
     }
-  }
-  if (const auto record = FindRecord(func_name)) {
-    return &(record->fdef());
-  } else {
-    return nullptr;
+    return &(FindHelper(func_name)->fdef);
   }
 }
 
 std::vector<string> FunctionLibraryDefinition::ListFunctionNames() const {
   std::vector<string> function_names;
   tf_shared_lock l(mu_);
-  function_names.reserve(records_.size());
-  for (const auto& it : records_) {
+  function_names.reserve(function_defs_.size());
+  for (const auto& it : function_defs_) {
     function_names.emplace_back(it.first);
   }
   return function_names;
@@ -1702,8 +1419,8 @@ std::vector<string> FunctionLibraryDefinition::ListFunctionNames() const {
 FunctionDefLibrary FunctionLibraryDefinition::ToProto() const {
   FunctionDefLibrary lib;
   tf_shared_lock l(mu_);
-  for (const auto& f : records_) {
-    *lib.add_function() = f.second->fdef();
+  for (const auto& f : function_defs_) {
+    *lib.add_function() = f.second->fdef;
   }
   for (const auto& g : func_grad_) {
     GradientDef* gd = lib.add_gradient();
@@ -1718,7 +1435,7 @@ Status FunctionLibraryDefinition::GetAttr(const NodeDef& ndef,
                                           const string& attr, T* value) const {
   const FunctionDef* fdef = GetAttrImpl(ndef);
   if (fdef && TryGetNodeAttr(AttrSlice(&fdef->attr()), attr, value)) {
-    return OkStatus();
+    return Status::OK();
   }
   return errors::InvalidArgument("Attr ", attr, " is not defined.");
 }
@@ -1756,13 +1473,13 @@ std::set<string> ReachableFunctions(
 
   // Functions might be reachable from the nested function calls, so we keep a
   // queue of functions that we have to check.
-  gtl::InlinedVector<core::RefCountPtr<FunctionRecord>, 4> func_queue;
+  gtl::InlinedVector<const FunctionDef*, 4> func_queue;
 
   // Add reachable and not already processed functions to the functions queue.
   const auto add_to_func_queue = [&](const string& func_name) {
-    auto record = flib.FindRecord(func_name);
-    if (record && reachable_funcs.find(func_name) == reachable_funcs.end()) {
-      func_queue.push_back(std::move(record));
+    const FunctionDef* func = flib.Find(func_name);
+    if (func && reachable_funcs.find(func_name) == reachable_funcs.end()) {
+      func_queue.push_back(func);
     }
   };
 
@@ -1772,9 +1489,9 @@ std::set<string> ReachableFunctions(
     if (!reachable_api_interface.contains(api_name)) {
       reachable_api_interface.insert(api_name);
       for (const auto& func_name : flib.ListFunctionNames()) {
-        const auto record = flib.FindRecord(func_name);
-        const auto attr_it = record->fdef().attr().find(kApiImplements);
-        if (attr_it != record->fdef().attr().end() &&
+        const auto& func_def = flib.Find(func_name);
+        const auto attr_it = func_def->attr().find(kApiImplements);
+        if (attr_it != func_def->attr().end() &&
             attr_it->second.s() == api_name) {
           add_to_func_queue(func_name);
         }
@@ -1810,19 +1527,19 @@ std::set<string> ReachableFunctions(
 
   // Process all reachable functions.
   while (!func_queue.empty()) {
-    auto func = std::move(func_queue.back());
+    const FunctionDef* func = func_queue.back();
     func_queue.pop_back();
 
-    const string& func_name = func->fdef().signature().name();
+    const string& func_name = func->signature().name();
     reachable_funcs.insert(func_name);
 
-    const auto attr_it = func->fdef().attr().find(kApiImplements);
-    if (attr_it != func->fdef().attr().end()) {
+    const auto attr_it = func->attr().find(kApiImplements);
+    if (attr_it != func->attr().end()) {
       add_function_with_api_interface(attr_it->second.s());
     }
 
     // Find all the functions called from the function body.
-    const auto& func_body = func->fdef().node_def();
+    const auto& func_body = func->node_def();
     std::for_each(func_body.begin(), func_body.end(), process_node);
 
     // Check if the function has a registered gradient.
@@ -1927,7 +1644,7 @@ FunctionDefHelper::AttrValueWrapper FunctionDefHelper::FunctionRef(
 NodeDef FunctionDefHelper::Node::ToNodeDef() const {
   NodeDef n;
   n.set_op(this->op);
-  n.set_name(GetName());
+  n.set_name(this->ret[0]);
   for (const auto& a : this->attr) {
     n.mutable_attr()->insert({a.first, a.second.proto});
   }
@@ -1939,14 +1656,6 @@ NodeDef FunctionDefHelper::Node::ToNodeDef() const {
   }
   if (!this->device.empty()) {
     n.set_device(this->device);
-  }
-  if (!this->original_node_names.empty()) {
-    *n.mutable_experimental_debug_info()->mutable_original_node_names() = {
-        this->original_node_names.begin(), this->original_node_names.end()};
-  }
-  if (!this->original_func_names.empty()) {
-    *n.mutable_experimental_debug_info()->mutable_original_func_names() = {
-        this->original_func_names.begin(), this->original_func_names.end()};
   }
   return n;
 }
@@ -2040,14 +1749,14 @@ FunctionDef FunctionDefHelper::Define(const string& name,
   for (const auto& src : node_def) {
     NodeDef* n = fdef.add_node_def();
     n->set_op(src.op);
-    n->set_name(src.GetName());
+    n->set_name(src.ret[0]);
     for (const auto& a : src.attr) {
       n->mutable_attr()->insert({a.first, a.second.proto});
     }
     for (const string& a : src.arg) {
       const auto iter = ret_index.find(a);
       CHECK(iter != ret_index.end())
-          << "Node input '" << a << "' in '" << n->name() << "' of " << name;
+          << "Node input '" << a << "' in '" << src.ret[0] << "' of " << name;
       n->add_input(iter->second);
     }
     for (const string& d : src.dep) {
@@ -2062,11 +1771,11 @@ FunctionDef FunctionDefHelper::Define(const string& name,
     TF_CHECK_OK(NameRangesForNode(*n, *op_def, nullptr, &output_names));
     for (const auto& o : output_names) {
       CHECK_LE(o.second.second, src.ret.size())
-          << "Missing ret for output '" << o.first << "' in '" << n->name()
+          << "Missing ret for output '" << o.first << "' in '" << src.ret[0]
           << "' of " << name;
       for (int i = o.second.first; i < o.second.second; ++i) {
         ret_index[src.ret[i]] =
-            strings::StrCat(n->name(), ":", o.first, ":", i - o.second.first);
+            strings::StrCat(src.ret[0], ":", o.first, ":", i - o.second.first);
       }
     }
     if (op_def->is_stateful()) fdef.mutable_signature()->set_is_stateful(true);
@@ -2110,7 +1819,7 @@ Status GetOpGradientCreator(const string& op, Creator* creator) {
     return errors::NotFound("No gradient defined for op: ", op);
   }
   *creator = iter->second;
-  return OkStatus();
+  return Status::OK();
 }
 
 }  // end namespace gradient

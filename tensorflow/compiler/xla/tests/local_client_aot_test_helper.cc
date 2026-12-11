@@ -19,8 +19,7 @@ limitations under the License.
 #include <iostream>
 #include <vector>
 
-#include "llvm/TargetParser/Host.h"
-#include "llvm/TargetParser/Triple.h"
+#include "llvm/ADT/Triple.h"
 #include "tensorflow/compiler/xla/client/client_library.h"
 #include "tensorflow/compiler/xla/client/xla_builder.h"
 #include "tensorflow/compiler/xla/client/xla_computation.h"
@@ -28,27 +27,27 @@ limitations under the License.
 #include "tensorflow/compiler/xla/service/llvm_ir/llvm_util.h"
 #include "tensorflow/compiler/xla/types.h"
 #include "tensorflow/compiler/xla/util.h"
-#include "tensorflow/tsl/platform/init_main.h"
-#include "tensorflow/tsl/platform/logging.h"
+#include "tensorflow/core/platform/init_main.h"
+#include "tensorflow/core/platform/logging.h"
 
 namespace {
 
-using std::string;
+using xla::string;
 
 xla::XlaComputation Doubler() {
   xla::XlaBuilder builder("doubler");
   auto r0f32 = xla::ShapeUtil::MakeShape(xla::F32, {});
   auto x = xla::Parameter(&builder, 0, r0f32, "x");
   xla::Mul(x, xla::ConstantR0<float>(&builder, 2.0));
-  return std::move(builder.Build().value());
+  return std::move(builder.Build().ValueOrDie());
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
-  tsl::port::InitMain(argv[0], &argc, &argv);
+  tensorflow::port::InitMain(argv[0], &argc, &argv);
 
-  auto client = xla::ClientLibrary::GetOrCreateCompileOnlyClient().value();
+  auto client = xla::ClientLibrary::GetOrCreateCompileOnlyClient().ValueOrDie();
 
   xla::XlaBuilder builder("aot_test_helper");
   auto opaque_shape = xla::ShapeUtil::MakeOpaqueShape();
@@ -61,20 +60,14 @@ int main(int argc, char** argv) {
     LOG(FATAL) << "local_client_aot_test_helper TARGET_CPU";
   }
 
-  std::string triple_string;
-  std::string target_cpu = argv[1];
+  string triple_string;
+  string target_cpu = argv[1];
   if (target_cpu == "k8") {
     triple_string = "x86_64-none-linux-gnu";
   } else if (target_cpu == "darwin") {
     triple_string = "x86_64-apple-macosx";
-  } else if ((target_cpu == "arm") || (target_cpu == "aarch64")) {
+  } else if (target_cpu == "arm") {
     triple_string = "aarch64-none-linux-gnu";
-  } else if (target_cpu == "x64_windows") {
-    triple_string = "x86_64-pc-windows-msvc19";
-  } else if (target_cpu == "ppc") {
-    triple_string = "ppc64le-ibm-linux-gnu";
-  } else if (target_cpu == "s390x") {
-    triple_string = "systemz-none-linux-gnu";
   } else if (target_cpu == "local") {
     triple_string = llvm::sys::getDefaultTargetTriple();
   } else {
@@ -83,7 +76,7 @@ int main(int argc, char** argv) {
 
   llvm::Triple triple(triple_string);
 
-  xla::XlaComputation computation = builder.Build().value();
+  xla::XlaComputation computation = builder.Build().ConsumeValueOrDie();
   xla::CompileOnlyClient::AotXlaComputationInstance instance{
       &computation, /*argument_layouts=*/{&opaque_shape}, &r0f32};
 
@@ -92,7 +85,8 @@ int main(int argc, char** argv) {
       /*cpu_name=*/"", /*features=*/"", "SumAndDouble",
       xla::cpu::CpuAotCompilationOptions::RelocationModel::Static);
 
-  auto results = client->CompileAheadOfTime({instance}, options).value();
+  auto results =
+      client->CompileAheadOfTime({instance}, options).ConsumeValueOrDie();
   auto result = xla::unique_ptr_static_cast<xla::cpu::CpuAotCompilationResult>(
       std::move(results.front()));
   // It's lame to hard-code the buffer assignments, but we need

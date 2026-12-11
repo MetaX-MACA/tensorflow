@@ -17,11 +17,11 @@ limitations under the License.
 
 #include <set>
 
-#include "tensorflow/compiler/xla/hlo/ir/hlo_computation.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_instruction.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_opcode.h"
+#include "tensorflow/compiler/xla/service/hlo_computation.h"
 #include "tensorflow/compiler/xla/service/hlo_domain_map.h"
 #include "tensorflow/compiler/xla/service/hlo_graph_dumper.h"
+#include "tensorflow/compiler/xla/service/hlo_instruction.h"
+#include "tensorflow/compiler/xla/service/hlo_opcode.h"
 #include "tensorflow/compiler/xla/types.h"
 
 namespace xla {
@@ -31,47 +31,43 @@ class HloDomainVerifier::RunContext {
   RunContext(HloModule* module, HloDomainVerifier* verifier)
       : module_(module), verifier_(verifier) {}
 
-  Status Run(const absl::flat_hash_set<absl::string_view>& execution_threads);
+  Status Run();
 
  private:
   // If the verifier caller passed an empty vector for kinds, we collect all the
-  // available domain types.
-  Status PopulateDomainKinds(
-      const absl::flat_hash_set<absl::string_view>& execution_threads);
+  // avalable domain types.
+  Status PopulateDomainKinds();
 
   HloModule* module_;
   HloDomainVerifier* verifier_;
 };
 
-Status HloDomainVerifier::RunContext::PopulateDomainKinds(
-    const absl::flat_hash_set<absl::string_view>& execution_threads) {
+Status HloDomainVerifier::RunContext::PopulateDomainKinds() {
   if (verifier_->kinds_.empty()) {
     // The caller specified no domain kinds, collect all the ones available.
-    std::set<std::string> kinds;
-    for (HloComputation* computation :
-         module_->computations(execution_threads)) {
+    std::set<string> kinds;
+    for (HloComputation* computation : module_->computations()) {
       for (HloInstruction* instruction : computation->instructions()) {
         if (instruction->opcode() == HloOpcode::kDomain) {
           TF_RET_CHECK(instruction->user_side_metadata().Kind() ==
                        instruction->operand_side_metadata().Kind())
               << instruction->ToString();
-          kinds.insert(std::string(instruction->user_side_metadata().Kind()));
+          kinds.insert(string(instruction->user_side_metadata().Kind()));
         }
       }
     }
     verifier_->kinds_.insert(verifier_->kinds_.end(), kinds.begin(),
                              kinds.end());
   }
-  return OkStatus();
+  return Status::OK();
 }
 
-Status HloDomainVerifier::RunContext::Run(
-    const absl::flat_hash_set<absl::string_view>& execution_threads) {
+Status HloDomainVerifier::RunContext::Run() {
   VLOG(4) << "Running HLO Domain Verifier";
-  TF_RETURN_IF_ERROR(PopulateDomainKinds(execution_threads));
-  for (HloComputation* computation : module_->computations(execution_threads)) {
+  TF_RETURN_IF_ERROR(PopulateDomainKinds());
+  for (HloComputation* computation : module_->computations()) {
     for (auto& kind : verifier_->kinds_) {
-      // First create the domain instruction sets. A domain instruction set is
+      // First create the domain instruciton sets. A domain instruction set is
       // the set of instructions whose edges never cross a kDomain instruction.
       TF_ASSIGN_OR_RETURN(std::unique_ptr<HloDomainMap> domain_map,
                           HloDomainMap::Create(computation, kind));
@@ -81,14 +77,12 @@ Status HloDomainVerifier::RunContext::Run(
       }
     }
   }
-  return OkStatus();
+  return Status::OK();
 }
 
-StatusOr<bool> HloDomainVerifier::Run(
-    HloModule* module,
-    const absl::flat_hash_set<absl::string_view>& execution_threads) {
+StatusOr<bool> HloDomainVerifier::Run(HloModule* module) {
   RunContext run_context(module, this);
-  TF_RETURN_IF_ERROR(run_context.Run(execution_threads));
+  TF_RETURN_IF_ERROR(run_context.Run());
   return false;
 }
 

@@ -1,9 +1,11 @@
-load("//tensorflow:tensorflow.default.bzl", "tf_gen_op_wrappers_cc")
+load(
+    "//tensorflow:tensorflow.bzl",
+    "tf_gen_op_wrappers_cc",
+)
 
 package(
-    # copybara:uncomment default_applicable_licenses = ["//tensorflow:license"],
     default_visibility = ["//visibility:public"],
-    licenses = ["notice"],
+    licenses = ["notice"],  # Apache 2.0
 )
 
 tf_gen_op_wrappers_cc(

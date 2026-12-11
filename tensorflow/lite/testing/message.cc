@@ -15,7 +15,6 @@ limitations under the License.
 #include "tensorflow/lite/testing/message.h"
 
 #include <stack>
-#include <string>
 
 #include "tensorflow/lite/testing/tokenize.h"
 

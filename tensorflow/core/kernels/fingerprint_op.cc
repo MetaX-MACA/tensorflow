@@ -44,7 +44,7 @@ void FarmhashFingerprint64(TTypes<uint8, 2>::ConstTensor input,
                            TTypes<uint8, 2>::Matrix output) {
   DCHECK_EQ(output.dimension(0), input.dimension(0));
   DCHECK_EQ(output.dimension(1), sizeof(uint64));
-  for (int64_t i = 0; i < output.dimension(0); ++i) {
+  for (int64 i = 0; i < output.dimension(0); ++i) {
     const uint64 fingerprint =
         Fingerprint64({reinterpret_cast<const char*>(&input(i, 0)),
                        static_cast<std::size_t>(input.dimension(1))});
@@ -52,11 +52,11 @@ void FarmhashFingerprint64(TTypes<uint8, 2>::ConstTensor input,
   }
 }
 
-void FarmhashFingerprint64(TTypes<tstring>::ConstFlat input,
+void FarmhashFingerprint64(TTypes<string>::ConstFlat input,
                            TTypes<uint8, 2>::Matrix output) {
   DCHECK_EQ(output.dimension(0), input.dimension(0));
   DCHECK_EQ(output.dimension(1), sizeof(uint64));
-  for (int64_t i = 0; i < input.dimension(0); ++i) {
+  for (int64 i = 0; i < input.dimension(0); ++i) {
     const uint64 fingerprint =
         Fingerprint64({input(i).data(), input(i).size()});
     CopyToBuffer(fingerprint, &output(i, 0));
@@ -79,7 +79,7 @@ class FingerprintOp : public OpKernel {
                 errors::InvalidArgument("`method` should be a scalar string: ",
                                         method_tensor.shape()));
     // For now, farmhash64 is the only function supported.
-    const tstring& method = method_tensor.scalar<tstring>()();
+    const string& method = method_tensor.scalar<string>()();
     OP_REQUIRES(
         context, method == "farmhash64",
         errors::InvalidArgument("Unsupported fingerprint method: ", method));
@@ -90,13 +90,8 @@ class FingerprintOp : public OpKernel {
         errors::InvalidArgument("`data` should have at least one dimension: ",
                                 input.shape()));
 
-    const int64_t dim0 = input.shape().dim_size(0);
-    int64_t dim1;
-    if (dim0 == 0) {
-      dim1 = 0;
-    } else {
-      dim1 = input.shape().num_elements() / dim0;
-    }
+    const int64 dim0 = input.shape().dim_size(0);
+    const int64 dim1 = input.shape().num_elements() / dim0;
 
     Tensor* output;
     OP_REQUIRES_OK(context,

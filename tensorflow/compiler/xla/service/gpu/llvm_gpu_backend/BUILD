@@ -1,13 +1,8 @@
-load("//tensorflow/compiler/xla:xla.bzl", "xla_cc_test")
-load(
-    "@local_config_rocm//rocm:build_defs.bzl",
-    "if_rocm_is_configured",
-)
+load("//tensorflow:tensorflow.bzl", "tf_cc_test")
 
 package(
-    # copybara:uncomment default_applicable_licenses = ["//tensorflow:license"],
     default_visibility = [":friends"],
-    licenses = ["notice"],
+    licenses = ["notice"],  # Apache 2.0
 )
 
 package_group(
@@ -20,10 +15,12 @@ package_group(
 cc_library(
     name = "llvm_gpu_backend",
     srcs = [
+        "dump_ir_pass.cc",
         "gpu_backend_lib.cc",
         "utils.cc",
     ],
     hdrs = [
+        "dump_ir_pass.h",
         "gpu_backend_lib.h",
         "utils.h",
     ],
@@ -34,42 +31,31 @@ cc_library(
         "//tensorflow/compiler/xla:util",
         "//tensorflow/compiler/xla/service:hlo_module_config",
         "//tensorflow/compiler/xla/service/gpu:gpu_types",
-        "//tensorflow/compiler/xla/service/gpu:metrics",
-        "//tensorflow/compiler/xla/service/llvm_ir:llvm_command_line_options",
-        "//tensorflow/compiler/xla/service/llvm_ir:llvm_type_conversion_util",
-        "//tensorflow/tsl/platform:cuda_libdevice_path",
-        "//tensorflow/tsl/platform:env",
-        "//tensorflow/tsl/platform:logging",
-        "//tensorflow/tsl/platform:path",
-        "//tensorflow/tsl/platform:random",
-        "//tensorflow/tsl/profiler/lib:traceme",
-        "//tensorflow/tsl/util:env_var",
-        "@com_google_absl//absl/base",
+        "//tensorflow/compiler/xla/service/llvm_ir:llvm_util",
+        "//tensorflow/core:lib",
+        "//tensorflow/core:lib_internal",
+        "//tensorflow/core/profiler/lib:traceme",
         "@com_google_absl//absl/memory",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:str_format",
-        "@llvm-project//llvm:Analysis",
-        "@llvm-project//llvm:BitReader",
-        "@llvm-project//llvm:BitWriter",
-        "@llvm-project//llvm:CodeGen",
-        "@llvm-project//llvm:Core",
-        "@llvm-project//llvm:IPO",
-        "@llvm-project//llvm:IRReader",
-        "@llvm-project//llvm:Linker",
-        "@llvm-project//llvm:MC",
-        "@llvm-project//llvm:NVPTXCodeGen",  # buildcleaner: keep
-        "@llvm-project//llvm:ObjCARC",  # buildcleaner: keep
-        "@llvm-project//llvm:Passes",
-        "@llvm-project//llvm:Scalar",
-        "@llvm-project//llvm:Support",
-        "@llvm-project//llvm:Target",
-    ] + if_rocm_is_configured([
-        "@local_config_rocm//rocm:rocm_headers",
-        "@llvm-project//llvm:AMDGPUCodeGen",
-    ]),
+        "@llvm//:amdgpu_code_gen",
+        "@llvm//:analysis",
+        "@llvm//:bit_reader",
+        "@llvm//:bit_writer",
+        "@llvm//:code_gen",
+        "@llvm//:core",
+        "@llvm//:ipo",
+        "@llvm//:ir_reader",
+        "@llvm//:linker",
+        "@llvm//:nvptx_code_gen",  # buildcleaner: keep
+        "@llvm//:objc_arc",  # buildcleaner: keep
+        "@llvm//:scalar",
+        "@llvm//:support",
+        "@llvm//:target",
+    ],
 )
 
-xla_cc_test(
+tf_cc_test(
     name = "utils_test",
     size = "small",
     srcs = ["utils_test.cc"],
@@ -80,11 +66,9 @@ xla_cc_test(
         ":llvm_gpu_backend",
         "//tensorflow/compiler/xla:types",
         "//tensorflow/compiler/xla/tests:xla_internal_test_main",
-        "//tensorflow/tsl/platform:logging",
-        "//tensorflow/tsl/platform:path",
-        "//tensorflow/tsl/platform:resource_loader",
-        "//tensorflow/tsl/platform:test",
-        "@llvm-project//llvm:Core",
-        "@llvm-project//llvm:Support",
+        "//tensorflow/core:lib",
+        "//tensorflow/core:test",
+        "@llvm//:core",
+        "@llvm//:support",
     ],
 )

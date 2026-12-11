@@ -14,7 +14,6 @@ limitations under the License.
 ==============================================================================*/
 #include "tensorflow/core/grappler/grappler_item_builder.h"
 
-#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -23,7 +22,6 @@ limitations under the License.
 #include "tensorflow/core/common_runtime/device_factory.h"
 #include "tensorflow/core/common_runtime/device_mgr.h"
 #include "tensorflow/core/common_runtime/function.h"
-#include "tensorflow/core/common_runtime/graph_constructor.h"
 #include "tensorflow/core/common_runtime/graph_optimizer.h"
 #include "tensorflow/core/framework/attr_value.pb.h"
 #include "tensorflow/core/framework/function.h"
@@ -36,6 +34,7 @@ limitations under the License.
 #include "tensorflow/core/framework/types.pb.h"
 #include "tensorflow/core/framework/variable.pb.h"
 #include "tensorflow/core/framework/versions.pb.h"
+#include "tensorflow/core/graph/graph_constructor.h"
 #include "tensorflow/core/grappler/inputs/utils.h"
 #include "tensorflow/core/grappler/op_types.h"
 #include "tensorflow/core/grappler/optimizers/model_pruner.h"
@@ -61,7 +60,7 @@ void InitializeTensor(DataType type, Tensor* tensor) {
       flat(i) = static_cast<float>(i % period) / 10.0f;
     }
   } else if (type == DT_INT64) {
-    auto flat = tensor->flat<int64_t>();
+    auto flat = tensor->flat<int64>();
     // Populate numbers 0, 1, 2, ..., 5, 6, 0, 1, 2, ...
     for (int i = 0; i < flat.size(); i++) {
       flat(i) = i % period;
@@ -84,7 +83,7 @@ Status PruneGraph(GrapplerItem* item) {
   Cluster* cluster = nullptr;  // ModelPruner doesn't check cluster.
   TF_RETURN_IF_ERROR(pruner.Optimize(cluster, *item, &pruned_graph));
   item->graph = std::move(pruned_graph);
-  return OkStatus();
+  return Status::OK();
 }
 
 // Replace any unknown dimensions in a shape with
@@ -143,7 +142,7 @@ Status UpdatePlaceholderShape(
                             ": ", make_shape_status, ", skipping this input");
   }
 
-  // Some placeholder nodes have a mismatch between the node
+  // Some placeholder nodes have a mis-match between the node
   // attribute "shape" and a different node attribute "_output_shapes".
   // Specifically, a shape with shape.dims() == 0 could indicate either
   // a scalar or an unknown shape. In those cases, we check _output_shapes
@@ -166,7 +165,7 @@ Status UpdatePlaceholderShape(
       for (const auto& dim : output_shapes.dim()) {
         auto size = dim.size();
         if (size == -1) size = cfg.placeholder_unknown_output_shape_dim;
-        TF_RETURN_IF_ERROR(shape.AddDimWithStatus(size));
+        shape.AddDim(size);
         shape_proto.add_dim()->set_size(size);
       }
     }
@@ -198,7 +197,7 @@ Status UpdatePlaceholderShape(
   if (!shape_proto.dim().empty())
     *(node->mutable_attr()->at("shape").mutable_shape()) = shape_proto;
 
-  return OkStatus();
+  return Status::OK();
 }
 
 }  // namespace
@@ -212,13 +211,8 @@ Status RuntimeGraphOptimizer(const GraphDef& graph_def_arg,
   // in order to get the correct session options and environment, and performing
   // the correct optimizations.
 
-  // Return input as is if no graph-modifying config is set.
-  if (!cfg.apply_optimizations && !cfg.inline_functions &&
-      !cfg.erase_noinline_attributes) {
-    if (output_graph_def != &graph_def_arg) {
-      *output_graph_def = graph_def_arg;
-    }
-    return OkStatus();
+  if (!cfg.apply_optimizations && !cfg.erase_noinline_attributes) {
+    return Status::OK();
   }
 
   // Create a session option for a single GPU device.
@@ -245,7 +239,7 @@ Status RuntimeGraphOptimizer(const GraphDef& graph_def_arg,
   TF_RETURN_IF_ERROR(cpu_factory->CreateDevices(
       options, "/job:localhost/replica:0/task:0", &devices));
   Device* cpu_device = devices[0].get();
-  auto dvc_mgr = std::make_unique<StaticDeviceMgr>(std::move(devices));
+  std::unique_ptr<DeviceMgr> dvc_mgr(new DeviceMgr(std::move(devices)));
   FunctionLibraryDefinition function_library(OpRegistry::Global(),
                                              graph_def.library());
   Env* env = Env::Default();
@@ -262,7 +256,7 @@ Status RuntimeGraphOptimizer(const GraphDef& graph_def_arg,
 
   // Create the function library runtime.
   std::unique_ptr<ProcessFunctionLibraryRuntime> pflr(
-      new ProcessFunctionLibraryRuntime(dvc_mgr.get(), env, &options.config,
+      new ProcessFunctionLibraryRuntime(dvc_mgr.get(), env,
                                         graph_def.versions().producer(),
                                         &function_library, *optimizer_opts));
   FunctionLibraryRuntime* flr = pflr->GetFLR(cpu_device->name());
@@ -278,8 +272,7 @@ Status RuntimeGraphOptimizer(const GraphDef& graph_def_arg,
 
   // Optimize the graph.
   ::tensorflow::GraphOptimizer optimizer(*optimizer_opts);
-  optimizer.Optimize(flr, env, cpu_device, &graphptr,
-                     tensorflow::GraphOptimizer::Options());
+  optimizer.Optimize(flr, env, cpu_device, &graphptr, /*shape_map=*/nullptr);
   graphptr->ToGraphDef(output_graph_def);
 
   // The default values of attributes might have been stripped by the optimizer.
@@ -329,7 +322,7 @@ std::unique_ptr<GrapplerItem> GrapplerItemFromMetaGraphDef(
         // Define the shapes following the comment of CooSparse.
         // TODO(yuefengz): we probably want to use different dim values for the
         // three tensors of a SparseTensor.
-        int64_t dim = std::max(1, cfg.placeholder_unknown_output_shape_dim);
+        int64 dim = std::max(1, cfg.placeholder_unknown_output_shape_dim);
         TensorShape shape_1d({dim});
         TensorShape shape_2d({dim, dim});
 
@@ -481,29 +474,22 @@ std::unique_ptr<GrapplerItem> GrapplerItemFromMetaGraphDef(
       const CollectionDef& collection =
           meta_graph.collection_def().at("saved_model_assets");
       const auto& any_assets = collection.any_list().value();
-      if (!any_assets.empty()) {
-        if (std::is_base_of<protobuf::Message, AssetFileDef>()) {
-          for (const auto& any_asset : any_assets) {
-            AssetFileDef asset_file_def;
-            if (!ParseAny(any_asset, &asset_file_def, "tensorflow.AssetFileDef")
-                     .ok()) {
-              LOG(ERROR) << "Failed to parse AssetFile.";
-              continue;
-            }
-            string asset_filepath = io::JoinPath(cfg.assets_directory_override,
-                                                 asset_file_def.filename());
-            if (!FilesExist({asset_filepath}, nullptr)) {
-              LOG(ERROR) << "Can't access one or more of the asset files "
-                         << asset_filepath << ", skipping this input";
-              return nullptr;
-            }
-            asset_node_to_value[NodeName(asset_file_def.tensor_info().name())] =
-                asset_filepath;
-          }
-        } else {
-          LOG(ERROR) << "Can't parse AssetFileDef when using lite protos.";
+      for (const auto& any_asset : any_assets) {
+        AssetFileDef asset_file_def;
+        if (!ParseAny(any_asset, &asset_file_def, "tensorflow.AssetFileDef")
+                 .ok()) {
+          LOG(ERROR) << "Failed to parse AssetFile.";
+          continue;
+        }
+        string asset_filepath = io::JoinPath(cfg.assets_directory_override,
+                                             asset_file_def.filename());
+        if (!FilesExist({asset_filepath}, nullptr)) {
+          LOG(ERROR) << "Can't access one or more of the asset files "
+                     << asset_filepath << ", skipping this input";
           return nullptr;
         }
+        asset_node_to_value[NodeName(asset_file_def.tensor_info().name())] =
+            asset_filepath;
       }
     }
   } else if (meta_graph.collection_def().count("asset_filepaths") > 0) {
@@ -621,7 +607,7 @@ std::unique_ptr<GrapplerItem> GrapplerItemFromMetaGraphDef(
       0, true);
   if (!attr_status.ok()) {
     LOG(ERROR) << "Failed to instantiate default attribute values: "
-               << attr_status.message();
+               << attr_status.error_message();
     return nullptr;
   }
 
@@ -641,7 +627,7 @@ std::unique_ptr<GrapplerItem> GrapplerItemFromMetaGraphDef(
     VLOG(1) << "Pruning graph...";
     auto status = PruneGraph(new_item.get());
     if (!status.ok()) {
-      LOG(ERROR) << "Pruning failed: " << status.message();
+      LOG(ERROR) << "Pruning failed: " << status.error_message();
       return nullptr;
     }
     VLOG(1) << "Number of nodes in graph after pruning: "

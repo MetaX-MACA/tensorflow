@@ -15,14 +15,14 @@
 """TensorArray: a dynamically sized array of Tensors."""
 # Mixture of pep8 and non-pep8 names, so disable pylint bad-name
 # pylint: disable=g-bad-name
-import contextlib
+from __future__ import absolute_import
+from __future__ import division
+from __future__ import print_function
 
+import contextlib
 import traceback
 import weakref
 
-import numpy as np
-
-from tensorflow.core.protobuf import struct_pb2
 from tensorflow.python.eager import context
 from tensorflow.python.framework import constant_op
 from tensorflow.python.framework import dtypes
@@ -32,16 +32,13 @@ from tensorflow.python.framework import tensor_shape
 from tensorflow.python.framework import tensor_spec
 from tensorflow.python.framework import tensor_util
 from tensorflow.python.framework import type_spec
-from tensorflow.python.framework import type_spec_registry
 from tensorflow.python.ops import array_ops
-from tensorflow.python.ops import array_ops_stack
 from tensorflow.python.ops import control_flow_util
 from tensorflow.python.ops import gen_control_flow_ops
 from tensorflow.python.ops import gen_data_flow_ops
 from tensorflow.python.ops import list_ops
 from tensorflow.python.ops import math_ops
 from tensorflow.python.platform import tf_logging as logging
-from tensorflow.python.saved_model import nested_structure_coder
 from tensorflow.python.util import tf_should_use
 from tensorflow.python.util.tf_export import tf_export
 
@@ -49,8 +46,9 @@ from tensorflow.python.util.tf_export import tf_export
 # _GraphTensorArray accesses many of the hidden generated ops, but is in
 # fact built to wrap these methods.
 # pylint: disable=protected-access
-class _GraphTensorArray:
-  """Graph-mode implementation of TensorArray."""
+class _GraphTensorArray(object):
+  """Graph-mode implementation of TensorArray.
+  """
 
   def __init__(self,
                dtype,
@@ -82,16 +80,16 @@ class _GraphTensorArray:
         is set, tensor_array_name should be None. Only supported in graph mode.
       flow: (optional) A float `Tensor` scalar coming from an existing
         `TensorArray.flow`. Only supported in graph mode.
-      infer_shape: (optional, default: True) If True, shape inference is
-        enabled.  In this case, all elements must have the same shape.
+      infer_shape: (optional, default: True) If True, shape inference
+        is enabled.  In this case, all elements must have the same shape.
       element_shape: (optional, default: None) A `TensorShape` object specifying
-        the shape constraints of each of the elements of the TensorArray. Need
-        not be fully defined.
+        the shape constraints of each of the elements of the TensorArray.
+        Need not be fully defined.
       colocate_with_first_write_call: If `True`, the TensorArray will be
         colocated on the same device as the Tensor used on its first write
         (write operations include `write`, `unstack`, and `split`).  If `False`,
-        the TensorArray will be placed on the device determined by the device
-        context available during its initialization.
+        the TensorArray will be placed on the device determined by the
+        device context available during its initialization.
       name: A name for the operation (optional).
 
     Raises:
@@ -100,30 +98,23 @@ class _GraphTensorArray:
     """
     if handle is not None and tensor_array_name:
       raise ValueError(
-          "Cannot provide both `handle` and `tensor_array_name` arguments at "
-          "the same time.")
+          "Cannot construct with both handle and tensor_array_name")
     if handle is not None and not isinstance(handle, ops.Tensor):
-      raise TypeError(
-          f"Expected `handle` to be a Tensor, but got `{handle}` of type "
-          f"`{type(handle)}` instead.")
+      raise TypeError("Handle must be a Tensor")
     if handle is None and size is None:
-      raise ValueError(
-          "Argument `size` must be provided if handle is not provided.")
+      raise ValueError("Size must be provided if handle is not provided")
     if handle is not None and size is not None:
-      raise ValueError("Cannot provide both a `handle` and `size` arguments "
-                       "at the same time.")
+      raise ValueError("Cannot provide both a handle and size "
+                       "at the same time")
     if handle is not None and element_shape is not None:
-      raise ValueError(
-          "Cannot provide both `handle` and `element_shape` arguments "
-          "at the same time.")
+      raise ValueError("Cannot provide both a handle and element_shape "
+                       "at the same time")
     if handle is not None and dynamic_size is not None:
-      raise ValueError(
-          "Cannot provide both `handle` and `dynamic_size` arguments "
-          "at the same time.")
+      raise ValueError("Cannot provide both a handle and dynamic_size "
+                       "at the same time")
     if handle is not None and clear_after_read is not None:
-      raise ValueError(
-          "Cannot provide both `handle` and `clear_after_read` arguments "
-          "at the same time.")
+      raise ValueError("Cannot provide both a handle and clear_after_read "
+                       "at the same time")
 
     if clear_after_read is None:
       clear_after_read = True
@@ -145,7 +136,6 @@ class _GraphTensorArray:
     # shape equality.
     self._element_shape = [tensor_shape.as_shape(element_shape)]
     self._infer_shape = infer_shape
-    self._size = size
     with ops.name_scope(name, "TensorArray", [handle, size, flow]) as scope:
       if handle is not None:
         self._handle = handle
@@ -167,7 +157,6 @@ class _GraphTensorArray:
               clear_after_read=clear_after_read,
               tensor_array_name=tensor_array_name,
               name=scope)
-
         if colocate_with_first_write_call:
           with ops.device(None), ops.colocate_with(None, ignore_existing=True):
             self._handle, self._flow = create()
@@ -269,6 +258,7 @@ class _GraphTensorArray:
       value.set_shape(self._element_shape[0].dims)
     return value
 
+  @tf_should_use.should_use_result
   def write(self, index, value, name=None):
     """See TensorArray."""
     with ops.name_scope(name, "TensorArrayWrite", [self._handle, index, value]):
@@ -290,12 +280,7 @@ class _GraphTensorArray:
     """See TensorArray."""
     with ops.colocate_with(self._handle):
       with ops.name_scope(name, "TensorArrayStack", [self._handle]):
-        value = self.gather(math_ops.range(0, self.size()), name=name)
-        if (self.element_shape and not self._dynamic_size and
-            self._size is not None):
-          value.set_shape([tensor_util.constant_value(self._size)] +
-                          self.element_shape.dims)
-        return value
+        return self.gather(math_ops.range(0, self.size()), name=name)
 
   def gather(self, indices, name=None):
     """See TensorArray."""
@@ -323,12 +308,7 @@ class _GraphTensorArray:
         name=name,
         element_shape_except0=self.element_shape[1:])
     if self.element_shape:
-      dim0 = None
-      if self._infer_shape:
-        size = tensor_util.constant_value(self.size())
-        if size is not None and self.element_shape[0] is not None:
-          dim0 = size * self.element_shape[0]
-      value.set_shape([dim0] + self.element_shape.dims[1:])
+      value.set_shape([None] + self.element_shape.dims[1:])
     return value
 
   @tf_should_use.should_use_result
@@ -372,8 +352,8 @@ class _GraphTensorArray:
           if value.shape.dims is not None and clengths is not None:
             if clengths.shape and clengths.max() == clengths.min():
               self._check_element_shape(
-                  tensor_shape.TensorShape([clengths[0]
-                                           ]).concatenate(value.shape[1:]))
+                  tensor_shape.TensorShape([clengths[0]]).concatenate(
+                      value.shape[1:]))
         flow_out = gen_data_flow_ops.tensor_array_split_v3(
             handle=self._handle,
             value=value,
@@ -384,11 +364,8 @@ class _GraphTensorArray:
 
   def size(self, name=None):
     """See TensorArray."""
-    if not self._dynamic_size and self._size is not None:
-      return ops.convert_to_tensor(self._size, dtype=dtypes.int32)
-    else:
-      return gen_data_flow_ops.tensor_array_size_v3(
-          handle=self._handle, flow_in=self.flow, name=name)
+    return gen_data_flow_ops.tensor_array_size_v3(
+        handle=self._handle, flow_in=self.flow, name=name)
 
   @tf_should_use.should_use_result
   def close(self, name=None):
@@ -397,7 +374,7 @@ class _GraphTensorArray:
         handle=self._handle, name=name)
 
 
-class _GraphTensorArrayV2:
+class _GraphTensorArrayV2(object):
   """Graph-mode implementation of TensorArray backed by TensorLists.
 
   The backing tensor of this TensorArray is a TensorList variant tensor which is
@@ -449,23 +426,18 @@ class _GraphTensorArrayV2:
     del colocate_with_first_write_call
 
     self._dynamic_size = dynamic_size
-    self._size = size
 
     if (flow is not None and
         (not isinstance(flow, ops.Tensor) or flow.dtype != dtypes.variant)):
-      raise TypeError(
-          f"Expected `flow` to be a variant tensor, but received `{flow.dtype}` "
-          f"instead.")
+      raise TypeError("flow must be a variant tensor")
     if flow is None and size is None:
-      raise ValueError("Argument `size` must be provided if argument `flow` "
-                       "is not provided.")
+      raise ValueError("Size must be provided if flow is not provided")
     if flow is not None and size is not None:
-      raise ValueError("Cannot provide both `flow` and `size` arguments "
-                       "at the same time.")
+      raise ValueError("Cannot provide both a flow and size "
+                       "at the same time")
     if flow is not None and element_shape is not None:
-      raise ValueError(
-          "Cannot provide both `flow` and `element_shape` arguments"
-          "at the same time.")
+      raise ValueError("Cannot provide both a flow and element_shape "
+                       "at the same time")
 
     self._dtype = dtypes.as_dtype(dtype).base_dtype
 
@@ -543,6 +515,7 @@ class _GraphTensorArrayV2:
           name=name)
       return value
 
+  @tf_should_use.should_use_result
   def write(self, index, value, name=None):
     """See TensorArray."""
     with ops.name_scope(name, "TensorArrayV2Write", [self._flow, index, value]):
@@ -562,15 +535,9 @@ class _GraphTensorArrayV2:
   def stack(self, name=None):
     """See TensorArray."""
     with ops.name_scope(name, "TensorArrayV2Stack", [self._flow]):
-      # TODO(b/139941163): remove constant_value after changing num_elements to regular input
-      if not self._dynamic_size and self._size is not None:
-        ta_size = tensor_util.constant_value(self._size)
-      else:
-        ta_size = -1
       value = list_ops.tensor_list_stack(
           input_handle=self._flow,
           element_dtype=self._dtype,
-          num_elements=ta_size,
           element_shape=self.element_shape)
       return value
 
@@ -622,9 +589,7 @@ class _GraphTensorArrayV2:
       _check_dtypes(value, self._dtype)
       self._check_element_shape(value.shape[1:])
       flow_out = list_ops.tensor_list_scatter(
-          tensor=value,
-          indices=indices,
-          element_shape=self.element_shape,
+          tensor=value, indices=indices, element_shape=self.element_shape,
           input_handle=self._flow)
       return build_ta_with_new_flow(self, flow_out)
 
@@ -642,8 +607,8 @@ class _GraphTensorArrayV2:
         if value.shape.dims is not None and clengths is not None:
           if clengths.shape and clengths.max() == clengths.min():
             self._check_element_shape(
-                tensor_shape.TensorShape([clengths[0]
-                                         ]).concatenate(value.shape[1:]))
+                tensor_shape.TensorShape([clengths[0]]).concatenate(
+                    value.shape[1:]))
       flow_out = list_ops.tensor_list_split(
           tensor=value,
           lengths=lengths_64,
@@ -653,21 +618,19 @@ class _GraphTensorArrayV2:
 
   def size(self, name=None):
     """See TensorArray."""
-    if not self._dynamic_size and self._size is not None:
-      return ops.convert_to_tensor(self._size, dtype=dtypes.int32)
-    else:
-      return list_ops.tensor_list_length(input_handle=self._flow, name=name)
+    return list_ops.tensor_list_length(input_handle=self._flow, name=name)
 
+  @tf_should_use.should_use_result
   def close(self, name=None):
     """See TensorArray."""
     return gen_control_flow_ops.no_op(name=name)
 
-
 # pylint: enable=protected-access
 
 
-class _EagerTensorArray:
-  """Eager-compatible implementation of TensorArray."""
+class _EagerTensorArray(object):
+  """Eager-compatible implementation of TensorArray.
+  """
 
   def __init__(self,
                dtype,
@@ -727,8 +690,8 @@ class _EagerTensorArray:
 
     self._dtype = dtypes.as_dtype(dtype).base_dtype
     self._dynamic_size = dynamic_size or False
-    self._clear_after_read = (True
-                              if clear_after_read is None else clear_after_read)
+    self._clear_after_read = (
+        True if clear_after_read is None else clear_after_read)
     self._previously_read_indices = []
 
     if isinstance(size, ops.EagerTensor):
@@ -777,7 +740,7 @@ class _EagerTensorArray:
 
     if index >= len(self._tensor_array):
       raise errors_impl.OutOfRangeError(
-          None, None, "Tried to read from index %d but array size is: %d " %
+          None, None, "Tried to read from index %d but array size is: %d" %
           (index, len(self._tensor_array)))
 
     tensor = self._tensor_array[index]
@@ -823,8 +786,8 @@ class _EagerTensorArray:
         raise errors_impl.OutOfRangeError(
             None, None,
             "Tried to write to index %d but array is not resizeable and size "
-            "is: %d " % (index, size))
-      self._tensor_array.extend(None for _ in range(index - size + 1))
+            "is: %d" % (index, size))
+      self._tensor_array.extend([None for _ in range(index - size + 1)])
 
     if not isinstance(value, ops.EagerTensor):
       # TODO(b/129870929): Fix after all callers provide proper init dtype.
@@ -834,7 +797,7 @@ class _EagerTensorArray:
     if self._dtype != value.dtype:
       raise errors_impl.InvalidArgumentError(
           None, None,
-          "TensorArray dtype is %s but Op is trying to write dtype %s " %
+          "TensorArray dtype is %s but Op is trying to write dtype %s" %
           (self._dtype.name, value.dtype.name))
 
     if not self._element_shape.is_compatible_with(value.shape):
@@ -864,27 +827,22 @@ class _EagerTensorArray:
     if self._tensor_array:
       for ix in range(len(self._tensor_array)):
         self._maybe_zero(ix)
-    if not self._tensor_array and self._element_shape.is_fully_defined():
-      return ops.convert_to_tensor(
-          np.ndarray([0] + self._element_shape), name=name, dtype=self._dtype)
-    else:
-      return ops.convert_to_tensor(
-          self._tensor_array, name=name, dtype=self._dtype)
+    return ops.convert_to_tensor(
+        self._tensor_array, name=name, dtype=self._dtype)
 
   def gather(self, indices, name=None):
     """See TensorArray."""
     del name  # not meaningful when executing eagerly.
     if isinstance(indices, ops.EagerTensor):
       indices = indices.numpy()
-    return array_ops_stack.stack([self._maybe_zero(i) for i in indices])
+    return array_ops.stack([self._maybe_zero(i) for i in indices])
 
   def concat(self, name=None):
     """See TensorArray."""
     try:
       return array_ops.concat(
           [self._maybe_zero(ix) for ix in range(len(self._tensor_array))],
-          0,
-          name=name)
+          0, name=name)
     except errors_impl.OpError:
       # Reproduce a subset of the error-handling for graph-mode TensorArrays.
       shapes = [t.shape for t in self._tensor_array]
@@ -899,10 +857,10 @@ class _EagerTensorArray:
 
   def unstack(self, value, name=None):
     """See TensorArray."""
-    tensors = array_ops_stack.unstack(value, name=name)
+    tensors = array_ops.unstack(value, name=name)
     if len(tensors) > len(self._tensor_array) and not self._dynamic_size:
       raise ValueError(
-          "Cannot unstack %d tensors into a TensorArray of static size %d " %
+          "Cannot unstack %d tensors into a TensorArray of static size %d" %
           (len(tensors), len(self._tensor_array)))
     self._tensor_array = tensors
     return self.parent()
@@ -912,7 +870,7 @@ class _EagerTensorArray:
     del name  # not meaningful when executing eagerly.
     if isinstance(indices, ops.EagerTensor):
       indices = indices.numpy()
-    for index, val in zip(indices, array_ops_stack.unstack(value)):
+    for index, val in zip(indices, array_ops.unstack(value)):
       self._write(index, val)  # pylint: disable=protected-access
     return self.parent()
 
@@ -926,12 +884,12 @@ class _EagerTensorArray:
     sum_lengths = math_ops.reduce_sum(lengths)
     if lengths.shape.ndims != 1:
       raise errors_impl.InvalidArgumentError(
-          None, None, "Expected lengths to be a vector, received shape: %s " %
+          None, None, "Expected lengths to be a vector, received shape: %s" %
           lengths.shape.as_list())
     elif value.shape.ndims == 0:
       raise errors_impl.InvalidArgumentError(
           None, None, "Expected value to be at least a vector, "
-          "but received shape: %s " % value.shape.as_list())
+          "but received shape: %s" % value.shape.as_list())
     elif sum_lengths.numpy() != value.shape.as_list()[0]:
       raise errors_impl.InvalidArgumentError(
           None, None, "Expected sum of lengths to be equal to "
@@ -942,8 +900,8 @@ class _EagerTensorArray:
       raise errors_impl.InvalidArgumentError(
           None, None, "TensorArray's size is not equal to the size of "
           "lengths (%d vs. %d), and the TensorArray is not marked as "
-          "dynamically resizeable." %
-          (len(self._tensor_array), lengths.shape[0]))
+          "dynamically resizeable" % (len(self._tensor_array),
+                                      lengths.shape[0]))
     else:
       self._tensor_array = array_ops.split(value, lengths, name=name)
       return self.parent()
@@ -961,68 +919,13 @@ class _EagerTensorArray:
 # TensorArray is designed to hide an underlying implementation object
 # and as such accesses many of that object's hidden fields.
 # pylint: disable=protected-access
-# pylint:disable=line-too-long
 @tf_export("TensorArray")
-class TensorArray:
-  """Class wrapping dynamic-sized, per-time-step, Tensor arrays.
+class TensorArray(object):
+  """Class wrapping dynamic-sized, per-time-step, write-once Tensor arrays.
 
   This class is meant to be used with dynamic iteration primitives such as
   `while_loop` and `map_fn`.  It supports gradient back-propagation via special
   "flow" control flow dependencies.
-
-  Note that although the array can be read multiple times and positions can be
-  overwritten, behavior may be undefined when storing multiple references to
-  the same array and clear_after_read is False. In particular, avoid using
-  methods like concat() to convert an intermediate TensorArray to a Tensor,
-  then further modifying the TensorArray, particularly if you need to backprop
-  through it later.
-
-  Example 1: Plain reading and writing.
-
-  >>> ta = tf.TensorArray(tf.float32, size=0, dynamic_size=True, clear_after_read=False)
-  >>> ta = ta.write(0, 10)
-  >>> ta = ta.write(1, 20)
-  >>> ta = ta.write(2, 30)
-  >>>
-  >>> ta.read(0)
-  <tf.Tensor: shape=(), dtype=float32, numpy=10.0>
-  >>> ta.read(1)
-  <tf.Tensor: shape=(), dtype=float32, numpy=20.0>
-  >>> ta.read(2)
-  <tf.Tensor: shape=(), dtype=float32, numpy=30.0>
-  >>> ta.stack()
-  <tf.Tensor: shape=(3,), dtype=float32, numpy=array([10., 20., 30.],
-  dtype=float32)>
-
-  Example 2: Fibonacci sequence algorithm that writes in a loop then returns.
-
-  >>> @tf.function
-  ... def fibonacci(n):
-  ...   ta = tf.TensorArray(tf.float32, size=0, dynamic_size=True)
-  ...   ta = ta.unstack([0., 1.])
-  ...
-  ...   for i in range(2, n):
-  ...     ta = ta.write(i, ta.read(i - 1) + ta.read(i - 2))
-  ...
-  ...   return ta.stack()
-  >>>
-  >>> fibonacci(7)
-  <tf.Tensor: shape=(7,), dtype=float32,
-  numpy=array([0., 1., 1., 2., 3., 5., 8.], dtype=float32)>
-
-  Example 3: A simple loop interacting with a `tf.Variable`.
-
-  >>> v = tf.Variable(1)
-  >>> @tf.function
-  ... def f(x):
-  ...   ta = tf.TensorArray(tf.int32, size=0, dynamic_size=True)
-  ...   for i in tf.range(x):
-  ...     v.assign_add(i)
-  ...     ta = ta.write(i, v)
-  ...   return ta.stack()
-  >>> f(5)
-  <tf.Tensor: shape=(5,), dtype=int32, numpy=array([ 1,  2,  4,  7, 11],
-  dtype=int32)>
   """
 
   def __init__(self,
@@ -1062,16 +965,16 @@ class TensorArray:
         is set, tensor_array_name should be None. Only supported in graph mode.
       flow: (optional) A float `Tensor` scalar coming from an existing
         `TensorArray.flow`. Only supported in graph mode.
-      infer_shape: (optional, default: True) If True, shape inference is
-        enabled.  In this case, all elements must have the same shape.
+      infer_shape: (optional, default: True) If True, shape inference
+        is enabled.  In this case, all elements must have the same shape.
       element_shape: (optional, default: None) A `TensorShape` object specifying
-        the shape constraints of each of the elements of the TensorArray. Need
-        not be fully defined.
+        the shape constraints of each of the elements of the TensorArray.
+        Need not be fully defined.
       colocate_with_first_write_call: If `True`, the TensorArray will be
         colocated on the same device as the Tensor used on its first write
         (write operations include `write`, `unstack`, and `split`).  If `False`,
-        the TensorArray will be placed on the device determined by the device
-        context available during its initialization.
+        the TensorArray will be placed on the device determined by the
+        device context available during its initialization.
       name: A name for the operation (optional).
 
     Raises:
@@ -1144,7 +1047,7 @@ class TensorArray:
     Returns:
       A new TensorArray object with flow that ensures the control dependencies
       from the contexts will become control dependencies for writes, reads, etc.
-      Use this object for all subsequent operations.
+      Use this object all for subsequent operations.
     """
     return self._implementation.identity()
 
@@ -1163,7 +1066,6 @@ class TensorArray:
     """
     return self._implementation.read(index, name=name)
 
-  @tf_should_use.should_use_result(warn_in_eager=True)
   def write(self, index, value, name=None):
     """Write `value` into index `index` of the TensorArray.
 
@@ -1174,7 +1076,7 @@ class TensorArray:
 
     Returns:
       A new TensorArray object with flow that ensures the write occurs.
-      Use this object for all subsequent operations.
+      Use this object all for subsequent operations.
 
     Raises:
       ValueError: if there are more writers than specified.
@@ -1186,20 +1088,6 @@ class TensorArray:
 
     All of the values must have been written and their shapes must all match.
     If input shapes have rank-`R`, then output shape will have rank-`(R+1)`.
-
-    For example:
-
-
-    >>> ta = tf.TensorArray(tf.int32, size=3)
-    >>> ta = ta.write(0, tf.constant([1, 2]))
-    >>> ta = ta.write(1, tf.constant([3, 4]))
-    >>> ta = ta.write(2, tf.constant([5, 6]))
-    >>> ta.stack()
-    <tf.Tensor: shape=(3, 2), dtype=int32, numpy=
-    array([[1, 2],
-           [3, 4],
-           [5, 6]], dtype=int32)>
-
 
     Args:
       name: A name for the operation (optional).
@@ -1216,8 +1104,8 @@ class TensorArray:
     must all match.
 
     Args:
-      indices: A `1-D` `Tensor` taking values in `[0, max_value)`.  If the
-        `TensorArray` is not dynamic, `max_value=size()`.
+      indices: A `1-D` `Tensor` taking values in `[0, max_value)`.  If
+        the `TensorArray` is not dynamic, `max_value=size()`.
       name: A name for the operation (optional).
 
     Returns:
@@ -1253,7 +1141,7 @@ class TensorArray:
 
     Returns:
       A new TensorArray object with flow that ensures the unstack occurs.
-      Use this object for all subsequent operations.
+      Use this object all for subsequent operations.
 
     Raises:
       ValueError: if the shape inference fails.
@@ -1265,14 +1153,14 @@ class TensorArray:
     """Scatter the values of a `Tensor` in specific indices of a `TensorArray`.
 
     Args:
-      indices: A `1-D` `Tensor` taking values in `[0, max_value)`.  If the
-        `TensorArray` is not dynamic, `max_value=size()`.
+      indices: A `1-D` `Tensor` taking values in `[0, max_value)`.  If
+        the `TensorArray` is not dynamic, `max_value=size()`.
       value: (N+1)-D.  Tensor of type `dtype`.  The Tensor to unpack.
       name: A name for the operation (optional).
 
     Returns:
       A new TensorArray object with flow that ensures the scatter occurs.
-      Use this object for all subsequent operations.
+      Use this object all for subsequent operations.
 
     Raises:
       ValueError: if the shape inference fails.
@@ -1285,13 +1173,13 @@ class TensorArray:
 
     Args:
       value: (N+1)-D.  Tensor of type `dtype`.  The Tensor to split.
-      lengths: 1-D.  int32 vector with the lengths to use when splitting `value`
-        along its first dimension.
+      lengths: 1-D.  int32 vector with the lengths to use when splitting
+        `value` along its first dimension.
       name: A name for the operation (optional).
 
     Returns:
       A new TensorArray object with flow that ensures the split occurs.
-      Use this object for all subsequent operations.
+      Use this object all for subsequent operations.
 
     Raises:
       ValueError: if the shape inference fails.
@@ -1312,7 +1200,8 @@ def build_ta_with_new_flow(old_ta, flow):
   """Builds a TensorArray with a new `flow` tensor."""
   # Sometimes we get old_ta as the implementation, sometimes it's the
   # TensorArray wrapper object.
-  impl = (old_ta._implementation if isinstance(old_ta, TensorArray) else old_ta)
+  impl = (old_ta._implementation if isinstance(old_ta, TensorArray)
+          else old_ta)
 
   if not context.executing_eagerly():
     if (not isinstance(impl, _GraphTensorArrayV2) and
@@ -1333,26 +1222,24 @@ def build_ta_with_new_flow(old_ta, flow):
       colocate_with_first_write_call=impl._colocate_with_first_write_call)
   new_impl = new_ta._implementation
   new_impl._dynamic_size = impl._dynamic_size
-  new_impl._size = impl._size
   new_impl._colocate_with = impl._colocate_with
   new_impl._element_shape = impl._element_shape  # Share _element_shape.
   return new_ta
-
 
 # pylint: enable=protected-access
 
 
 def _check_dtypes(value, dtype):
   if value.dtype != dtype:
-    logging.error("Error: Input value {} has dtype {}, but expected dtype {}.  "
-                  "This leads to undefined behavior and will be an error "
-                  "in future versions of TensorFlow.  Traceback:\n{}".format(
-                      value, str(value.dtype), str(dtype),
-                      "".join(traceback.format_stack())))
+    logging.error(
+        "Error: Input value {} has dtype {}, but expected dtype {}.  "
+        "This leads to undefined behavior and will be an error "
+        "in future versions of TensorFlow.  Traceback:\n{}".format(
+            value, str(value.dtype), str(dtype),
+            "".join(traceback.format_stack())))
 
 
 @tf_export("TensorArraySpec")
-@type_spec_registry.register("tf.TensorArraySpec")
 class TensorArraySpec(type_spec.TypeSpec):
   """Type specification for a `tf.TensorArray`."""
 
@@ -1360,11 +1247,8 @@ class TensorArraySpec(type_spec.TypeSpec):
 
   value_type = property(lambda self: TensorArray)
 
-  def __init__(self,
-               element_shape=None,
-               dtype=dtypes.float32,
-               dynamic_size=False,
-               infer_shape=True):
+  def __init__(self, element_shape=None, dtype=dtypes.float32,
+               dynamic_size=False, infer_shape=True):
     """Constructs a type specification for a `tf.TensorArray`.
 
     Args:
@@ -1378,41 +1262,6 @@ class TensorArraySpec(type_spec.TypeSpec):
     self._dynamic_size = dynamic_size
     self._infer_shape = infer_shape
 
-  def is_subtype_of(self, other):
-    # pylint: disable=protected-access
-    return (isinstance(other, TensorArraySpec) and
-            self._dtype == other._dtype and
-            self._dynamic_size == other._dynamic_size)
-
-  def most_specific_common_supertype(self, others):
-    """Returns the most specific supertype of `self` and `others`.
-
-    Args:
-      others: A Sequence of `TypeSpec`.
-
-    Returns `None` if a supertype does not exist.
-    """
-    # pylint: disable=protected-access
-    if not all(isinstance(other, TensorArraySpec) for other in others):
-      return False
-
-    common_shape = self._element_shape.most_specific_common_supertype(
-        other._element_shape for other in others)
-    if common_shape is None:
-      return None
-
-    if not all(self._dtype == other._dtype for other in others):
-      return None
-
-    if not all(self._dynamic_size == other._dynamic_size for other in others):
-      return None
-
-    infer_shape = self._infer_shape and all(
-        other._infer_shape for other in others)
-
-    return TensorArraySpec(common_shape, self._dtype, self._dynamic_size,
-                           infer_shape)
-
   def is_compatible_with(self, other):
     # pylint: disable=protected-access
     if not isinstance(other, type_spec.TypeSpec):
@@ -1424,6 +1273,16 @@ class TensorArraySpec(type_spec.TypeSpec):
             self._element_shape.is_compatible_with(other._element_shape) and
             self._dynamic_size == other._dynamic_size)
 
+  def most_specific_compatible_type(self, other):
+    # pylint: disable=protected-access
+    if not self.is_compatible_with(other):
+      raise ValueError("Types are not compatible")
+    infer_shape = self._infer_shape and other._infer_shape
+    return TensorArraySpec(
+        self._element_shape.most_specific_compatible_shape(
+            other._element_shape),
+        self._dtype, self._dynamic_size, infer_shape)
+
   def _serialize(self):
     return (self._element_shape, self._dtype, self._dynamic_size,
             self._infer_shape)
@@ -1434,8 +1293,8 @@ class TensorArraySpec(type_spec.TypeSpec):
 
   def _to_components(self, value):
     if not isinstance(value, TensorArray):
-      raise TypeError("Expected value to be a TensorArray, but got: `{}`".format(
-          type(value)))
+      raise TypeError("value must be a TensorArray, but saw: {}"
+                      .format(type(value)))
     if value.flow is not None and value.flow.dtype == dtypes.variant:
       return [value.flow]
     else:
@@ -1461,8 +1320,8 @@ class TensorArraySpec(type_spec.TypeSpec):
   @staticmethod
   def from_value(value):
     if not isinstance(value, TensorArray):
-      raise TypeError("Expected value to be a TensorArray, but got: `{}`".format(
-          type(value)))
+      raise TypeError("Expected value to be a TensorArray, but saw: {}".
+                      format(type(value)))
 
     return TensorArraySpec(
         dtype=value.dtype,
@@ -1480,13 +1339,6 @@ class TensorArraySpec(type_spec.TypeSpec):
 
   def _to_legacy_output_classes(self):
     return TensorArray
-
-
-nested_structure_coder.register_codec(
-    nested_structure_coder.BuiltInTypeSpecCodec(
-        TensorArraySpec, struct_pb2.TypeSpecProto.TENSOR_ARRAY_SPEC
-    )
-)
 
 
 # Register the TypeSpec for TensorArray.  If TensorArray is updated to be a

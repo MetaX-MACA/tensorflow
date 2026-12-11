@@ -16,69 +16,38 @@ limitations under the License.
 #ifndef TENSORFLOW_COMPILER_XLA_PYTHON_TYPES_H_
 #define TENSORFLOW_COMPILER_XLA_PYTHON_TYPES_H_
 
-#include <algorithm>
 #include <memory>
-#include <optional>
-#include <string>
 #include <vector>
 
-#include "absl/container/inlined_vector.h"
-#include "pybind11/numpy.h"  // from @pybind11
-#include "pybind11/pybind11.h"  // from @pybind11
-#include "pybind11/pytypes.h"  // from @pybind11
-#include "pybind11/stl.h"  // from @pybind11
-#include "pybind11_abseil/absl_casters.h"  // from @pybind11_abseil
+#include "absl/types/optional.h"
+#include "include/pybind11/numpy.h"
+#include "include/pybind11/pybind11.h"
+#include "include/pybind11/stl.h"
 #include "tensorflow/compiler/xla/literal.h"
 #include "tensorflow/compiler/xla/shape.h"
 #include "tensorflow/compiler/xla/status.h"
 #include "tensorflow/compiler/xla/statusor.h"
 #include "tensorflow/compiler/xla/types.h"
 #include "tensorflow/compiler/xla/xla_data.pb.h"
-#include "tensorflow/tsl/platform/protobuf.h"
+#include "tensorflow/core/platform/protobuf.h"
 
 namespace xla {
+
+// Helper that converts a failing StatusOr to an exception.
+// For use only inside pybind11 code.
+template <typename T>
+T ValueOrThrow(StatusOr<T> v) {
+  if (!v.ok()) {
+    throw std::runtime_error(v.status().ToString());
+  }
+  return v.ConsumeValueOrDie();
+}
 
 // Converts a NumPy dtype to a PrimitiveType.
 StatusOr<PrimitiveType> DtypeToPrimitiveType(const pybind11::dtype& np_type);
 
 // Converts a PrimitiveType to a Numpy dtype.
 StatusOr<pybind11::dtype> PrimitiveTypeToDtype(PrimitiveType type);
-
-// Returns a numpy-style format descriptor string for `type`.
-StatusOr<std::string> FormatDescriptorForPrimitiveType(PrimitiveType type);
-
-// Returns a numpy-style typestr for `type`, as returned by np.dtype(...).str
-StatusOr<pybind11::str> TypeDescriptorForPrimitiveType(PrimitiveType type);
-
-struct NumpyScalarTypes {
-  pybind11::object np_bool;
-  pybind11::object np_int8;
-  pybind11::object np_int16;
-  pybind11::object np_int32;
-  pybind11::object np_int64;
-  pybind11::object np_uint8;
-  pybind11::object np_uint16;
-  pybind11::object np_uint32;
-  pybind11::object np_uint64;
-  pybind11::object np_bfloat16;
-  pybind11::object np_float8_e4m3fn;
-  pybind11::object np_float8_e5m2;
-  pybind11::object np_float16;
-  pybind11::object np_float32;
-  pybind11::object np_float64;
-  pybind11::object np_complex64;
-  pybind11::object np_complex128;
-  pybind11::object np_longlong;
-  pybind11::object np_intc;
-};
-const NumpyScalarTypes& GetNumpyScalarTypes();
-
-// For S64/U64/F64/C128 types, returns the largest 32-bit equivalent.
-PrimitiveType Squash64BitTypes(PrimitiveType type);
-
-// Returns the strides for `shape`.
-std::vector<ssize_t> ByteStridesForShape(const Shape& shape);
-std::vector<int64_t> ByteStridesForShapeInt64(const Shape& shape);
 
 // Converts a literal to (possibly-nested tuples of) NumPy arrays.
 // The literal's leaf arrays are not copied; instead the NumPy arrays share
@@ -101,50 +70,13 @@ struct PythonBufferTree {
 StatusOr<PythonBufferTree> GetPythonBufferTree(
     const pybind11::object& argument);
 
-// Converts a sequence of C++ ints to a Python tuple of ints.
-// Pybind11 by default converts a std::vector<T> to a Python list;
-// we frequently want a tuple instead e.g. for shapes.
-template <typename T>
-pybind11::tuple SpanToTuple(absl::Span<T const> xs) {
-  pybind11::tuple out(xs.size());
-  for (int i = 0; i < xs.size(); ++i) {
-    out[i] = pybind11::cast(xs[i]);
-  }
-  return out;
-}
-template <>
-pybind11::tuple SpanToTuple(absl::Span<int const> xs);
-template <>
-pybind11::tuple SpanToTuple(absl::Span<int64_t const> xs);
+// Converts a sequence of int64s to a Python tuple of ints.
+// Pybind11 by default converts a std::vector<int64> to a Python list; for
+// shapes we frequently want a tuple instead.
+pybind11::tuple IntSpanToTuple(absl::Span<int64 const> xs);
 
-// Converts a Python iterable/sequence of T to std::vector<T>
-template <typename T>
-std::vector<T> IterableToVector(const pybind11::iterable& iterable) {
-  std::vector<T> output;
-  for (auto item : iterable) {
-    output.push_back(item.cast<T>());
-  }
-  return output;
-}
-template <typename T>
-std::vector<T> SequenceToVector(const pybind11::sequence& sequence) {
-  std::vector<T> output;
-  output.reserve(sequence.size());
-  for (auto item : sequence) {
-    output.push_back(item.cast<T>());
-  }
-  return output;
-}
-
-// Private helper function used in the implementation of the type caster for
-// xla::BorrowingLiteral. Converts a Python array-like object into a buffer
-// pointer and shape.
-struct CastToArrayResult {
-  pybind11::object array;  // Holds a reference to the array to keep it alive.
-  const char* buf_ptr;
-  xla::Shape shape;
-};
-std::optional<CastToArrayResult> CastToArray(pybind11::handle h);
+// Converts a Python sequence of integers to a std::vector<int64>
+std::vector<int64> IntSequenceToVector(const pybind11::object& sequence);
 
 }  // namespace xla
 
@@ -154,6 +86,82 @@ std::optional<CastToArrayResult> CastToArray(pybind11::handle h);
 // the exceptions are local to the binding code.
 namespace pybind11 {
 namespace detail {
+
+// When absl::optional is an alias for std::optional, the type_caster
+// specializations are provided by pybind11.
+#ifndef ABSL_HAVE_STD_OPTIONAL
+// absl::optional
+template <typename T>
+struct type_caster<absl::optional<T>> : optional_caster<absl::optional<T>> {};
+
+template <>
+struct type_caster<absl::nullopt_t> : public void_caster<absl::nullopt_t> {};
+#endif
+
+// absl::Span
+template <typename T>
+struct type_caster<absl::Span<const T>> {
+  using value_conv = make_caster<T>;
+
+  PYBIND11_TYPE_CASTER(absl::Span<const T>,
+                       _("Span[") + value_conv::name + _("]"));
+
+  // absl::Span doesn't hold ownership. We therefore need a temporary array.
+  // Pybind appears to keep type_casters alive until the callee has run.
+  std::vector<T> storage_;
+
+  bool load(handle src, bool convert) {
+    if (!isinstance<sequence>(src)) {
+      return false;
+    }
+    auto seq = reinterpret_borrow<sequence>(src);
+    storage_.clear();
+    storage_.reserve(seq.size());
+    for (auto it : seq) {
+      value_conv conv;
+      if (!conv.load(it, convert)) {
+        return false;
+      }
+      storage_.push_back(cast_op<T&&>(std::move(conv)));
+    }
+    value = absl::Span<const T>(storage_);
+    return true;
+  }
+};
+
+// Status, StatusOr. Failing statuses become Python exceptions; Status::OK()
+// becomes None.
+template <>
+struct type_caster<xla::Status> {
+ public:
+  PYBIND11_TYPE_CASTER(xla::Status, _("Status"));
+
+  static handle cast(xla::Status src, return_value_policy /* policy */,
+                     handle /* parent */) {
+    if (!src.ok()) {
+      throw std::runtime_error(src.ToString());
+    }
+    return none().inc_ref();
+  }
+};
+
+template <typename T>
+struct type_caster<xla::StatusOr<T>> {
+ public:
+  using value_conv = make_caster<T>;
+
+  PYBIND11_TYPE_CASTER(xla::StatusOr<T>,
+                       _("StatusOr[") + value_conv::name + _("]"));
+
+  static handle cast(xla::StatusOr<T> src, return_value_policy policy,
+                     handle parent) {
+    if (!src.ok()) {
+      throw std::runtime_error(src.status().ToString());
+    }
+    return value_conv::cast(std::forward<xla::StatusOr<T>>(src).ValueOrDie(),
+                            policy, parent);
+  }
+};
 
 // Literals.
 // Literal data can be passed to XLA as a NumPy array; its value can be
@@ -167,38 +175,32 @@ struct type_caster<xla::BorrowingLiteral> {
   PYBIND11_TYPE_CASTER(xla::BorrowingLiteral, _("xla::BorrowingLiteral"));
 
   // Pybind appears to keep type_casters alive until the callee has run.
-  absl::InlinedVector<pybind11::array, 1> arrays;
+  pybind11::array array;
 
-  bool load(handle input, bool) {
-    // TODO(b/79707221): support nested tuples if/when XLA adds support for
-    // nested BorrowingLiterals.
-    if (pybind11::isinstance<pybind11::tuple>(input)) {
-      pybind11::tuple tuple =
-          pybind11::reinterpret_borrow<pybind11::tuple>(input);
-      std::vector<xla::Shape> shapes;
-      std::vector<const char*> buffers;
-      arrays.reserve(tuple.size());
-      shapes.reserve(tuple.size());
-      buffers.reserve(tuple.size());
-      for (pybind11::handle entry : tuple) {
-        auto c = xla::CastToArray(entry);
-        if (!c) {
-          return false;
-        }
-        arrays.push_back(c->array);
-        buffers.push_back(c->buf_ptr);
-        shapes.push_back(c->shape);
-      }
-      value = xla::BorrowingLiteral(buffers,
-                                    xla::ShapeUtil::MakeTupleShape(shapes));
-    } else {
-      auto c = xla::CastToArray(input);
-      if (!c) {
-        return false;
-      }
-      arrays.push_back(c->array);
-      value = xla::BorrowingLiteral(c->buf_ptr, c->shape);
+  bool load(handle handle, bool) {
+    array = pybind11::array::ensure(
+        handle, pybind11::array::c_style |
+                    pybind11::detail::npy_api::NPY_ARRAY_ALIGNED_);
+    if (!array) return false;
+    pybind11::buffer_info buffer_info = array.request();
+
+    absl::InlinedVector<xla::int64, 4> dims(array.ndim());
+    for (int i = 0; i < array.ndim(); ++i) {
+      dims[i] = array.shape(i);
     }
+    auto type = xla::DtypeToPrimitiveType(array.dtype());
+    if (!type.ok()) {
+      throw std::runtime_error(type.status().ToString());
+    }
+    xla::Shape shape = xla::ShapeUtil::MakeShape(type.ValueOrDie(), dims);
+    if (buffer_info.size * buffer_info.itemsize !=
+        xla::ShapeUtil::ByteSizeOf(shape)) {
+      throw std::runtime_error(absl::StrCat(
+          "Size mismatch for buffer: ", buffer_info.size * buffer_info.itemsize,
+          " vs. ", xla::ShapeUtil::ByteSizeOf(shape)));
+    }
+    value =
+        xla::BorrowingLiteral(static_cast<const char*>(buffer_info.ptr), shape);
     return true;
   }
 };
@@ -235,32 +237,32 @@ struct type_caster<xla::ConvolutionDimensionNumbers> {
   // PyObject -> C++ conversion.
   bool load(handle handle, bool) {
     value.set_input_batch_dimension(
-        getattr(handle, "input_batch_dimension").cast<int64_t>());
+        getattr(handle, "input_batch_dimension").cast<xla::int64>());
     value.set_input_feature_dimension(
-        getattr(handle, "input_feature_dimension").cast<int64_t>());
+        getattr(handle, "input_feature_dimension").cast<xla::int64>());
     value.set_output_batch_dimension(
-        getattr(handle, "output_batch_dimension").cast<int64_t>());
+        getattr(handle, "output_batch_dimension").cast<xla::int64>());
     value.set_output_feature_dimension(
-        getattr(handle, "output_feature_dimension").cast<int64_t>());
+        getattr(handle, "output_feature_dimension").cast<xla::int64>());
     value.set_kernel_input_feature_dimension(
-        getattr(handle, "kernel_input_feature_dimension").cast<int64_t>());
+        getattr(handle, "kernel_input_feature_dimension").cast<xla::int64>());
     value.set_kernel_output_feature_dimension(
-        getattr(handle, "kernel_output_feature_dimension").cast<int64_t>());
-    std::vector<int64_t> dims;
+        getattr(handle, "kernel_output_feature_dimension").cast<xla::int64>());
+    std::vector<xla::int64> dims;
     dims = getattr(handle, "input_spatial_dimensions")
-               .cast<std::vector<int64_t>>();
+               .cast<std::vector<xla::int64>>();
     std::copy(dims.begin(), dims.end(),
-              tsl::protobuf::RepeatedFieldBackInserter(
+              tensorflow::protobuf::RepeatedFieldBackInserter(
                   value.mutable_input_spatial_dimensions()));
     dims = getattr(handle, "kernel_spatial_dimensions")
-               .cast<std::vector<int64_t>>();
+               .cast<std::vector<xla::int64>>();
     std::copy(dims.begin(), dims.end(),
-              tsl::protobuf::RepeatedFieldBackInserter(
+              tensorflow::protobuf::RepeatedFieldBackInserter(
                   value.mutable_kernel_spatial_dimensions()));
     dims = getattr(handle, "output_spatial_dimensions")
-               .cast<std::vector<int64_t>>();
+               .cast<std::vector<xla::int64>>();
     std::copy(dims.begin(), dims.end(),
-              tsl::protobuf::RepeatedFieldBackInserter(
+              tensorflow::protobuf::RepeatedFieldBackInserter(
                   value.mutable_output_spatial_dimensions()));
     return true;
   }
@@ -273,24 +275,26 @@ struct type_caster<xla::DotDimensionNumbers> {
 
   // PyObject -> C++ conversion.
   bool load(handle handle, bool) {
-    std::vector<int64_t> dims;
+    std::vector<xla::int64> dims;
     dims = getattr(handle, "lhs_contracting_dimensions")
-               .cast<std::vector<int64_t>>();
+               .cast<std::vector<xla::int64>>();
     std::copy(dims.begin(), dims.end(),
-              tsl::protobuf::RepeatedFieldBackInserter(
+              tensorflow::protobuf::RepeatedFieldBackInserter(
                   value.mutable_lhs_contracting_dimensions()));
     dims = getattr(handle, "rhs_contracting_dimensions")
-               .cast<std::vector<int64_t>>();
+               .cast<std::vector<xla::int64>>();
     std::copy(dims.begin(), dims.end(),
-              tsl::protobuf::RepeatedFieldBackInserter(
+              tensorflow::protobuf::RepeatedFieldBackInserter(
                   value.mutable_rhs_contracting_dimensions()));
-    dims = getattr(handle, "lhs_batch_dimensions").cast<std::vector<int64_t>>();
+    dims =
+        getattr(handle, "lhs_batch_dimensions").cast<std::vector<xla::int64>>();
     std::copy(dims.begin(), dims.end(),
-              tsl::protobuf::RepeatedFieldBackInserter(
+              tensorflow::protobuf::RepeatedFieldBackInserter(
                   value.mutable_lhs_batch_dimensions()));
-    dims = getattr(handle, "rhs_batch_dimensions").cast<std::vector<int64_t>>();
+    dims =
+        getattr(handle, "rhs_batch_dimensions").cast<std::vector<xla::int64>>();
     std::copy(dims.begin(), dims.end(),
-              tsl::protobuf::RepeatedFieldBackInserter(
+              tensorflow::protobuf::RepeatedFieldBackInserter(
                   value.mutable_rhs_batch_dimensions()));
     return true;
   }
@@ -304,21 +308,22 @@ struct type_caster<xla::GatherDimensionNumbers> {
 
   // PyObject -> C++ conversion.
   bool load(handle handle, bool) {
-    std::vector<int64_t> dims;
-    dims = getattr(handle, "offset_dims").cast<std::vector<int64_t>>();
-    std::copy(
-        dims.begin(), dims.end(),
-        tsl::protobuf::RepeatedFieldBackInserter(value.mutable_offset_dims()));
-    dims = getattr(handle, "collapsed_slice_dims").cast<std::vector<int64_t>>();
+    std::vector<xla::int64> dims;
+    dims = getattr(handle, "offset_dims").cast<std::vector<xla::int64>>();
     std::copy(dims.begin(), dims.end(),
-              tsl::protobuf::RepeatedFieldBackInserter(
+              tensorflow::protobuf::RepeatedFieldBackInserter(
+                  value.mutable_offset_dims()));
+    dims =
+        getattr(handle, "collapsed_slice_dims").cast<std::vector<xla::int64>>();
+    std::copy(dims.begin(), dims.end(),
+              tensorflow::protobuf::RepeatedFieldBackInserter(
                   value.mutable_collapsed_slice_dims()));
-    dims = getattr(handle, "start_index_map").cast<std::vector<int64_t>>();
+    dims = getattr(handle, "start_index_map").cast<std::vector<xla::int64>>();
     std::copy(dims.begin(), dims.end(),
-              tsl::protobuf::RepeatedFieldBackInserter(
+              tensorflow::protobuf::RepeatedFieldBackInserter(
                   value.mutable_start_index_map()));
     value.set_index_vector_dim(
-        getattr(handle, "index_vector_dim").cast<int64_t>());
+        getattr(handle, "index_vector_dim").cast<xla::int64>());
     return true;
   }
 };
@@ -331,22 +336,24 @@ struct type_caster<xla::ScatterDimensionNumbers> {
 
   // PyObject -> C++ conversion.
   bool load(handle handle, bool) {
-    std::vector<int64_t> dims;
-    dims = getattr(handle, "update_window_dims").cast<std::vector<int64_t>>();
+    std::vector<xla::int64> dims;
+    dims =
+        getattr(handle, "update_window_dims").cast<std::vector<xla::int64>>();
     std::copy(dims.begin(), dims.end(),
-              tsl::protobuf::RepeatedFieldBackInserter(
+              tensorflow::protobuf::RepeatedFieldBackInserter(
                   value.mutable_update_window_dims()));
-    dims = getattr(handle, "inserted_window_dims").cast<std::vector<int64_t>>();
+    dims =
+        getattr(handle, "inserted_window_dims").cast<std::vector<xla::int64>>();
     std::copy(dims.begin(), dims.end(),
-              tsl::protobuf::RepeatedFieldBackInserter(
+              tensorflow::protobuf::RepeatedFieldBackInserter(
                   value.mutable_inserted_window_dims()));
     dims = getattr(handle, "scatter_dims_to_operand_dims")
-               .cast<std::vector<int64_t>>();
+               .cast<std::vector<xla::int64>>();
     std::copy(dims.begin(), dims.end(),
-              tsl::protobuf::RepeatedFieldBackInserter(
+              tensorflow::protobuf::RepeatedFieldBackInserter(
                   value.mutable_scatter_dims_to_operand_dims()));
     value.set_index_vector_dim(
-        getattr(handle, "index_vector_dim").cast<int64_t>());
+        getattr(handle, "index_vector_dim").cast<xla::int64>());
     return true;
   }
 };
@@ -358,11 +365,11 @@ struct type_caster<xla::ReplicaGroup> {
 
   // PyObject -> C++ conversion.
   bool load(handle handle, bool) {
-    std::vector<int64_t> dims;
-    dims = getattr(handle, "replica_ids").cast<std::vector<int64_t>>();
-    std::copy(
-        dims.begin(), dims.end(),
-        tsl::protobuf::RepeatedFieldBackInserter(value.mutable_replica_ids()));
+    std::vector<xla::int64> dims;
+    dims = getattr(handle, "replica_ids").cast<std::vector<xla::int64>>();
+    std::copy(dims.begin(), dims.end(),
+              tensorflow::protobuf::RepeatedFieldBackInserter(
+                  value.mutable_replica_ids()));
     return true;
   }
 };
@@ -377,15 +384,15 @@ struct type_caster<xla::PaddingConfig> {
     sequence dimensions =
         reinterpret_borrow<sequence>(getattr(handle, "dimensions"));
 
-    for (const auto& dimension : dimensions) {
+    for (auto dimension : dimensions) {
       xla::PaddingConfig::PaddingConfigDimension* config_dim =
           value.add_dimensions();
       config_dim->set_edge_padding_low(
-          getattr(dimension, "edge_padding_low").cast<int64_t>());
+          getattr(dimension, "edge_padding_low").cast<xla::int64>());
       config_dim->set_edge_padding_high(
-          getattr(dimension, "edge_padding_high").cast<int64_t>());
+          getattr(dimension, "edge_padding_high").cast<xla::int64>());
       config_dim->set_interior_padding(
-          getattr(dimension, "interior_padding").cast<int64_t>());
+          getattr(dimension, "interior_padding").cast<xla::int64>());
     }
     return true;
   }
@@ -412,7 +419,7 @@ struct type_caster<xla::OpMetadata> {
     }
     pybind11::handle source_line = getattr(handle, "source_line");
     if (!source_line.is_none()) {
-      value.set_source_line(source_line.cast<int32_t>());
+      value.set_source_line(source_line.cast<xla::int32>());
     }
     return true;
   }
@@ -432,7 +439,7 @@ struct type_caster<xla::PrecisionConfig> {
     sequence operand_precisions =
         reinterpret_borrow<sequence>(getattr(handle, "operand_precision"));
 
-    for (const auto& operand_precision : operand_precisions) {
+    for (auto operand_precision : operand_precisions) {
       value.add_operand_precision(
           operand_precision.cast<xla::PrecisionConfig::Precision>());
     }

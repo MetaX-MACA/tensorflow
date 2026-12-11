@@ -1,5 +1,3 @@
-// 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
-
 /* Copyright 2015 The TensorFlow Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -24,9 +22,7 @@ limitations under the License.
 #include "third_party/eigen3/unsupported/Eigen/CXX11/Tensor"
 #include "tensorflow/core/framework/op_kernel.h"
 #include "tensorflow/core/kernels/depthwise_conv_op.h"
-#include "tensorflow/core/kernels/gpu_prim.h"
 #include "tensorflow/core/platform/types.h"
-#include "tensorflow/core/util/determinism.h"
 #include "tensorflow/core/util/gpu_kernel_helper.h"
 #include "tensorflow/core/util/tensor_format.h"
 
@@ -37,7 +33,7 @@ limitations under the License.
 #define UNROLL _Pragma("unroll")
 #define NOUNROLL _Pragma("nounroll")
 #endif
-#define SHARED_FILTER_SIZE 8192
+
 namespace tensorflow {
 
 namespace detail {
@@ -47,10 +43,6 @@ struct PseudoHalfType {
 };
 template <>
 struct PseudoHalfType<Eigen::half> {
-  using Type = float;
-};
-template <>
-struct PseudoHalfType<Eigen::bfloat16> {
   using Type = float;
 };
 }  // namespace detail
@@ -91,12 +83,8 @@ enum DepthwiseConv2dDirection { DIRECTION_FORWARD, DIRECTION_BACKWARD };
 template <typename T, int kKnownFilterWidth, int kKnownFilterHeight,
           int kKnownDepthMultiplier>
 __global__ void __launch_bounds__(1024, 2)
-    DepthwiseConv2dGPUKernelNHWC(const DepthwiseArgs args,
-                                 const T* __restrict__ input,
-                                 const T* __restrict__ filter,
-                                 T* __restrict__ output, int num_outputs) {
-
-  // typedef typename detail::PseudoHalfType<T>::Type S;  // 定义半精度
+    DepthwiseConv2dGPUKernelNHWC(const DepthwiseArgs args, const T* input,
+                                 const T* filter, T* output, int num_outputs) {
   typedef typename detail::PseudoHalfType<T>::Type S;
   const int in_height = args.in_rows;
   const int in_width = args.in_cols;
@@ -184,405 +172,6 @@ __global__ void __launch_bounds__(1024, 2)
   }
 }
 
-
-template <typename T, int kKnownFilterWidth, int kKnownFilterHeight,
-          int kKnownDepthMultiplier>
-__global__ void __launch_bounds__(1024, 2)
-    DepthwiseConv2dGPUKernelNHWC_shared(const DepthwiseArgs args,
-                                 const T* __restrict__ input,
-                                 const T* __restrict__ filter,
-                                 T* __restrict__ output, int num_outputs) {
-  typedef typename detail::PseudoHalfType<T>::Type S;  // 定义半精度
-  __shared__ __align__(alignof(S)) char shared_mem_raw[SHARED_FILTER_SIZE];
-  S* shared_filter = reinterpret_cast<S*>(shared_mem_raw);
-
-  const int in_height = args.in_rows;
-  const int in_width = args.in_cols;
-  const int in_depth = args.in_depth;
-  const int filter_height =
-      kKnownFilterHeight < 0 ? args.filter_rows : kKnownFilterHeight;
-  const int filter_width =
-      kKnownFilterWidth < 0 ? args.filter_cols : kKnownFilterWidth;
-  const int depth_multiplier =
-      kKnownDepthMultiplier < 0 ? args.depth_multiplier : kKnownDepthMultiplier;
-  const int filter_size = filter_height * filter_width * depth_multiplier * in_depth;
-  const int stride = args.stride;
-  const int pad_height = args.pad_rows;
-  const int pad_width = args.pad_cols;
-  const int out_height = args.out_rows;
-  const int out_width = args.out_cols;
-  const int out_depth = args.out_depth;
-  
-  for (int i = threadIdx.x; i < filter_size; i += blockDim.x) {
-    shared_filter[i] = static_cast<S>(ldg(filter + i));
-  }
-
-  __syncthreads();
-
-  GPU_1D_KERNEL_LOOP(thread_id, num_outputs) {
-    // Compute the indexes of this thread in the output.
-    // (batch, out_row, out_col, out_channel)
-    const int out_channel = thread_id % out_depth;
-    const int out_col = (thread_id / out_depth) % out_width;
-    const int out_row = (thread_id / out_depth / out_width) % out_height;
-    const int batch = thread_id / out_depth / out_width / out_height;
-    // Compute the input depth and the index of depth multiplier.
-    const int in_channel = out_channel / depth_multiplier;
-    const int multiplier = out_channel % depth_multiplier;
-
-    // Decide if all input is valid, if yes, we can skip the boundary checks
-    // for each input.
-    // input的范围
-    const int input_row_start = out_row * stride - pad_height;
-    const int input_col_start = out_col * stride - pad_width;
-    const int input_row_end = input_row_start + filter_height;
-    const int input_col_end = input_col_start + filter_width;
-
-    S sum = static_cast<S>(0);
-
-    const int input_offset_temp = in_height * batch;
-    if (input_row_start >= 0 && input_col_start >= 0 &&
-        input_row_end < in_height && input_col_end < in_width) {
-      UNROLL for (int filter_row = 0; filter_row < filter_height;
-                  ++filter_row) {
-        const int in_row = input_row_start + filter_row;
-        const int filter_offset_temp = filter_width * filter_row;
-        UNROLL for (int filter_col = 0; filter_col < filter_width;
-                    ++filter_col) {
-          const int in_col = input_col_start + filter_col;
-
-          const int input_offset =
-              in_channel +
-              in_depth * (in_col + in_width * (in_row + input_offset_temp));
-          const int filter_offset =
-              multiplier +
-              depth_multiplier *
-                  (in_channel + in_depth * (filter_col + filter_offset_temp));
-          sum += static_cast<S>(ldg(input + input_offset)) * 
-                      shared_filter[filter_offset];
-        }
-      }
-    } else {
-      UNROLL for (int filter_row = 0; filter_row < filter_height;
-                  ++filter_row) {
-        const int in_row = input_row_start + filter_row;
-        const int filter_offset_temp = filter_width * filter_row;
-        UNROLL for (int filter_col = 0; filter_col < filter_width;
-                    ++filter_col) {
-          const int in_col = input_col_start + filter_col;
-          if (in_row >= 0 && in_row < in_height && in_col >= 0 &&
-              in_col < in_width) {
-            const int in_col = input_col_start + filter_col;
-
-            const int input_offset =
-                in_channel +
-                in_depth * (in_col + in_width * (in_row + input_offset_temp));
-            const int filter_offset =
-                multiplier +
-                depth_multiplier *
-                    (in_channel + in_depth * (filter_col + filter_offset_temp));
-            sum += static_cast<S>(ldg(input + input_offset)) *
-                      shared_filter[filter_offset];
-                  //  static_cast<S>(shared_filter + filter_offset);
-          }
-        }
-      }
-    }
-    output[thread_id] = static_cast<T>(sum);
-  }
-}
-
-template <typename T, int kKnownFilterWidth, int kKnownFilterHeight,
-          int kKnownDepthMultiplier>
-__global__ void __launch_bounds__(1024, 2)
-    DepthwiseConv2dGPUKernelNHWC_shared_v(const DepthwiseArgs args,
-                                 const T* __restrict__ input,
-                                 const T* __restrict__ filter,
-                                 T* __restrict__ output, int num_outputs) {
-  typedef typename detail::PseudoHalfType<T>::Type S;  // 定义半精度
-  __shared__ __align__(alignof(S)) char shared_mem_raw[SHARED_FILTER_SIZE];
-  S* shared_filter = reinterpret_cast<S*>(shared_mem_raw);
-
-  const int in_height = args.in_rows;
-  const int in_width = args.in_cols;
-  const int in_depth = args.in_depth;
-  const int filter_height =
-      kKnownFilterHeight < 0 ? args.filter_rows : kKnownFilterHeight;
-  const int filter_width =
-      kKnownFilterWidth < 0 ? args.filter_cols : kKnownFilterWidth;
-  const int depth_multiplier =
-      kKnownDepthMultiplier < 0 ? args.depth_multiplier : kKnownDepthMultiplier;
-  const int filter_size = filter_height * filter_width * depth_multiplier * in_depth;
-  const int stride = args.stride;
-  const int pad_height = args.pad_rows;
-  const int pad_width = args.pad_cols;
-  const int out_height = args.out_rows;
-  const int out_width = args.out_cols;
-  const int out_depth = args.out_depth;
-
-  int step_size = sizeof(float4) / sizeof(T);
-  int load_size = (filter_size + step_size - 1) / step_size;
-  float4* filter_ptr = (float4*)filter;
-  for (int i = threadIdx.x; i < load_size; i += blockDim.x) {
-    float4 tmp = filter_ptr[i];
-    T* tmp_ptr = (T*)(&tmp);
-    
-    // for (int j = 0; (j < step_size) && ((i * step_size + j) < filter_size); j ++ ) std::cout << tmp_ptr[j];
-    for (int j = 0; (j < step_size) && ((i * step_size + j) < filter_size); j ++ ) shared_filter[i * step_size + j] = static_cast<S>(tmp_ptr[j]);
-  }
-
-
-  __syncthreads();
-
-  GPU_1D_KERNEL_LOOP(thread_id, num_outputs) {
-    // Compute the indexes of this thread in the output.
-    // (batch, out_row, out_col, out_channel)
-    const int out_channel = thread_id % out_depth;
-    const int out_col = (thread_id / out_depth) % out_width;
-    const int out_row = (thread_id / out_depth / out_width) % out_height;
-    const int batch = thread_id / out_depth / out_width / out_height;
-    // Compute the input depth and the index of depth multiplier.
-    const int in_channel = out_channel / depth_multiplier;
-    const int multiplier = out_channel % depth_multiplier;
-
-    // Decide if all input is valid, if yes, we can skip the boundary checks
-    // for each input.
-    // input的范围
-    const int input_row_start = out_row * stride - pad_height;
-    const int input_col_start = out_col * stride - pad_width;
-    const int input_row_end = input_row_start + filter_height;
-    const int input_col_end = input_col_start + filter_width;
-
-    S sum = static_cast<S>(0);
-
-    const int input_offset_temp = in_height * batch;
-    if (input_row_start >= 0 && input_col_start >= 0 &&
-        input_row_end < in_height && input_col_end < in_width) {
-      UNROLL for (int filter_row = 0; filter_row < filter_height;
-                  ++filter_row) {
-        const int in_row = input_row_start + filter_row;
-        const int filter_offset_temp = filter_width * filter_row;
-        UNROLL for (int filter_col = 0; filter_col < filter_width;
-                    ++filter_col) {
-          const int in_col = input_col_start + filter_col;
-
-          const int input_offset =
-              in_channel +
-              in_depth * (in_col + in_width * (in_row + input_offset_temp));
-          const int filter_offset =
-              multiplier +
-              depth_multiplier *
-                  (in_channel + in_depth * (filter_col + filter_offset_temp));
-          sum += static_cast<S>(ldg(input + input_offset)) * 
-                      shared_filter[filter_offset];
-        }
-      }
-    } else {
-      UNROLL for (int filter_row = 0; filter_row < filter_height;
-                  ++filter_row) {
-        const int in_row = input_row_start + filter_row;
-        const int filter_offset_temp = filter_width * filter_row;
-        UNROLL for (int filter_col = 0; filter_col < filter_width;
-                    ++filter_col) {
-          const int in_col = input_col_start + filter_col;
-          if (in_row >= 0 && in_row < in_height && in_col >= 0 &&
-              in_col < in_width) {
-            const int in_col = input_col_start + filter_col;
-
-            const int input_offset =
-                in_channel +
-                in_depth * (in_col + in_width * (in_row + input_offset_temp));
-            const int filter_offset =
-                multiplier +
-                depth_multiplier *
-                    (in_channel + in_depth * (filter_col + filter_offset_temp));
-            sum += static_cast<S>(ldg(input + input_offset)) *
-                      shared_filter[filter_offset];
-                  //  static_cast<S>(shared_filter + filter_offset);
-          }
-        }
-      }
-    }
-    output[thread_id] = static_cast<T>(sum);
-  }
-}
-
-
-//   GPU_1D_KERNEL_LOOP(thread_id, num_outputs) {
-//     // Compute the indexes of this thread in the output.
-//     // (batch, out_row, out_col, out_channel)
-//     const int out_channel = thread_id % out_depth;
-//     const int out_col = (thread_id / out_depth) % out_width;
-//     const int out_row = (thread_id / out_depth / out_width) % out_height;
-//     const int batch = thread_id / out_depth / out_width / out_height;
-//     // Compute the input depth and the index of depth multiplier.
-//     const int in_channel = out_channel / depth_multiplier;
-//     const int multiplier = out_channel % depth_multiplier;
-
-//     // Decide if all input is valid, if yes, we can skip the boundary checks
-//     // for each input.
-//     // input的范围
-//     const int input_row_start = out_row * stride - pad_height;
-//     const int input_col_start = out_col * stride - pad_width;
-//     const int input_row_end = input_row_start + filter_height;
-//     const int input_col_end = input_col_start + filter_width;
-
-//     S sum = static_cast<S>(0);
-
-//     const int input_offset_temp = in_height * batch;
-//     if (input_row_start >= 0 && input_col_start >= 0 &&
-//         input_row_end < in_height && input_col_end < in_width) {
-//       UNROLL for (int filter_row = 0; filter_row < filter_height;
-//                   ++filter_row) {
-//         const int in_row = input_row_start + filter_row;
-//         const int filter_offset_temp = filter_width * filter_row;
-//         UNROLL for (int filter_col = 0; filter_col < filter_width;
-//                     ++filter_col) {
-//           const int in_col = input_col_start + filter_col;
-
-//           const int input_offset =
-//               in_channel +
-//               in_depth * (in_col + in_width * (in_row + input_offset_temp));
-//           const int filter_offset =
-//               multiplier +
-//               depth_multiplier *
-//                   (in_channel + in_depth * (filter_col + filter_offset_temp));
-//           // printf("filter_offset: %d\n", filter_offset);
-          
-//           sum += static_cast<S>(ldg(input + input_offset)) * 
-//                 shared_filter[filter_offset];
-//                 //  static_cast<S>(ldg(filter + filter_offset));
-//         }
-//       }
-//     } else {
-//       UNROLL for (int filter_row = 0; filter_row < filter_height;
-//                   ++filter_row) {
-//         const int in_row = input_row_start + filter_row;
-//         const int filter_offset_temp = filter_width * filter_row;
-//         UNROLL for (int filter_col = 0; filter_col < filter_width;
-//                     ++filter_col) {
-//           const int in_col = input_col_start + filter_col;
-//           if (in_row >= 0 && in_row < in_height && in_col >= 0 &&
-//               in_col < in_width) {
-//             const int in_col = input_col_start + filter_col;
-
-//             const int input_offset =
-//                 in_channel +
-//                 in_depth * (in_col + in_width * (in_row + input_offset_temp));
-//             const int filter_offset =
-//                 multiplier +
-//                 depth_multiplier *
-//                     (in_channel + in_depth * (filter_col + filter_offset_temp));
-//             sum += static_cast<S>(ldg(input + input_offset)) *
-//                 shared_filter[filter_offset];
-//                   // *(shared_filter + filter_offset);
-//                   //  static_cast<S>(ldg(filter + filter_offset));
-//           }
-//         }
-//       }
-//     }
-//     output[thread_id] = static_cast<T>(sum);
-//   }
-// }
-// template <typename T, int kKnownFilterWidth, int kKnownFilterHeight,
-//           int kKnownDepthMultiplier>
-// __global__ void __launch_bounds__(1024, 2)
-//     DepthwiseConv2dGPUKernelNHWC(const DepthwiseArgs args,
-//                                  const T* __restrict__ input,
-//                                  const T* __restrict__ filter,
-//                                  T* __restrict__ output, int num_outputs) {
-//   typedef typename detail::PseudoHalfType<T>::Type S;
-//   const int in_height = args.in_rows;
-//   const int in_width = args.in_cols;
-//   const int in_depth = args.in_depth;
-//   const int filter_height =
-//       kKnownFilterHeight < 0 ? args.filter_rows : kKnownFilterHeight;
-//   const int filter_width =
-//       kKnownFilterWidth < 0 ? args.filter_cols : kKnownFilterWidth;
-//   const int depth_multiplier =
-//       kKnownDepthMultiplier < 0 ? args.depth_multiplier : kKnownDepthMultiplier;
-//   const int stride = args.stride;
-//   const int pad_height = args.pad_rows;
-//   const int pad_width = args.pad_cols;
-//   const int out_height = args.out_rows;
-//   const int out_width = args.out_cols;
-//   const int out_depth = args.out_depth;
-
-//   GPU_1D_KERNEL_LOOP(thread_id, num_outputs) {
-//     // Compute the indexes of this thread in the output.
-//     const int out_channel = thread_id % out_depth;
-//     const int out_col = (thread_id / out_depth) % out_width;
-//     const int out_row = (thread_id / out_depth / out_width) % out_height;
-//     const int batch = thread_id / out_depth / out_width / out_height;
-//     // Compute the input depth and the index of depth multiplier.
-//     const int in_channel = out_channel / depth_multiplier;
-//     const int multiplier = out_channel % depth_multiplier;
-
-//     // Decide if all input is valid, if yes, we can skip the boundary checks
-//     // for each input.
-//     const int input_row_start = out_row * stride - pad_height;
-//     const int input_col_start = out_col * stride - pad_width;
-//     const int input_row_end = input_row_start + filter_height;
-//     const int input_col_end = input_col_start + filter_width;
-
-//     S sum = static_cast<S>(0);
-
-//     const int input_offset_temp = in_height * batch;
-//     if (input_row_start >= 0 && input_col_start >= 0 &&
-//         input_row_end < in_height && input_col_end < in_width) {
-//       UNROLL for (int filter_row = 0; filter_row < filter_height;
-//                   ++filter_row) {
-//         const int in_row = input_row_start + filter_row;
-//         const int filter_offset_temp = filter_width * filter_row;
-//         UNROLL for (int filter_col = 0; filter_col < filter_width;
-//                     ++filter_col) {
-//           const int in_col = input_col_start + filter_col;
-
-//           const int input_offset =
-//               in_channel +
-//               in_depth * (in_col + in_width * (in_row + input_offset_temp));
-//           const int filter_offset =
-//               multiplier +
-//               depth_multiplier *
-//                   (in_channel + in_depth * (filter_col + filter_offset_temp));
-//           sum += static_cast<S>(ldg(input + input_offset)) *
-//                  static_cast<S>(ldg(filter + filter_offset));
-//         }
-//       }
-//     } else {
-//       UNROLL for (int filter_row = 0; filter_row < filter_height;
-//                   ++filter_row) {
-//         const int in_row = input_row_start + filter_row;
-//         const int filter_offset_temp = filter_width * filter_row;
-//         UNROLL for (int filter_col = 0; filter_col < filter_width;
-//                     ++filter_col) {
-//           const int in_col = input_col_start + filter_col;
-//           if (in_row >= 0 && in_row < in_height && in_col >= 0 &&
-//               in_col < in_width) {
-//             const int in_col = input_col_start + filter_col;
-
-//             const int input_offset =
-//                 in_channel +
-//                 in_depth * (in_col + in_width * (in_row + input_offset_temp));
-//             const int filter_offset =
-//                 multiplier +
-//                 depth_multiplier *
-//                     (in_channel + in_depth * (filter_col + filter_offset_temp));
-//             sum += static_cast<S>(ldg(input + input_offset)) *
-//                    static_cast<S>(ldg(filter + filter_offset));
-//           }
-//         }
-//       }
-//     }
-//     output[thread_id] = static_cast<T>(sum);
-//   }
-// }
-
-
-
-
-
-
 // CUDA kernel to compute the depthwise convolution forward pass in NHWC format,
 // tailored for small images up to 32x32. Stride and depth multiplier must be 1.
 // Padding must be 'SAME', which allows to reuse the index computation. Only
@@ -598,8 +187,7 @@ template <typename T, DepthwiseConv2dDirection kDirection,
           int kKnownFilterWidth, int kKnownFilterHeight, int kBlockDepth,
           bool kKnownEvenHeight>
 __global__ __launch_bounds__(1024, 2) void DepthwiseConv2dGPUKernelNHWCSmall(
-    const DepthwiseArgs args, const T* __restrict__ input,
-    const T* __restrict__ filter, T* __restrict__ output) {
+    const DepthwiseArgs args, const T* input, const T* filter, T* output) {
   typedef typename detail::PseudoHalfType<T>::Type S;
   assert(CanLaunchDepthwiseConv2dGPUSmall(args));
   // Holds block plus halo and filter data for blockDim.x depths.
@@ -739,10 +327,8 @@ __global__ __launch_bounds__(1024, 2) void DepthwiseConv2dGPUKernelNHWCSmall(
 template <typename T, int kKnownFilterWidth, int kKnownFilterHeight,
           int kKnownDepthMultiplier>
 __global__ void __launch_bounds__(1024, 2)
-    DepthwiseConv2dGPUKernelNCHW(const DepthwiseArgs args,
-                                 const T* __restrict__ input,
-                                 const T* __restrict__ filter,
-                                 T* __restrict__ output, int num_outputs) {
+    DepthwiseConv2dGPUKernelNCHW(const DepthwiseArgs args, const T* input,
+                                 const T* filter, T* output, int num_outputs) {
   typedef typename detail::PseudoHalfType<T>::Type S;
   const int in_height = args.in_rows;
   const int in_width = args.in_cols;
@@ -751,14 +337,14 @@ __global__ void __launch_bounds__(1024, 2)
       kKnownFilterHeight < 0 ? args.filter_rows : kKnownFilterHeight;
   const int filter_width =
       kKnownFilterWidth < 0 ? args.filter_cols : kKnownFilterWidth;
-  const FastDividerUint32 depth_multiplier =
+  const int depth_multiplier =
       kKnownDepthMultiplier < 0 ? args.depth_multiplier : kKnownDepthMultiplier;
   const int stride = args.stride;
   const int pad_height = args.pad_rows;
   const int pad_width = args.pad_cols;
+  const int out_height = args.out_rows;
   const int out_width = args.out_cols;
-  const FastDividerUint32 out_height = args.out_rows;
-  const FastDividerUint32 out_depth = args.out_depth;
+  const int out_depth = args.out_depth;
 
   GPU_1D_KERNEL_LOOP(thread_id, num_outputs) {
     // Compute the indexes of this thread in the output.
@@ -889,8 +475,7 @@ template <typename T, DepthwiseConv2dDirection kDirection,
           int kKnownFilterWidth, int kKnownFilterHeight, int kBlockDepth,
           bool kKnownEvenHeight>
 __global__ __launch_bounds__(1024, 2) void DepthwiseConv2dGPUKernelNCHWSmall(
-    const DepthwiseArgs args, const T* __restrict__ input,
-    const T* __restrict__ filter, T* __restrict__ output) {
+    const DepthwiseArgs args, const T* input, const T* filter, T* output) {
   typedef typename detail::PseudoHalfType<T>::Type S;
   assert(CanLaunchDepthwiseConv2dGPUSmall(args));
   // Holds block plus halo and filter data for blockDim.z depths.
@@ -1076,16 +661,20 @@ Status LaunchDepthwiseConv2dGPUSmall(OpKernelContext* ctx,
   TF_CHECK_OK(GpuLaunchKernel(kernel, config.block_count, block_dim,
                               shared_memory_size, device.stream(), args, input,
                               filter, output));
-  return OkStatus();
+  return Status::OK();
 }
 
 // Returns whether the context's GPU supports efficient fp16 math.
 inline bool HasFastHalfMath(OpKernelContext* ctx) {
-  se::CudaComputeCapability compute_capability =
-      ctx->op_device_context()->stream()->GetCudaComputeCapability();
+  int major, minor;
+  ctx->op_device_context()
+      ->stream()
+      ->parent()
+      ->GetDeviceDescription()
+      .cuda_compute_capability(&major, &minor);
+  auto cuda_arch = major * 100 + minor * 10;
   // GPUs before sm_53 don't support fp16 math, and sm_61's fp16 math is slow.
-  return compute_capability.IsAtLeast(5, 3) &&
-         compute_capability != se::CudaComputeCapability{6, 1};
+  return cuda_arch >= 530 && cuda_arch != 610;
 }
 
 template <typename T, DepthwiseConv2dDirection kDirection,
@@ -1136,30 +725,11 @@ Status LaunchDepthwiseConv2dGPU(OpKernelContext* ctx, const DepthwiseArgs& args,
                                 const T* input, const T* filter, T* output,
                                 TensorFormat data_format) {
   void (*kernel)(const DepthwiseArgs, const T*, const T*, T*, int);
-  // 附加运算
-  typedef typename detail::PseudoHalfType<T>::Type S;  // 定义半精度
-  const int filter_height =
-      kKnownFilterHeight < 0 ? args.filter_rows : kKnownFilterHeight;
-  const int filter_width =
-      kKnownFilterWidth < 0 ? args.filter_cols : kKnownFilterWidth;
-  const int depth_multiplier =
-      kKnownDepthMultiplier < 0 ? args.depth_multiplier : kKnownDepthMultiplier;
-  const int in_depth = args.in_depth;
-  // const int filter_size = filter_height * filter_width * depth_multiplier;
-  const int filter_size = filter_height * filter_width * depth_multiplier * in_depth;
-  const int shared_size = sizeof(S) * filter_size;
-  // 结束附加运算
-
   switch (data_format) {
     case FORMAT_NHWC:
-      if (shared_size <= SHARED_FILTER_SIZE) {
-        kernel = DepthwiseConv2dGPUKernelNHWC_shared_v<T, kKnownFilterWidth, kKnownFilterHeight, kKnownDepthMultiplier>;
-      } else {
-        kernel = DepthwiseConv2dGPUKernelNHWC<T, kKnownFilterWidth, kKnownFilterHeight, kKnownDepthMultiplier>;  // 确定filter的尺寸
-      }
-      // kernel =
-      //     DepthwiseConv2dGPUKernelNHWC<T, kKnownFilterWidth, kKnownFilterHeight,
-      //                                  kKnownDepthMultiplier>;
+      kernel =
+          DepthwiseConv2dGPUKernelNHWC<T, kKnownFilterWidth, kKnownFilterHeight,
+                                       kKnownDepthMultiplier>;
       break;
     case FORMAT_NCHW:
       kernel =
@@ -1180,16 +750,11 @@ Status LaunchDepthwiseConv2dGPU(OpKernelContext* ctx, const DepthwiseArgs& args,
                                       kKnownDepthMultiplier < 0
                                   ? std::numeric_limits<int>::max()
                                   : device.getNumGpuMultiProcessors();
-  // TF_CHECK_OK(GpuLaunchKernel(kernel,
-  //                             std::min(max_block_count, config.block_count),
-  //                             config.thread_per_block, 0, device.stream(), args,
-  //                             input, filter, output, num_outputs));
   TF_CHECK_OK(GpuLaunchKernel(kernel,
-                              // std::min(max_block_count, config.block_count)*4,
-                              // (num_outputs + config.thread_per_block - 1) / config.thread_per_block
-                              104*64,config.thread_per_block/4, 0, device.stream(), args,
+                              std::min(max_block_count, config.block_count),
+                              config.thread_per_block, 0, device.stream(), args,
                               input, filter, output, num_outputs));
-  return OkStatus();
+  return Status::OK();
 }
 
 template <typename T, int kKnownFilterWidth, int kKnownFilterHeight>
@@ -1233,10 +798,10 @@ void LaunchDepthwiseConvOp<GpuDevice, T>::operator()(OpKernelContext* ctx,
 template <typename T, int kKnownFilterWidth, int kKnownFilterHeight,
           int kKnownDepthMultiplier>
 __global__ void __launch_bounds__(640, 2)
-    DepthwiseConv2dBackpropInputGPUKernelNHWC(
-        const DepthwiseArgs args, const T* __restrict__ out_backprop,
-        const T* __restrict__ filter, T* __restrict__ in_backprop,
-        int num_in_backprop) {
+    DepthwiseConv2dBackpropInputGPUKernelNHWC(const DepthwiseArgs args,
+                                              const T* out_backprop,
+                                              const T* filter, T* in_backprop,
+                                              int num_in_backprop) {
   const int in_height = args.in_rows;
   const int in_width = args.in_cols;
   const int in_depth = args.in_depth;
@@ -1303,13 +868,13 @@ __global__ void __launch_bounds__(640, 2)
 template <typename T, int kKnownFilterWidth, int kKnownFilterHeight,
           int kKnownDepthMultiplier>
 __global__ void __launch_bounds__(640, 2)
-    DepthwiseConv2dBackpropInputGPUKernelNCHW(
-        const DepthwiseArgs args, const T* __restrict__ out_backprop,
-        const T* __restrict__ filter, T* __restrict__ in_backprop,
-        int num_in_backprop) {
-  const FastDividerUint32 in_height = args.in_rows;
-  const FastDividerUint32 in_width = args.in_cols;
-  const FastDividerUint32 in_depth = args.in_depth;
+    DepthwiseConv2dBackpropInputGPUKernelNCHW(const DepthwiseArgs args,
+                                              const T* out_backprop,
+                                              const T* filter, T* in_backprop,
+                                              int num_in_backprop) {
+  const int in_height = args.in_rows;
+  const int in_width = args.in_cols;
+  const int in_depth = args.in_depth;
   const int filter_height =
       kKnownFilterHeight < 0 ? args.filter_rows : kKnownFilterHeight;
   const int filter_width =
@@ -1339,11 +904,11 @@ __global__ void __launch_bounds__(640, 2)
     const int out_row_start =
         tf_max<int>(0, (in_row - filter_height + pad_height + stride) / stride);
     const int out_row_end =
-        tf_min<int>(out_height - 1, (in_row + pad_height) / stride);
+        tf_min(out_height - 1, (in_row + pad_height) / stride);
     const int out_col_start =
-        tf_max<int>(0, (in_col - filter_width + pad_width + stride) / stride);
+        tf_max(0, (in_col - filter_width + pad_width + stride) / stride);
     const int out_col_end =
-        tf_min<int>(out_width - 1, (in_col + pad_width) / stride);
+        tf_min(out_width - 1, (in_col + pad_width) / stride);
 
     UNROLL for (int out_channel = out_channel_start;
                 out_channel < out_channel_end; ++out_channel) {
@@ -1401,13 +966,12 @@ Status LaunchDepthwiseConv2dBackpropInputGPU(OpKernelContext* ctx,
   const int num_in_backprop =
       args.batch * args.in_rows * args.in_cols * args.in_depth;
   auto device = ctx->eigen_gpu_device();
-  int launch_bounds_value = 640;
-  GpuLaunchConfig config = GetGpuLaunchConfig(num_in_backprop, device, kernel,
-                                              0, launch_bounds_value);
+  GpuLaunchConfig config =
+      GetGpuLaunchConfig(num_in_backprop, device, kernel, 0, 0);
   TF_CHECK_OK(GpuLaunchKernel(
       kernel, config.block_count, config.thread_per_block, 0, device.stream(),
       args, out_backprop, filter, in_backprop, num_in_backprop));
-  return OkStatus();
+  return Status::OK();
 }
 
 template <typename T, int kKnownFilterWidth, int kKnownFilterHeight>
@@ -1417,9 +981,7 @@ Status LaunchDepthwiseConv2dBackpropInputGPU(OpKernelContext* ctx,
                                              const T* filter, T* in_backprop,
                                              TensorFormat data_format) {
   if (args.depth_multiplier == 1) {
-    // This kernel doesn't currently work in all cases so it is disabled.
-    // TODO(b/150988950): Fix and reenable this kernel.
-    if (/* CanLaunchDepthwiseConv2dGPUSmall(args) */ false) {
+    if (CanLaunchDepthwiseConv2dGPUSmall(args)) {
       return LaunchDepthwiseConv2dGPUSmall<
           T, DIRECTION_BACKWARD, kKnownFilterWidth, kKnownFilterHeight>(
           ctx, args, out_backprop, filter, in_backprop, data_format);
@@ -1457,10 +1019,11 @@ void LaunchDepthwiseConvBackpropInputOp<GpuDevice, T>::operator()(
 template <typename T, int kKnownFilterWidth, int kKnownFilterHeight,
           int kKnownDepthMultiplier>
 __global__ void __launch_bounds__(640, 2)
-    DepthwiseConv2dBackpropFilterGPUKernelNHWC(
-        const DepthwiseArgs args, const T* __restrict__ out_backprop,
-        const T* __restrict__ input, T* __restrict__ filter_backprop,
-        int num_out_backprop) {
+    DepthwiseConv2dBackpropFilterGPUKernelNHWC(const DepthwiseArgs args,
+                                               const T* out_backprop,
+                                               const T* input,
+                                               T* filter_backprop,
+                                               int num_out_backprop) {
   const int in_height = args.in_rows;
   const int in_width = args.in_cols;
   const int in_depth = args.in_depth;
@@ -1590,8 +1153,7 @@ template <typename T, int kKnownFilterWidth, int kKnownFilterHeight,
           int kBlockDepth, int kAccumPixels>
 __global__
 __launch_bounds__(1024, 2) void DepthwiseConv2dBackpropFilterGPUKernelNHWCSmall(
-    const DepthwiseArgs args, const T* __restrict__ output,
-    const T* __restrict__ input, T* __restrict__ filter) {
+    const DepthwiseArgs args, const T* output, const T* input, T* filter) {
   typedef typename detail::PseudoHalfType<T>::Type S;
   assert(CanLaunchDepthwiseConv2dBackpropFilterGPUSmall(args, blockDim.z));
   // Holds block plus halo and filter data for blockDim.x depths.
@@ -1739,72 +1301,111 @@ __launch_bounds__(1024, 2) void DepthwiseConv2dBackpropFilterGPUKernelNHWCSmall(
 }
 
 // A GPU kernel to compute the depthwise convolution backprop w.r.t. filter.
-template <typename T>
-__global__ void __launch_bounds__(512, 2)
-    DepthwiseConv2dBackpropFilterGPUKernelNCHW(
-        const DepthwiseArgs args, const T* __restrict__ out_backprop,
-        const T* __restrict__ input, T* __restrict__ filter_backprop) {
-  const int batch_num = args.batch;
-  const int in_depth = args.in_depth;
+template <typename T, int kKnownFilterWidth, int kKnownFilterHeight,
+          int kKnownDepthMultiplier>
+__global__ void __launch_bounds__(640, 2)
+    DepthwiseConv2dBackpropFilterGPUKernelNCHW(const DepthwiseArgs args,
+                                               const T* out_backprop,
+                                               const T* input,
+                                               T* filter_backprop,
+                                               int num_out_backprop) {
   const int in_height = args.in_rows;
   const int in_width = args.in_cols;
-  const int filter_width = args.filter_cols;
-  const int stride_height = args.stride;
-  const int stride_width = args.stride;
+  const int in_depth = args.in_depth;
+  const int filter_height =
+      kKnownFilterHeight < 0 ? args.filter_rows : kKnownFilterHeight;
+  const int filter_width =
+      kKnownFilterWidth < 0 ? args.filter_cols : kKnownFilterWidth;
+  const int depth_multiplier =
+      kKnownDepthMultiplier < 0 ? args.depth_multiplier : kKnownDepthMultiplier;
+  const int stride = args.stride;
   const int pad_height = args.pad_rows;
   const int pad_width = args.pad_cols;
-  const int out_depth = args.out_depth;
   const int out_height = args.out_rows;
-  const FastDividerUint32 out_width = args.out_cols;
-  const FastDividerUint32 depth_multiplier = args.depth_multiplier;
-  assert(gridDim.x == filter_width);
-  assert(gridDim.z == out_depth);
+  const int out_width = args.out_cols;
+  const int out_depth = args.out_depth;
 
-  typedef gpuprim::WarpReduce<T> WarpReduce;
-  typename WarpReduce::TempStorage temp_storage;
+  GPU_1D_KERNEL_LOOP(thread_id, num_out_backprop) {
+    // Compute the indexes of this thread in the output.
+    const int out_col = thread_id % out_width;
+    const int out_row = (thread_id / out_width) % out_height;
+    const int out_channel = (thread_id / out_width / out_height) % out_depth;
 
-  const int filter_w = blockIdx.x;
-  const int filter_h = blockIdx.y;
-  const int out_c = blockIdx.z;
+    const int batch = thread_id / out_depth / out_width / out_height;
+    // Compute the input depth and the index of depth multiplier.
+    const int in_channel = out_channel / depth_multiplier;
+    const int dm = out_channel % depth_multiplier;
 
-  const int in_c = out_c / depth_multiplier;
-  const int dm = out_c % depth_multiplier;
-  const int filter_backprop_offset =
-      (((filter_h * filter_width) + filter_w) * in_depth + in_c) *
-          depth_multiplier +
-      dm;
-  const int out_spatial_size = out_height * out_width;
+    // Decide if all input is valid, if yes, we can skip the boundary checks
+    // for each input.
+    const int in_row_start = out_row * stride - pad_height;
+    const int in_col_start = out_col * stride - pad_width;
+    const int in_row_end = in_row_start + filter_height;
+    const int in_col_end = in_col_start + filter_width;
 
-  T partial_sum = static_cast<T>(0.f);
-  for (int batch = 0; batch < batch_num; batch++) {
-    const int input_offset_temp = (batch * in_depth + in_c) * in_height;
-    const int output_backprop_offset_temp =
-        (batch * out_depth + out_c) * out_height;
-    for (int i = threadIdx.x; i < out_spatial_size; i += blockDim.x) {
-      const int out_col = i % out_width;
-      const int out_row = i / out_width;
-      // We use the formula: `(in_row - filter_w + pad_left ) / stride =
-      // out_row` to compute corresponding in_row and out_row positions. Similar
-      // for in_col and out_col.
-      const int in_row = out_row * stride_height + filter_h - pad_height;
-      const int in_col = out_col * stride_width + filter_w - pad_width;
+    const int out_backprop_offset =
+        (batch * out_depth * out_height * out_width) +
+        (out_channel * out_height * out_width) + (out_row * out_width) +
+        (out_col);
 
-      if (in_row < 0 || in_col < 0 || in_row >= in_height ||
-          in_col >= in_width) {
-        continue;
+    const T out_bp = ldg(out_backprop + out_backprop_offset);
+    if (in_row_start >= 0 && in_col_start >= 0 && in_row_end < in_height &&
+        in_col_end < in_width) {
+      UNROLL for (int filter_row = 0; filter_row < filter_height;
+                  ++filter_row) {
+        const int in_row = in_row_start + filter_row;
+        // Avoid repeated computation.
+        const int input_offset_temp =
+            (batch * in_depth * in_height * in_width) +
+            (in_channel * in_height * in_width) + (in_row * in_width);
+
+        UNROLL for (int filter_col = 0; filter_col < filter_width;
+                    ++filter_col) {
+          const int in_col = in_col_start + filter_col;
+          const int input_offset = input_offset_temp + in_col;
+          T partial_sum = ldg(input + input_offset) * out_bp;
+          T* addr =
+              filter_backprop +
+              (dm + depth_multiplier *
+                        (in_channel +
+                         in_depth * (filter_col + filter_width * filter_row)));
+          GpuAtomicAdd(addr, partial_sum);
+        }
       }
+    } else {
+      UNROLL for (int filter_row = 0; filter_row < filter_height;
+                  ++filter_row) {
+        const int in_row = in_row_start + filter_row;
+        // Avoid repeated computation.
+        const int input_offset_temp =
+            (batch * in_depth * in_height * in_width) +
+            (in_channel * in_height * in_width) + (in_row * in_width);
+        UNROLL for (int filter_col = 0; filter_col < filter_width;
+                    ++filter_col) {
+          const int in_col = in_col_start + filter_col;
+          const int addr_temp = filter_width * filter_row;
 
-      int input_offset = (input_offset_temp + in_row) * in_width + in_col;
-      int output_backprop_offset =
-          (output_backprop_offset_temp + out_row) * out_width + out_col;
-      partial_sum += out_backprop[output_backprop_offset] * input[input_offset];
+          if (in_row >= 0 && in_row < in_height && in_col >= 0 &&
+              in_col < in_width) {
+            const int input_offset = input_offset_temp + in_col;
+            T partial_sum = ldg(input + input_offset) * out_bp;
+            T* addr =
+                filter_backprop +
+                (dm + depth_multiplier *
+                          (in_channel + in_depth * (filter_col + addr_temp)));
+            // Potentially many threads can add to the same address so we have
+            // to use atomic add here.
+            // TODO(jmchen): If atomic add turns out to be slow, we can:
+            // 1. allocate multiple buffers for the gradients (one for each
+            // example in a batch, for example). This can reduce the
+            // contention on the destination; 2. Have each thread compute one
+            // gradient for an element in the filters. This should work well
+            // when the input depth is big and filter size is not too small.
+            GpuAtomicAdd(addr, partial_sum);
+          }
+        }
+      }
     }
-  }
-
-  T val = WarpReduce(temp_storage).Sum(partial_sum);
-  if (gpuprim::LaneId() == 0) {
-    T* addr = filter_backprop + filter_backprop_offset;
-    GpuAtomicAdd(addr, val);
   }
 }
 
@@ -1825,8 +1426,7 @@ template <typename T, int kKnownFilterWidth, int kKnownFilterHeight,
           int kBlockDepth, int kAccumPixels>
 __global__
 __launch_bounds__(1024, 2) void DepthwiseConv2dBackpropFilterGPUKernelNCHWSmall(
-    const DepthwiseArgs args, const T* __restrict__ output,
-    const T* __restrict__ input, T* __restrict__ filter) {
+    const DepthwiseArgs args, const T* output, const T* input, T* filter) {
   typedef typename detail::PseudoHalfType<T>::Type S;
   assert(CanLaunchDepthwiseConv2dBackpropFilterGPUSmall(args, blockDim.x));
   // Holds block plus halo and filter data for blockDim.z depths.
@@ -2016,7 +1616,7 @@ Status TryLaunchDepthwiseConv2dBackpropFilterGPUSmall(
   TF_CHECK_OK(GpuLaunchKernel(kernel, config.block_count, block_dim,
                               shared_memory_size, device.stream(), args,
                               out_backprop, input, filter_backprop));
-  return OkStatus();
+  return Status::OK();
 }
 
 template <typename T, int kKnownFilterWidth, int kKnownFilterHeight,
@@ -2097,32 +1697,29 @@ template <typename T, int kKnownFilterWidth, int kKnownFilterHeight,
 Status LaunchDepthwiseConv2dBackpropFilterGPU(
     OpKernelContext* ctx, const DepthwiseArgs& args, const T* out_backprop,
     const T* input, T* filter_backprop, TensorFormat data_format) {
-  auto device = ctx->eigen_gpu_device();
+  void (*kernel)(const DepthwiseArgs, const T*, const T*, T*, int);
+  switch (data_format) {
+    case FORMAT_NHWC:
+      kernel = DepthwiseConv2dBackpropFilterGPUKernelNHWC<
+          T, kKnownFilterWidth, kKnownFilterHeight, kKnownDepthMultiplier>;
+      break;
+    case FORMAT_NCHW:
+      kernel = DepthwiseConv2dBackpropFilterGPUKernelNCHW<
+          T, kKnownFilterWidth, kKnownFilterHeight, kKnownDepthMultiplier>;
+      break;
+    default:
+      return errors::InvalidArgument("FORMAT_", ToString(data_format),
+                                     " is not supported");
+  }
   const int num_out_backprop =
       args.batch * args.out_rows * args.out_cols * args.out_depth;
-  if (data_format == FORMAT_NHWC) {
-    auto kernel = DepthwiseConv2dBackpropFilterGPUKernelNHWC<
-        T, kKnownFilterWidth, kKnownFilterHeight, kKnownDepthMultiplier>;
-
-    int launch_bounds_value = 640;
-    GpuLaunchConfig config = GetGpuLaunchConfig(num_out_backprop, device,
-                                                kernel, 0, launch_bounds_value);
-    TF_CHECK_OK(GpuLaunchKernel(
-        kernel, config.block_count, config.thread_per_block, 0, device.stream(),
-        args, out_backprop, input, filter_backprop, num_out_backprop));
-  } else if (data_format == FORMAT_NCHW) {
-    auto kernel = DepthwiseConv2dBackpropFilterGPUKernelNCHW<T>;
-    dim3 blocks = dim3(args.filter_cols, args.filter_rows, args.out_depth);
-    dim3 threads = dim3(512, 1, 1);
-
-    TF_CHECK_OK(GpuLaunchKernel(kernel, blocks, threads, 0, device.stream(),
-                                args, out_backprop, input, filter_backprop));
-  } else {
-    return errors::InvalidArgument("FORMAT_", ToString(data_format),
-                                   " is not supported");
-  }
-
-  return OkStatus();
+  auto device = ctx->eigen_gpu_device();
+  GpuLaunchConfig config =
+      GetGpuLaunchConfig(num_out_backprop, device, kernel, 0, 0);
+  TF_CHECK_OK(GpuLaunchKernel(
+      kernel, config.block_count, config.thread_per_block, 0, device.stream(),
+      args, out_backprop, input, filter_backprop, num_out_backprop));
+  return Status::OK();
 }
 
 template <typename T, int kKnownFilterWidth, int kKnownFilterHeight>
@@ -2134,7 +1731,7 @@ Status LaunchDepthwiseConv2dBackpropFilterGPU(
                                                        kKnownFilterHeight>(
             ctx, args, out_backprop, input, filter_backprop, data_format)
             .ok()) {
-      return OkStatus();
+      return Status::OK();
     }
 
     return LaunchDepthwiseConv2dBackpropFilterGPU<T, kKnownFilterWidth,
@@ -2154,20 +1751,11 @@ void LaunchDepthwiseConvBackpropFilterOp<GpuDevice, T>::operator()(
     const T* input, T* filter_backprop, TensorFormat data_format) {
   auto stream = ctx->op_device_context()->stream();
 
-  // It's simpler to catch this here than in
-  // DepthwiseConv2dNativeBackpropFilterOp
-  OP_REQUIRES(
-      ctx, !OpDeterminismRequired(),
-      errors::Unimplemented(
-          "A deterministic GPU implementation of DepthwiseConvBackpropFilter is"
-          " not available with this version of cuDNN. Please build with cuDNN"
-          " version 7.6.3 or later."));
-
   // Initialize the results to 0.
   int num_filter_backprop =
       args.filter_rows * args.filter_cols * args.out_depth;
   se::DeviceMemoryBase filter_bp_ptr(filter_backprop, num_filter_backprop);
-  stream->ThenMemZero(&filter_bp_ptr, num_filter_backprop * sizeof(T));
+  stream->ThenMemset32(&filter_bp_ptr, 0, num_filter_backprop * sizeof(T));
 
   if (args.filter_rows == 3 && args.filter_cols == 3) {
     OP_REQUIRES_OK(

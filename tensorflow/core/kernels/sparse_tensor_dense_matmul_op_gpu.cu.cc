@@ -20,8 +20,6 @@ limitations under the License.
 #define EIGEN_USE_GPU
 
 #include <cstdint>
-#include <complex>
-#include <limits>
 #include <mutex>
 #include <type_traits>
 #include <unordered_map>
@@ -38,27 +36,12 @@ namespace tensorflow {
 
 typedef Eigen::GpuDevice GPUDevice;
 
-template <typename T>
-struct OutOfBoundsValue {
-  __host__ __device__ static T value() {
-    return Eigen::NumTraits<T>::quiet_NaN();
-  }
-};
-
-template <typename T>
-struct OutOfBoundsValue<std::complex<T>> {
-  __host__ __device__ static std::complex<T> value() {
-    return std::complex<T>(OutOfBoundsValue<T>::value(),
-                           OutOfBoundsValue<T>::value());
-  }
-};
-
-template <typename T, typename Tsum, typename Tindices, bool ADJ_A, bool ADJ_B>
+template <typename T, typename Tindices, bool ADJ_A, bool ADJ_B>
 __global__ void SparseTensorDenseMatMulKernel(int nnz, int m, int b_rows,
                                               int b_cols, int p,
                                               const Tindices* a_indices,
                                               const T* a_values, const T* b,
-                                              Tsum* out) {
+                                              T* out) {
   // out_{ij} = sum_k {a_ik b_kj}
   // out = A * B', out_{ij} = sum_k {a_ik (b')_kj}; b'_{kj} = b_{jk}
   const int n = (ADJ_B) ? b_cols : b_rows;
@@ -71,9 +54,9 @@ __global__ void SparseTensorDenseMatMulKernel(int nnz, int m, int b_rows,
       continue;  // Nowhere to signal an error :(
     }
     // out[i, j]
-    Tsum* out_location = out + i * p + j;
+    T* out_location = out + i * p + j;
     if (!FastBoundsCheck(k, n)) {
-      GpuAtomicAdd(out_location, OutOfBoundsValue<Tsum>::value());
+      GpuAtomicAdd(out_location, std::numeric_limits<T>::quiet_NaN());
       continue;
     }
 
@@ -82,8 +65,7 @@ __global__ void SparseTensorDenseMatMulKernel(int nnz, int m, int b_rows,
 
     // b_value == (ADJ_B) ? b[j, k] : b[k, j]
     const T b_value = ldg(b + ((ADJ_B) ? j * b_cols + k : k * b_cols + j));
-    GpuAtomicAdd(out_location,
-                 static_cast<Tsum>(a_value) * static_cast<Tsum>(b_value));
+    GpuAtomicAdd(out_location, a_value * b_value);
   }
 }
 
@@ -495,43 +477,27 @@ namespace functor {
 template <typename T, typename Tindices, bool ADJ_A, bool ADJ_B>
 struct SparseTensorDenseMatMulFunctor<GPUDevice, T, Tindices, ADJ_A, ADJ_B> {
   static EIGEN_ALWAYS_INLINE Status
-  Compute(OpKernelContext* ctx, typename TTypes<T>::Matrix out,
+  Compute(const GPUDevice& d, typename TTypes<T>::Matrix out,
           typename TTypes<Tindices>::ConstMatrix a_indices,
           typename TTypes<T>::ConstVec a_values,
-          typename TTypes<T>::ConstMatrix b) {
-    const GPUDevice& d = ctx->eigen_device<GPUDevice>();
-    const void* op_id = static_cast<const void*>(&ctx->op_kernel());
+          typename TTypes<T>::ConstMatrix b, const void* op_id) {
     int nnz = a_values.size();
     // out = A * B, A is [m x n] and B is [n x p], out is [m x p]
     int m = out.dimension(0);
     int p = out.dimension(1);
     int b_rows = b.dimension(0);
     int b_cols = b.dimension(1);
-    using Tsum = typename SumType<T>::type;
 
     // The row path writes every output element, so it must run before the fill.
     if (row_path::Run<T, Tindices, ADJ_A, ADJ_B>(d, out, a_indices, a_values,
                                                  b, op_id)) {
-      return OkStatus();
+      return Status::OK();
     }
 
-    Tsum* maybe_temp_out_data = nullptr;
-    Tensor temp_out_t;
-    const bool sum_type_is_different = !std::is_same<T, Tsum>::value;
-    if (sum_type_is_different) {
-      TF_RETURN_IF_ERROR(ctx->allocate_temp(
-          DataTypeToEnum<Tsum>::value,
-          TensorShape({out.dimension(0), out.dimension(1)}), &temp_out_t));
-      auto temp_out = temp_out_t.matrix<Tsum>();
-      maybe_temp_out_data = temp_out.data();
-      temp_out.device(d) = temp_out.constant(Tsum(0));
-    } else {
-      maybe_temp_out_data = reinterpret_cast<Tsum*>(out.data());
-      out.device(d) = out.constant(T(0));
-    }
+    out.device(d) = out.constant(T(0));
 
     if (RunPairPath(d, m, p, b_rows, nnz, out, a_indices, a_values, b)) {
-      return OkStatus();
+      return Status::OK();
     }
 
     // TODO(ebrevdo): Should this be alpha * nnz instead of
@@ -539,16 +505,12 @@ struct SparseTensorDenseMatMulFunctor<GPUDevice, T, Tindices, ADJ_A, ADJ_B> {
     GpuLaunchConfig config = GetGpuLaunchConfig(p * nnz, d);
 
     TF_CHECK_OK(GpuLaunchKernel(
-        SparseTensorDenseMatMulKernel<T, Tsum, Tindices, ADJ_A, ADJ_B>,
+        SparseTensorDenseMatMulKernel<T, Tindices, ADJ_A, ADJ_B>,
         config.block_count, config.thread_per_block, 0, d.stream(), nnz, m,
         b_rows, b_cols, p, a_indices.data(), a_values.data(), b.data(),
-        maybe_temp_out_data));
+        out.data()));
 
-    if (sum_type_is_different) {
-      out.device(d) = temp_out_t.matrix<Tsum>().template cast<T>();
-    }
-
-    return OkStatus();
+    return Status::OK();
   }
 
  private:
@@ -594,16 +556,8 @@ struct SparseTensorDenseMatMulFunctor<GPUDevice, T, Tindices, ADJ_A, ADJ_B> {
   template struct functor::SparseTensorDenseMatMulFunctor< \
       GPUDevice, T, Tindices, true, true>;
 
-DEFINE(Eigen::half, int32);
-DEFINE(Eigen::half, int64);
 DEFINE(float, int32);
 DEFINE(float, int64);
-DEFINE(double, int32);
-DEFINE(double, int64);
-DEFINE(complex64, int32);
-DEFINE(complex64, int64);
-DEFINE(complex128, int32);
-DEFINE(complex128, int64);
 #undef DEFINE
 
 }  // end namespace tensorflow

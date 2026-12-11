@@ -1,5 +1,3 @@
-// 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
-
 /* Copyright 2016 The TensorFlow Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -27,7 +25,6 @@ limitations under the License.
 #include "tensorflow/core/framework/register_types.h"
 #include "tensorflow/core/framework/tensor.h"
 #include "tensorflow/core/framework/tensor_shape.h"
-#include "tensorflow/core/framework/tensor_util.h"
 #include "tensorflow/core/kernels/random_op_cpu.h"
 #include "tensorflow/core/lib/hash/crc32c.h"
 #include "tensorflow/core/lib/random/random_distributions.h"
@@ -50,13 +47,16 @@ namespace tensorflow {
 
 typedef Eigen::ThreadPoolDevice CPUDevice;
 typedef Eigen::GpuDevice GPUDevice;
+#ifdef TENSORFLOW_USE_SYCL
+typedef Eigen::SyclDevice SYCLDevice;
+#endif  // TENSORFLOW_USE_SYCL
 
 namespace {
 
 static Status AllocateOutputWithShape(OpKernelContext* ctx, const Tensor& shape,
                                       int index, Tensor** output) {
   TensorShape tensor_shape;
-  TF_RETURN_IF_ERROR(tensor::MakeShape(shape, &tensor_shape));
+  TF_RETURN_IF_ERROR(ctx->op_kernel().MakeShape(shape, &tensor_shape));
   return ctx->allocate_output(index, tensor_shape, output);
 }
 
@@ -76,38 +76,11 @@ class PhiloxRandomOp : public OpKernel {
     OP_REQUIRES_OK(ctx, AllocateOutputWithShape(ctx, shape, 0, &output));
     auto output_flat = output->flat<T>();
     functor::FillPhiloxRandom<Device, Distribution>()(
-        ctx, ctx->eigen_device<Device>(), /*key=*/nullptr, /*counter=*/nullptr,
+        ctx, ctx->eigen_device<Device>(),
         // Multiplier 256 is the same as in FillPhiloxRandomTask; do not change
         // it just here.
         generator_.ReserveRandomOutputs(output_flat.size(), 256),
         output_flat.data(), output_flat.size(), Distribution());
-  }
-
- private:
-  GuardedPhiloxRandom generator_;
-};
-
-template <>
-class PhiloxRandomOp<Eigen::GpuDevice, random::TruncatedNormalDistribution<random::SingleSampleAdapter<random::PhiloxRandom>, float> > : public OpKernel {
- public:
-  typedef typename random::TruncatedNormalDistribution<random::SingleSampleAdapter<random::PhiloxRandom>, float>::ResultElementType T;
-  explicit PhiloxRandomOp(OpKernelConstruction* ctx) : OpKernel(ctx) {
-    OP_REQUIRES_OK(ctx, generator_.Init(ctx));
-  }
-
-  void Compute(OpKernelContext* ctx) override {
-    const Tensor& shape = ctx->input(0);
-    Tensor* output;
-    OP_REQUIRES_OK(ctx, AllocateOutputWithShape(ctx, shape, 0, &output));
-    auto output_flat = output->flat<T>();
-    auto gen_local = generator_.ReserveRandomOutputs(output_flat.size(), 256);
-    functor::FillPhiloxRandom<Eigen::GpuDevice, random::TruncatedNormalDistribution<random::SingleSampleAdapter<random::PhiloxRandom>, float> >()(
-        ctx, ctx->eigen_device<Eigen::GpuDevice>(), /*key=*/nullptr, /*counter=*/nullptr,
-        // Multiplier 256 is the same as in FillPhiloxRandomTask; do not change
-        // it just here.
-        gen_local, output_flat.data(), output_flat.size(),
-        random::TruncatedNormalDistribution<random::SingleSampleAdapter<random::PhiloxRandom>, float>(),
-        gen_local.key(), gen_local.counter());
   }
 
  private:
@@ -152,7 +125,7 @@ class RandomUniformIntOp : public OpKernel {
 
     auto output_flat = output->flat<IntType>();
     functor::FillPhiloxRandom<Device, Distribution>()(
-        ctx, ctx->eigen_device<Device>(), /*key=*/nullptr, /*counter=*/nullptr,
+        ctx, ctx->eigen_device<Device>(),
         // Multiplier 256 is the same as in FillPhiloxRandomTask; do not change
         // it just here.
         generator_.ReserveRandomOutputs(output_flat.size(), 256),
@@ -189,13 +162,13 @@ class RandomGammaOp : public OpKernel {
       OP_REQUIRES_OK(ctx, TensorShapeUtils::MakeShape(vec.data(), vec.size(),
                                                       &samples_shape));
     } else if (shape_t.dtype() == DataType::DT_INT64) {
-      auto vec = shape_t.flat<int64_t>();
+      auto vec = shape_t.flat<int64>();
       OP_REQUIRES_OK(ctx, TensorShapeUtils::MakeShape(vec.data(), vec.size(),
                                                       &samples_shape));
     }
-    const int64_t samples_per_alpha = samples_shape.num_elements();
+    const int64 num_samples = samples_shape.num_elements();
 
-    OP_REQUIRES_OK(ctx, samples_shape.AppendShapeWithStatus(alpha_t.shape()));
+    samples_shape.AppendShape(alpha_t.shape());
     // Allocate output samples.
     Tensor* samples_t = nullptr;
     OP_REQUIRES_OK(ctx, ctx->allocate_output(0, samples_shape, &samples_t));
@@ -218,23 +191,22 @@ class RandomGammaOp : public OpKernel {
     static constexpr int kReservedSamplesPerOutput = 256;
 
     const auto alpha_flat = alpha_t.flat<T>().data();
-    const int64_t num_alphas = alpha_t.NumElements();
+    const int64 num_alphas = alpha_t.NumElements();
     OP_REQUIRES(ctx, num_alphas > 0,
                 errors::InvalidArgument(
                     "Input alpha should have non-zero element count, got: ",
                     num_alphas));
     auto samples_flat = samples_t->flat<T>().data();
     PhiloxRandom rng = generator_.ReserveRandomOutputs(
-        samples_per_alpha * num_alphas, kReservedSamplesPerOutput);
+        num_samples * num_alphas, kReservedSamplesPerOutput);
 
     // We partition work first across alphas then across samples-per-alpha to
     // avoid a couple flops which can be done on a per-alpha basis.
 
-    auto DoWork = [samples_per_alpha, num_alphas, &rng, samples_flat,
-                   alpha_flat](int64_t start_output, int64_t limit_output) {
+    auto DoWork = [num_samples, num_alphas, &rng, samples_flat, alpha_flat](
+                      int64 start_output, int64 limit_output) {
       using Eigen::numext::exp;
       using Eigen::numext::log;
-      using Eigen::numext::log1p;
       using Eigen::numext::pow;
 
       // Capturing "rng" by-value would only make a copy for the _shared_
@@ -245,9 +217,9 @@ class RandomGammaOp : public OpKernel {
       Uniform uniform;
       typename Normal::ResultType norm_result;
       typename Uniform::ResultType uniform_result;
-      for (int64_t output_idx = start_output; output_idx < limit_output;
+      for (int64 output_idx = start_output; output_idx < limit_output;
            /* output_idx incremented within inner loop below */) {
-        int64_t alpha_idx = output_idx / samples_per_alpha;
+        int64 alpha_idx = output_idx / num_samples;
 
         // Instead of +alpha_idx for each sample, we offset the pointer once.
         T* const samples_alpha_offset = samples_flat + alpha_idx;
@@ -259,16 +231,16 @@ class RandomGammaOp : public OpKernel {
         if (alpha == static_cast<double>(1.0)) {
           ENABLE_FLOAT_EQUALITY_WARNING
           // Sample from an exponential distribution.
-          for (int64_t sample_idx = output_idx % samples_per_alpha;
-               sample_idx < samples_per_alpha && output_idx < limit_output;
+          for (int64 sample_idx = output_idx % num_samples;
+               sample_idx < num_samples && output_idx < limit_output;
                sample_idx++, output_idx++) {
             // As we want data stable regardless of sharding
             // (including eventually on GPU), we skip on a per-sample basis.
             PhiloxRandom gen = rng;
             gen.Skip(kReservedSamplesPerOutput * output_idx);
-            int16_t uniform_remaining = 0;
+            int16 uniform_remaining = 0;
             UNIFORM(u);
-            const double res = -log1p(-u);
+            const double res = -log(1.0 - u);
             samples_alpha_offset[sample_idx * num_alphas] = static_cast<T>(res);
           }       // for (sample_idx)
         } else {  // if alpha != 1.0
@@ -286,16 +258,16 @@ class RandomGammaOp : public OpKernel {
           const double c = 1.0 / 3 / sqrt(d);
 
           // Compute the rest of the samples for the current alpha value.
-          for (int64_t sample_idx = output_idx % samples_per_alpha;
-               sample_idx < samples_per_alpha && output_idx < limit_output;
+          for (int64 sample_idx = output_idx % num_samples;
+               sample_idx < num_samples && output_idx < limit_output;
                sample_idx++, output_idx++) {
             // Since each sample may use a variable number of normal/uniform
             // samples, and we want data stable regardless of sharding
             // (including eventually on GPU), we skip on a per-sample basis.
             PhiloxRandom gen = rng;
             gen.Skip(kReservedSamplesPerOutput * output_idx);
-            int16_t norm_remaining = 0;
-            int16_t uniform_remaining = 0;
+            int16 norm_remaining = 0;
+            int16 uniform_remaining = 0;
 
             // Keep trying until we don't reject a sample. In practice, we will
             // only reject ~5% at worst, for low alpha near 1.
@@ -344,7 +316,7 @@ class RandomGammaOp : public OpKernel {
                                     3 * PhiloxRandom::kElementCost;
     auto worker_threads = *(ctx->device()->tensorflow_cpu_worker_threads());
     Shard(worker_threads.num_threads, worker_threads.workers,
-          num_alphas * samples_per_alpha, kElementCost, DoWork);
+          num_alphas * num_samples, kElementCost, DoWork);
   }
 
  private:
@@ -391,13 +363,7 @@ class RandomGammaOp : public OpKernel {
       Name("RandomGamma").Device(DEVICE_CPU).TypeConstraint<TYPE>("T"),        \
       RandomGammaOp<TYPE>)
 
-#define REGISTER_FULL_INT(IntType)           \
-  template struct functor::FillPhiloxRandom< \
-      CPUDevice,                             \
-      random::UniformFullIntDistribution<random::PhiloxRandom, IntType>>
-
 #define REGISTER_INT(IntType)                                                 \
-  REGISTER_FULL_INT(IntType);                                                 \
   template struct functor::FillPhiloxRandom<                                  \
       CPUDevice, random::UniformDistribution<random::PhiloxRandom, IntType>>; \
   REGISTER_KERNEL_BUILDER(Name("RandomUniformInt")                            \
@@ -414,12 +380,9 @@ TF_CALL_float(REGISTER);
 TF_CALL_double(REGISTER);
 TF_CALL_int32(REGISTER_INT);
 TF_CALL_int64(REGISTER_INT);
-TF_CALL_uint32(REGISTER_FULL_INT);
-TF_CALL_uint64(REGISTER_FULL_INT);
 
 #undef REGISTER
 #undef REGISTER_INT
-#undef REGISTER_FULL_INT
 
 #if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
 
@@ -451,13 +414,7 @@ TF_CALL_uint64(REGISTER_FULL_INT);
           random::TruncatedNormalDistribution<                                 \
               random::SingleSampleAdapter<random::PhiloxRandom>, TYPE>>);
 
-#define REGISTER_FULL_INT(IntType)           \
-  template struct functor::FillPhiloxRandom< \
-      GPUDevice,                             \
-      random::UniformFullIntDistribution<random::PhiloxRandom, IntType>>
-
 #define REGISTER_INT(IntType)                                                 \
-  REGISTER_FULL_INT(IntType);                                                 \
   template struct functor::FillPhiloxRandom<                                  \
       GPUDevice, random::UniformDistribution<random::PhiloxRandom, IntType>>; \
   REGISTER_KERNEL_BUILDER(Name("RandomUniformInt")                            \
@@ -470,19 +427,62 @@ TF_CALL_uint64(REGISTER_FULL_INT);
                           RandomUniformIntOp<GPUDevice, IntType>);
 
 TF_CALL_half(REGISTER);
-TF_CALL_bfloat16(REGISTER);
 TF_CALL_float(REGISTER);
 TF_CALL_double(REGISTER);
 TF_CALL_int32(REGISTER_INT);
 TF_CALL_int64(REGISTER_INT);
-TF_CALL_uint32(REGISTER_FULL_INT);
-TF_CALL_uint64(REGISTER_FULL_INT);
 
 #undef REGISTER
 #undef REGISTER_INT
-#undef REGISTER_FULL_INT
 
 #endif  // GOOGLE_CUDA || TENSORFLOW_USE_ROCM
 
+#ifdef TENSORFLOW_USE_SYCL
+
+#define REGISTER(TYPE)                                                         \
+  template struct functor::FillPhiloxRandom<                                   \
+      SYCLDevice, random::UniformDistribution<random::PhiloxRandom, TYPE>>;    \
+  REGISTER_KERNEL_BUILDER(                                                     \
+      Name("RandomUniform")                                                    \
+          .Device(DEVICE_SYCL)                                                 \
+          .HostMemory("shape")                                                 \
+          .TypeConstraint<TYPE>("dtype"),                                      \
+      PhiloxRandomOp<SYCLDevice, random::UniformDistribution<                  \
+                                     random::PhiloxRandom, TYPE>>);            \
+  REGISTER_KERNEL_BUILDER(                                                     \
+      Name("RandomStandardNormal")                                             \
+          .Device(DEVICE_SYCL)                                                 \
+          .HostMemory("shape")                                                 \
+          .TypeConstraint<TYPE>("dtype"),                                      \
+      PhiloxRandomOp<SYCLDevice,                                               \
+                     random::NormalDistribution<random::PhiloxRandom, TYPE>>); \
+  REGISTER_KERNEL_BUILDER(                                                     \
+      Name("TruncatedNormal")                                                  \
+          .Device(DEVICE_SYCL)                                                 \
+          .HostMemory("shape")                                                 \
+          .TypeConstraint<TYPE>("dtype"),                                      \
+      PhiloxRandomOp<                                                          \
+          SYCLDevice,                                                          \
+          random::TruncatedNormalDistribution<                                 \
+              random::SingleSampleAdapter<random::PhiloxRandom>, TYPE>>);
+
+#define REGISTER_INT(IntType)                                   \
+  REGISTER_KERNEL_BUILDER(Name("RandomUniformInt")              \
+                              .Device(DEVICE_SYCL)              \
+                              .HostMemory("shape")              \
+                              .HostMemory("minval")             \
+                              .HostMemory("maxval")             \
+                              .TypeConstraint<IntType>("Tout"), \
+                          RandomUniformIntOp<SYCLDevice, IntType>);
+
+TF_CALL_float(REGISTER);
+TF_CALL_double(REGISTER);
+TF_CALL_int32(REGISTER_INT);
+TF_CALL_int64(REGISTER_INT);
+
+#undef REGISTER
+#undef REGISTER_INT
+
+#endif  // TENSORFLOW_USE_SYCL
 
 }  // end namespace tensorflow

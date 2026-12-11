@@ -15,42 +15,59 @@ limitations under the License.
 
 #include "tensorflow/compiler/xla/service/transfer_manager.h"
 
-#include <functional>
-#include <memory>
 #include <string>
 #include <utility>
 
-#include "absl/cleanup/cleanup.h"
+#include "absl/memory/memory.h"
 #include "absl/strings/str_cat.h"
-#include "tensorflow/compiler/xla/service/compiler.h"
-#include "tensorflow/compiler/xla/service/maybe_owning_device_memory.h"
 #include "tensorflow/compiler/xla/shape_util.h"
 #include "tensorflow/compiler/xla/status_macros.h"
 #include "tensorflow/compiler/xla/types.h"
 #include "tensorflow/compiler/xla/util.h"
-#include "tensorflow/tsl/platform/logging.h"
-#include "tensorflow/tsl/platform/notification.h"
+#include "tensorflow/core/lib/gtl/cleanup.h"
+#include "tensorflow/core/platform/logging.h"
+#include "tensorflow/core/platform/macros.h"
+#include "tensorflow/core/platform/notification.h"
 
 using absl::StrCat;
 
 namespace xla {
+/* static */ tensorflow::mutex
+    TransferManager::platform_transfer_manager_mutex_(
+        tensorflow::LINKER_INITIALIZED);
 
-/* static */ absl::Mutex TransferManager::platform_transfer_manager_mutex_(
-    absl::kConstInit);
-
-/* static */ absl::flat_hash_map<se::Platform::Id, TransferManager::State>*
+/* static */ std::map<se::Platform::Id, TransferManager::State>*
 TransferManager::GetPlatformTransferManagers() {
-  static auto* r =
-      new absl::flat_hash_map<se::Platform::Id, TransferManager::State>;
+  static auto* r = new std::map<se::Platform::Id, TransferManager::State>;
   return r;
 }
+
+TransferManager::TransferMetadata::~TransferMetadata() {}
 
 StatusOr<Literal> TransferManager::TransferLiteralFromDevice(
     se::Stream* stream, const ShapedBuffer& device_buffer,
     const TransferMetadata* transfer_metadata) {
+  StatusOr<Literal> ret;
+
+  se::Stream* substream = stream->GetOrCreateSubStream();
+  substream->ThenWaitFor(stream);
+  auto cleanup = tensorflow::gtl::MakeCleanup(
+      [&]() { stream->ReturnSubStream(substream); });
+
+  tensorflow::Notification n;
+  Status s;
   Literal literal(device_buffer.on_host_shape());
-  TF_RETURN_IF_ERROR(TransferLiteralFromDevice(stream, device_buffer, &literal,
-                                               transfer_metadata));
+  TransferLiteralFromDevice(
+      substream, device_buffer, &literal,
+      [&](Status status) {
+        s = status;
+        n.Notify();
+      },
+      transfer_metadata);
+  n.WaitForNotification();
+  if (!s.ok()) {
+    return s;
+  }
   return std::move(literal);
 }
 
@@ -59,11 +76,11 @@ Status TransferManager::TransferLiteralFromDevice(
     const MutableBorrowingLiteral& literal,
     const TransferMetadata* transfer_metadata) {
   se::Stream* substream = stream->GetOrCreateSubStream();
-  substream->ThenWaitFor(stream);
-  absl::Cleanup cleanup = [&]() { stream->ReturnSubStream(substream); };
+  auto cleanup = tensorflow::gtl::MakeCleanup(
+      [&]() { stream->ReturnSubStream(substream); });
 
   Status ret;
-  tsl::Notification n;
+  tensorflow::Notification n;
   TransferLiteralFromDevice(
       substream, device_buffer, literal,
       [&](Status status) {
@@ -84,7 +101,8 @@ Status TransferManager::TransferLiteralToDevice(
   // deadlock.
   se::Stream* substream = stream->GetOrCreateSubStream();
   substream->ThenWaitFor(stream);
-  absl::Cleanup cleanup = [&]() { stream->ReturnSubStream(substream); };
+  auto cleanup = tensorflow::gtl::MakeCleanup(
+      [&]() { stream->ReturnSubStream(substream); });
   TF_RETURN_IF_ERROR(TransferLiteralToDeviceAsync(
       substream, literal, device_buffer, transfer_metadata));
   return substream->BlockHostUntilDone();
@@ -93,14 +111,28 @@ Status TransferManager::TransferLiteralToDevice(
 StatusOr<Literal> TransferManager::TransferArrayFromDevice(
     se::Stream* stream, const Shape& shape, const se::DeviceMemoryBase& source,
     const TransferMetadata* transfer_metadata) {
-  TF_RET_CHECK(shape.IsArray());
-  TF_RET_CHECK(Shape::Equal().MinorToMajorOnlyInLayout()(
-      HostShapeToDeviceShape(shape), shape));
+  StatusOr<Literal> ret;
+  // Implement the synchronous version by waiting on the asynchronous version.
+  // Use a substream so that if we are called from a HostCallback we don't
+  // deadlock.
+  se::Stream* substream = stream->GetOrCreateSubStream();
+  auto cleanup = tensorflow::gtl::MakeCleanup(
+      [&]() { stream->ReturnSubStream(substream); });
+
+  tensorflow::Notification n;
   Literal literal(shape);
-  ShapedBuffer shaped_buffer(shape, stream->parent()->device_ordinal());
-  shaped_buffer.set_buffer(source, /*index=*/{});
-  TF_RETURN_IF_ERROR(TransferLiteralFromDevice(stream, shaped_buffer, &literal,
-                                               transfer_metadata));
+  Status s;
+  TransferArrayFromDevice(
+      substream, shape, source, &literal,
+      [&](Status status) {
+        s = status;
+        n.Notify();
+      },
+      transfer_metadata);
+  n.WaitForNotification();
+  if (!s.ok()) {
+    return s;
+  }
   return std::move(literal);
 }
 
@@ -112,8 +144,8 @@ Status TransferManager::TransferArrayToDevice(
   // Use a substream so that if we are called from a HostCallback we don't
   // deadlock.
   se::Stream* substream = stream->GetOrCreateSubStream();
-  substream->ThenWaitFor(stream);
-  absl::Cleanup cleanup = [&]() { stream->ReturnSubStream(substream); };
+  auto cleanup = tensorflow::gtl::MakeCleanup(
+      [&]() { stream->ReturnSubStream(substream); });
   TF_RETURN_IF_ERROR(
       TransferArrayToDeviceAsync(substream, literal, dest, transfer_metadata));
   return substream->BlockHostUntilDone();
@@ -123,72 +155,55 @@ Status TransferManager::TransferArrayToDeviceAsync(
     se::Stream* stream, const LiteralSlice& literal,
     const se::DeviceMemoryBase& dest,
     const TransferMetadata* transfer_metadata) {
-  TF_RET_CHECK(literal.shape().IsArray());
-  ShapedBuffer shaped_buffer(HostShapeToDeviceShape(literal.shape()),
+  const Shape on_device_shape = HostShapeToDeviceShape(literal.shape());
+  TF_RET_CHECK(on_device_shape.IsArray())
+      << "On-device representation of "
+      << ShapeUtil::HumanString(literal.shape())
+      << " is not an array: " << ShapeUtil::HumanString(on_device_shape);
+  if (dest.size() < GetByteSizeRequirement(on_device_shape)) {
+    return FailedPrecondition(
+        "Allocation on device not large enough for array: "
+        "%d < %d",
+        dest.size(), GetByteSizeRequirement(on_device_shape));
+  }
+  ShapedBuffer shaped_buffer(/*on_host_shape=*/literal.shape(), on_device_shape,
+                             stream->parent()->platform(),
                              stream->parent()->device_ordinal());
   shaped_buffer.set_buffer(dest, /*index=*/{});
-  return TransferLiteralToDeviceAsync(stream, literal, shaped_buffer,
-                                      transfer_metadata);
+  return TransferLiteralToDevice(stream, literal, shaped_buffer,
+                                 transfer_metadata);
 }
 
-Status TransferManager::ReadDynamicShapes(se::Stream* stream,
-                                          const ShapedBuffer* device_buffer,
-                                          Shape* device_shape) {
-  DCHECK(device_shape->is_dynamic());
-  Shape original_device_shape = *device_shape;
-  TF_RETURN_IF_ERROR(stream->BlockHostUntilDone());
-
-  TF_ASSIGN_OR_RETURN(auto compiler,
-                      Compiler::GetForPlatform(stream->parent()->platform()));
-  TF_RETURN_IF_ERROR(device_buffer->buffers().ForEachElementWithStatus(
-      [&](const ShapeIndex& index, const se::DeviceMemoryBase& buffer) {
-        const Shape& buffer_shape =
-            ShapeUtil::GetSubshape(*device_shape, index);
-        if (buffer_shape.IsTuple()) {
-          return OkStatus();
-        }
-        Shape& device_sub_shape =
-            *ShapeUtil::GetMutableSubshape(device_shape, index);
-        if (device_sub_shape.is_static()) {
-          return OkStatus();
-        }
-
-        // Read the dynamic shape metadata from the device stream.  The dynamic
-        // shape itself is stored at the end of the buffer.
-        auto shape_size_fn = compiler->ShapeSizeBytesFunction();
-        Shape buffer_shape_static = ShapeUtil::MakeStaticShape(buffer_shape);
-        const int64_t offset = shape_size_fn(buffer_shape_static);
-        int64_t metadata_size = shape_size_fn(buffer_shape) - offset;
-        if (metadata_size == 0) {
-          return InvalidArgument("Dynamic shape metadata size should not be 0");
-        }
-        auto buffer_8 = se::DeviceMemory<uint8_t>(buffer);
-        auto metadata_buffer =
-            stream->parent()->GetSubBuffer(&buffer_8, offset, metadata_size);
-        TF_ASSIGN_OR_RETURN(
-            auto metadata,
-            TransferArrayFromDevice(
-                stream,
-                ShapeUtil::MakeShape(S32, {buffer_shape.dimensions_size()}),
-                metadata_buffer));
-
-        // Update shape size from metadata.
-        for (int64_t i = 0; i < metadata.element_count(); ++i) {
-          device_sub_shape.mutable_dimensions()[i] = metadata.Get<int32_t>({i});
-        }
-        return OkStatus();
-      }));
-  device_shape->clear_dynamic_dimensions();
-
-  TF_RET_CHECK(ShapeUtil::DynamicShapeIsCompatible(*device_shape,
-                                                   original_device_shape));
-  return OkStatus();
+void TransferManager::TransferArrayFromDevice(
+    se::Stream* stream, const Shape& shape, const se::DeviceMemoryBase& source,
+    const MutableBorrowingLiteral& literal, std::function<void(Status)> done,
+    const TransferMetadata* transfer_metadata) {
+  if (!Shape::Equal().MinorToMajorOnlyInLayout()(HostShapeToDeviceShape(shape),
+                                                 shape)) {
+    auto error = StrCat("Shape ", ShapeUtil::HumanString(shape),
+                        " has a differently shaped representation on-device: ",
+                        ShapeUtil::HumanString(HostShapeToDeviceShape(shape)));
+    return done(FailedPrecondition("%s", error));
+  }
+  if (source.size() < GetByteSizeRequirement(shape)) {
+    return done(
+        FailedPrecondition("Allocation on device not large enough for array: "
+                           "%d < %d",
+                           source.size(), GetByteSizeRequirement(shape)));
+  }
+  ShapedBuffer shaped_buffer(/*on_host_shape=*/shape, shape,
+                             stream->parent()->platform(),
+                             stream->parent()->device_ordinal());
+  shaped_buffer.set_buffer(source, /*index=*/{});
+  return TransferLiteralFromDevice(stream, shaped_buffer, literal,
+                                   std::move(done), transfer_metadata);
 }
 
 /* static */ void TransferManager::RegisterTransferManager(
     se::Platform::Id platform_id,
     TransferManagerCreationFunction creation_function) {
-  absl::MutexLock lock(&TransferManager::platform_transfer_manager_mutex_);
+  tensorflow::mutex_lock lock(
+      TransferManager::platform_transfer_manager_mutex_);
   auto* managers = GetPlatformTransferManagers();
   CHECK(managers->find(platform_id) == managers->end());
   (*managers)[platform_id].creation_function = creation_function;
@@ -196,7 +211,8 @@ Status TransferManager::ReadDynamicShapes(se::Stream* stream,
 
 /* static */ StatusOr<TransferManager*> TransferManager::GetForPlatform(
     const se::Platform* platform) {
-  absl::MutexLock lock(&TransferManager::platform_transfer_manager_mutex_);
+  tensorflow::mutex_lock lock(
+      TransferManager::platform_transfer_manager_mutex_);
   auto* managers = GetPlatformTransferManagers();
 
   auto it = managers->find(platform->id());
@@ -236,7 +252,7 @@ Status TransferManager::WriteTupleIndexTablesAsync(
 
           std::vector<se::DeviceMemoryBase> elements;
           ShapeIndex element_index = index;
-          for (int64_t i = 0; i < ShapeUtil::TupleElementCount(device_subshape);
+          for (int64 i = 0; i < ShapeUtil::TupleElementCount(device_subshape);
                ++i) {
             element_index.push_back(i);
             elements.push_back(device_buffer.buffer(element_index));
@@ -246,7 +262,7 @@ Status TransferManager::WriteTupleIndexTablesAsync(
                                             &device_memory);
         }
 
-        return OkStatus();
+        return Status::OK();
       });
 }
 
@@ -254,14 +270,14 @@ Status TransferManager::WriteRootTupleIndexTable(
     se::Stream* stream, const ShapedBuffer& device_buffer) {
   TF_RET_CHECK(device_buffer.on_device_shape().IsTuple());
   if (ShapeUtil::TupleElementCount(device_buffer.on_device_shape()) == 0) {
-    return OkStatus();
+    return Status::OK();
   }
   se::DeviceMemoryBase device_memory = device_buffer.buffer({});
   TF_RET_CHECK(GetByteSizeRequirement(device_buffer.on_device_shape()) ==
                device_memory.size());
 
   std::vector<se::DeviceMemoryBase> elements;
-  for (int64_t i = 0;
+  for (int64 i = 0;
        i < ShapeUtil::TupleElementCount(device_buffer.on_device_shape()); ++i) {
     elements.push_back(device_buffer.buffer({i}));
   }
@@ -269,28 +285,8 @@ Status TransferManager::WriteRootTupleIndexTable(
       stream, elements, device_buffer.on_device_shape(), &device_memory);
 }
 
-Status TransferManager::WriteRootTupleIndexTable(
-    se::Stream* stream, const ShapeTree<MaybeOwningDeviceMemory>& buffer_tree) {
-  TF_RET_CHECK(buffer_tree.shape().IsTuple());
-  if (ShapeUtil::TupleElementCount(buffer_tree.shape()) == 0) {
-    return OkStatus();
-  }
-  se::DeviceMemoryBase device_memory =
-      buffer_tree.element({}).AsDeviceMemoryBase();
-  TF_RET_CHECK(GetByteSizeRequirement(buffer_tree.shape()) ==
-               device_memory.size());
-
-  std::vector<se::DeviceMemoryBase> elements;
-  for (int64_t i = 0; i < ShapeUtil::TupleElementCount(buffer_tree.shape());
-       ++i) {
-    elements.push_back(buffer_tree.element({i}).AsDeviceMemoryBase());
-  }
-  return WriteSingleTupleIndexTable(stream, elements, buffer_tree.shape(),
-                                    &device_memory);
-}
-
 Status TransferManager::TransferBufferFromDevice(
-    se::Stream* stream, const se::DeviceMemoryBase& source, int64_t size,
+    se::Stream* stream, const se::DeviceMemoryBase& source, int64 size,
     void* destination) {
   if (source.size() < size) {
     return FailedPrecondition(
@@ -299,11 +295,11 @@ Status TransferManager::TransferBufferFromDevice(
         source.size(), size);
   }
   stream->ThenMemcpy(destination, source, size);
-  return OkStatus();
+  return Status::OK();
 }
 
 Status TransferManager::TransferBufferToDevice(
-    se::Stream* stream, int64_t size, const void* source,
+    se::Stream* stream, int64 size, const void* source,
     se::DeviceMemoryBase* destination) {
   if (destination->size() < size) {
     return FailedPrecondition(
@@ -312,24 +308,22 @@ Status TransferManager::TransferBufferToDevice(
         destination->size(), size);
   }
   stream->ThenMemcpy(destination, source, size);
-  return OkStatus();
+  return Status::OK();
 }
 
 StatusOr<ScopedShapedBuffer> TransferManager::AllocateScopedShapedBuffer(
     const Shape& on_host_shape, se::DeviceMemoryAllocator* allocator,
-    int device_ordinal, DeviceShapeRepresentationFn shape_representation_fn) {
+    int device_ordinal) {
   if (!LayoutUtil::HasLayout(on_host_shape)) {
     return InvalidArgument("Shape must have a layout: %s",
                            ShapeUtil::HumanStringWithLayout(on_host_shape));
   }
   TF_RETURN_IF_ERROR(ShapeUtil::ValidateShape(on_host_shape));
-  Shape on_device_shape = (shape_representation_fn == nullptr)
-                              ? HostShapeToDeviceShape(on_host_shape)
-                              : shape_representation_fn(on_host_shape);
+  Shape on_device_shape = HostShapeToDeviceShape(on_host_shape);
   TF_RET_CHECK(LayoutUtil::HasLayout(on_device_shape));
 
-  ScopedShapedBuffer shaped_buffer(std::move(on_device_shape), allocator,
-                                   device_ordinal);
+  ScopedShapedBuffer shaped_buffer(on_host_shape, std::move(on_device_shape),
+                                   allocator, device_ordinal);
 
   // Allocate an appropriate sized buffer for each element in the shape
   // including the tuple pointer arrays.
@@ -340,9 +334,7 @@ StatusOr<ScopedShapedBuffer> TransferManager::AllocateScopedShapedBuffer(
         ShapeUtil::GetSubshape(shaped_buffer.on_device_shape(), index);
     TF_ASSIGN_OR_RETURN(auto memory,
                         allocator->Allocate(shaped_buffer.device_ordinal(),
-                                            GetByteSizeRequirement(subshape),
-                                            /*retry_on_failure=*/true,
-                                            LayoutUtil::MemorySpace(subshape)));
+                                            GetByteSizeRequirement(subshape)));
     // Move the allocated buffer into the ScopedShapedBuffer, which owns it.
     memory_base = memory.Release();
   }
@@ -353,10 +345,6 @@ StatusOr<ScopedShapedBuffer> TransferManager::AllocateScopedShapedBuffer(
 StatusOr<Shape> TransferManager::ChooseCompactLayoutForShape(
     const Shape& host_shape) const {
   return LayoutUtil::GetWithDefaultLayout(host_shape);
-}
-
-xla::Shape TransferManager::ChooseGoodInfeedLayout(const Shape& shape) const {
-  return LayoutUtil::GetWithDefaultLayout(shape);
 }
 
 }  // namespace xla

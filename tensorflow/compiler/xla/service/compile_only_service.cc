@@ -26,10 +26,13 @@ limitations under the License.
 #include "tensorflow/compiler/xla/service/dump.h"
 #include "tensorflow/compiler/xla/service/platform_util.h"
 #include "tensorflow/compiler/xla/status_macros.h"
-#include "tensorflow/compiler/xla/stream_executor/stream_executor.h"
 #include "tensorflow/compiler/xla/types.h"
 #include "tensorflow/compiler/xla/util.h"
-#include "tensorflow/tsl/platform/logging.h"
+#include "tensorflow/core/lib/gtl/cleanup.h"
+#include "tensorflow/core/lib/io/path.h"
+#include "tensorflow/core/platform/host_info.h"
+#include "tensorflow/core/platform/logging.h"
+#include "tensorflow/core/platform/stream_executor_no_cuda.h"
 
 namespace xla {
 
@@ -60,68 +63,27 @@ CompileOnlyService::CompileOnlyService(const ServiceOptions& options,
 
 StatusOr<std::vector<std::unique_ptr<AotCompilationResult>>>
 CompileOnlyService::CompileAheadOfTime(
-    absl::Span<const AotXlaComputationInstance> computations,
+    const absl::Span<const AotXlaComputationInstance> computations,
     const AotCompilationOptions& options,
     std::unique_ptr<AotCompilationMetadata>* metadata) {
   std::vector<std::unique_ptr<HloModule>> hlo_modules;
-
-  const DebugOptions& debug_options = options.debug_options();
-  ExecutionOptions execution_options;
-  *execution_options.mutable_debug_options() = debug_options;
-  // Capture replica_count, num_cores, and device_assignment in ExecutionOptions
-  // to later save in a proto dump.
-  if (options.replica_count() > 0) {
-    execution_options.set_num_replicas(options.replica_count());
-    if (options.has_static_device_assignment()) {
-      CHECK_EQ(options.replica_count(),
-               options.static_device_assignment().replica_count());
-    }
-  }
-  if (options.num_cores() > 0) {
-    execution_options.set_num_partitions(options.num_cores());
-    if (options.has_static_device_assignment()) {
-      CHECK_EQ(options.num_cores(),
-               options.static_device_assignment().computation_count());
-    }
-  }
-  if (options.has_static_device_assignment()) {
-    TF_RETURN_IF_ERROR(options.static_device_assignment().Serialize(
-        execution_options.mutable_device_assignment()));
-  }
-  execution_options.set_use_spmd_partitioning(options.use_spmd_partitioning());
-  execution_options.set_use_auto_spmd_partitioning(
-      options.use_auto_spmd_partitioning());
-  for (auto t : options.auto_spmd_partitioning_mesh_shape()) {
-    execution_options.mutable_auto_spmd_partitioning_mesh_shape()->Add(t);
-  }
-  for (auto t : options.auto_spmd_partitioning_mesh_ids()) {
-    execution_options.mutable_auto_spmd_partitioning_mesh_ids()->Add(t);
-  }
-  execution_options.set_deduplicate_hlo(options.deduplicate_hlo());
   for (const AotXlaComputationInstance& instance : computations) {
     TF_RET_CHECK(instance.computation.has_host_program_shape());
-    auto update_shape_with_empty_tiles = [this](Shape* subshape,
-                                                const xla::ShapeIndex& index) {
-      if (subshape->IsArray() &&
-          (!subshape->has_layout() || subshape->layout().tiles().empty())) {
-        *subshape = compiler_->DefaultDeviceShapeRepresentation(*subshape);
-      }
-    };
-    Shape result_layout(instance.result_layout);
-    ShapeUtil::ForEachMutableSubshape(&result_layout,
-                                      update_shape_with_empty_tiles);
-    *execution_options.mutable_shape_with_output_layout() =
-        result_layout.ToProto();
-    for (auto shape : instance.argument_layouts) {
-      ShapeUtil::ForEachMutableSubshape(const_cast<Shape*>(shape),
-                                        update_shape_with_empty_tiles);
-    }
 
+    const DebugOptions& debug_options = options.debug_options();
+    ExecutionOptions execution_options;
+    *execution_options.mutable_debug_options() = debug_options;
+    *execution_options.mutable_shape_with_output_layout() =
+        instance.result_layout->ToProto();
+    if (options.has_static_device_assignment()) {
+      TF_RETURN_IF_ERROR(options.static_device_assignment().Serialize(
+          execution_options.mutable_device_assignment()));
+    }
     TF_ASSIGN_OR_RETURN(
         std::unique_ptr<HloModuleConfig> module_config,
         CreateModuleConfig(
             ProgramShape(instance.computation.host_program_shape()),
-            instance.argument_layouts, &execution_options, &options));
+            instance.argument_layouts, &execution_options));
 
     TF_ASSIGN_OR_RETURN(
         std::unique_ptr<HloModule> hlo_module,
@@ -131,8 +93,8 @@ CompileOnlyService::CompileAheadOfTime(
   }
 
   return compiler_->CompileAheadOfTime(
-      std::make_unique<HloModuleGroup>(hlo_modules[0]->name(),
-                                       absl::MakeSpan(hlo_modules)),
+      absl::make_unique<HloModuleGroup>(hlo_modules[0]->name(),
+                                        absl::MakeSpan(hlo_modules)),
       options, metadata);
 }
 

@@ -1,5 +1,3 @@
-// 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
-
 /* Copyright 2018 The TensorFlow Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -17,46 +15,41 @@ limitations under the License.
 
 #include "tensorflow/compiler/xla/service/gpu/gpu_fusible.h"
 
-#include <algorithm>
 #include <iterator>
-#include <optional>
 #include <stack>
 #include <vector>
 
-#include "tensorflow/compiler/xla/hlo/ir/hlo_computation.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_instruction.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_opcode.h"
 #include "tensorflow/compiler/xla/service/gpu/ir_emission_utils.h"
-#include "tensorflow/compiler/xla/service/instruction_fusion.h"
+#include "tensorflow/compiler/xla/service/hlo_computation.h"
+#include "tensorflow/compiler/xla/service/hlo_instruction.h"
+#include "tensorflow/compiler/xla/service/hlo_opcode.h"
 #include "tensorflow/compiler/xla/shape.h"
 #include "tensorflow/compiler/xla/shape_util.h"
 
 namespace xla {
 namespace gpu {
+namespace {
 
-
-static int FUSE_MAX_OPERANDS_AND_OUTPUTS = [] {
-  if (auto num = std::getenv("MCTF_MAX_FUSE_OPERANDS"); num && num[0]) {
-    auto factor = atoi(num);
-    LOG(WARNING) << "FUSE_MAX_OPERANDS_AND_OUTPUTS is set to " << factor;
-    return factor;
+void AppendParams(const HloInstruction& instr,
+                  std::vector<HloInstruction*>* params) {
+  if (instr.opcode() == HloOpcode::kFusion) {
+    params->insert(std::end(*params), std::begin(instr.fused_parameters()),
+                   std::end(instr.fused_parameters()));
+  } else {
+    for (HloInstruction* operand : instr.operands()) {
+      params->push_back(operand);
+    }
   }
-  return 64;  // default value
-}();
+}
 
-
-
-bool IfFusedReadsElementsMultipleTimes(const HloInstruction& instr) {
+bool CodegensIntoLoop(const HloInstruction& instr) {
   CHECK_NE(instr.opcode(), HloOpcode::kFusion) << "`instr` has to be unfused.";
-  // Avoid fusing gather or broadcast if output is larger than the input
-  // which means that inputs are used multiple times.
-  if (instr.opcode() == HloOpcode::kGather ||
-      instr.opcode() == HloOpcode::kBroadcast) {
-    return ShapeUtil::ElementsIn(instr.shape()) >
-           ShapeUtil::ElementsIn(instr.operand(0)->shape());
+  if (instr.opcode() == HloOpcode::kReduce &&
+      !IsReductionFromOrToContiguousDimensions(instr)) {
+    return true;
   }
-  // Avoid fusing reduce-window when stride is less than window size to minimize
-  // the number of reads of the same elements.
+  // Reduce window codegens into loop only when windows overlap, i.e. stride is
+  // less than window size.
   if (instr.opcode() == HloOpcode::kReduceWindow) {
     for (const auto& dim : instr.window().dimensions()) {
       if (dim.size() > dim.stride()) {
@@ -67,161 +60,90 @@ bool IfFusedReadsElementsMultipleTimes(const HloInstruction& instr) {
   return false;
 }
 
-bool IsExpensiveToRepeat(const HloInstruction& instr) {
-  CHECK_NE(instr.opcode(), HloOpcode::kFusion) << "`instr` has to be unfused.";
-  // Reductions which use many input elements to calculate one output element
-  // are both memory and computationally heavy.
-  constexpr int kMaxInputsPerOutput = 10;
-  if (instr.opcode() == HloOpcode::kReduce &&
-      !IsReductionFromOrToContiguousDimensions(instr)) {
-    int64_t reduction_ratio = ShapeUtil::ElementsIn(instr.operand(0)->shape()) /
-                              ShapeUtil::ElementsIn(instr.shape());
-    if (reduction_ratio > kMaxInputsPerOutput) return true;
+}  // namespace
+
+bool LayoutsAreReduceInputFusionFriendly(const HloInstruction& producer,
+                                         const HloInstruction& reduce) {
+  std::vector<HloInstruction*> params;
+  AppendParams(producer, &params);
+  AppendParams(reduce, &params);
+  int64 max_rank = -1;
+  const Layout* max_rank_layout;
+  for (HloInstruction* param : params) {
+    if (param->shape().IsArray() && param->shape().rank() > max_rank) {
+      max_rank = param->shape().rank();
+      max_rank_layout = &param->shape().layout();
+    }
   }
-  if (instr.opcode() == HloOpcode::kReduceWindow) {
-    int64_t reduction_ratio = 1;
-    for (const auto& dim : instr.window().dimensions())
-      reduction_ratio *= dim.size();
-    if (reduction_ratio > kMaxInputsPerOutput) return true;
+  return absl::c_all_of(params, [&](HloInstruction* param) {
+    return (!param->shape().IsArray()) || (param->shape().rank() < max_rank) ||
+           (LayoutUtil::Equal(param->shape().layout(), *max_rank_layout));
+  });
+}
+
+bool IsReduceInputFusion(const HloInstruction& instr) {
+  if (instr.IsMultiOutputFusion()) {
+    for (const HloInstruction* operand :
+         instr.fused_expression_root()->operands()) {
+      if (IsReductionFromOrToContiguousDimensions(*operand)) {
+        CHECK(instr.IsInputFusion())
+            << " Multi-output fusion rooted at reduction-to-vector ops must be "
+               "of kind kInput: "
+            << instr.ToString();
+        return true;
+      }
+    }
+  } else if (instr.opcode() == HloOpcode::kFusion &&
+             IsReductionFromOrToContiguousDimensions(
+                 *instr.fused_expression_root())) {
+    CHECK(instr.IsInputFusion())
+        << " Fusion rooted at reduction-to-vector op must be of kind kInput: "
+        << instr.ToString();
+    return true;
   }
   return false;
 }
 
-bool IsLargeReductionProducerForTinyConsumer(const HloInstruction& producer,
-                                             const HloInstruction& consumer) {
-  const HloInstruction* reduction = nullptr;
-  if (producer.opcode() == HloOpcode::kReduce) {
-    reduction = &producer;
-  } else if (producer.opcode() == HloOpcode::kFusion &&
-             producer.IsLoopFusion() &&
-             producer.fused_expression_root()->opcode() == HloOpcode::kReduce) {
-    reduction = producer.fused_expression_root();
-  }
-
-  if (reduction == nullptr || reduction->shape().IsTuple()) {
-    return false;
-  }
-
-  int64_t producer_output_size = ShapeUtil::ElementsIn(reduction->shape());
-  if (producer_output_size == 0 || producer_output_size > 1024) {
-    return false;
-  }
-
-  int64_t consumer_output_size =
-      ShapeUtil::ElementsInRecursive(consumer.shape());
-  if (consumer_output_size > 1024) {
-    return false;
-  }
-
-  int64_t reduction_ratio =
-      ShapeUtil::ElementsIn(reduction->operand(0)->shape()) /
-      producer_output_size;
-  return reduction_ratio > 64;
-}
-
-bool IsPhysicallyTransposing(const HloInstruction& instr) {
-  if (instr.opcode() == HloOpcode::kFusion) {
-    for (const HloInstruction* fused_instr : instr.fused_instructions()) {
-      if (IsPhysicallyTransposing(*fused_instr)) {
-        return true;
-      }
-    }
-  }
-
-  // A fusion iterates over its output in physically-contiguous order. This
-  // applies "upwards" to operands.  Only an operator that changes an operand's
-  // physical layout can create a "bad" memory access pattern.
-  return instr.opcode() == HloOpcode::kCopy ||
-         (instr.opcode() == HloOpcode::kTranspose &&
-          !ShapeUtil::TransposeIsBitcast(instr.operand(0)->shape(),
-                                         instr.shape(), instr.dimensions()));
-}
-
-bool IsReduceInputFusion(const HloInstruction& instr) {
-  return instr.opcode() == HloOpcode::kFusion &&
-         HasAnyUnnestedReductionRoot(instr.called_computations()[0]);
-}
-
 bool IsInputFusibleReduction(const HloInstruction& instr) {
+  // TODO(b/129089333): Don't fuse variadic reduce.
+  if (instr.opcode() == HloOpcode::kReduce && instr.shape().IsTuple()) {
+    return false;
+  }
+
   return IsReduceInputFusion(instr) ||
          IsReductionFromOrToContiguousDimensions(instr);
 }
 
-bool IsNestableVariadicReduction(const HloInstruction& instr) {
-  return instr.shape().IsTuple() &&
-         ((instr.opcode() == HloOpcode::kReduce &&
-           !IsReductionFromOrToContiguousDimensions(instr)) ||
-          (instr.opcode() == HloOpcode::kFusion &&
-           instr.fusion_kind() == HloInstruction::FusionKind::kLoop &&
-           instr.fused_expression_root()->opcode() == HloOpcode::kReduce));
-}
-
-bool IsTransposeInputFusion(const HloInstruction& instr) {
-  return instr.opcode() == HloOpcode::kFusion &&
-         HasAnyTiledTransposeRoot(instr.called_computations()[0]);
-}
-
-bool IsInputFusibleTranspose(const HloInstruction& instr) {
-  return FindAnyTiledTranspose(instr) || IsTransposeInputFusion(instr);
-}
-
-const HloInstruction* GetRealHeroForMultiOutputFusion(
-    const HloInstruction& instr) {
-  if (instr.opcode() != HloOpcode::kFusion) {
-    return &instr;
-  }
-  auto fused_expression_root = instr.fused_expression_root();
-  if (!instr.IsMultiOutputFusion()) {
-    if (IsReductionFromOrToContiguousDimensions(*fused_expression_root) ||
-        FindAnyTiledTranspose(*fused_expression_root)) {
-      return &FindNonTrivialHero(*fused_expression_root);
+bool ShapesCompatibleForMultiOutputFusion(const HloInstruction& instr1,
+                                          const HloInstruction& instr2) {
+  // Returns the instructions that determines the emitter used for lowering,
+  // sometimes referred to as "the real hero".
+  auto get_real_hero =
+      [&](const HloInstruction* instr) -> const HloInstruction* {
+    if (instr->opcode() == HloOpcode::kFusion) {
+      auto fused_expression_root = instr->fused_expression_root();
+      if (instr->IsMultiOutputFusion()) {
+        // If possible, we want to pick a reduction-to-vector operand of the
+        // fusion root, because it has the most constraints.
+        for (const auto* inst : fused_expression_root->operands()) {
+          if (IsReductionFromOrToContiguousDimensions(*inst)) {
+            return inst;
+          }
+        }
+        return fused_expression_root->operands()[0];
+      }
+      return fused_expression_root;
     }
-    return fused_expression_root;
-  }
-  // If possible, we want to pick a reduction-from-or-to-contiguous-dims
-  // operand of the fusion root or a tiled transpose, because they have the most
-  // constraints. Note that we cannot have both kinds at the same time, so once
-  // we find any, we can immediately return it.
-  for (const auto* inst : fused_expression_root->operands()) {
-    if (IsReductionFromOrToContiguousDimensions(*inst) ||
-        FindAnyTiledTranspose(*inst)) {
-      return &FindNonTrivialHero(*inst);
-    }
-  }
-  return fused_expression_root->operands()[0];
-}
+    return instr;
+  };
 
-// Returns whether the output of a fusion with reduction are consistent with
-// `first_reduce`.
-static bool IsFusedReductionOutputConsistent(
-    const HloInstruction* inst, const HloInstruction* first_reduce) {
-  if (IsReductionFromOrToContiguousDimensions(*inst)) {
-    // Shapes, layouts and dimensions must be the same for all reduces
-    // inside of this fusion.
-    return ShapeUtil::EqualIgnoringElementType(first_reduce->shape(),
-                                               inst->shape()) &&
-           ShapeUtil::EqualIgnoringElementType(
-               first_reduce->operand(0)->shape(), inst->operand(0)->shape()) &&
-           ShapeUtil::EqualIgnoringElementType(
-               first_reduce->operand(1)->shape(), inst->operand(1)->shape()) &&
-           first_reduce->dimensions() == inst->dimensions();
-  }
-  return ShapeUtil::CompatibleIgnoringElementType(
-             first_reduce->operand(0)->shape(), inst->shape()) &&
-         LayoutUtil::Equal(first_reduce->operand(0)->shape().layout(),
-                           inst->shape().layout());
-}
-
-FusionDecision ShapesCompatibleForMultiOutputFusion(
-    const HloInstruction& instr1, const HloInstruction& instr2) {
   // Multi-output fusion kernels share a common parallel loop. The loop
-  // dimensions are determined by instruction shapes.
+  // dimenstions are determined by instruction shapes.
   auto get_loop_shape = [&](const HloInstruction* element_instr) {
     // Special-case reduction-to-vector ops: The loop dimensions are determined
     // by the shape of the first operand.
-    if (IsReductionFromOrToContiguousDimensions(*element_instr) ||
-        FindAnyTiledTranspose(*element_instr)) {
-      return FindNonTrivialHero(*element_instr).operand(0)->shape();
+    if (IsReductionFromOrToContiguousDimensions(*element_instr)) {
+      return element_instr->operand(0)->shape();
     }
     return element_instr->shape();
   };
@@ -230,47 +152,19 @@ FusionDecision ShapesCompatibleForMultiOutputFusion(
   // root ops should have equal output shapes. An exception are
   // reduction-to-vector ops. Here the input shapes of the reduction (first
   // operand shape) and the reduction dimensions need to match.
-  const HloInstruction* hero1 = GetRealHeroForMultiOutputFusion(instr1);
-  const HloInstruction* hero2 = GetRealHeroForMultiOutputFusion(instr2);
-
-  auto hero1_is_unnested_reduce =
-      IsReductionFromOrToContiguousDimensions(*hero1);
-  auto tiled_transpose_hero1 = FindAnyTiledTranspose(*hero1);
-  bool hero1_is_unnested_transpose = tiled_transpose_hero1.has_value();
-  bool hero2_is_unnested_reduce =
-      IsReductionFromOrToContiguousDimensions(*hero2);
-  auto tiled_transpose_hero2 = FindAnyTiledTranspose(*hero2);
-  bool hero2_is_unnested_transpose = tiled_transpose_hero2.has_value();
-
-  if (hero1_is_unnested_reduce && hero2_is_unnested_reduce &&
-      !IsFusedReductionOutputConsistent(hero2, hero1)) {
-    return "tiled reductions with different shapes";
-  } else if (hero1_is_unnested_transpose && hero2_is_unnested_transpose &&
-             // After normalization to rank 3, the transposes should have the
-             // same shape and permute the same dimensions.
-             *tiled_transpose_hero1 != *tiled_transpose_hero2) {
-    return "tiled transposes with different shapes";
-  } else if ((hero1_is_unnested_transpose && hero2_is_unnested_reduce) ||
-             (hero1_is_unnested_reduce && hero2_is_unnested_transpose)) {
-    return "MOF-fusion of a transpose and a reduction";
+  auto* instr_1 = get_real_hero(&instr1);
+  auto* instr_2 = get_real_hero(&instr2);
+  // TODO(tjoerg): Relax the shape constraint. The datatype does not matter.
+  if (IsReductionFromOrToContiguousDimensions(*instr_1) &&
+      IsReductionFromOrToContiguousDimensions(*instr_2) &&
+      (!ShapeUtil::Equal(instr_1->shape(), instr_2->shape()) ||
+       instr_1->dimensions() != instr_2->dimensions())) {
+    return false;
   }
-
-  const Shape& l1 = get_loop_shape(hero1);
-  const Shape& l2 = get_loop_shape(hero2);
-
-  // We accept different shapes provided shapes are trivially reshapable.
-  bool accept_unequal_shape =
-      !l1.IsTuple() && !l2.IsTuple() &&
-      (hero1_is_unnested_reduce || hero2_is_unnested_reduce ||
-       hero1_is_unnested_transpose || hero2_is_unnested_transpose);
-
-  if (!ShapeUtil::EqualIgnoringElementType(l1, l2) &&
-      (!accept_unequal_shape ||
-       !ShapeUtil::IsReshapeOrTransposeBitcast(l1, l2,
-                                               /*ignore_element_type=*/true))) {
-    return "different loop shapes";
-  }
-  return {};
+  // The elementwise output shapes must be the same (including layout).
+  // TODO(tjoerg): Further relax the constraint. The datatype does not matter.
+  return ShapeUtil::EqualIgnoringFpPrecision(get_loop_shape(instr_1),
+                                             get_loop_shape(instr_2));
 }
 
 bool IsInputFusibleScatter(const HloInstruction& instr) {
@@ -286,244 +180,107 @@ bool IsInputFusibleScatter(const HloInstruction& instr) {
 bool IsInputFusible(const HloInstruction& instr) {
   // Input fusion only handles non-elemental reduction and scatter operations.
   return instr.IsFusible() &&
-         (IsInputFusibleReduction(instr) || IsInputFusibleScatter(instr) ||
-          IsInputFusibleTranspose(instr));
+         (IsInputFusibleReduction(instr) || IsInputFusibleScatter(instr));
 }
 
-bool IsUniversallyLoopFusible(const HloInstruction& instr) {
+bool IsLoopFusible(const HloInstruction& instr) {
   // Don't fuse get-tuple-element on GPU: We can, but it's slower than not
   // fusing.  We never generate kernels for unfused GTEs.  Instead, if an
   // unfused GTE is an input to a kernel (including a fusion kernel), we
   // compute the address of the GTE at the top of the kernel.  Often we know the
   // address of the GTE result statically, so we can do this without chasing any
   // pointers.
-  return (
-      (instr.IsElementwise() && instr.operand_count() > 0 &&
-       instr.opcode() != HloOpcode::kCopy) ||
-      (instr.opcode() == HloOpcode::kCopy && !FindAnyTiledTranspose(instr)) ||
-      instr.opcode() == HloOpcode::kBitcast ||
-      instr.opcode() == HloOpcode::kBroadcast ||
-      instr.opcode() == HloOpcode::kConcatenate ||
-      instr.opcode() == HloOpcode::kDynamicSlice ||
-      instr.opcode() == HloOpcode::kDynamicUpdateSlice ||
-      (instr.opcode() == HloOpcode::kFusion &&
-       instr.fusion_kind() == HloInstruction::FusionKind::kLoop) ||
-      instr.opcode() == HloOpcode::kGather ||
-      instr.opcode() == HloOpcode::kPad ||
-      instr.opcode() == HloOpcode::kReduceWindow ||
-      instr.opcode() == HloOpcode::kReshape ||
-      instr.opcode() == HloOpcode::kReverse ||
-      instr.opcode() == HloOpcode::kSlice ||
-      instr.opcode() == HloOpcode::kTranspose);
-}
-
-bool IsLoopFusibleAsConsumer(const HloInstruction& instr) {
-  return instr.IsFusible() && (IsUniversallyLoopFusible(instr) ||
-                               // Any reduction can be fused as a consumer.
-                               instr.opcode() == HloOpcode::kReduce);
-}
-
-bool IsLoopFusibleAsProducer(const HloInstruction& instr) {
   return instr.IsFusible() &&
-         (IsUniversallyLoopFusible(instr) ||
-          (instr.opcode() == HloOpcode::kIota ||
-           instr.opcode() == HloOpcode::kConstant ||
-           // Non-variadic elemental reductions can be fused as producers.
-           (instr.opcode() == HloOpcode::kReduce &&
-            !IsReductionFromOrToContiguousDimensions(instr) &&
-            !instr.shape().IsTuple())));
+         ((instr.IsElementwise() && instr.operand_count() > 0) ||
+          instr.opcode() == HloOpcode::kBitcast ||
+          instr.opcode() == HloOpcode::kBroadcast ||
+          instr.opcode() == HloOpcode::kConcatenate ||
+          instr.opcode() == HloOpcode::kDynamicSlice ||
+          instr.opcode() == HloOpcode::kDynamicUpdateSlice ||
+          (instr.opcode() == HloOpcode::kFusion &&
+           instr.fusion_kind() == HloInstruction::FusionKind::kLoop) ||
+          instr.opcode() == HloOpcode::kGather ||
+          instr.opcode() == HloOpcode::kIota ||
+          instr.opcode() == HloOpcode::kPad ||
+          (instr.opcode() == HloOpcode::kReduce &&
+           !IsReductionFromOrToContiguousDimensions(instr) &&
+           !instr.shape().IsTuple()) ||  // TODO(b/129089333): Don't fuse
+                                         // variadic reductions.
+          instr.opcode() == HloOpcode::kReduceWindow ||
+          instr.opcode() == HloOpcode::kReshape ||
+          instr.opcode() == HloOpcode::kReverse ||
+          instr.opcode() == HloOpcode::kSlice ||
+          instr.opcode() == HloOpcode::kConstant ||
+          instr.opcode() == HloOpcode::kTranspose);
 }
 
-FusionDecision IsProducerConsumerFusible(const HloInstruction& producer,
-                                         const HloInstruction& consumer) {
-  if (!IsLoopFusibleAsProducer(producer) &&
-      !(FindAnyTiledTranspose(producer) &&
-        &FindNonTrivialHero(consumer) == &producer)) {
-    return "the producer is not loop-fusible";
-  }
+bool IsFusible(const HloInstruction& instr) {
+  return IsInputFusible(instr) || IsLoopFusible(instr);
+}
 
-  if (!IsInputFusible(consumer) && !IsLoopFusibleAsConsumer(consumer)) {
-    return "the consumer is not input-fusible and not loop-fusible";
+bool IsProducerConsumerFusible(const HloInstruction& producer,
+                               const HloInstruction& consumer) {
+  if (!IsLoopFusible(producer) || !IsFusible(consumer)) {
+    return false;
   }
-
   // Skip multiple output fusion. It's not yet supported.
   if (producer.IsMultiOutputFusion()) {
-    return "the producer is not fusible as it is a multi-output fusion";
+    return false;
   }
-
+  if (CreatesNestedLoop(producer, consumer)) {
+    return false;
+  }
+  // Do not fuse into reduce input fusions if the resulting kernel would suffer
+  // from poor data locality (due to unfriendly input layouts).
+  if (IsInputFusibleReduction(consumer) &&
+      !LayoutsAreReduceInputFusionFriendly(producer, consumer)) {
+    return false;
+  }
+  // We can't fuse library calls, so if a user of such an op could become a
+  // bitcast, leave it unfused. See `xla::InstructionFusion::ShouldFuse` for
+  // further rationale.
+  if (producer.CouldBeBitcast() &&
+      ImplementedAsLibraryCall(*producer.operand(0))) {
+    return false;
+  }
   // Fuse scalar constants into loop fusion nodes. This reduces the number of
   // parameters and makes matching scalar broadcasts easier.
   //
   // Don't fuse other constants: Unfused constants in GPU land can be
   // represented as an external constant (i.e. not emitted in LLVM IR / PTX),
-  // but fused constants are handled by shared CPU/GPU code and always emitted
+  // but fused constants are handled by shrared CPU/GPU code and always emitted
   // in the IR/PTX.  The external constant representation makes for faster
   // compiles and significantly smaller assembly code.
-  if (producer.opcode() == HloOpcode::kConstant &&
-      (!ShapeUtil::IsEffectiveScalar(producer.shape()) ||
-       consumer.opcode() != HloOpcode::kFusion)) {
-    return "not fusing constant";
+  if (producer.opcode() == HloOpcode::kConstant) {
+    return ShapeUtil::IsEffectiveScalar(producer.shape()) &&
+           consumer.opcode() == HloOpcode::kFusion;
   }
-
-  if (IsLargeReductionProducerForTinyConsumer(producer, consumer)) {
-    return "large reduction producer for tiny consumer";
-  }
-
-  // Make sure the new fusion obeys the in-place semantics.
-  return InstructionFusion::ShouldFuseInPlaceOp(&producer, &consumer);
+  return true;
 }
 
-FusionDecision IsProducerConsumerMultiOutputFusible(
-    const HloInstruction& producer, const HloInstruction& consumer) {
+bool IsProducerConsumerMultiOutputFusible(const HloInstruction& producer,
+                                          const HloInstruction& consumer) {
   // Skip multiple output fusion. It's not yet supported.
   if (producer.IsMultiOutputFusion()) {
-    return "Producer is not a multi-output fusion";
+    return false;
   }
 
-  // Allowing multi-output fusions that contain in-place operations makes code
-  // generation more difficult. For the generated loop to iterate over all
-  // outputs in parallel, it must find an iteration order that guarantees that
-  // no loop iteration writes an element of any in-place operand that is read
-  // or written by any other iteration. For example:
-  //
-  //   %fused_computation {
-  //     %param_0 = s32[4,4]{1,0} parameter(0)
-  //     ...
-  //     %updated = s32[4,4]{1,0} dynamic-update-slice(
-  //         %param_0, %add, %constant_1, %constant_0)
-  //     %transpose = s32[4,4]{0,1} transpose(%updated), dimensions={1,0}
-  //     ROOT %tuple.5 = tuple(%transpose, %updated)
-  //   }
-  //
-  // Iterating 'transpose' and 'updated' in parallel by array index is
-  // not valid, because an iteration that produces some element of 'transpose'
-  // will read from an element of 'param_0' that has been overwritten by some
-  // other iteration (writing to 'updated').
-  //
-  // To avoid these problems, we simply ban fusion altogether when the producer
-  // is in-place. (We can relax this restriction by establishing an explicit
-  // contract that describes what multi-output fusion scenarios are supported by
-  // codegen and then changing this check to allow exactly those fusions).
-  if (!HloDataflowAnalysis::GetInPlaceInputOutputPairs(&producer).empty()) {
-    return "In-place operations are present";
+  if (!IsLoopFusible(producer) || !IsFusibleAsMultiOutputFusionRoot(consumer)) {
+    return false;
   }
-
-  if (!IsLoopFusibleAsProducer(producer)) {
-    return "producer is not loop-fusible";
-  } else if (!IsFusibleAsMultiOutputFusionRoot(consumer)) {
-    return "consumer is not fusible as multi-output-fusion-root";
-  } else if (IsLargeReductionProducerForTinyConsumer(producer, consumer)) {
-    return "large reduction producer for tiny consumer";
-  } else if (NoFusionPossible fusible =
-                 !ShapesCompatibleForMultiOutputFusion(producer, consumer)) {
-    return !fusible;
-  } else if (IsPhysicallyTransposing(producer)) {
-    return "producer is physically transposing";
+  if (CreatesNestedLoop(producer, consumer)) {
+    return false;
   }
-
-  return {};
+  if (!ShapesCompatibleForMultiOutputFusion(producer, consumer)) {
+    return false;
+  }
+  if (!LayoutsAreReduceInputFusionFriendly(producer, consumer)) {
+    return false;
+  }
+  return true;
 }
 
-// Returns shared memory usage for a given instruction in bytes.
-static int64_t SharedMemoryUsageNoCache(const HloInstruction& instr) {
-  // For now we are only fusing reductions.
-  if (instr.opcode() == HloOpcode::kReduce &&
-      IsReductionFromOrToContiguousDimensions(instr)) {
-    ReductionDimensions reduction_info =
-        GetReductionKindAndContiguousComponents(instr);
-    int64_t primitive_size = ShapeUtil::ByteSizeOfPrimitiveType(
-        instr.operand(0)->shape().element_type());
-    int num_variadic =
-        instr.shape().IsTuple() ? instr.shape().tuple_shapes_size() : 1;
-    if (reduction_info.is_row_reduction) {
-      // __shared__[32] is used for row reduction.
-      return 32 * primitive_size * num_variadic;
-    } else {
-      // __shared__[2][32][33] cache is used for column reduction ("2" comes
-      // from potential x-tiling).
-      return 2 * 32 * 33 * primitive_size * num_variadic;
-    }
-  } else if (FindAnyTiledTranspose(instr)) {
-    // Tile size for transposition.
-    int64_t primitive_size =
-        ShapeUtil::ByteSizeOfPrimitiveType(instr.shape().element_type());
-    // WarpSize * (WarpSize + 1) * primitive_size
-    return 64 * 65 * primitive_size;
-  } else if (instr.opcode() == HloOpcode::kFusion) {
-    int64_t sum = 0;
-    for (const HloInstruction* hlo :
-         instr.fused_instructions_computation()->instructions()) {
-      sum += SharedMemoryUsageNoCache(*hlo);
-    }
-    return sum;
-  }
-  // Other fused expressions for now don't need the shared memory budget.
-  return 0;
-}
-
-int64_t SharedMemoryUsage(const HloInstruction& instr, FusionInfoCache* cache) {
-  if (!cache) {
-    return SharedMemoryUsageNoCache(instr);
-  }
-
-  // nb: Users are only expected to call cache.Invalidate() on top-level
-  // instructions, not instructions inside fusion nodes.  Therefore we can only
-  // cache top-level instructions; it would not be valid to pass the cache to
-  // SharedMemoryUsageNoCache and use the cache *within* the fusion.
-  auto it_and_inserted = cache->shared_memory_usage.emplace(&instr, -1);
-  auto it = it_and_inserted.first;
-  auto inserted = it_and_inserted.second;
-
-  if (inserted) {
-    it->second = SharedMemoryUsageNoCache(instr);
-  }
-  return it->second;
-}
-
-// Codegen'ing unnested reductions requires a lot of registers, so a MOF
-// combining many of those runs a high risk of spilling.
-constexpr int64_t kMaxUnnestedReductionOutputsPerFusion = 8;
-
-// Returns the number of unnested reductions in the instruction output.
-static int64_t NumUnnestedReductionsNoCache(const HloInstruction& instr) {
-  if (instr.opcode() == HloOpcode::kReduce &&
-      IsReductionFromOrToContiguousDimensions(instr)) {
-    return 1;
-  }
-  if (instr.opcode() == HloOpcode::kFusion) {
-    int64_t sum = 0;
-    for (const HloInstruction* hlo :
-         instr.fused_instructions_computation()->instructions()) {
-      sum += NumUnnestedReductionsNoCache(*hlo);
-    }
-    return sum;
-  }
-  return 0;
-}
-
-static int64_t NumUnnestedReductions(const HloInstruction& instr,
-                                     FusionInfoCache* cache) {
-  if (!cache) {
-    return NumUnnestedReductionsNoCache(instr);
-  }
-
-  // nb: Users are only expected to call cache.Invalidate() on top-level
-  // instructions, not instructions inside fusion nodes.  Therefore we can only
-  // cache top-level instructions; it would not be valid to pass the cache to
-  // NumUnnestedReductionsNoCache and use the cache *within* the fusion.
-  auto it_and_inserted = cache->num_unnested_reductions.emplace(&instr, -1);
-  auto it = it_and_inserted.first;
-  auto inserted = it_and_inserted.second;
-
-  if (inserted) {
-    it->second = NumUnnestedReductionsNoCache(instr);
-  }
-  return it->second;
-}
-
-
-// This function limits the maximum number of operands to a fusion, and the
-// amount of shared memory which can be consumed by the fusion.
+// This function limits the maximum number of operands to a fusion.
 //
 // There's a cap on how many parameters we can pass to a CUDA kernel, but
 // exactly what that limit is hazy, as it depends on (among other things) how
@@ -535,38 +292,14 @@ static int64_t NumUnnestedReductions(const HloInstruction& instr,
 // big temp buffer versus in other allocations.
 //
 // As a heuristic, we simply cap the number of fusion operands plus outputs at
-// MaxOperandsAndOutputsPerFusion().  This puts an upper bound on the number of
+// kMaxOperandsAndOutputsPerFusion.  This puts an upper bound on the number of
 // parameters to the kernel, working around the correctness problem.
 //
 // This limit is also often good for performance.  In a fusion with many
 // operands, each GPU thread likely has to do a lot of work, and so possibly
 // uses a lot of registers, thus limiting occupancy.
-//
-// If the fusion is a producer/consumer fusion and instr1 is the
-// consumer and instr2 is the producer, set is_consumer_producer_fusion
-// to true to enable more fusion.
-FusionDecision FusionFitsInBudget(const HloInstruction& instr1,
-                                  const HloInstruction& instr2,
-                                  const GpuDeviceInfo& device_info,
-                                  bool is_consumer_producer_fusion,
-                                  FusionInfoCache* cache /*=nullptr*/) {
-  if (SharedMemoryUsage(instr1, cache) + SharedMemoryUsage(instr2, cache) >
-      device_info.shared_memory_per_block) {
-    return FusionDecision{}
-           << "shared memory usage would be over the budget of "
-           << device_info.shared_memory_per_block << "B";
-  }
-
-  if (NumUnnestedReductions(instr1, cache) +
-          NumUnnestedReductions(instr2, cache) >
-      kMaxUnnestedReductionOutputsPerFusion) {
-    return FusionDecision{} << "over " << kMaxUnnestedReductionOutputsPerFusion
-                            << " unnested reductions in fusion";
-  }
-
-  int64_t max_operands_and_outputs = FUSE_MAX_OPERANDS_AND_OUTPUTS;
-
-
+bool FusionWouldBeTooLarge(const HloInstruction& instr1,
+                           const HloInstruction& instr2) {
   // Compute the number of outputs of the (possibly multi-output) fusion node
   // we're considering creating.
   //
@@ -580,10 +313,10 @@ FusionDecision FusionFitsInBudget(const HloInstruction& instr1,
   //    fusion.
   //
   // But because this is a heuristic and our limit
-  // MaxOperandsAndOutputsPerFusion() is a large value (so +/- 1 doesn't make a
+  // kMaxOperandsAndOutputsPerFusion is a large value (so +/- 1 doesn't make a
   // big difference), we ignore this small inaccuracy in favor of simplicity.
-  int64_t num_output_buffers = ShapeUtil::SubshapeCount(instr1.shape()) +
-                               ShapeUtil::SubshapeCount(instr2.shape());
+  int64 num_output_buffers = ShapeUtil::SubshapeCount(instr1.shape()) +
+                             ShapeUtil::SubshapeCount(instr2.shape());
 
   // The new fusion will have no more operands and outputs than
   //   producer_operands + consumer_operands - 1 + num_output_buffers
@@ -594,16 +327,8 @@ FusionDecision FusionFitsInBudget(const HloInstruction& instr1,
   // number of operands, which can be expensive.
   if (instr1.operand_count() + instr2.operand_count() - 1 +
           num_output_buffers <=
-      max_operands_and_outputs) {
-    return {};
-  } else {
-    VLOG(5) << "Operand count of "
-            << "(" << instr1.ToString() << " ) = " << instr1.operand_count()
-            << " and ( " << instr2.ToString()
-            << " ) = " << instr2.operand_count()
-            << " and num_output_buffers = " << num_output_buffers
-            << " is bigger than the bound of "
-            << max_operands_and_outputs;
+      kMaxOperandsAndOutputsPerFusion) {
+    return false;
   }
 
   // Compute the precise number of operands to the new fusion.
@@ -614,54 +339,39 @@ FusionDecision FusionFitsInBudget(const HloInstruction& instr1,
   // producer -> consumer relationship.
   operands.erase(&instr1);
   operands.erase(&instr2);
-
-  // If we generate the same numbers of inputs and outputs as
-  // before, it won't be bigger after fusion. So accept the fusion.
-  // As this is a consumer_producer fusion, this does not change the
-  // consumer numbers of output. So no need to check it.
-  if (is_consumer_producer_fusion &&
-      operands.size() <= instr1.operands().size()) {
-    return {};
-  }
-
-  // Does the new fusion have more operands and outputs than the max?
-  if (operands.size() + num_output_buffers > max_operands_and_outputs) {
-    return "Number of operands and output buffers is larger than allowed "
-           "budget per fusion";
-  }
-  return {};
+  return operands.size() + num_output_buffers > kMaxOperandsAndOutputsPerFusion;
 }
 
-bool CreatesHeavyComputation(const HloInstruction& producer,
-                             const HloInstruction& consumer) {
-  // If producer's computation is not expensive to repeat even in the consumer
-  // requests the same element multiple times there is nothing to do.
-  auto producer_is_heavy = [&](const HloInstruction& instr) {
+bool CreatesNestedLoop(const HloInstruction& producer,
+                       const HloInstruction& consumer) {
+  // If producer does not have an instruction that codegens a loop then there is
+  // nothing to do.
+  auto producer_has_loop_codegen = [&](const HloInstruction& instr) {
     if (producer.opcode() != HloOpcode::kFusion) {
-      return IsExpensiveToRepeat(producer);
+      return CodegensIntoLoop(producer);
     }
     for (const auto& instr : producer.fused_instructions()) {
-      if (IsExpensiveToRepeat(*instr)) {
+      if (CodegensIntoLoop(*instr)) {
         return true;
       }
     }
     return false;
   };
-  if (!producer_is_heavy(producer)) {
+  if (!producer_has_loop_codegen(producer)) {
     return false;
   }
 
   // If consumer is a non-fusion instruction then we have to check if it
-  // reads input multiple times.
+  // generates a loop.
   if (consumer.opcode() != HloOpcode::kFusion) {
-    return IfFusedReadsElementsMultipleTimes(consumer);
+    return CodegensIntoLoop(consumer);
   }
 
   // If consumer is a fusion then we have to check if the output of producer is
   // used directly or indirectly as an input to an HLO instruction that
-  // accesses input multiple times, i.e. there is a path in the graph
-  // from an operand corresponding to the producer to an HLO instruction
-  // generating multiple accesses in the consumer.
+  // generates a loop, i.e. there is a path in the graph from an operand
+  // corresponding to the producer to an HLO instruction generating a loop in
+  // the consumer.
   for (const HloInstruction* operand : consumer.operands()) {
     if (operand != &producer) {
       continue;
@@ -683,7 +393,7 @@ bool CreatesHeavyComputation(const HloInstruction& producer,
       }
       visited.insert(cur);
 
-      if (IfFusedReadsElementsMultipleTimes(*cur)) {
+      if (CodegensIntoLoop(*cur)) {
         return true;
       }
       for (const auto& user : cur->users()) {
@@ -704,7 +414,7 @@ bool IsFusibleAsMultiOutputFusionRoot(const HloInstruction& instr) {
   // its emitter doesn't support it.
 
   return instr.IsFusible() &&
-         (IsInputFusibleReduction(instr) || IsInputFusibleTranspose(instr) ||
+         (IsInputFusibleReduction(instr) ||
           instr.IsLoopFusion() ||  // TODO(b/130013493): Use IsLoopFusible here.
           instr.IsElementwise());
 }
@@ -713,56 +423,6 @@ HloInstruction::FusionKind ChooseFusionKind(const HloInstruction& /*producer*/,
                                             const HloInstruction& consumer) {
   return IsInputFusible(consumer) ? HloInstruction::FusionKind::kInput
                                   : HloInstruction::FusionKind::kLoop;
-}
-
-bool IsConsumerTheOnlyNonRootUser(const HloInstruction& instr,
-                                  const HloInstruction& consumer) {
-  return absl::c_all_of(instr.users(), [&](const HloInstruction* user) {
-    if (user->opcode() == HloOpcode::kGetTupleElement) {
-      // Skip GTE.
-      return IsConsumerTheOnlyNonRootUser(*user, consumer);
-    }
-    if (user == &consumer) {
-      // `user` is `consumer`.
-      return true;
-    }
-    if (user == user->parent()->root_instruction()) {
-      // Consumed by ROOT.
-      return true;
-    }
-    return false;
-  });
-}
-
-size_t GetInstrCountOfFusible(const HloInstruction& instr) {
-  if (instr.opcode() != HloOpcode::kFusion) {
-    return 1;
-  } else {
-    return instr.fused_instruction_count();
-  }
-}
-
-absl::InlinedVector<const HloInstruction*, 2> GetOutputsOfFusible(
-    const HloInstruction& instr) {
-  if (instr.opcode() != HloOpcode::kFusion) {
-    return {&instr};
-  }
-
-  HloInstruction* root = instr.fused_expression_root();
-  if (root->opcode() != HloOpcode::kTuple) {
-    return {root};
-  } else {
-    auto v = root->operands();
-    return absl::InlinedVector<const HloInstruction*, 2>(v.begin(), v.end());
-  }
-}
-
-size_t GetOutputSizeOfFusible(const HloInstruction& instr) {
-  if (!instr.IsMultiOutputFusion()) {
-    return 1;
-  }
-  const HloInstruction* root = instr.fused_expression_root();
-  return ShapeUtil::TupleElementCount(root->shape());
 }
 
 }  // namespace gpu

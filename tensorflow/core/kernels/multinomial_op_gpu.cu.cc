@@ -21,7 +21,6 @@ limitations under the License.
 #include <stdio.h>
 
 #include "tensorflow/core/framework/tensor_types.h"
-#include "tensorflow/core/kernels/gpu_prim.h"
 #include "tensorflow/core/kernels/multinomial_op.h"
 #include "tensorflow/core/kernels/random_op.h"
 #include "tensorflow/core/kernels/reduction_gpu_kernels.cu.h"
@@ -29,6 +28,12 @@ limitations under the License.
 #include "tensorflow/core/lib/random/philox_random.h"
 #include "tensorflow/core/lib/random/random_distributions.h"
 #include "tensorflow/core/util/gpu_kernel_helper.h"
+
+#if GOOGLE_CUDA
+namespace gpuprim = ::cub;
+#elif TENSORFLOW_USE_ROCM
+namespace gpuprim = ::hipcub;
+#endif
 
 namespace tensorflow {
 
@@ -40,10 +45,8 @@ using GPUDevice = Eigen::GpuDevice;
 //   scores: [B, S, C];  maxima: [B, S];  output: [B, S].
 template <typename OutputType>
 __global__ void MultinomialKernel(int32 nthreads, const int32 num_classes,
-                                  const int32 num_samples,
-                                  const float* __restrict__ scores,
-                                  const float* __restrict__ maxima,
-                                  OutputType* __restrict__ output) {
+                                  const int32 num_samples, const float* scores,
+                                  const float* maxima, OutputType* output) {
   GPU_1D_KERNEL_LOOP(index, nthreads) {
     const int maxima_idx = index / num_classes;
     if (ldg(maxima + maxima_idx) == ldg(scores + index)) {
@@ -66,10 +69,10 @@ struct MultinomialFunctor<GPUDevice, T, OutputType> {
                   typename TTypes<OutputType>::Matrix output) {
     // Uniform, [0, 1).
     typedef random::UniformDistribution<random::PhiloxRandom, float> Dist;
-    functor::FillPhiloxRandom<GPUDevice, Dist>()(
-        ctx, d, /*key=*/nullptr, /*counter=*/nullptr, gen, noises.data(),
-        noises.size(), Dist());
+    functor::FillPhiloxRandom<GPUDevice, Dist>()(ctx, d, gen, noises.data(),
+                                                 noises.size(), Dist());
 
+#if defined(EIGEN_HAS_INDEX_LIST)
     Eigen::IndexList<int, int, int> bsc;
     bsc.set(0, batch_size);
     bsc.set(1, num_samples);
@@ -81,9 +84,11 @@ struct MultinomialFunctor<GPUDevice, T, OutputType> {
 
     Eigen::IndexList<Eigen::type2index<1>, int, Eigen::type2index<1>> oso;
     oso.set(1, num_samples);
-
-    Eigen::IndexList<int> flat_shape;
-    flat_shape.set(0, batch_size * num_samples * num_classes);
+#else
+    Eigen::array<int, 3> bsc{batch_size, num_samples, num_classes};
+    Eigen::array<int, 3> boc{batch_size, 1, num_classes};
+    Eigen::array<int, 3> oso{1, num_samples, 1};
+#endif
 
     // Calculates "scores = logits - log(-log(noises))"; B*C*S elements.
     // NOTE: we don't store back to "noises" because having it appear on both
@@ -92,12 +97,9 @@ struct MultinomialFunctor<GPUDevice, T, OutputType> {
     // not affect any of the other numbers (smallest is ~1e-7), but not so small
     // that log(x) == -inf, which is why it needs to be larger than 0 in the
     // first place.
-    To32Bit(scores).device(d) = To32Bit(logits)
-                                    .reshape(boc)
-                                    .broadcast(oso)
-                                    .template cast<float>()
-                                    .reshape(flat_shape) -
-                                ((-((To32Bit(noises) + 2e-30f).log())).log());
+    To32Bit(scores).device(d) =
+        To32Bit(logits).reshape(boc).broadcast(oso).template cast<float>() -
+        ((-((To32Bit(noises) + 2e-30f).log())).log());
 
     // Max-reduce along classes for each (batch, sample).
     typedef const Eigen::array<TTypes<float>::Tensor::Index, 1>& ReductionAxes;

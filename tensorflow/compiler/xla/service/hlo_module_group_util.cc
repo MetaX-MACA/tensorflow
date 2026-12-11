@@ -17,23 +17,24 @@ limitations under the License.
 
 #include <algorithm>
 #include <list>
-#include <memory>
 #include <queue>
 #include <stack>
 #include <string>
 #include <utility>
 
 #include "absl/container/flat_hash_set.h"
+#include "absl/memory/memory.h"
 #include "absl/strings/str_cat.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_casting_utils.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_instructions.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_opcode.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_reachability.h"
+#include "tensorflow/compiler/xla/service/hlo_casting_utils.h"
+#include "tensorflow/compiler/xla/service/hlo_instructions.h"
+#include "tensorflow/compiler/xla/service/hlo_opcode.h"
+#include "tensorflow/compiler/xla/service/hlo_reachability.h"
 #include "tensorflow/compiler/xla/status_macros.h"
 #include "tensorflow/compiler/xla/types.h"
 #include "tensorflow/compiler/xla/util.h"
-#include "tensorflow/tsl/platform/errors.h"
-#include "tensorflow/tsl/platform/logging.h"
+#include "tensorflow/core/lib/core/errors.h"
+#include "tensorflow/core/platform/logging.h"
+#include "tensorflow/core/platform/types.h"
 
 namespace xla {
 
@@ -206,9 +207,8 @@ std::vector<HloInstruction*> HloModuleGroupUtil::RootInstructions(
   return roots;
 }
 
-std::string HloModuleGroupUtil::CycleToString(
-    HloInstruction* init_instruction) {
-  std::vector<absl::string_view> names;
+string HloModuleGroupUtil::CycleToString(HloInstruction* init_instruction) {
+  std::vector<string> names;
   absl::flat_hash_set<HloInstruction*> seen;
 
   std::function<bool(HloInstruction*)> helper =
@@ -235,9 +235,9 @@ std::string HloModuleGroupUtil::CycleToString(
   return absl::StrJoin(names, " --> ");
 }
 
-Status HloModuleGroupUtil::VisitTopologicalOrder(VisitStates* visit_state,
-                                                 VisitFunction visit_function,
-                                                 HloInstruction* root) {
+Status HloModuleGroupUtil::VisitTopologicalOrder(
+    VisitStates* visit_state, const VisitFunction& visit_function,
+    HloInstruction* root) {
   // Stack of HLO instructions visited in DFS order.
   std::stack<HloInstruction*> stack;
   stack.push(root);
@@ -306,7 +306,7 @@ Status HloModuleGroupUtil::VisitTopologicalOrder(VisitStates* visit_state,
     }
   }
 
-  return OkStatus();
+  return Status::OK();
 }
 
 Status HloModuleGroupUtil::VerifyComputations(
@@ -314,9 +314,9 @@ Status HloModuleGroupUtil::VerifyComputations(
   auto visit_function =
       [&](HloInstruction* instruction,
           const std::vector<HloInstruction*>& instruction_group) {
-        return OkStatus();
+        return Status::OK();
       };
-  int64_t instructions_count = 0;
+  int64 instructions_count = 0;
   VisitStates visit_states;
   for (HloComputation* computation : computations) {
     // Visit all instructions, and not just from the root instruction of the
@@ -336,7 +336,7 @@ Status HloModuleGroupUtil::VerifyComputations(
     TF_RET_CHECK(state.second == VisitState::kVisited);
   }
 
-  return OkStatus();
+  return Status::OK();
 }
 
 StatusOr<std::unique_ptr<HloReachabilityMap>>
@@ -348,14 +348,14 @@ HloModuleGroupUtil::ComputeReachability(
           const std::vector<HloInstruction*>& instruction_group) {
         post_order.insert(post_order.end(), instruction_group.begin(),
                           instruction_group.end());
-        return OkStatus();
+        return Status::OK();
       };
   HloModuleGroupUtil::VisitStates visit_states;
   for (HloInstruction* root : RootInstructions(computations)) {
     TF_RETURN_IF_ERROR(
         VisitTopologicalOrder(&visit_states, visit_function, root));
   }
-  auto reachability = std::make_unique<HloReachabilityMap>(post_order);
+  auto reachability = absl::make_unique<HloReachabilityMap>(post_order);
   for (HloInstruction* hlo : post_order) {
     reachability->FastSetReachabilityToUnion(GlobalPredecessors(hlo), hlo);
   }

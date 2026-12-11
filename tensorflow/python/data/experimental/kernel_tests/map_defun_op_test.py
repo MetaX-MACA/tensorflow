@@ -13,23 +13,24 @@
 # limitations under the License.
 # ==============================================================================
 """Tests for MapDefunOp."""
-import time
+from __future__ import absolute_import
+from __future__ import division
+from __future__ import print_function
 
-from absl.testing import parameterized
+import time
 
 from tensorflow.python.client import session
 from tensorflow.python.data.experimental.ops import map_defun
 from tensorflow.python.data.kernel_tests import test_base
-from tensorflow.python.eager import def_function
-from tensorflow.python.framework import combinations
+from tensorflow.python.eager import function
 from tensorflow.python.framework import constant_op
 from tensorflow.python.framework import dtypes
 from tensorflow.python.framework import errors
 from tensorflow.python.framework import ops
 from tensorflow.python.framework import sparse_tensor
 from tensorflow.python.framework import tensor_spec
+from tensorflow.python.framework import test_util
 from tensorflow.python.ops import array_ops
-from tensorflow.python.ops import array_ops_stack
 from tensorflow.python.ops import check_ops
 from tensorflow.python.ops import data_flow_ops
 from tensorflow.python.ops import math_ops
@@ -37,18 +38,12 @@ from tensorflow.python.ops import sparse_ops
 from tensorflow.python.platform import test
 
 
-# TODO(b/123903858): Add eager and V2 test coverage
-def _test_combinations():
-  return combinations.combine(tf_api_version=[1], mode=["graph"])
+@test_util.run_v1_only("b/123903858: Add eager and V2 test coverage")
+class MapDefunTest(test_base.DatasetTestBase):
 
-
-class MapDefunTest(test_base.DatasetTestBase, parameterized.TestCase):
-
-  @combinations.generate(_test_combinations())
   def testNoIntraOpLimit(self):
 
-    @def_function.function(
-        input_signature=[tensor_spec.TensorSpec([2], dtypes.int32)])
+    @function.defun(input_signature=[tensor_spec.TensorSpec([2], dtypes.int32)])
     def simple_fn(x):
       return x * 2 + 3
 
@@ -60,11 +55,9 @@ class MapDefunTest(test_base.DatasetTestBase, parameterized.TestCase):
     expected = elems * 2 + 3
     self.assertAllEqual(self.evaluate(r), self.evaluate(expected))
 
-  @combinations.generate(_test_combinations())
   def testMapDefunSimple(self):
 
-    @def_function.function(
-        input_signature=[tensor_spec.TensorSpec([2], dtypes.int32)])
+    @function.defun(input_signature=[tensor_spec.TensorSpec([2], dtypes.int32)])
     def simple_fn(x):
       return x * 2 + 3
 
@@ -74,11 +67,9 @@ class MapDefunTest(test_base.DatasetTestBase, parameterized.TestCase):
     expected = elems * 2 + 3
     self.assertAllEqual(self.evaluate(r), self.evaluate(expected))
 
-  @combinations.generate(_test_combinations())
   def testMapDefunMismatchedTypes(self):
 
-    @def_function.function(
-        input_signature=[tensor_spec.TensorSpec([], dtypes.int32)])
+    @function.defun(input_signature=[tensor_spec.TensorSpec([], dtypes.int32)])
     def fn(x):
       return math_ops.cast(x, dtypes.float64)
 
@@ -88,12 +79,10 @@ class MapDefunTest(test_base.DatasetTestBase, parameterized.TestCase):
     with self.assertRaises(errors.InvalidArgumentError):
       self.evaluate(r)
 
-  @combinations.generate(_test_combinations())
   def testMapDefunReduceDim(self):
     # Tests where the output has a different rank from the input
 
-    @def_function.function(
-        input_signature=[tensor_spec.TensorSpec([2], dtypes.int32)])
+    @function.defun(input_signature=[tensor_spec.TensorSpec([2], dtypes.int32)])
     def fn(x):
       return array_ops.gather(x, 0)
 
@@ -103,11 +92,9 @@ class MapDefunTest(test_base.DatasetTestBase, parameterized.TestCase):
     expected = constant_op.constant([1, 3, 5])
     self.assertAllEqual(self.evaluate(r), self.evaluate(expected))
 
-  @combinations.generate(_test_combinations())
   def testMapDefunMultipleOutputs(self):
 
-    @def_function.function(
-        input_signature=[tensor_spec.TensorSpec([2], dtypes.int32)])
+    @function.defun(input_signature=[tensor_spec.TensorSpec([2], dtypes.int32)])
     def fn(x):
       return (x, math_ops.cast(x * 2 + 3, dtypes.float64))
 
@@ -118,11 +105,9 @@ class MapDefunTest(test_base.DatasetTestBase, parameterized.TestCase):
     expected = [elems, elems * 2 + 3]
     self.assertAllEqual(self.evaluate(r), self.evaluate(expected))
 
-  @combinations.generate(_test_combinations())
   def testMapDefunShapeInference(self):
 
-    @def_function.function(
-        input_signature=[tensor_spec.TensorSpec([2], dtypes.int32)])
+    @function.defun(input_signature=[tensor_spec.TensorSpec([2], dtypes.int32)])
     def fn(x):
       return x
 
@@ -131,11 +116,9 @@ class MapDefunTest(test_base.DatasetTestBase, parameterized.TestCase):
     result = map_defun.map_defun(fn, [elems], [dtypes.int32], [(2,)])[0]
     self.assertEqual(result.get_shape(), (3, 2))
 
-  @combinations.generate(_test_combinations())
   def testMapDefunPartialShapeInference(self):
 
-    @def_function.function(
-        input_signature=[tensor_spec.TensorSpec([2], dtypes.int32)])
+    @function.defun(input_signature=[tensor_spec.TensorSpec([2], dtypes.int32)])
     def fn(x):
       return x
 
@@ -143,10 +126,9 @@ class MapDefunTest(test_base.DatasetTestBase, parameterized.TestCase):
     result = map_defun.map_defun(fn, [elems], [dtypes.int32], [(2,)])
     self.assertEqual(result[0].get_shape().as_list(), [None, 2])
 
-  @combinations.generate(_test_combinations())
   def testMapDefunRaisesErrorOnRuntimeShapeMismatch(self):
 
-    @def_function.function(input_signature=[
+    @function.defun(input_signature=[
         tensor_spec.TensorSpec(None, dtypes.int32),
         tensor_spec.TensorSpec(None, dtypes.int32)
     ])
@@ -163,11 +145,9 @@ class MapDefunTest(test_base.DatasetTestBase, parameterized.TestCase):
           "All inputs must have the same dimension 0."):
         sess.run(result, feed_dict={elems1: [1, 2, 3, 4, 5], elems2: [1, 2, 3]})
 
-  @combinations.generate(_test_combinations())
   def testMapDefunRaisesDefunError(self):
 
-    @def_function.function(
-        input_signature=[tensor_spec.TensorSpec([], dtypes.int32)])
+    @function.defun(input_signature=[tensor_spec.TensorSpec([], dtypes.int32)])
     def fn(x):
       with ops.control_dependencies([check_ops.assert_equal(x, 0)]):
         return array_ops.identity(x)
@@ -177,11 +157,9 @@ class MapDefunTest(test_base.DatasetTestBase, parameterized.TestCase):
     with self.assertRaises(errors.InvalidArgumentError):
       self.evaluate(result)
 
-  @combinations.generate(_test_combinations())
   def testMapDefunCancelledCorrectly(self):
 
-    @def_function.function(
-        input_signature=[tensor_spec.TensorSpec([5], dtypes.int64)])
+    @function.defun(input_signature=[tensor_spec.TensorSpec([5], dtypes.int64)])
     def defun(x):
       # x has leading dimension 5, this will raise an error
       return array_ops.gather(x, 10)
@@ -191,15 +169,13 @@ class MapDefunTest(test_base.DatasetTestBase, parameterized.TestCase):
             constant_op.constant([1, 2, 3, 4, 5], dtype=dtypes.int64), 0),
         [100, 1])
     map_defun_op = map_defun.map_defun(defun, [c], [dtypes.int64], [()])[0]
-    with self.assertRaisesRegex(errors.InvalidArgumentError,
-                                r"indices = 10 is not in \[0, 5\)"):
+    with self.assertRaisesRegexp(errors.InvalidArgumentError,
+                                 r"indices = 10 is not in \[0, 5\)"):
       self.evaluate(map_defun_op)
 
-  @combinations.generate(_test_combinations())
   def testMapDefunWithUnspecifiedOutputShape(self):
 
-    @def_function.function(
-        input_signature=[tensor_spec.TensorSpec([2], dtypes.int32)])
+    @function.defun(input_signature=[tensor_spec.TensorSpec([2], dtypes.int32)])
     def simple_fn(x):
       res = x * 2 + 3
       return (res, res + 1, res + 2)
@@ -214,10 +190,9 @@ class MapDefunTest(test_base.DatasetTestBase, parameterized.TestCase):
     self.assertAllEqual(self.evaluate(r[1]), self.evaluate(expected + 1))
     self.assertAllEqual(self.evaluate(r[2]), self.evaluate(expected + 2))
 
-  @combinations.generate(_test_combinations())
   def testMapDefunWithDifferentOutputShapeEachRun(self):
 
-    @def_function.function(
+    @function.defun(
         input_signature=[tensor_spec.TensorSpec(None, dtypes.int32)])
     def simple_fn(x):
       return x * 2 + 3
@@ -229,11 +204,9 @@ class MapDefunTest(test_base.DatasetTestBase, parameterized.TestCase):
       self.assertAllEqual(
           sess.run(r, feed_dict={elems: [[0], [1]]}), [[3], [5]])
 
-  @combinations.generate(_test_combinations())
   def testMapDefunWithWrongOutputShape(self):
 
-    @def_function.function(
-        input_signature=[tensor_spec.TensorSpec([2], dtypes.int32)])
+    @function.defun(input_signature=[tensor_spec.TensorSpec([2], dtypes.int32)])
     def simple_fn(x):
       return x * 2 + 3
 
@@ -243,10 +216,9 @@ class MapDefunTest(test_base.DatasetTestBase, parameterized.TestCase):
     with self.assertRaises(errors.InvalidArgumentError):
       self.evaluate(r)
 
-  @combinations.generate(_test_combinations())
   def testMapDefunWithInvalidInput(self):
 
-    @def_function.function(
+    @function.defun(
         input_signature=[tensor_spec.TensorSpec(None, dtypes.int32)])
     def simple_fn(x):
       return x * 2
@@ -261,12 +233,10 @@ class MapDefunTest(test_base.DatasetTestBase, parameterized.TestCase):
       with self.assertRaises(errors.InvalidArgumentError):
         sess.run(r, feed_dict={p: 0})
 
-  @combinations.generate(_test_combinations())
   def testMapDefunWithParentCancellation(self):
     # Checks that a cancellation of the parent graph is threaded through to
     # MapDefunOp correctly.
-    @def_function.function(
-        input_signature=[tensor_spec.TensorSpec([], dtypes.int32)])
+    @function.defun(input_signature=[tensor_spec.TensorSpec([], dtypes.int32)])
     def simple_fn(x):
       del x
       queue = data_flow_ops.FIFOQueue(10, dtypes.int32, ())
@@ -284,12 +254,10 @@ class MapDefunTest(test_base.DatasetTestBase, parameterized.TestCase):
       sess.close()
       thread.join()
 
-  @combinations.generate(_test_combinations())
   def testMapDefunWithCapturedInputs(self):
     c = constant_op.constant(2)
 
-    @def_function.function(
-        input_signature=[tensor_spec.TensorSpec([], dtypes.int32)])
+    @function.defun(input_signature=[tensor_spec.TensorSpec([], dtypes.int32)])
     def fn(x):
       return x + c
 
@@ -298,10 +266,9 @@ class MapDefunTest(test_base.DatasetTestBase, parameterized.TestCase):
     expected = x + c
     self.assertAllEqual(self.evaluate(expected), self.evaluate(map_defun_op))
 
-  @combinations.generate(_test_combinations())
   def testMapDefunWithVariantTensor(self):
 
-    @def_function.function(
+    @function.defun(
         input_signature=[tensor_spec.TensorSpec([], dtypes.variant)])
     def fn(x):
       return x
@@ -310,7 +277,7 @@ class MapDefunTest(test_base.DatasetTestBase, parameterized.TestCase):
         indices=[[0, 0], [1, 2]], values=[1, 2], dense_shape=[3, 4])
 
     serialized = sparse_ops.serialize_sparse_v2(st, out_type=dtypes.variant)
-    serialized = array_ops_stack.stack([serialized, serialized])
+    serialized = array_ops.stack([serialized, serialized])
     map_defun_op = map_defun.map_defun(fn, [serialized], [dtypes.variant],
                                        [None])[0]
     deserialized = sparse_ops.deserialize_sparse(map_defun_op, dtypes.int32)
@@ -321,15 +288,13 @@ class MapDefunTest(test_base.DatasetTestBase, parameterized.TestCase):
     actual = self.evaluate(deserialized)
     self.assertValuesEqual(expected, actual)
 
-  @combinations.generate(_test_combinations())
   def testMapDefunWithVariantTensorAsCaptured(self):
 
     st = sparse_tensor.SparseTensor(
         indices=[[0, 0], [1, 2]], values=[1, 2], dense_shape=[3, 4])
     serialized = sparse_ops.serialize_sparse_v2(st, out_type=dtypes.variant)
 
-    @def_function.function(
-        input_signature=[tensor_spec.TensorSpec([], dtypes.int32)])
+    @function.defun(input_signature=[tensor_spec.TensorSpec([], dtypes.int32)])
     def fn(x):
       del x
       return serialized
@@ -344,11 +309,9 @@ class MapDefunTest(test_base.DatasetTestBase, parameterized.TestCase):
     actual = self.evaluate(deserialized)
     self.assertValuesEqual(expected, actual)
 
-  @combinations.generate(_test_combinations())
   def testMapDefunWithStrTensor(self):
 
-    @def_function.function(
-        input_signature=[tensor_spec.TensorSpec([], dtypes.string)])
+    @function.defun(input_signature=[tensor_spec.TensorSpec([], dtypes.string)])
     def fn(x):
       return x
 
@@ -356,7 +319,7 @@ class MapDefunTest(test_base.DatasetTestBase, parameterized.TestCase):
         indices=[[0, 0], [1, 2]], values=[1, 2], dense_shape=[3, 4])
 
     serialized = sparse_ops.serialize_sparse_v2(st, out_type=dtypes.string)
-    serialized = array_ops_stack.stack([serialized, serialized])
+    serialized = array_ops.stack([serialized, serialized])
     map_defun_op = map_defun.map_defun(fn, [serialized], [dtypes.string],
                                        [None])[0]
     deserialized = sparse_ops.deserialize_sparse(map_defun_op, dtypes.int32)

@@ -18,80 +18,90 @@ limitations under the License.
 #ifndef TENSORFLOW_COMPILER_JIT_XLA_LAUNCH_UTIL_H_
 #define TENSORFLOW_COMPILER_JIT_XLA_LAUNCH_UTIL_H_
 
-#include <map>
-#include <memory>
-#include <set>
-#include <vector>
-
-#include "tensorflow/compiler/jit/variable_info.h"
+#include "absl/base/thread_annotations.h"
+#include "tensorflow/compiler/jit/xla_compilation_cache.h"
 #include "tensorflow/compiler/jit/xla_tensor.h"
 #include "tensorflow/compiler/tf2xla/xla_compiler.h"
 #include "tensorflow/compiler/xla/client/local_client.h"
-#include "tensorflow/compiler/xla/pjrt/pjrt_client.h"
-#include "tensorflow/compiler/xla/service/shaped_buffer.h"
-#include "tensorflow/compiler/xla/stream_executor/device_memory_allocator.h"
 #include "tensorflow/core/framework/allocation_description.pb.h"
+#include "tensorflow/core/framework/resource_var.h"
 #include "tensorflow/core/framework/tensor.h"
+#include "tensorflow/core/framework/types.h"
 #include "tensorflow/core/lib/core/status.h"
-#include "tensorflow/core/platform/thread_annotations.h"
+#include "tensorflow/core/lib/gtl/array_slice.h"
+#include "tensorflow/stream_executor/device_memory_allocator.h"
 
 namespace tensorflow {
 
-// Creates a list of updated resource variables.
-StatusOr<std::vector<VariableInfo>> GatherVariableInfo(
-    OpKernelContext* ctx,
-    const XlaCompiler::CompilationResult& compilation_result,
-    int missing_ctx_input_prefix);
+// Struct that represents a possibly-absent Tensor.
+struct OptionalTensor {
+  string name;           // A descriptive name
+  bool present = false;  // Is the tensor present?
+  Tensor value;          // If present, what is the Tensor's value?
+};
 
-// Returns pointers to inputs stored in `ctx`.
-std::vector<const Tensor*> InputsFromContext(OpKernelContext* ctx);
+// Takes a snapshot of the values of resource variable arguments, whose indices
+// are specified in `variable_indices` argument. We snapshot tensors that back
+// resource variables since concurrent updates may modify the shape, and it is
+// important that the shapes used for compilation match the true shapes of the
+// buffers.
+//
+// We snapshot the entire set of resource variables as one atomic operation.
+// This models Read->* dependencies between resource variable operations.  See
+// jit/resource_operation_safety_analysis for details.
+//
+// Returns a map of TensorFlow argument index to resource variable. If a
+// resource variable is not initialized, the corresponding OptionalTensor
+// will have its `present` field set to false.
+Status SnapshotResourceVariables(OpKernelContext* ctx,
+                                 absl::Span<const int> variable_indices,
+                                 std::map<int, OptionalTensor>* result);
 
-StatusOr<std::vector<int>> GetConstantInputIndicesFromContext(
-    OpKernelContext* ctx);
+// Information about the state of a variable passed as input to the _XlaCompile
+// and _XlaRun operators.  Unlocks the resource variable and decrements its
+// refcount on destruction.
+class VariableInfo {
+ public:
+  explicit VariableInfo(int index, Var* var);
+  VariableInfo(VariableInfo&& other);
 
-Status SetOutputForConstant(
-    OpKernelContext* ctx, bool requires_copy_to_device,
-    const XlaCompiler::CompilationResult* compilation_result, int output_num);
+  VariableInfo& operator=(VariableInfo&& other);
 
-// Converts input tensors and variables which are parameters of the
-// XlaComputation into PjRtBuffers to be fed as input to the
-// PjRtLoadedExecutable. `input_mapping` is a vector that maps from the
-// parameters of the XlaComputation to their original argument positions. This
-// can be sourced from `XlaCompiler::CompilationResult::input_mapping`.
-std::vector<xla::PjRtBuffer*> PreparePjRtExecutableArguments(
-    const std::vector<int>& input_mapping,
-    const std::vector<const Tensor*>& inputs,
-    const std::vector<VariableInfo>& variables);
+  VariableInfo(const VariableInfo&) = delete;
+  VariableInfo& operator=(const VariableInfo&) = delete;
 
-// Populates the OpKernelContext outputs with the outputs of the
-// PjRtLoadedExecutable. Requires the `compilation_result` used to build the
-// PjRtLoadedExecutable.
-Status PopulateCtxOutputsFromPjRtExecutableOutputs(
-    const std::vector<const Tensor*>& inputs,
-    const std::vector<VariableInfo>& variables,
-    const XlaCompiler::CompilationResult& compilation_result,
-    std::vector<std::unique_ptr<xla::PjRtBuffer>>& executable_outputs,
-    OpKernelContext* ctx);
+  // The index of the DT_RESOURCE input to the _XlaCompile/_XlaRun operator.
+  // Note that the indices can be different between _XlaCompile and _XlaRun.
+  int index() const { return index_; }
 
-// Returns the options used for executing a PjRtLoadedExecutable.
-xla::ExecuteOptions GetPjRtExecuteOptions();
+  // A pointer to the resource variable.  May be null if this VariableInfo is
+  // "empty", i.e. it does not track a resource variable.
+  Var* var() const { return var_; }
 
-// Returns the device ordinal from the parsed name of the device.
-int GetDeviceOrdinal(const DeviceBase* device);
+  // Returns true if the resource variable lock was successfully acquired by
+  // this thread.
+  bool lock_held() const { return lock_held_; }
+  void set_lock_held() { lock_held_ = true; }
 
-// Returns the device type from the OpKernelContext.
-DeviceType GetDeviceType(OpKernelContext* ctx);
+  ~VariableInfo();
 
-// Runs `executable` and populates the outputs in `ctx`. `inputs` and
-// `variables` are the input arguments to the computation, usually read from the
-// OpKernelContext, `ctx`. Requires the device-appropriate `pjrt_client` and the
-// `compilation_result` used to build the `executable`.
-Status RunPjRtExecutable(
-    const xla::PjRtClient& pjrt_client,
-    const std::vector<const Tensor*>& inputs,
-    const std::vector<VariableInfo>& variables,
-    const XlaCompiler::CompilationResult& compilation_result,
-    xla::PjRtLoadedExecutable* executable, OpKernelContext* ctx);
+ private:
+  int index_;
+  Var* var_;
+
+  // We can't use a optional<mutex_lock> here because it confuses the compiler's
+  // thread safety analysis. Instead we use a boolean flag and release the lock
+  // in the VariableInfo destructor.
+  bool lock_held_ = false;
+};
+
+// Acquires the mutexes for all the variables in `variables` using a
+// deadlock-safe protocol (acquire the mutexes in increasing-address order).
+//
+// `variables` is allowed to contain instances that don't track a resource
+// variable (i.e. variables[i].var() can be null for some i).
+Status LockVariables(absl::Span<VariableInfo> variables)
+    EXCLUSIVE_LOCK_FUNCTION();
 
 // Helper class to perform the marshalling of TensorFlow inputs and outputs to
 // ShapedBuffers suitable for passing to an XLA computation.
@@ -107,16 +117,15 @@ class XlaComputationLaunchContext {
   // objects.
   XlaComputationLaunchContext(xla::LocalClient* client,
                               se::DeviceMemoryAllocator* xla_allocator,
-                              int device_ordinal, bool allocate_xla_tensors,
+                              bool allocate_xla_tensors,
                               bool use_multiple_streams);
 
   // Builds a XlaCompiler::Argument vector from the arguments to an XlaLaunch
   // op.
-  // Precondition: variables in `variable_args` are locked.
-  static StatusOr<std::vector<XlaCompiler::Argument>> BuildXlaCompilerArguments(
-      absl::Span<int const> must_be_constant_idxs,
-      absl::Span<const Tensor* const> inputs,
-      absl::Span<VariableInfo const> variable_args, Device* device);
+  static Status BuildXlaCompilerArguments(
+      const std::map<int, Tensor>& constant_args,
+      const std::map<int, OptionalTensor>& variable_args, OpKernelContext* ctx,
+      std::vector<XlaCompiler::Argument>* args);
 
   // Add all inputs within `ctx` as XLA arguments (returned by arguments()).
   // `variables` is a map from TensorFlow argument number to resource variable.
@@ -125,12 +134,10 @@ class XlaComputationLaunchContext {
   // missing and adjusts input indices accordingly.  All elements in kernel's
   // input_mapping must be greater than or equal to `missing_ctx_input_prefix`
   // (in other words, no inputs actually required by the kernel can be missing).
-  StatusOr<std::vector<xla::ExecutionInput>> PopulateInputs(
-      OpKernelContext* ctx,
-      const XlaCompiler::CompilationResult* compilation_result,
-      const std::map<int, const Tensor*>& resource_vars,
-      int missing_ctx_input_prefix,
-      const xla::HloInputOutputAliasConfig& input_output_alias);
+  void PopulateInputs(OpKernelContext* ctx,
+                      const XlaCompiler::CompilationResult* kernel,
+                      const std::map<int, OptionalTensor>& variables,
+                      int missing_ctx_input_prefix);
 
   // Given the XLA output in `output`, populate all outputs of `ctx`.  Also
   // writes out the resource variable updates.
@@ -140,22 +147,24 @@ class XlaComputationLaunchContext {
   // See jit/resource_operation_safety_analysis for details.
   //
   //
-  // Assumes that the first `missing_ctx_input_prefix` inputs to the
-  // compilation_result are missing and adjusts input indices accordingly.
-  Status PopulateOutputs(
-      OpKernelContext* ctx,
-      const XlaCompiler::CompilationResult* compilation_result,
-      xla::ScopedShapedBuffer output, int missing_ctx_input_prefix,
-      absl::Span<VariableInfo> variable_infos,
-      const xla::HloInputOutputAliasConfig& input_output_alias,
-      const std::map<int, const Tensor*>& resource_vars);
+  // Assumes that the first `missing_ctx_input_prefix` inputs to the kernel are
+  // missing and adjusts input indices accordingly.
+  Status PopulateOutputs(OpKernelContext* ctx,
+                         const XlaCompiler::CompilationResult* kernel,
+                         xla::ScopedShapedBuffer output,
+                         int missing_ctx_input_prefix);
+
+  // Return the argument list. Only valid after PopulateInputs() has been
+  // called.
+  const std::vector<xla::ShapedBuffer*>& arguments() const { return arg_ptrs_; }
 
  private:
   xla::LocalClient* client_;
   se::DeviceMemoryAllocator* xla_allocator_;
   bool allocate_xla_tensors_;
   bool use_multiple_streams_;
-  int device_ordinal_;
+  std::vector<std::unique_ptr<xla::ShapedBuffer>> arg_buffers_;
+  std::vector<xla::ShapedBuffer*> arg_ptrs_;
 };
 
 // A simple TensorBuffer implementation that allows us to create Tensors that
@@ -180,20 +189,17 @@ class XlaTensorBuffer : public TensorBuffer {
   TensorBuffer* root_buffer() override { return this; }
 
   void FillAllocationDescription(AllocationDescription* proto) const override {
-    proto->set_requested_bytes(static_cast<int64_t>(expected_size_));
-    proto->set_allocator_name(allocator_->Name());
-    proto->set_ptr(reinterpret_cast<uintptr_t>(data()));
-    if (allocator_->TracksAllocationSizes()) {
-      auto ab = static_cast<int64_t>(allocator_->AllocatedSize(data()));
-      proto->set_allocated_bytes(ab);
-      int64_t id = allocator_->AllocationId(data());
-      if (id > 0) {
-        proto->set_allocation_id(id);
-      }
-      if (RefCountIsOne()) {
-        proto->set_has_single_reference(true);
-      }
-    }
+    proto->set_allocated_bytes(actual_size_);
+  }
+
+  static Tensor MakeTensor(DataType dtype, const TensorShape& shape,
+                           se::DeviceMemoryBase buffer, Allocator* allocator) {
+    size_t expected_size = shape.num_elements() * DataTypeSize(dtype);
+    auto* tensor_buffer = new XlaTensorBuffer(buffer.opaque(), expected_size,
+                                              buffer.size(), allocator);
+    Tensor t(dtype, shape, tensor_buffer);
+    tensor_buffer->Unref();
+    return t;
   }
 
  private:

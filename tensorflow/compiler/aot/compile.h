@@ -24,7 +24,6 @@ limitations under the License.
 #include "tensorflow/compiler/xla/service/cpu/cpu_compiler.h"
 #include "tensorflow/compiler/xla/xla_data.pb.h"
 #include "tensorflow/core/framework/graph.pb.h"
-#include "tensorflow/core/platform/status.h"
 
 namespace tensorflow {
 namespace tfcompile {
@@ -43,11 +42,8 @@ struct CompileResult {
 // that performs the graph operations.
 //
 // The XLA compilation options are specified in the flags.
-Status CompileGraph(GraphDef graph_def, const tf2xla::Config& config,
+Status CompileGraph(const GraphDef& graph_def, const tf2xla::Config& config,
                     const MainFlags& flags, CompileResult* compile_result);
-
-// The full compilation method, for reuse in a library setting.
-Status Main(const MainFlags& flags);
 
 }  // namespace tfcompile
 }  // namespace tensorflow

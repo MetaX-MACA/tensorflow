@@ -12,7 +12,6 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
-#include "tensorflow/core/data/dataset_utils.h"
 #include "tensorflow/core/framework/dataset.h"
 #include "tensorflow/core/framework/partial_tensor_shape.h"
 #include "tensorflow/core/framework/tensor.h"
@@ -28,9 +27,9 @@ class SleepDatasetOp : public UnaryDatasetOpKernel {
 
   void MakeDataset(OpKernelContext* ctx, DatasetBase* input,
                    DatasetBase** output) override {
-    int64_t sleep_microseconds;
-    OP_REQUIRES_OK(ctx, ParseScalarArgument<int64_t>(ctx, "sleep_microseconds",
-                                                     &sleep_microseconds));
+    int64 sleep_microseconds;
+    OP_REQUIRES_OK(ctx, ParseScalarArgument<int64>(ctx, "sleep_microseconds",
+                                                   &sleep_microseconds));
 
     OP_REQUIRES(ctx, sleep_microseconds >= 0,
                 errors::InvalidArgument("`sleep_microseconds` must be >= 0"));
@@ -42,7 +41,7 @@ class SleepDatasetOp : public UnaryDatasetOpKernel {
   class Dataset : public DatasetBase {
    public:
     Dataset(OpKernelContext* ctx, const DatasetBase* input,
-            int64_t sleep_microseconds)
+            int64 sleep_microseconds)
         : DatasetBase(DatasetContext(ctx)),
           input_(input),
           sleep_microseconds_(sleep_microseconds) {
@@ -53,7 +52,7 @@ class SleepDatasetOp : public UnaryDatasetOpKernel {
 
     std::unique_ptr<IteratorBase> MakeIteratorInternal(
         const string& prefix) const override {
-      return std::make_unique<Iterator>(
+      return absl::make_unique<Iterator>(
           Iterator::Params{this, strings::StrCat(prefix, "::Sleep")});
     }
 
@@ -66,15 +65,7 @@ class SleepDatasetOp : public UnaryDatasetOpKernel {
 
     string DebugString() const override { return "SleepDatasetOp::Dataset"; }
 
-    int64_t CardinalityInternal(CardinalityOptions options) const override {
-      return input_->Cardinality(options);
-    }
-
-    Status InputDatasets(
-        std::vector<const DatasetBase*>* inputs) const override {
-      inputs->push_back(input_);
-      return OkStatus();
-    }
+    int64 Cardinality() const override { return input_->Cardinality(); }
 
     Status CheckExternalState() const override {
       return input_->CheckExternalState();
@@ -105,41 +96,16 @@ class SleepDatasetOp : public UnaryDatasetOpKernel {
       explicit Iterator(const Params& params)
           : DatasetIterator<Dataset>(params) {}
 
-      ~Iterator() override {
-        {
-          mutex_lock l(mu_);
-          cancelled_ = true;
-        }
-        if (deregister_fn_) {
-          deregister_fn_();
-        }
-      }
-
       Status Initialize(IteratorContext* ctx) override {
-        TF_RETURN_IF_ERROR(RegisterCancellationCallback(
-            ctx->cancellation_manager(),
-            [this]() {
-              mutex_lock l(mu_);
-              cancelled_ = true;
-            },
-            &deregister_fn_));
-        return dataset()->input_->MakeIterator(ctx, this, prefix(),
-                                               &input_impl_);
+        return dataset()->input_->MakeIterator(ctx, prefix(), &input_impl_);
       }
 
       Status GetNextInternal(IteratorContext* ctx,
                              std::vector<Tensor>* out_tensors,
                              bool* end_of_sequence) override {
-        mutex_lock l(mu_);
         RecordStop(ctx);
-        bool cancelled = mu_.AwaitWithDeadline(
-            Condition(&cancelled_),
-            EnvTime::NowNanos() +
-                dataset()->sleep_microseconds_ * EnvTime::kMicrosToNanos);
+        ctx->env()->SleepForMicroseconds(dataset()->sleep_microseconds_);
         RecordStart(ctx);
-        if (cancelled) {
-          return errors::Cancelled("Operation was cancelled");
-        }
         return input_impl_->GetNext(ctx, out_tensors, end_of_sequence);
       }
 
@@ -150,9 +116,8 @@ class SleepDatasetOp : public UnaryDatasetOpKernel {
                                          /*ratio=*/1);
       }
 
-      Status SaveInternal(SerializationContext* ctx,
-                          IteratorStateWriter* writer) override {
-        return SaveInput(ctx, writer, input_impl_);
+      Status SaveInternal(IteratorStateWriter* writer) override {
+        return SaveInput(writer, input_impl_);
       }
 
       Status RestoreInternal(IteratorContext* ctx,
@@ -160,15 +125,13 @@ class SleepDatasetOp : public UnaryDatasetOpKernel {
         return RestoreInput(ctx, reader, input_impl_);
       }
 
-      mutex mu_;
-      std::unique_ptr<IteratorBase> input_impl_ TF_GUARDED_BY(mu_);
-      bool cancelled_ TF_GUARDED_BY(mu_) = false;
-      std::function<void()> deregister_fn_;
+     private:
+      std::unique_ptr<IteratorBase> input_impl_;
     };
 
     const DatasetBase* const input_;
     // TODO(b/117612213): Investigate autotuning for this value.
-    const int64_t sleep_microseconds_;
+    const int64 sleep_microseconds_;
   };
 };
 

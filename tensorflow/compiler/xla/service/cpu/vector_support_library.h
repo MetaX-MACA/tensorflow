@@ -32,7 +32,7 @@ namespace cpu {
 // obvious.
 
 inline llvm::APFloat GetIeeeF32(float f) { return llvm::APFloat(f); }
-inline llvm::APFloat GetIeeeF32FromBitwiseRep(int32_t bitwise_value) {
+inline llvm::APFloat GetIeeeF32FromBitwiseRep(int32 bitwise_value) {
   return llvm::APFloat(llvm::APFloat::IEEEsingle(),
                        llvm::APInt(/*numBits=*/32, /*val=*/bitwise_value));
 }
@@ -45,11 +45,11 @@ class VectorSupportLibrary {
   // `vector_size`, and these are implicitly used by the methods on this
   // instance (i.e. LoadVector will load a vector of type <`vector_size` x
   // `primitive_type`>).
-  VectorSupportLibrary(PrimitiveType primitive_type, int64_t vector_size,
+  VectorSupportLibrary(PrimitiveType primitive_type, int64 vector_size,
                        llvm::IRBuilder<>* b, std::string name);
 
   llvm::Value* Mul(llvm::Value* lhs, llvm::Value* rhs);
-  llvm::Value* Mul(int64_t lhs, llvm::Value* rhs) {
+  llvm::Value* Mul(int64 lhs, llvm::Value* rhs) {
     return Mul(b()->getInt64(lhs), rhs);
   }
   llvm::Value* Mul(const llvm::APFloat& lhs, llvm::Value* rhs) {
@@ -62,7 +62,7 @@ class VectorSupportLibrary {
   llvm::Value* Mul(float lhs, llvm::Value* rhs) = delete;
 
   llvm::Value* Add(llvm::Value* lhs, llvm::Value* rhs);
-  llvm::Value* Add(int64_t lhs, llvm::Value* rhs) {
+  llvm::Value* Add(int64 lhs, llvm::Value* rhs) {
     return Add(b()->getInt64(lhs), rhs);
   }
   llvm::Value* Add(const llvm::APFloat& lhs, llvm::Value* rhs) {
@@ -78,11 +78,9 @@ class VectorSupportLibrary {
   llvm::Value* Sub(llvm::Value* lhs, const llvm::APFloat& rhs) {
     return Sub(lhs, GetConstantFloat(lhs->getType(), rhs));
   }
-  llvm::Value* Max(llvm::Value* lhs, llvm::Value* rhs,
-                   bool enable_fast_min_max);
-  llvm::Value* Max(const llvm::APFloat& lhs, llvm::Value* rhs,
-                   bool enable_fast_min_max) {
-    return Max(GetConstantFloat(rhs->getType(), lhs), rhs, enable_fast_min_max);
+  llvm::Value* Max(llvm::Value* lhs, llvm::Value* rhs);
+  llvm::Value* Max(const llvm::APFloat& lhs, llvm::Value* rhs) {
+    return Max(GetConstantFloat(rhs->getType(), lhs), rhs);
   }
   llvm::Value* Div(llvm::Value* lhs, llvm::Value* rhs);
 
@@ -152,13 +150,12 @@ class VectorSupportLibrary {
   llvm::Value* ComputeOffsetPointer(llvm::Value* base_pointer,
                                     llvm::Value* offset_elements);
   llvm::Value* ComputeOffsetPointer(llvm::Value* base_pointer,
-                                    llvm::Value* offset_elements,
-                                    int64_t scale) {
+                                    llvm::Value* offset_elements, int64 scale) {
     return ComputeOffsetPointer(
         base_pointer, b_->CreateMul(b_->getInt64(scale), offset_elements));
   }
   llvm::Value* ComputeOffsetPointer(llvm::Value* base_pointer,
-                                    int64_t offset_elements) {
+                                    int64 offset_elements) {
     return ComputeOffsetPointer(base_pointer, b()->getInt64(offset_elements));
   }
 
@@ -169,7 +166,7 @@ class VectorSupportLibrary {
     return LoadVector(ComputeOffsetPointer(base_pointer, offset_elements));
   }
 
-  llvm::Value* LoadVector(llvm::Value* base_pointer, int64_t offset_elements) {
+  llvm::Value* LoadVector(llvm::Value* base_pointer, int64 offset_elements) {
     return LoadVector(base_pointer, b()->getInt64(offset_elements));
   }
 
@@ -180,7 +177,7 @@ class VectorSupportLibrary {
     return LoadScalar(ComputeOffsetPointer(base_pointer, offset_elements));
   }
 
-  llvm::Value* LoadScalar(llvm::Value* base_pointer, int64_t offset_elements) {
+  llvm::Value* LoadScalar(llvm::Value* base_pointer, int64 offset_elements) {
     return LoadScalar(base_pointer, b()->getInt64(offset_elements));
   }
 
@@ -192,7 +189,7 @@ class VectorSupportLibrary {
   }
 
   void StoreVector(llvm::Value* value, llvm::Value* base_pointer,
-                   int64_t offset_elements) {
+                   int64 offset_elements) {
     StoreVector(value, base_pointer, b()->getInt64(offset_elements));
   }
 
@@ -203,7 +200,7 @@ class VectorSupportLibrary {
   }
 
   void StoreScalar(llvm::Value* value, llvm::Value* base_pointer,
-                   int64_t offset_elements) {
+                   int64 offset_elements) {
     StoreScalar(base_pointer, b()->getInt64(offset_elements));
   }
 
@@ -212,8 +209,7 @@ class VectorSupportLibrary {
                              llvm::Value* offset_elements) {
     return LoadBroadcast(ComputeOffsetPointer(base_pointer, offset_elements));
   }
-  llvm::Value* LoadBroadcast(llvm::Value* base_pointer,
-                             int64_t offset_elements) {
+  llvm::Value* LoadBroadcast(llvm::Value* base_pointer, int64 offset_elements) {
     return LoadBroadcast(base_pointer, b()->getInt64(offset_elements));
   }
 
@@ -228,12 +224,12 @@ class VectorSupportLibrary {
   llvm::Value* GetZeroScalar();
 
   llvm::IRBuilder<>* b() const { return b_; }
-  int64_t vector_size() const { return vector_size_; }
+  int64 vector_size() const { return vector_size_; }
   llvm::Type* vector_type() const { return vector_type_; }
   llvm::Type* vector_pointer_type() const { return vector_pointer_type_; }
   llvm::Type* scalar_type() const { return scalar_type_; }
   llvm::Type* scalar_pointer_type() const { return scalar_pointer_type_; }
-  int64_t scalar_byte_size() const {
+  int64 scalar_byte_size() const {
     return primitive_util::BitWidth(primitive_type_) / 8;
   }
 
@@ -277,13 +273,12 @@ class VectorSupportLibrary {
   llvm::Value* GetConstantFloat(llvm::Type* type, const llvm::APFloat& f) {
     llvm::Constant* scalar_value = llvm::ConstantFP::get(type->getContext(), f);
     if (llvm::isa<llvm::VectorType>(type)) {
-      return llvm::ConstantVector::getSplat(
-          llvm::ElementCount::getFixed(vector_size()), scalar_value);
+      return llvm::ConstantVector::getSplat(vector_size(), scalar_value);
     }
     return scalar_value;
   }
 
-  int64_t vector_size_;
+  int64 vector_size_;
   PrimitiveType primitive_type_;
   llvm::IRBuilder<>* b_;
   llvm::Type* vector_type_;

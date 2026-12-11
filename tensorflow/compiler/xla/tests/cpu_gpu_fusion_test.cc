@@ -23,17 +23,19 @@ limitations under the License.
 
 #define EIGEN_USE_THREADS
 
+#include "absl/memory/memory.h"
 #include "absl/types/span.h"
 #include "third_party/eigen3/unsupported/Eigen/CXX11/Tensor"
 #include "tensorflow/compiler/xla/array2d.h"
 #include "tensorflow/compiler/xla/client/client_library.h"
 #include "tensorflow/compiler/xla/client/xla_builder.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_computation.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_instruction.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_module.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_opcode.h"
 #include "tensorflow/compiler/xla/literal.h"
 #include "tensorflow/compiler/xla/primitive_util.h"
+#include "tensorflow/compiler/xla/service/hlo_computation.h"
+#include "tensorflow/compiler/xla/service/hlo_instruction.h"
+#include "tensorflow/compiler/xla/service/hlo_module.h"
+#include "tensorflow/compiler/xla/service/hlo_opcode.h"
+#include "tensorflow/compiler/xla/service/hlo_parser.h"
 #include "tensorflow/compiler/xla/service/platform_util.h"
 #include "tensorflow/compiler/xla/shape_util.h"
 #include "tensorflow/compiler/xla/tests/client_library_test_base.h"
@@ -41,9 +43,10 @@ limitations under the License.
 #include "tensorflow/compiler/xla/tests/literal_test_util.h"
 #include "tensorflow/compiler/xla/tests/test_macros.h"
 #include "tensorflow/compiler/xla/xla_data.pb.h"
-#include "tensorflow/tsl/platform/logging.h"
-#include "tensorflow/tsl/platform/protobuf.h"
-#include "tensorflow/tsl/platform/test_benchmark.h"
+#include "tensorflow/core/platform/logging.h"
+#include "tensorflow/core/platform/protobuf.h"
+#include "tensorflow/core/platform/test_benchmark.h"
+#include "tensorflow/core/platform/types.h"
 
 namespace xla {
 namespace {
@@ -62,12 +65,13 @@ class CpuGpuFusionTest : public HloTestBase {
   template <typename T, int Arity>
   void TestElementwise2D(
       HloOpcode opcode,
-      std::optional<ComparisonDirection> direction = std::nullopt) {
+      absl::optional<ComparisonDirection> direction = absl::nullopt) {
     // Create a variable for comparisons since they require the direction.
     bool is_compare = std::is_same<T, bool>::value;
     Array2D<float> operand_data[Arity];
-    std::fill(std::begin(operand_data), std::end(operand_data),
-              Array2D<float>(test_width, test_height));
+    for (int i = 0; i < Arity; ++i) {
+      new (&operand_data[i]) Array2D<float>(test_width, test_height);
+    }
     Array2D<T> answer_data(test_width, test_height);
     for (int i = 0; i < test_width; ++i) {
       for (int j = 0; j < test_height; ++j) {
@@ -268,14 +272,14 @@ XLA_TEST_F(CpuGpuFusionTest, RandomizedParallelPartition) {
   // Tests parallel partitioning of a fusion instruction.
   // Create shape with random outer dimension size to generate random parallel
   // partition counts for each test run.
-  const int seed = tsl::testing::RandomSeed();
+  const int seed = tensorflow::testing::RandomSeed();
   LOG(INFO) << "RandomizedParallelPartition seed: " << seed;
   std::mt19937 generator(seed);
   std::uniform_int_distribution<int> distribution(128, 1024);
-  const int64_t rand_dim0_size = distribution(generator);
-  const int64_t dim1_size = 1024;
-  Shape shape = ShapeUtil::MakeShapeWithDenseLayout(
-      F32, {rand_dim0_size, dim1_size}, {1, 0});
+  const int64 rand_dim0_size = distribution(generator);
+  const int64 dim1_size = 1024;
+  Shape shape =
+      ShapeUtil::MakeShapeWithLayout(F32, {rand_dim0_size, dim1_size}, {1, 0});
   // Build simple fusion computation: y = x^2 (elementwise).
   auto builder = HloComputation::Builder(TestName());
   auto hlo_module = CreateNewVerifiedModule();
@@ -328,14 +332,14 @@ XLA_TEST_F(CpuGpuFusionTest, ReshapeToScalar) {
   auto builder = HloComputation::Builder(TestName());
   auto hlo_module = CreateNewVerifiedModule();
   auto single_element_array = builder.AddInstruction(
-      HloInstruction::CreateConstant(LiteralUtil::CreateR2<int32_t>({{5}})));
+      HloInstruction::CreateConstant(LiteralUtil::CreateR2<int32>({{5}})));
   auto reshape = builder.AddInstruction(HloInstruction::CreateReshape(
       ShapeUtil::MakeShape(S32, {}), single_element_array));
   hlo_module->AddEntryComputation(builder.Build())
       ->CreateFusionInstruction(/*instructions_to_fuse=*/{reshape},
                                 HloInstruction::FusionKind::kLoop);
   EXPECT_TRUE(
-      LiteralTestUtil::Equal(LiteralUtil::CreateR0<int32_t>(5),
+      LiteralTestUtil::Equal(LiteralUtil::CreateR0<int32>(5),
                              ExecuteAndTransfer(std::move(hlo_module), {})));
 }
 
@@ -343,14 +347,14 @@ XLA_TEST_F(CpuGpuFusionTest, Reshape_3by2_1by2by3) {
   auto builder = HloComputation::Builder(TestName());
   auto hlo_module = CreateNewVerifiedModule();
   auto const0 = builder.AddInstruction(HloInstruction::CreateConstant(
-      LiteralUtil::CreateR2<int32_t>({{1, 2}, {3, 4}, {5, 6}})));
+      LiteralUtil::CreateR2<int32>({{1, 2}, {3, 4}, {5, 6}})));
   auto reshape1 = builder.AddInstruction(HloInstruction::CreateReshape(
       ShapeUtil::MakeShape(S32, {1, 2, 3}), const0));
   hlo_module->AddEntryComputation(builder.Build())
       ->CreateFusionInstruction(/*instructions_to_fuse=*/{reshape1},
                                 HloInstruction::FusionKind::kLoop);
   EXPECT_TRUE(LiteralTestUtil::Equal(
-      LiteralUtil::CreateR3<int32_t>({{{1, 2, 3}, {4, 5, 6}}}),
+      LiteralUtil::CreateR3<int32>({{{1, 2, 3}, {4, 5, 6}}}),
       ExecuteAndTransfer(std::move(hlo_module), {})));
 }
 
@@ -358,14 +362,14 @@ XLA_TEST_F(CpuGpuFusionTest, Reshape_1by2by3_3by2) {
   auto builder = HloComputation::Builder(TestName());
   auto hlo_module = CreateNewVerifiedModule();
   auto const0 = builder.AddInstruction(HloInstruction::CreateConstant(
-      LiteralUtil::CreateR3<int32_t>({{{1, 2, 3}, {4, 5, 6}}})));
+      LiteralUtil::CreateR3<int32>({{{1, 2, 3}, {4, 5, 6}}})));
   auto reshape1 = builder.AddInstruction(
       HloInstruction::CreateReshape(ShapeUtil::MakeShape(S32, {3, 2}), const0));
   hlo_module->AddEntryComputation(builder.Build())
       ->CreateFusionInstruction(/*instructions_to_fuse=*/{reshape1},
                                 HloInstruction::FusionKind::kLoop);
   EXPECT_TRUE(LiteralTestUtil::Equal(
-      LiteralUtil::CreateR2<int32_t>({{1, 2}, {3, 4}, {5, 6}}),
+      LiteralUtil::CreateR2<int32>({{1, 2}, {3, 4}, {5, 6}}),
       ExecuteAndTransfer(std::move(hlo_module), {})));
 }
 
@@ -373,14 +377,14 @@ XLA_TEST_F(CpuGpuFusionTest, Reshape_1by1by1_) {
   auto builder = HloComputation::Builder(TestName());
   auto hlo_module = CreateNewVerifiedModule();
   auto const0 = builder.AddInstruction(
-      HloInstruction::CreateConstant(LiteralUtil::CreateR3<int32_t>({{{7}}})));
+      HloInstruction::CreateConstant(LiteralUtil::CreateR3<int32>({{{7}}})));
   auto reshape1 = builder.AddInstruction(
       HloInstruction::CreateReshape(ShapeUtil::MakeShape(S32, {}), const0));
   hlo_module->AddEntryComputation(builder.Build())
       ->CreateFusionInstruction(/*instructions_to_fuse=*/{reshape1},
                                 HloInstruction::FusionKind::kLoop);
   EXPECT_TRUE(
-      LiteralTestUtil::Equal(LiteralUtil::CreateR0<int32_t>(7),
+      LiteralTestUtil::Equal(LiteralUtil::CreateR0<int32>(7),
                              ExecuteAndTransfer(std::move(hlo_module), {})));
 }
 
@@ -388,14 +392,14 @@ XLA_TEST_F(CpuGpuFusionTest, Reshape__1by1by1) {
   auto builder = HloComputation::Builder(TestName());
   auto hlo_module = CreateNewVerifiedModule();
   auto const0 = builder.AddInstruction(
-      HloInstruction::CreateConstant(LiteralUtil::CreateR0<int32_t>(7)));
+      HloInstruction::CreateConstant(LiteralUtil::CreateR0<int32>(7)));
   auto reshape1 = builder.AddInstruction(HloInstruction::CreateReshape(
       ShapeUtil::MakeShape(S32, {1, 1, 1}), const0));
   hlo_module->AddEntryComputation(builder.Build())
       ->CreateFusionInstruction(/*instructions_to_fuse=*/{reshape1},
                                 HloInstruction::FusionKind::kLoop);
   EXPECT_TRUE(
-      LiteralTestUtil::Equal(LiteralUtil::CreateR3<int32_t>({{{7}}}),
+      LiteralTestUtil::Equal(LiteralUtil::CreateR3<int32>({{{7}}}),
                              ExecuteAndTransfer(std::move(hlo_module), {})));
 }
 
@@ -403,14 +407,14 @@ XLA_TEST_F(CpuGpuFusionTest, Reshape__) {
   auto builder = HloComputation::Builder(TestName());
   auto hlo_module = CreateNewVerifiedModule();
   auto const0 = builder.AddInstruction(
-      HloInstruction::CreateConstant(LiteralUtil::CreateR0<int32_t>(7)));
+      HloInstruction::CreateConstant(LiteralUtil::CreateR0<int32>(7)));
   auto reshape1 = builder.AddInstruction(
       HloInstruction::CreateReshape(ShapeUtil::MakeShape(S32, {}), const0));
   hlo_module->AddEntryComputation(builder.Build())
       ->CreateFusionInstruction(/*instructions_to_fuse=*/{reshape1},
                                 HloInstruction::FusionKind::kLoop);
   EXPECT_TRUE(
-      LiteralTestUtil::Equal(LiteralUtil::CreateR0<int32_t>(7),
+      LiteralTestUtil::Equal(LiteralUtil::CreateR0<int32>(7),
                              ExecuteAndTransfer(std::move(hlo_module), {})));
 }
 
@@ -418,14 +422,14 @@ XLA_TEST_F(CpuGpuFusionTest, Reshape_3by3_3by3) {
   auto builder = HloComputation::Builder(TestName());
   auto hlo_module = CreateNewVerifiedModule();
   auto const0 = builder.AddInstruction(HloInstruction::CreateConstant(
-      LiteralUtil::CreateR2<int32_t>({{1, 2, 3}, {4, 5, 6}, {7, 8, 9}})));
+      LiteralUtil::CreateR2<int32>({{1, 2, 3}, {4, 5, 6}, {7, 8, 9}})));
   auto reshape1 = builder.AddInstruction(
       HloInstruction::CreateReshape(ShapeUtil::MakeShape(S32, {3, 3}), const0));
   hlo_module->AddEntryComputation(builder.Build())
       ->CreateFusionInstruction(/*instructions_to_fuse=*/{reshape1},
                                 HloInstruction::FusionKind::kLoop);
   EXPECT_TRUE(LiteralTestUtil::Equal(
-      LiteralUtil::CreateR2<int32_t>({{1, 2, 3}, {4, 5, 6}, {7, 8, 9}}),
+      LiteralUtil::CreateR2<int32>({{1, 2, 3}, {4, 5, 6}, {7, 8, 9}}),
       ExecuteAndTransfer(std::move(hlo_module), {})));
 }
 
@@ -433,14 +437,14 @@ XLA_TEST_F(CpuGpuFusionTest, Transpose_2by3) {
   auto builder = HloComputation::Builder(TestName());
   auto hlo_module = CreateNewVerifiedModule();
   auto const0 = builder.AddInstruction(HloInstruction::CreateConstant(
-      LiteralUtil::CreateR2<int32_t>({{1, 2, 3}, {4, 5, 6}})));
+      LiteralUtil::CreateR2<int32>({{1, 2, 3}, {4, 5, 6}})));
   auto reshape1 = builder.AddInstruction(HloInstruction::CreateTranspose(
       ShapeUtil::MakeShape(S32, {3, 2}), const0, {1, 0}));
   hlo_module->AddEntryComputation(builder.Build())
       ->CreateFusionInstruction(/*instructions_to_fuse=*/{reshape1},
                                 HloInstruction::FusionKind::kLoop);
   EXPECT_TRUE(LiteralTestUtil::Equal(
-      LiteralUtil::CreateR2<int32_t>({{1, 4}, {2, 5}, {3, 6}}),
+      LiteralUtil::CreateR2<int32>({{1, 4}, {2, 5}, {3, 6}}),
       ExecuteAndTransfer(std::move(hlo_module), {})));
 }
 
@@ -448,22 +452,22 @@ XLA_TEST_F(CpuGpuFusionTest, Transpose_3by3) {
   auto builder = HloComputation::Builder(TestName());
   auto hlo_module = CreateNewVerifiedModule();
   auto const0 = builder.AddInstruction(HloInstruction::CreateConstant(
-      LiteralUtil::CreateR2<int32_t>({{1, 2, 3}, {4, 5, 6}, {7, 8, 9}})));
+      LiteralUtil::CreateR2<int32>({{1, 2, 3}, {4, 5, 6}, {7, 8, 9}})));
   auto reshape1 = builder.AddInstruction(HloInstruction::CreateTranspose(
       ShapeUtil::MakeShape(S32, {3, 3}), const0, {1, 0}));
   hlo_module->AddEntryComputation(builder.Build())
       ->CreateFusionInstruction(/*instructions_to_fuse=*/{reshape1},
                                 HloInstruction::FusionKind::kLoop);
   EXPECT_TRUE(LiteralTestUtil::Equal(
-      LiteralUtil::CreateR2<int32_t>({{1, 4, 7}, {2, 5, 8}, {3, 6, 9}}),
+      LiteralUtil::CreateR2<int32>({{1, 4, 7}, {2, 5, 8}, {3, 6, 9}}),
       ExecuteAndTransfer(std::move(hlo_module), {})));
 }
 
 XLA_TEST_F(CpuGpuFusionTest, Reverse) {
   auto builder = HloComputation::Builder(TestName());
   auto hlo_module = CreateNewVerifiedModule();
-  auto const0 = builder.AddInstruction(HloInstruction::CreateConstant(
-      LiteralUtil::CreateR1<int32_t>({1, 2, 3})));
+  auto const0 = builder.AddInstruction(
+      HloInstruction::CreateConstant(LiteralUtil::CreateR1<int32>({1, 2, 3})));
   auto reverse1 = builder.AddInstruction(HloInstruction::CreateReverse(
       ShapeUtil::MakeShape(S32, {3}), const0, {0}));
   hlo_module->AddEntryComputation(builder.Build())
@@ -471,15 +475,15 @@ XLA_TEST_F(CpuGpuFusionTest, Reverse) {
                                 HloInstruction::FusionKind::kLoop);
 
   EXPECT_TRUE(
-      LiteralTestUtil::Equal(LiteralUtil::CreateR1<int32_t>({3, 2, 1}),
+      LiteralTestUtil::Equal(LiteralUtil::CreateR1<int32>({3, 2, 1}),
                              ExecuteAndTransfer(std::move(hlo_module), {})));
 }
 
 XLA_TEST_F(CpuGpuFusionTest, ReverseNegate) {
   auto builder = HloComputation::Builder(TestName());
   auto hlo_module = CreateNewVerifiedModule();
-  auto const0 = builder.AddInstruction(HloInstruction::CreateConstant(
-      LiteralUtil::CreateR1<int32_t>({1, 2, 3})));
+  auto const0 = builder.AddInstruction(
+      HloInstruction::CreateConstant(LiteralUtil::CreateR1<int32>({1, 2, 3})));
   auto reverse1 = builder.AddInstruction(HloInstruction::CreateReverse(
       ShapeUtil::MakeShape(S32, {3}), const0, {0}));
   auto negate2 = builder.AddInstruction(HloInstruction::CreateUnary(
@@ -489,7 +493,7 @@ XLA_TEST_F(CpuGpuFusionTest, ReverseNegate) {
                                 HloInstruction::FusionKind::kLoop);
 
   EXPECT_TRUE(
-      LiteralTestUtil::Equal(LiteralUtil::CreateR1<int32_t>({-3, -2, -1}),
+      LiteralTestUtil::Equal(LiteralUtil::CreateR1<int32>({-3, -2, -1}),
                              ExecuteAndTransfer(std::move(hlo_module), {})));
 }
 
@@ -497,7 +501,7 @@ XLA_TEST_F(CpuGpuFusionTest, BroadcastNegate) {
   auto builder = HloComputation::Builder(TestName());
   auto hlo_module = CreateNewVerifiedModule();
   auto const0 = builder.AddInstruction(
-      HloInstruction::CreateConstant(LiteralUtil::CreateR0<int32_t>(1)));
+      HloInstruction::CreateConstant(LiteralUtil::CreateR0<int32>(1)));
   auto broadcast1 = builder.AddInstruction(HloInstruction::CreateBroadcast(
       ShapeUtil::MakeShape(S32, {2}), const0, {}));
   auto negate2 = builder.AddInstruction(HloInstruction::CreateUnary(
@@ -507,7 +511,7 @@ XLA_TEST_F(CpuGpuFusionTest, BroadcastNegate) {
                                 HloInstruction::FusionKind::kLoop);
 
   EXPECT_TRUE(
-      LiteralTestUtil::Equal(LiteralUtil::CreateR1<int32_t>({-1, -1}),
+      LiteralTestUtil::Equal(LiteralUtil::CreateR1<int32>({-1, -1}),
                              ExecuteAndTransfer(std::move(hlo_module), {})));
 }
 
@@ -515,7 +519,7 @@ XLA_TEST_F(CpuGpuFusionTest, SliceNegate) {
   auto builder = HloComputation::Builder(TestName());
   auto hlo_module = CreateNewVerifiedModule();
   auto const0 = builder.AddInstruction(HloInstruction::CreateConstant(
-      LiteralUtil::CreateR1<int32_t>({1, 2, 3, 4})));
+      LiteralUtil::CreateR1<int32>({1, 2, 3, 4})));
   auto slice1 = builder.AddInstruction(HloInstruction::CreateSlice(
       ShapeUtil::MakeShape(S32, {2}), const0, {0}, {4}, {2}));
   auto negate2 = builder.AddInstruction(HloInstruction::CreateUnary(
@@ -525,7 +529,7 @@ XLA_TEST_F(CpuGpuFusionTest, SliceNegate) {
                                 HloInstruction::FusionKind::kLoop);
 
   EXPECT_TRUE(
-      LiteralTestUtil::Equal(LiteralUtil::CreateR1<int32_t>({-1, -3}),
+      LiteralTestUtil::Equal(LiteralUtil::CreateR1<int32>({-1, -3}),
                              ExecuteAndTransfer(std::move(hlo_module), {})));
 }
 
@@ -533,9 +537,9 @@ XLA_TEST_F(CpuGpuFusionTest, DynamicSliceNegate) {
   auto builder = HloComputation::Builder(TestName());
   auto hlo_module = CreateNewVerifiedModule();
   auto const0 = builder.AddInstruction(HloInstruction::CreateConstant(
-      LiteralUtil::CreateR1<int32_t>({1, 2, 3, 4})));
+      LiteralUtil::CreateR1<int32>({1, 2, 3, 4})));
   auto const1 = builder.AddInstruction(
-      HloInstruction::CreateConstant(LiteralUtil::CreateR0<int32_t>(1)));
+      HloInstruction::CreateConstant(LiteralUtil::CreateR0<int32>(1)));
   auto dynamic_slice2 =
       builder.AddInstruction(HloInstruction::CreateDynamicSlice(
           ShapeUtil::MakeShape(S32, {2}), const0, {const1}, {2}));
@@ -547,7 +551,7 @@ XLA_TEST_F(CpuGpuFusionTest, DynamicSliceNegate) {
           HloInstruction::FusionKind::kLoop);
 
   EXPECT_TRUE(
-      LiteralTestUtil::Equal(LiteralUtil::CreateR1<int32_t>({-2, -3}),
+      LiteralTestUtil::Equal(LiteralUtil::CreateR1<int32>({-2, -3}),
                              ExecuteAndTransfer(std::move(hlo_module), {})));
 }
 
@@ -555,7 +559,7 @@ XLA_TEST_F(CpuGpuFusionTest, ReshapeNegate) {
   auto builder = HloComputation::Builder(TestName());
   auto hlo_module = CreateNewVerifiedModule();
   auto const0 = builder.AddInstruction(HloInstruction::CreateConstant(
-      LiteralUtil::CreateR1<int32_t>({1, 2, 3, 4})));
+      LiteralUtil::CreateR1<int32>({1, 2, 3, 4})));
   auto reshape1 = builder.AddInstruction(
       HloInstruction::CreateReshape(ShapeUtil::MakeShape(S32, {2, 2}), const0));
   auto negate2 = builder.AddInstruction(HloInstruction::CreateUnary(
@@ -564,16 +568,16 @@ XLA_TEST_F(CpuGpuFusionTest, ReshapeNegate) {
       ->CreateFusionInstruction(/*instructions_to_fuse=*/{negate2, reshape1},
                                 HloInstruction::FusionKind::kLoop);
 
-  EXPECT_TRUE(LiteralTestUtil::Equal(
-      LiteralUtil::CreateR2<int32_t>({{-1, -2}, {-3, -4}}),
-      ExecuteAndTransfer(std::move(hlo_module), {})));
+  EXPECT_TRUE(
+      LiteralTestUtil::Equal(LiteralUtil::CreateR2<int32>({{-1, -2}, {-3, -4}}),
+                             ExecuteAndTransfer(std::move(hlo_module), {})));
 }
 
 XLA_TEST_F(CpuGpuFusionTest, TransposeNegate) {
   auto builder = HloComputation::Builder(TestName());
   auto hlo_module = CreateNewVerifiedModule();
   auto const0 = builder.AddInstruction(HloInstruction::CreateConstant(
-      LiteralUtil::CreateR2<int32_t>({{1, 2}, {3, 4}})));
+      LiteralUtil::CreateR2<int32>({{1, 2}, {3, 4}})));
   auto transpose1 = builder.AddInstruction(HloInstruction::CreateTranspose(
       ShapeUtil::MakeShape(S32, {2, 2}), const0, {1, 0}));
   auto negate2 = builder.AddInstruction(HloInstruction::CreateUnary(
@@ -582,9 +586,9 @@ XLA_TEST_F(CpuGpuFusionTest, TransposeNegate) {
       ->CreateFusionInstruction(/*instructions_to_fuse=*/{negate2, transpose1},
                                 HloInstruction::FusionKind::kLoop);
 
-  EXPECT_TRUE(LiteralTestUtil::Equal(
-      LiteralUtil::CreateR2<int32_t>({{-1, -3}, {-2, -4}}),
-      ExecuteAndTransfer(std::move(hlo_module), {})));
+  EXPECT_TRUE(
+      LiteralTestUtil::Equal(LiteralUtil::CreateR2<int32>({{-1, -3}, {-2, -4}}),
+                             ExecuteAndTransfer(std::move(hlo_module), {})));
 }
 
 std::unique_ptr<HloComputation> MakeReduceTestComputation() {
@@ -604,7 +608,7 @@ XLA_TEST_F(CpuGpuFusionTest, DISABLED_ON_CPU(Reduce)) {
   auto const0 = builder.AddInstruction(
       HloInstruction::CreateIota(ShapeUtil::MakeShape(S32, {32}), 0));
   auto const1 = builder.AddInstruction(
-      HloInstruction::CreateConstant(LiteralUtil::CreateR0<int32_t>(0)));
+      HloInstruction::CreateConstant(LiteralUtil::CreateR0<int32>(0)));
   auto reduce2 = builder.AddInstruction(HloInstruction::CreateReduce(
       ShapeUtil::MakeShape(S32, {}), const0, const1, {0},
       hlo_module->AddEmbeddedComputation(MakeReduceTestComputation())));
@@ -613,7 +617,7 @@ XLA_TEST_F(CpuGpuFusionTest, DISABLED_ON_CPU(Reduce)) {
                                 HloInstruction::FusionKind::kInput);
 
   EXPECT_TRUE(
-      LiteralTestUtil::Equal(LiteralUtil::CreateR0<int32_t>(496),
+      LiteralTestUtil::Equal(LiteralUtil::CreateR0<int32>(496),
                              ExecuteAndTransfer(std::move(hlo_module), {})));
 }
 
@@ -622,9 +626,9 @@ XLA_TEST_F(CpuGpuFusionTest, ReduceImplicitBroadcast) {
 
   auto builder = HloComputation::Builder(TestName());
   auto const0 = builder.AddInstruction(HloInstruction::CreateConstant(
-      LiteralUtil::CreateR1<int32_t>({1, 2, 4, 8})));
+      LiteralUtil::CreateR1<int32>({1, 2, 4, 8})));
   auto const1 = builder.AddInstruction(
-      HloInstruction::CreateConstant(LiteralUtil::CreateR0<int32_t>(0)));
+      HloInstruction::CreateConstant(LiteralUtil::CreateR0<int32>(0)));
   auto reduce2 = builder.AddInstruction(HloInstruction::CreateReduce(
       ShapeUtil::MakeShape(S32, {}), const0, const1, {0},
       hlo_module->AddEmbeddedComputation(MakeReduceTestComputation())));
@@ -635,7 +639,7 @@ XLA_TEST_F(CpuGpuFusionTest, ReduceImplicitBroadcast) {
                                 HloInstruction::FusionKind::kLoop);
 
   EXPECT_TRUE(
-      LiteralTestUtil::Equal(LiteralUtil::CreateR0<int32_t>(-15),
+      LiteralTestUtil::Equal(LiteralUtil::CreateR0<int32>(-15),
                              ExecuteAndTransfer(std::move(hlo_module), {})));
 }
 
@@ -643,28 +647,28 @@ XLA_TEST_F(CpuGpuFusionTest, DISABLED_ON_CPU(ReduceWindow)) {
   auto builder = HloComputation::Builder(TestName());
   auto hlo_module = CreateNewVerifiedModule();
   auto const0 = builder.AddInstruction(HloInstruction::CreateConstant(
-      LiteralUtil::CreateR2<int32_t>({{2, 3, 5}, {7, 11, 13}, {17, 19, 23}})));
+      LiteralUtil::CreateR2<int32>({{2, 3, 5}, {7, 11, 13}, {17, 19, 23}})));
   auto const1 = builder.AddInstruction(
-      HloInstruction::CreateConstant(LiteralUtil::CreateR0<int32_t>(1)));
+      HloInstruction::CreateConstant(LiteralUtil::CreateR0<int32>(1)));
   Window window;
   ASSERT_TRUE(
-      tsl::protobuf::TextFormat::ParseFromString("dimensions:{\n"
-                                                 "size:2\n"
-                                                 "stride:1\n"
-                                                 "padding_low:0\n"
-                                                 "padding_high:0\n"
-                                                 "window_dilation:1\n"
-                                                 "base_dilation:1\n"
-                                                 "}\n"
-                                                 "dimensions:{\n"
-                                                 "size:2\n"
-                                                 "stride:1\n"
-                                                 "padding_low:0\n"
-                                                 "padding_high:0\n"
-                                                 "window_dilation:1\n"
-                                                 "base_dilation:1\n"
-                                                 "}\n",
-                                                 &window));
+      tensorflow::protobuf::TextFormat::ParseFromString("dimensions:{\n"
+                                                        "size:2\n"
+                                                        "stride:1\n"
+                                                        "padding_low:0\n"
+                                                        "padding_high:0\n"
+                                                        "window_dilation:1\n"
+                                                        "base_dilation:1\n"
+                                                        "}\n"
+                                                        "dimensions:{\n"
+                                                        "size:2\n"
+                                                        "stride:1\n"
+                                                        "padding_low:0\n"
+                                                        "padding_high:0\n"
+                                                        "window_dilation:1\n"
+                                                        "base_dilation:1\n"
+                                                        "}\n",
+                                                        &window));
   auto nested_builder = HloComputation::Builder("mul");
   {
     auto x = nested_builder.AddInstruction(
@@ -685,7 +689,7 @@ XLA_TEST_F(CpuGpuFusionTest, DISABLED_ON_CPU(ReduceWindow)) {
                                 HloInstruction::FusionKind::kLoop);
 
   EXPECT_TRUE(LiteralTestUtil::Equal(
-      LiteralUtil::CreateR2<int32_t>({{462, 2145}, {24871, 62491}}),
+      LiteralUtil::CreateR2<int32>({{462, 2145}, {24871, 62491}}),
       ExecuteAndTransfer(std::move(hlo_module), {})));
 }
 
@@ -697,9 +701,9 @@ XLA_TEST_F(CpuGpuFusionTest, SharedConstant) {
 
   auto builder = HloComputation::Builder(TestName());
   auto const0 = builder.AddInstruction(
-      HloInstruction::CreateConstant(LiteralUtil::CreateR1<int32_t>({0})));
+      HloInstruction::CreateConstant(LiteralUtil::CreateR1<int32>({0})));
   auto const1 = builder.AddInstruction(
-      HloInstruction::CreateConstant(LiteralUtil::CreateR1<int32_t>({2})));
+      HloInstruction::CreateConstant(LiteralUtil::CreateR1<int32>({2})));
   auto add1 = builder.AddInstruction(HloInstruction::CreateBinary(
       ShapeUtil::MakeShape(S32, {1}), HloOpcode::kAdd, const1, const0));
   auto add2 = builder.AddInstruction(HloInstruction::CreateBinary(
@@ -721,59 +725,8 @@ XLA_TEST_F(CpuGpuFusionTest, SharedConstant) {
   EXPECT_EQ(entry_comp->root_instruction()->fused_instruction_count(), 6);
 
   EXPECT_TRUE(
-      LiteralTestUtil::Equal(LiteralUtil::CreateR1<int32_t>({8}),
+      LiteralTestUtil::Equal(LiteralUtil::CreateR1<int32>({8}),
                              ExecuteAndTransfer(std::move(hlo_module), {})));
-}
-
-// Test that fusion can handle elementwise ops with more than one user. This
-// test case needs deduplication to avoid exponential compile time.
-XLA_TEST_F(CpuGpuFusionTest, Fibonacci) {
-  const char* const kModuleStr = R"(
-  HloModule fibonacci
-
-  ENTRY main (f0: f32[5], f1: f32[5]) -> f32[5] {
-    %fib0 = f32[5] parameter(0)
-    %fib1 = f32[5] parameter(1)
-    %fib2 = f32[5] add(f32[5] %fib0, f32[5] %fib1)
-    %fib3 = f32[5] add(f32[5] %fib2, f32[5] %fib1)
-    %fib4 = f32[5] add(f32[5] %fib3, f32[5] %fib2)
-    %fib5 = f32[5] add(f32[5] %fib4, f32[5] %fib3)
-    %fib6 = f32[5] add(f32[5] %fib5, f32[5] %fib4)
-    %fib7 = f32[5] add(f32[5] %fib6, f32[5] %fib5)
-    %fib8 = f32[5] add(f32[5] %fib7, f32[5] %fib6)
-    %fib9 = f32[5] add(f32[5] %fib8, f32[5] %fib7)
-    %fib10 = f32[5] add(f32[5] %fib9, f32[5] %fib8)
-    %fib11 = f32[5] add(f32[5] %fib10, f32[5] %fib9)
-    %fib12 = f32[5] add(f32[5] %fib11, f32[5] %fib10)
-    %fib13 = f32[5] add(f32[5] %fib12, f32[5] %fib11)
-    %fib14 = f32[5] add(f32[5] %fib13, f32[5] %fib12)
-    %fib15 = f32[5] add(f32[5] %fib14, f32[5] %fib13)
-    %fib16 = f32[5] add(f32[5] %fib15, f32[5] %fib14)
-    %fib17 = f32[5] add(f32[5] %fib16, f32[5] %fib15)
-    %fib18 = f32[5] add(f32[5] %fib17, f32[5] %fib16)
-    %fib19 = f32[5] add(f32[5] %fib18, f32[5] %fib17)
-    %fib20 = f32[5] add(f32[5] %fib19, f32[5] %fib18)
-    %fib21 = f32[5] add(f32[5] %fib20, f32[5] %fib19)
-    %fib22 = f32[5] add(f32[5] %fib21, f32[5] %fib20)
-    %fib23 = f32[5] add(f32[5] %fib22, f32[5] %fib21)
-    %fib24 = f32[5] add(f32[5] %fib23, f32[5] %fib22)
-    %fib25 = f32[5] add(f32[5] %fib24, f32[5] %fib23)
-    %fib26 = f32[5] add(f32[5] %fib25, f32[5] %fib24)
-    %fib27 = f32[5] add(f32[5] %fib26, f32[5] %fib25)
-    %fib28 = f32[5] add(f32[5] %fib27, f32[5] %fib26)
-    %fib29 = f32[5] add(f32[5] %fib28, f32[5] %fib27)
-    %fib30 = f32[5] add(f32[5] %fib29, f32[5] %fib28)
-    %fib31 = f32[5] add(f32[5] %fib30, f32[5] %fib29)
-    %fib32 = f32[5] add(f32[5] %fib31, f32[5] %fib30)
-    %fib33 = f32[5] add(f32[5] %fib32, f32[5] %fib31)
-    %fib34 = f32[5] add(f32[5] %fib33, f32[5] %fib32)
-    ROOT %fib35 = f32[5] add(f32[5] %fib34, f32[5] %fib33)
-  })";
-  auto module = ParseAndReturnVerifiedModule(kModuleStr).value();
-  auto literal0 = LiteralUtil::CreateR1<float>({1, 2, 3, 4, 5});
-  auto literal1 = LiteralUtil::CreateR1<float>({1, 2, 3, 4, 5});
-  EXPECT_TRUE(
-      RunAndCompare(std::move(module), {&literal0, &literal1}, std::nullopt));
 }
 
 XLA_TEST_F(CpuGpuFusionTest, Add2D) {
@@ -852,9 +805,9 @@ XLA_TEST_F(FusionClientLibraryTest, ManyLayoutTransformations) {
   constexpr int kNumParams = 25;
   XlaBuilder b("ManyLayoutTransformations");
 
-  // This test produces values that overflow int32_t, which is UB, so use
-  // uint32_t, where overflow is OK.
-  Array2D<uint32_t> arr(32, 32);
+  // This test produces values that overflow int32, which is UB, so use uint32,
+  // where overflow is OK.
+  Array2D<uint32> arr(32, 32);
   arr.FillUnique();
   Literal l1 = LiteralUtil::CreateR2FromArray2D(arr).Relayout(
       LayoutUtil::MakeLayout({0, 1}));
@@ -872,28 +825,30 @@ XLA_TEST_F(FusionClientLibraryTest, ManyLayoutTransformations) {
   ComputeAndCompare(&b, {});
 }
 
-void BM_ParallelFusion(::testing::benchmark::State& state) {
+void BM_ParallelFusion(int num_iters) {
   // Simple element-wise computation to benchmark parallel task partitioning.
+  tensorflow::testing::StopTiming();
 
-  se::Platform* platform = PlatformUtil::GetDefaultPlatform().value();
-  auto executors = PlatformUtil::GetStreamExecutors(platform).value();
+  se::Platform* platform = PlatformUtil::GetDefaultPlatform().ValueOrDie();
+  auto executors = PlatformUtil::GetStreamExecutors(platform).ValueOrDie();
   se::StreamExecutorMemoryAllocator allocator(platform, executors);
 
-  const int64_t intra_op_parallelism_threads = 24;
+  const int64 intra_op_parallelism_threads = 24;
   xla::LocalClientOptions client_options;
   client_options.set_platform(platform);
   client_options.set_intra_op_parallelism_threads(intra_op_parallelism_threads);
-  auto client = ClientLibrary::GetOrCreateLocalClient(client_options).value();
+  auto client =
+      ClientLibrary::GetOrCreateLocalClient(client_options).ValueOrDie();
 
   int device_ordinal = client->default_device_ordinal();
 
   // Computation shape parameters.
-  const int64_t param0_dim0 = 1024;
-  const int64_t param0_dim1 = 1024;
-  const int64_t param1_dim0 = 1024;
-  const int64_t param1_dim1 = 1024;
-  const int64_t param2_dim0 = 1024;
-  const int64_t param2_dim1 = 1024;
+  const int64 param0_dim0 = 1024;
+  const int64 param0_dim1 = 1024;
+  const int64 param1_dim0 = 1024;
+  const int64 param1_dim1 = 1024;
+  const int64 param2_dim0 = 1024;
+  const int64 param2_dim1 = 1024;
 
   // Create computation.
   XlaBuilder builder("ParallelFusion");
@@ -906,40 +861,42 @@ void BM_ParallelFusion(::testing::benchmark::State& state) {
 
   auto x = Mul(param0, param1);
   Add(x, param2);
-  auto computation = builder.Build().value();
+  auto computation = builder.Build().ConsumeValueOrDie();
 
   // Transfer literals to device.
   auto param0_literal =
       LiteralUtil::CreateR2F32Linspace(1.0, 2.0, param0_dim0, param0_dim1);
   ScopedShapedBuffer buffer0 =
-      client->LiteralToShapedBuffer(param0_literal, device_ordinal).value();
+      client->LiteralToShapedBuffer(param0_literal, device_ordinal)
+          .ConsumeValueOrDie();
 
   auto param1_literal =
       LiteralUtil::CreateR2F32Linspace(1.0, 2.0, param1_dim0, param1_dim1);
   ScopedShapedBuffer buffer1 =
-      client->LiteralToShapedBuffer(param1_literal, device_ordinal).value();
+      client->LiteralToShapedBuffer(param1_literal, device_ordinal)
+          .ConsumeValueOrDie();
 
   auto param2_literal =
       LiteralUtil::CreateR2F32Linspace(1.0, 2.0, param2_dim0, param2_dim1);
   ScopedShapedBuffer buffer2 =
-      client->LiteralToShapedBuffer(param2_literal, device_ordinal).value();
+      client->LiteralToShapedBuffer(param2_literal, device_ordinal)
+          .ConsumeValueOrDie();
 
   // Build executable.
-  auto executables =
+  std::unique_ptr<LocalExecutable> executable =
       client
           ->Compile(computation,
                     {&buffer0.on_host_shape(), &buffer1.on_host_shape(),
                      &buffer2.on_host_shape()},
                     ExecutableBuildOptions())
-          .value();
-  auto executable = std::move(executables[0]);
+          .ConsumeValueOrDie();
 
   se::Stream stream(executors[device_ordinal]);
   stream.Init();
 
   // Initialize thread pool.
-  tsl::thread::ThreadPool pool(tsl::Env::Default(), "XLAEigen",
-                               intra_op_parallelism_threads);
+  tensorflow::thread::ThreadPool pool(tensorflow::Env::Default(), "XLAEigen",
+                                      intra_op_parallelism_threads);
   Eigen::ThreadPoolDevice device(pool.AsEigenThreadPool(), pool.NumThreads());
 
   // Initialize ExecutableRunOptions.
@@ -955,19 +912,20 @@ void BM_ParallelFusion(::testing::benchmark::State& state) {
   }
 
   // Run benchmark.
-  const int64_t total_bytes = param0_dim0 * param0_dim0 +
-                              param1_dim0 * param1_dim0 +
-                              param2_dim0 * param2_dim0;
-
-  for (auto s : state) {
+  const int64 total_bytes = param0_dim0 * param0_dim0 +
+                            param1_dim0 * param1_dim0 +
+                            param2_dim0 * param2_dim0;
+  tensorflow::testing::BytesProcessed(static_cast<int64>(num_iters) *
+                                      total_bytes * sizeof(float));
+  tensorflow::testing::UseRealTime();
+  tensorflow::testing::StartTiming();
+  for (int i = 0; i < num_iters; ++i) {
     auto result = executable->Run({&buffer0, &buffer1, &buffer2}, options);
     ASSERT_TRUE(result.ok());
   }
-  state.SetBytesProcessed(static_cast<int64_t>(state.iterations()) *
-                          total_bytes * sizeof(float));
 }
 
-BENCHMARK(BM_ParallelFusion)->UseRealTime();
+BENCHMARK(BM_ParallelFusion);
 
 }  // namespace
 }  // namespace xla

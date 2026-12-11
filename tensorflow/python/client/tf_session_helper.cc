@@ -19,8 +19,6 @@ limitations under the License.
 
 #include "tensorflow/c/c_api.h"
 #include "tensorflow/c/c_api_internal.h"
-#include "tensorflow/c/safe_ptr.h"
-#include "tensorflow/c/tf_buffer_internal.h"
 #include "tensorflow/c/tf_status_helper.h"
 #include "tensorflow/core/framework/allocator.h"
 #include "tensorflow/core/framework/attr_value.pb.h"
@@ -35,7 +33,7 @@ limitations under the License.
 #include "tensorflow/python/client/session_ref.h"
 #include "tensorflow/python/lib/core/ndarray_tensor.h"
 #include "tensorflow/python/lib/core/ndarray_tensor_bridge.h"
-#include "tensorflow/python/lib/core/safe_pyobject_ptr.h"
+#include "tensorflow/python/lib/core/safe_ptr.h"
 
 namespace tensorflow {
 
@@ -66,8 +64,8 @@ void TF_Run_wrapper_helper(TF_DeprecatedSession* session, const char* handle,
                            TF_Buffer* run_outputs) {
   // 1. Convert the feed inputs to the appropriate form for TF_Run.
   if (!PyDict_Check(feed_dict)) {
-    tsl::Set_TF_Status_from_Status(out_status,
-                                   errors::InvalidArgument(kFeedDictErrorMsg));
+    Set_TF_Status_from_Status(out_status,
+                              errors::InvalidArgument(kFeedDictErrorMsg));
     return;
   }
 
@@ -84,16 +82,16 @@ void TF_Run_wrapper_helper(TF_DeprecatedSession* session, const char* handle,
   while (PyDict_Next(feed_dict, &pos, &key, &value)) {
     char* key_string = PyBytes_AsString(key);
     if (!key_string) {
-      tsl::Set_TF_Status_from_Status(
-          out_status, errors::InvalidArgument(kFeedDictErrorMsg));
+      Set_TF_Status_from_Status(out_status,
+                                errors::InvalidArgument(kFeedDictErrorMsg));
       return;
     }
     input_names.push_back(key_string);
 
     inputs_safe.emplace_back(make_safe(static_cast<TF_Tensor*>(nullptr)));
-    s = NdarrayToTensor(nullptr /*ctx*/, value, &inputs_safe.back());
+    s = PyArrayToTF_Tensor(value, &inputs_safe.back());
     if (!s.ok()) {
-      tsl::Set_TF_Status_from_Status(out_status, s);
+      Set_TF_Status_from_Status(out_status, s);
       return;
     }
     inputs_unsafe.push_back(inputs_safe.back().get());
@@ -146,7 +144,7 @@ void TF_Run_wrapper_helper(TF_DeprecatedSession* session, const char* handle,
     PyObject* py_array;
     s = TF_TensorToPyArray(std::move(tf_outputs_safe[i]), &py_array);
     if (!s.ok()) {
-      tsl::Set_TF_Status_from_Status(out_status, s);
+      Set_TF_Status_from_Status(out_status, s);
       return;
     }
     py_outputs_safe.emplace_back(
@@ -180,7 +178,7 @@ void MakeCallableHelper(tensorflow::Session* session,
   if (callable_options != nullptr &&
       !callable_options_proto.ParseFromArray(callable_options->data,
                                              callable_options->length)) {
-    tsl::Set_TF_Status_from_Status(
+    Set_TF_Status_from_Status(
         out_status,
         errors::InvalidArgument("Unparseable CallableOptions proto"));
     return;
@@ -188,7 +186,7 @@ void MakeCallableHelper(tensorflow::Session* session,
   tensorflow::Session::CallableHandle handle;
   Status s = session->MakeCallable(callable_options_proto, &handle);
   if (!s.ok()) {
-    tsl::Set_TF_Status_from_Status(out_status, s);
+    Set_TF_Status_from_Status(out_status, s);
     return;
   }
   *out_handle = handle;
@@ -223,39 +221,44 @@ void RunCallableHelper(tensorflow::Session* session, int64_t handle,
     for (Py_ssize_t i = 0; i < len; ++i) {
       PyObject* elem = PySequence_Fast_GET_ITEM(feed_values, i);
       if (!elem) {
-        tsl::Set_TF_Status_from_Status(
+        Set_TF_Status_from_Status(
             out_status, errors::Internal("Could not get feed value ", i));
         return;
       }
       Tensor t;
       s = NdarrayToTensor(elem, &t);
       if (!s.ok()) {
-        tsl::Set_TF_Status_from_Status(out_status, s);
+        Set_TF_Status_from_Status(out_status, s);
         return;
       }
       input_tensors.push_back(std::move(t));
     }
   }
 
-  RunMetadata run_metadata_proto;
+  // Allocate a RunMetadata protobuf object to receive the metadata,
+  // if the caller is expecting any.
+  std::unique_ptr<RunMetadata> run_metadata_proto;
+  if (run_metadata != nullptr) {
+    run_metadata_proto.reset(new RunMetadata);
+  }
 
   // Run the callable.
   std::vector<Tensor> output_tensors;
   Py_BEGIN_ALLOW_THREADS;
   s = session->RunCallable(handle, input_tensors, &output_tensors,
-                           &run_metadata_proto);
+                           run_metadata_proto.get());
   Py_END_ALLOW_THREADS;
 
   if (!s.ok()) {
-    tsl::Set_TF_Status_from_Status(out_status, s);
+    Set_TF_Status_from_Status(out_status, s);
     return;
   }
 
   // If requested, serialize the RunMetadata to pass it back to the caller.
   if (run_metadata != nullptr) {
-    s = MessageToBuffer(run_metadata_proto, run_metadata);
+    s = MessageToBuffer(*run_metadata_proto, run_metadata);
     if (!s.ok()) {
-      tsl::Set_TF_Status_from_Status(out_status, s);
+      Set_TF_Status_from_Status(out_status, s);
       return;
     }
   }
@@ -269,7 +272,7 @@ void RunCallableHelper(tensorflow::Session* session, int64_t handle,
     PyObject* py_array;
     s = TensorToNdarray(output, &py_array);
     if (!s.ok()) {
-      tsl::Set_TF_Status_from_Status(out_status, s);
+      Set_TF_Status_from_Status(out_status, s);
       return;
     }
     py_outputs_safe.push_back(
@@ -304,13 +307,11 @@ void TF_SessionRunCallable(TF_Session* session, int64_t handle,
 
 void TF_DeprecatedSessionReleaseCallable(TF_DeprecatedSession* session,
                                          int64_t handle, TF_Status* status) {
-  tsl::Set_TF_Status_from_Status(status,
-                                 session->session->ReleaseCallable(handle));
+  Set_TF_Status_from_Status(status, session->session->ReleaseCallable(handle));
 }
 void TF_SessionReleaseCallable(TF_Session* session, int64_t handle,
                                TF_Status* status) {
-  tsl::Set_TF_Status_from_Status(status,
-                                 session->session->ReleaseCallable(handle));
+  Set_TF_Status_from_Status(status, session->session->ReleaseCallable(handle));
 }
 
 // Wrapper for TF_PRunSetup that converts the arguments to appropriate types.
@@ -366,7 +367,7 @@ void TF_SessionRun_wrapper_helper(TF_Session* session, const char* handle,
   // cleaned up properly.
   //
   // Memory management:
-  // NdarrayToTensor() creates a new ndarray PyObject from the input
+  // PyArrayToTF_Tensor() creates a new ndarray PyObject from the input
   // ndarray. We manage the new ndarray's lifetime in order to keep the
   // underlying data buffer alive (the new ndarray also guarantees a contiguous
   // data buffer). The new ndarray's data buffer is used to create the
@@ -381,9 +382,9 @@ void TF_SessionRun_wrapper_helper(TF_Session* session, const char* handle,
   std::vector<Safe_TF_TensorPtr> input_vals_safe;
   for (PyObject* ndarray : input_ndarrays) {
     input_vals_safe.emplace_back(make_safe(static_cast<TF_Tensor*>(nullptr)));
-    s = NdarrayToTensor(nullptr, ndarray, &input_vals_safe.back());
+    s = PyArrayToTF_Tensor(ndarray, &input_vals_safe.back());
     if (!s.ok()) {
-      tsl::Set_TF_Status_from_Status(out_status, s);
+      Set_TF_Status_from_Status(out_status, s);
       return;
     }
     input_vals.push_back(input_vals_safe.back().get());
@@ -421,7 +422,7 @@ void TF_SessionRun_wrapper_helper(TF_Session* session, const char* handle,
     PyObject* py_array;
     s = TF_TensorToPyArray(std::move(output_vals_safe[i]), &py_array);
     if (!s.ok()) {
-      tsl::Set_TF_Status_from_Status(out_status, s);
+      Set_TF_Status_from_Status(out_status, s);
       return;
     }
     py_outputs_safe.emplace_back(
@@ -545,7 +546,9 @@ void TF_SessionPRun_wrapper(TF_Session* session, const char* handle,
 std::vector<TF_Output> GetOperationInputs(TF_Operation* oper) {
   int num_inputs = TF_OperationNumInputs(oper);
   std::vector<TF_Output> inputs(num_inputs);
-  TF_OperationAllInputs(oper, inputs.data(), inputs.size());
+  for (int i = 0; i < num_inputs; ++i) {
+    inputs[i] = TF_OperationInput({oper, i});
+  }
   return inputs;
 }
 
@@ -588,7 +591,7 @@ TF_Function* TF_GraphToFunction_wrapper(
     const NameVector& control_output_names, const TF_FunctionOptions* opts,
     const char* description, TF_Status* out_status) {
   if (!output_names.empty() && output_names.size() != outputs.size()) {
-    tsl::Set_TF_Status_from_Status(
+    Set_TF_Status_from_Status(
         out_status,
         errors::InvalidArgument(
             "output names must be either empty or equal in size to outputs. ",
@@ -636,49 +639,6 @@ void TF_GraphSetOutputHandleShapesAndTypes_wrapper(
                                         types.data(), status);
 }
 
-void CreatePlaceholder(TF_Graph* graph, TF_Status* s, string&& name,
-                       TF_DataType dtype, TF_Output* output) {
-  TF_OperationDescription* desc =
-      TF_NewOperation(graph, "Placeholder", name.data());
-  TF_SetAttrType(desc, "dtype", dtype);
-  TF_Operation* op = TF_FinishOperation(desc, s);
-  output->oper = op;
-  output->index = 0;
-}
-
-std::vector<TF_Output> TF_CreatePlaceholders(TF_Graph* graph, PyObject* dtypes,
-                                             const char* prefix,
-                                             TF_Status* status) {
-  std::vector<TF_Output> outputs;
-  dtypes = PySequence_Fast(dtypes, "dtypes must be a sequence");
-  if (dtypes == nullptr) {
-    tsl::Set_TF_Status_from_Status(status,
-                                   errors::Internal("dtypes is nullptr"));
-    return outputs;
-  }
-  Safe_PyObjectPtr dtypes_holder(make_safe(dtypes));
-  Py_ssize_t len = PySequence_Fast_GET_SIZE(dtypes);
-  outputs.reserve(len);
-  for (size_t i = 0; i < len; i++) {
-    PyObject* dtype = PySequence_Fast_GET_ITEM(dtypes, i);
-    if (!dtype) {
-      tsl::Set_TF_Status_from_Status(
-          status, errors::Internal("Could not get dtype ", i));
-      return outputs;
-    }
-#if PY_MAJOR_VERSION >= 3
-    TF_DataType tf_datatype = static_cast<TF_DataType>(PyLong_AsLong(dtype));
-#else
-    TF_DataType tf_datatype = static_cast<TF_DataType>(PyInt_AsLong(dtype));
-#endif
-    outputs.push_back(TF_Output());
-    CreatePlaceholder(graph, status, strings::StrCat(prefix, i), tf_datatype,
-                      &outputs.back());
-    if (!status->status.ok()) break;
-  }
-  return outputs;
-}
-
 void TF_GraphSetTensorShape_wrapper(TF_Graph* graph, TF_Output output,
                                     const std::vector<int64_t>& dims,
                                     bool unknown_shape, TF_Status* status) {
@@ -713,7 +673,7 @@ PyObject* TF_TryEvaluateConstant_wrapper(TF_Graph* graph, TF_Output output,
   Safe_TF_TensorPtr safe_result_tensor(result_tensor);
   PyObject* out;
   Status s = TF_TensorToPyArray(std::move(safe_result_tensor), &out);
-  tsl::Set_TF_Status_from_Status(status, s);
+  Set_TF_Status_from_Status(status, s);
   if (!s.ok()) Py_RETURN_NONE;
   return PyArray_Return(reinterpret_cast<PyArrayObject*>(out));
 }

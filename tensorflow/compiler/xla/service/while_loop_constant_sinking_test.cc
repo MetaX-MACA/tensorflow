@@ -15,17 +15,18 @@ limitations under the License.
 
 #include "tensorflow/compiler/xla/service/while_loop_constant_sinking.h"
 
-#include "tensorflow/compiler/xla/hlo/utils/hlo_matchers.h"
+#include "tensorflow/compiler/xla/service/hlo_matchers.h"
+#include "tensorflow/compiler/xla/service/hlo_parser.h"
 #include "tensorflow/compiler/xla/test.h"
-#include "tensorflow/compiler/xla/tests/hlo_test_base.h"
-#include "tensorflow/tsl/lib/core/status_test_util.h"
+#include "tensorflow/core/lib/core/status_test_util.h"
 
 namespace xla {
 namespace {
 
 namespace op = xla::testing::opcode_matchers;
 using ::testing::_;
-using WhileLoopConstantSinkingTest = HloTestBase;
+
+class WhileLoopConstantSinkingTest : public ::testing::Test {};
 
 TEST_F(WhileLoopConstantSinkingTest, SinkOneConstant) {
   const char* const hlo_string = R"(
@@ -53,8 +54,8 @@ ENTRY entry {
 }
 )";
 
-  TF_ASSERT_OK_AND_ASSIGN(auto module,
-                          ParseAndReturnVerifiedModule(hlo_string));
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                          ParseAndReturnUnverifiedModule(hlo_string));
 
   TF_ASSERT_OK_AND_ASSIGN(bool changed,
                           WhileLoopConstantSinking{}.Run(module.get()));
@@ -63,53 +64,6 @@ ENTRY entry {
   auto* while_body = module->GetComputationWithName("body");
   EXPECT_THAT(while_body->root_instruction(),
               op::Tuple(op::Add(_, op::Constant()), _));
-}
-
-TEST_F(WhileLoopConstantSinkingTest, SinkBroadcastOfConstant) {
-  const char* const hlo_string = R"(
-HloModule ModuleWithWhile
-
-body {
-  p_body = (f32[16],f32[16]) parameter(0)
-  p_body.0 = get-tuple-element(p_body), index=0
-  p_body.1 = get-tuple-element(p_body), index=1
-
-  add.0 = add(p_body.0, p_body.1)
-  ROOT root = tuple(add.0, p_body.1)
-}
-
-condition {
-  p_cond = (f32[16],f32[16]) parameter(0)
-  ROOT result = pred[] constant(true)
-}
-
-ENTRY entry {
-  const_0 = f32[] constant(1)
-  const_1 = f32[] constant(2)
-  broadcast_0 = f32[16] broadcast(const_0), dimensions={}
-  broadcast_1 = f32[16] broadcast(const_1), dimensions={}
-  while_init = tuple(broadcast_0, broadcast_1)
-  ROOT while = while(while_init), condition=condition, body=body
-}
-)";
-
-  TF_ASSERT_OK_AND_ASSIGN(auto module,
-                          ParseAndReturnVerifiedModule(hlo_string));
-
-  TF_ASSERT_OK_AND_ASSIGN(
-      bool changed,
-      WhileLoopConstantSinking(/*sink_broadcast_of_constants=*/false)
-          .Run(module.get()));
-  ASSERT_FALSE(changed);
-
-  TF_ASSERT_OK_AND_ASSIGN(
-      changed, WhileLoopConstantSinking(/*sink_broadcast_of_constants=*/true)
-                   .Run(module.get()));
-  ASSERT_TRUE(changed);
-
-  auto* while_body = module->GetComputationWithName("body");
-  EXPECT_THAT(while_body->root_instruction(),
-              op::Tuple(op::Add(_, op::Broadcast(op::Constant())), _));
 }
 
 TEST_F(WhileLoopConstantSinkingTest, KeepConstantsLoopInvariant) {
@@ -140,8 +94,8 @@ ENTRY entry {
 }
 )";
 
-  TF_ASSERT_OK_AND_ASSIGN(auto module,
-                          ParseAndReturnVerifiedModule(hlo_string));
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                          ParseAndReturnUnverifiedModule(hlo_string));
 
   TF_ASSERT_OK_AND_ASSIGN(bool changed,
                           WhileLoopConstantSinking{}.Run(module.get()));
@@ -165,7 +119,7 @@ body {
 
   p_b.1.1 = f32[2] get-tuple-element(p_b.1), index=0
 
-  ROOT root = (f32[2],(f32[2],f32[2])) tuple(p_b.1.1, p_b.1)
+  ROOT root = (f32[2],f32[2],f32[2]) tuple(p_b.1.1, p_b.1)
 }
 
 condition {
@@ -181,8 +135,8 @@ ENTRY entry {
 }
 )";
 
-  TF_ASSERT_OK_AND_ASSIGN(auto module,
-                          ParseAndReturnVerifiedModule(hlo_string));
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                          ParseAndReturnUnverifiedModule(hlo_string));
 
   TF_ASSERT_OK_AND_ASSIGN(bool changed,
                           WhileLoopConstantSinking{}.Run(module.get()));
@@ -229,8 +183,8 @@ ENTRY entry {
 }
 )";
 
-  TF_ASSERT_OK_AND_ASSIGN(auto module,
-                          ParseAndReturnVerifiedModule(hlo_string));
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                          ParseAndReturnUnverifiedModule(hlo_string));
 
   TF_ASSERT_OK_AND_ASSIGN(bool changed,
                           WhileLoopConstantSinking{}.Run(module.get()));
@@ -271,8 +225,8 @@ ENTRY entry {
 }
 )";
 
-  TF_ASSERT_OK_AND_ASSIGN(auto module,
-                          ParseAndReturnVerifiedModule(hlo_string));
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                          ParseAndReturnUnverifiedModule(hlo_string));
 
   TF_ASSERT_OK_AND_ASSIGN(bool changed,
                           WhileLoopConstantSinking{}.Run(module.get()));
@@ -317,8 +271,8 @@ ENTRY entry {
 }
 )";
 
-  TF_ASSERT_OK_AND_ASSIGN(auto module,
-                          ParseAndReturnVerifiedModule(hlo_string));
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                          ParseAndReturnUnverifiedModule(hlo_string));
 
   TF_ASSERT_OK_AND_ASSIGN(bool changed,
                           WhileLoopConstantSinking{}.Run(module.get()));
@@ -357,8 +311,8 @@ ENTRY entry {
 }
 )";
 
-  TF_ASSERT_OK_AND_ASSIGN(auto module,
-                          ParseAndReturnVerifiedModule(hlo_string));
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                          ParseAndReturnUnverifiedModule(hlo_string));
 
   TF_ASSERT_OK_AND_ASSIGN(bool changed,
                           WhileLoopConstantSinking{}.Run(module.get()));
@@ -400,8 +354,8 @@ ENTRY entry {
 }
 )";
 
-  TF_ASSERT_OK_AND_ASSIGN(auto module,
-                          ParseAndReturnVerifiedModule(hlo_string));
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                          ParseAndReturnUnverifiedModule(hlo_string));
 
   TF_ASSERT_OK_AND_ASSIGN(bool changed,
                           WhileLoopConstantSinking{}.Run(module.get()));
@@ -451,8 +405,8 @@ ENTRY entry {
 }
 )";
 
-  TF_ASSERT_OK_AND_ASSIGN(auto module,
-                          ParseAndReturnVerifiedModule(hlo_string));
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                          ParseAndReturnUnverifiedModule(hlo_string));
   TF_ASSERT_OK_AND_ASSIGN(bool changed,
                           WhileLoopConstantSinking{}.Run(module.get()));
   ASSERT_TRUE(changed);

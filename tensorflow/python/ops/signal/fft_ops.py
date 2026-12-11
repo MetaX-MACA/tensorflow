@@ -13,19 +13,19 @@
 # limitations under the License.
 # ==============================================================================
 """Fast-Fourier Transform ops."""
-import re
+from __future__ import absolute_import
+from __future__ import division
+from __future__ import print_function
 
 import numpy as np
 
 from tensorflow.python.framework import dtypes as _dtypes
 from tensorflow.python.framework import ops as _ops
+from tensorflow.python.ops import manip_ops
 from tensorflow.python.framework import tensor_util as _tensor_util
 from tensorflow.python.ops import array_ops as _array_ops
-from tensorflow.python.ops import array_ops_stack as _array_ops_stack
 from tensorflow.python.ops import gen_spectral_ops
-from tensorflow.python.ops import manip_ops
 from tensorflow.python.ops import math_ops as _math_ops
-from tensorflow.python.util import dispatch
 from tensorflow.python.util.tf_export import tf_export
 
 
@@ -49,10 +49,9 @@ def _infer_fft_length_for_irfft(input_tensor, fft_rank):
 
   # If any dim is unknown, fall back to tensor-based math.
   if not fft_shape.is_fully_defined():
-    fft_length = _array_ops_stack.unstack(
-        _array_ops.shape(input_tensor)[-fft_rank:])
+    fft_length = _array_ops.unstack(_array_ops.shape(input_tensor)[-fft_rank:])
     fft_length[-1] = _math_ops.maximum(0, 2 * (fft_length[-1] - 1))
-    return _array_ops_stack.stack(fft_length)
+    return _array_ops.stack(fft_length)
 
   # Otherwise, return a constant.
   fft_length = fft_shape.as_list()
@@ -75,7 +74,7 @@ def _maybe_pad_for_rfft(input_tensor, fft_rank, fft_length, is_reverse=False):
   # TensorFlow.
   if fft_shape.is_fully_defined() and input_tensor.shape.ndims is not None:
     # Slice the last FFT-rank dimensions from input_tensor's shape.
-    input_fft_shape = input_tensor.shape[-fft_shape.ndims:]  # pylint: disable=invalid-unary-operand-type
+    input_fft_shape = input_tensor.shape[-fft_shape.ndims:]
 
     if input_fft_shape.is_fully_defined():
       # In reverse, we only pad the inner-most dimension to fft_length / 2 + 1.
@@ -104,8 +103,8 @@ def _maybe_pad_for_rfft(input_tensor, fft_rank, fft_length, is_reverse=False):
                                     fft_length[-1:] // 2 + 1], 0)
   fft_paddings = _math_ops.maximum(0, fft_length - input_fft_shape)
   paddings = _array_ops.concat([outer_paddings, fft_paddings], 0)
-  paddings = _array_ops_stack.stack(
-      [_array_ops.zeros_like(paddings), paddings], axis=1)
+  paddings = _array_ops.stack([_array_ops.zeros_like(paddings), paddings],
+                              axis=1)
   return _array_ops.pad(input_tensor, paddings)
 
 
@@ -116,30 +115,15 @@ def _rfft_wrapper(fft_fn, fft_rank, default_name):
     """Wrapper around gen_spectral_ops.rfft* that infers fft_length argument."""
     with _ops.name_scope(name, default_name,
                          [input_tensor, fft_length]) as name:
-      input_tensor = _ops.convert_to_tensor(input_tensor,
-                                            preferred_dtype=_dtypes.float32)
-      if input_tensor.dtype not in (_dtypes.float32, _dtypes.float64):
-        raise ValueError(
-            "RFFT requires tf.float32 or tf.float64 inputs, got: %s" %
-            input_tensor)
-      real_dtype = input_tensor.dtype
-      if real_dtype == _dtypes.float32:
-        complex_dtype = _dtypes.complex64
-      else:
-        assert real_dtype == _dtypes.float64
-        complex_dtype = _dtypes.complex128
+      input_tensor = _ops.convert_to_tensor(input_tensor, _dtypes.float32)
       input_tensor.shape.with_rank_at_least(fft_rank)
       if fft_length is None:
         fft_length = _infer_fft_length_for_rfft(input_tensor, fft_rank)
       else:
         fft_length = _ops.convert_to_tensor(fft_length, _dtypes.int32)
       input_tensor = _maybe_pad_for_rfft(input_tensor, fft_rank, fft_length)
-
-      fft_length_static = _tensor_util.constant_value(fft_length)
-      if fft_length_static is not None:
-        fft_length = fft_length_static
-      return fft_fn(input_tensor, fft_length, Tcomplex=complex_dtype, name=name)
-  _rfft.__doc__ = re.sub("    Tcomplex.*?\n", "", fft_fn.__doc__)
+      return fft_fn(input_tensor, fft_length, name)
+  _rfft.__doc__ = fft_fn.__doc__
   return _rfft
 
 
@@ -150,28 +134,16 @@ def _irfft_wrapper(ifft_fn, fft_rank, default_name):
     """Wrapper irfft* that infers fft_length argument."""
     with _ops.name_scope(name, default_name,
                          [input_tensor, fft_length]) as name:
-      input_tensor = _ops.convert_to_tensor(input_tensor,
-                                            preferred_dtype=_dtypes.complex64)
+      input_tensor = _ops.convert_to_tensor(input_tensor, _dtypes.complex64)
       input_tensor.shape.with_rank_at_least(fft_rank)
-      if input_tensor.dtype not in (_dtypes.complex64, _dtypes.complex128):
-        raise ValueError(
-            "IRFFT requires tf.complex64 or tf.complex128 inputs, got: %s" %
-            input_tensor)
-      complex_dtype = input_tensor.dtype
-      real_dtype = complex_dtype.real_dtype
       if fft_length is None:
         fft_length = _infer_fft_length_for_irfft(input_tensor, fft_rank)
       else:
         fft_length = _ops.convert_to_tensor(fft_length, _dtypes.int32)
       input_tensor = _maybe_pad_for_rfft(input_tensor, fft_rank, fft_length,
                                          is_reverse=True)
-      fft_length_static = _tensor_util.constant_value(fft_length)
-      if fft_length_static is not None:
-        fft_length = fft_length_static
-      return ifft_fn(input_tensor, fft_length, Treal=real_dtype, name=name)
-
-  _irfft.__doc__ = re.sub("`input`", "`input_tensor`",
-                          re.sub("    Treal.*?\n", "", ifft_fn.__doc__))
+      return ifft_fn(input_tensor, fft_length, name)
+  _irfft.__doc__ = ifft_fn.__doc__
   return _irfft
 
 
@@ -184,23 +156,17 @@ ifft2d = gen_spectral_ops.ifft2d
 fft3d = gen_spectral_ops.fft3d
 ifft3d = gen_spectral_ops.ifft3d
 rfft = _rfft_wrapper(gen_spectral_ops.rfft, 1, "rfft")
-tf_export("signal.rfft", v1=["signal.rfft", "spectral.rfft"])(
-    dispatch.add_dispatch_support(rfft))
+tf_export("signal.rfft", v1=["signal.rfft", "spectral.rfft"])(rfft)
 irfft = _irfft_wrapper(gen_spectral_ops.irfft, 1, "irfft")
-tf_export("signal.irfft", v1=["signal.irfft", "spectral.irfft"])(
-    dispatch.add_dispatch_support(irfft))
+tf_export("signal.irfft", v1=["signal.irfft", "spectral.irfft"])(irfft)
 rfft2d = _rfft_wrapper(gen_spectral_ops.rfft2d, 2, "rfft2d")
-tf_export("signal.rfft2d", v1=["signal.rfft2d", "spectral.rfft2d"])(
-    dispatch.add_dispatch_support(rfft2d))
+tf_export("signal.rfft2d", v1=["signal.rfft2d", "spectral.rfft2d"])(rfft2d)
 irfft2d = _irfft_wrapper(gen_spectral_ops.irfft2d, 2, "irfft2d")
-tf_export("signal.irfft2d", v1=["signal.irfft2d", "spectral.irfft2d"])(
-    dispatch.add_dispatch_support(irfft2d))
+tf_export("signal.irfft2d", v1=["signal.irfft2d", "spectral.irfft2d"])(irfft2d)
 rfft3d = _rfft_wrapper(gen_spectral_ops.rfft3d, 3, "rfft3d")
-tf_export("signal.rfft3d", v1=["signal.rfft3d", "spectral.rfft3d"])(
-    dispatch.add_dispatch_support(rfft3d))
+tf_export("signal.rfft3d", v1=["signal.rfft3d", "spectral.rfft3d"])(rfft3d)
 irfft3d = _irfft_wrapper(gen_spectral_ops.irfft3d, 3, "irfft3d")
-tf_export("signal.irfft3d", v1=["signal.irfft3d", "spectral.irfft3d"])(
-    dispatch.add_dispatch_support(irfft3d))
+tf_export("signal.irfft3d", v1=["signal.irfft3d", "spectral.irfft3d"])(irfft3d)
 
 
 def _fft_size_for_grad(grad, rank):
@@ -257,10 +223,8 @@ def _rfft_grad_helper(rank, irfft_fn):
   def _grad(op, grad):
     """A gradient function for RFFT with the provided `rank` and `irfft_fn`."""
     fft_length = op.inputs[1]
-    complex_dtype = grad.dtype
-    real_dtype = complex_dtype.real_dtype
     input_shape = _array_ops.shape(op.inputs[0])
-    is_even = _math_ops.cast(1 - (fft_length[-1] % 2), complex_dtype)
+    is_even = _math_ops.cast(1 - (fft_length[-1] % 2), _dtypes.complex64)
 
     def _tile_for_broadcasting(matrix, t):
       expanded = _array_ops.reshape(
@@ -284,13 +248,13 @@ def _rfft_grad_helper(rank, irfft_fn):
           _array_ops.expand_dims(_math_ops.range(length), 0), (length, 1))
       b = _array_ops.transpose(a, [1, 0])
       return _math_ops.exp(
-          -2j * np.pi * _math_ops.cast(a * b, complex_dtype) /
-          _math_ops.cast(length, complex_dtype))
+          -2j * np.pi * _math_ops.cast(a * b, _dtypes.complex64) /
+          _math_ops.cast(length, _dtypes.complex64))
 
     def _ymask(length):
       """A sequence of [1+0j, -1+0j, 1+0j, -1+0j, ...] with length `length`."""
       return _math_ops.cast(1 - 2 * (_math_ops.range(length) % 2),
-                            complex_dtype)
+                            _dtypes.complex64)
 
     y0 = grad[..., 0:1]
     if rank == 1:
@@ -324,7 +288,7 @@ def _rfft_grad_helper(rank, irfft_fn):
     # factor, plus some additional terms to make up for the components dropped
     # due to Hermitian symmetry.
     input_size = _math_ops.cast(
-        _fft_size_for_grad(op.inputs[0], rank), real_dtype)
+        _fft_size_for_grad(op.inputs[0], rank), _dtypes.float32)
     the_irfft = irfft_fn(grad, fft_length)
     return 0.5 * (the_irfft * input_size + _math_ops.real(extra_terms)), None
 
@@ -343,36 +307,26 @@ def _irfft_grad_helper(rank, rfft_fn):
     # graph we special-case the situation where the FFT length and last
     # dimension of the input are known at graph construction time.
     fft_length = op.inputs[1]
-    fft_length_static = _tensor_util.constant_value(fft_length)
-    if fft_length_static is not None:
-      fft_length = fft_length_static
-    real_dtype = grad.dtype
-    if real_dtype == _dtypes.float32:
-      complex_dtype = _dtypes.complex64
-    elif real_dtype == _dtypes.float64:
-      complex_dtype = _dtypes.complex128
     is_odd = _math_ops.mod(fft_length[-1], 2)
     input_last_dimension = _array_ops.shape(op.inputs[0])[-1]
     mask = _array_ops.concat(
-        [[1.0], 2.0 * _array_ops.ones(
-            [input_last_dimension - 2 + is_odd], real_dtype),
-         _array_ops.ones([1 - is_odd], real_dtype)], 0)
+        [[1.0], 2.0 * _array_ops.ones([input_last_dimension - 2 + is_odd]),
+         _array_ops.ones([1 - is_odd])], 0)
 
     rsize = _math_ops.reciprocal(_math_ops.cast(
-        _fft_size_for_grad(grad, rank), real_dtype))
+        _fft_size_for_grad(grad, rank), _dtypes.float32))
 
     # The gradient of IRFFT is the RFFT of the incoming gradient times a scaling
     # factor and a mask. The mask scales the gradient for the Hermitian
     # symmetric components of the RFFT by a factor of two, since these
     # components are de-duplicated in the RFFT.
     the_rfft = rfft_fn(grad, fft_length)
-    return the_rfft * _math_ops.cast(rsize * mask, complex_dtype), None
+    return the_rfft * _math_ops.cast(rsize * mask, _dtypes.complex64), None
 
   return _grad
 
 
 @tf_export("signal.fftshift")
-@dispatch.add_dispatch_support
 def fftshift(x, axes=None, name=None):
   """Shift the zero-frequency component to the center of the spectrum.
 
@@ -404,20 +358,16 @@ def fftshift(x, axes=None, name=None):
     x = _ops.convert_to_tensor(x)
     if axes is None:
       axes = tuple(range(x.shape.ndims))
-      shift = _array_ops.shape(x) // 2
+      shift = [int(dim // 2) for dim in x.shape]
     elif isinstance(axes, int):
-      shift = _array_ops.shape(x)[axes] // 2
+      shift = int(x.shape[axes] // 2)
     else:
-      rank = _array_ops.rank(x)
-      # allows negative axis
-      axes = _array_ops.where(_math_ops.less(axes, 0), axes + rank, axes)
-      shift = _array_ops.gather(_array_ops.shape(x), axes) // 2
+      shift = [int((x.shape[ax]) // 2) for ax in axes]
 
     return manip_ops.roll(x, shift, axes, name)
 
 
 @tf_export("signal.ifftshift")
-@dispatch.add_dispatch_support
 def ifftshift(x, axes=None, name=None):
   """The inverse of fftshift.
 
@@ -449,14 +399,11 @@ def ifftshift(x, axes=None, name=None):
     x = _ops.convert_to_tensor(x)
     if axes is None:
       axes = tuple(range(x.shape.ndims))
-      shift = -(_array_ops.shape(x) // 2)
+      shift = [-int(dim // 2) for dim in x.shape]
     elif isinstance(axes, int):
-      shift = -(_array_ops.shape(x)[axes] // 2)
+      shift = -int(x.shape[axes] // 2)
     else:
-      rank = _array_ops.rank(x)
-      # allows negative axis
-      axes = _array_ops.where(_math_ops.less(axes, 0), axes + rank, axes)
-      shift = -(_array_ops.gather(_array_ops.shape(x), axes) // 2)
+      shift = [-int(x.shape[ax] // 2) for ax in axes]
 
     return manip_ops.roll(x, shift, axes, name)
 

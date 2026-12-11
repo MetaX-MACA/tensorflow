@@ -18,16 +18,12 @@ limitations under the License.
 #include <stdint.h>
 #include <sys/types.h>
 
-#include <algorithm>
-
 #include "public/gemmlowp.h"
-#include "tensorflow/lite/kernels/cpu_backend_context.h"
 #include "tensorflow/lite/kernels/internal/optimized/cpu_check.h"
 #include "tensorflow/lite/kernels/internal/optimized/depthwiseconv_multithread.h"
 #include "tensorflow/lite/kernels/internal/optimized/integer_ops/depthwise_conv.h"
 #include "tensorflow/lite/kernels/internal/optimized/integer_ops/fully_connected.h"
 #include "tensorflow/lite/kernels/internal/optimized/optimized_ops.h"
-#include "tensorflow/lite/kernels/internal/optimized/resize_bilinear.h"
 #include "tensorflow/lite/kernels/internal/reference/legacy_reference_ops.h"
 #include "tensorflow/lite/kernels/internal/types.h"
 
@@ -35,6 +31,8 @@ namespace tflite {
 namespace optimized_ops {
 
 // Unoptimized reference ops:
+using reference_ops::ArgMax;
+using reference_ops::ArgMinMax;
 using reference_ops::Broadcast4DSlowGreater;
 using reference_ops::Broadcast4DSlowGreaterEqual;
 using reference_ops::Broadcast4DSlowGreaterEqualWithScaling;
@@ -49,7 +47,7 @@ using reference_ops::BroadcastGreaterEqual;
 using reference_ops::BroadcastLess;
 using reference_ops::BroadcastLessEqual;
 using reference_ops::BroadcastMul4DSlow;
-using reference_ops::BroadcastSubSlow;
+using reference_ops::BroadcastSub4DSlow;
 using reference_ops::Concatenation;
 using reference_ops::ConcatenationWithScaling;
 using reference_ops::DepthConcatenation;
@@ -72,7 +70,9 @@ using reference_ops::ReluX;
 using reference_ops::Select;
 using reference_ops::SpaceToBatchND;
 using reference_ops::Split;
+using reference_ops::StridedSlice;
 using reference_ops::TensorFlowSplit;
+using reference_ops::Transpose;
 
 static constexpr int kDepthwiseReverseShift = -1;
 
@@ -217,7 +217,7 @@ inline void LegacyDepthwiseConvWithRounding(
     const uint8* filter_data, const RuntimeShape& bias_shape,
     const int32* bias_data, const RuntimeShape& output_shape,
     uint8* output_data, int thread_start, int thread_end, int thread_dim) {
-  ruy::profiler::ScopeLabel label("DepthwiseConv/8bit");
+  gemmlowp::ScopedProfilingLabel label("DepthwiseConv/8bit");
   const int depth_multiplier = params.depth_multiplier;
   const int32 output_activation_min = params.quantized_activation_min;
   const int32 output_activation_max = params.quantized_activation_max;
@@ -249,7 +249,7 @@ inline void LegacyDepthwiseConvWithRounding(
           input_shape, filter_shape, stride_width, stride_height,
           dilation_width_factor, dilation_height_factor, pad_width, pad_height,
           depth_multiplier, output_shape, output_shift)) {
-    ruy::profiler::ScopeLabel specialized_label("DepthwiseConv/8bit/3x3");
+    gemmlowp::ScopedProfilingLabel specialized_label("DepthwiseConv/8bit/3x3");
     depthwise_conv::DepthwiseConv3x3Filter<kOutputRounding>(
         params, input_shape, input_data, filter_shape, filter_data, bias_shape,
         bias_data, output_shape, output_data, thread_start, thread_end,
@@ -258,7 +258,8 @@ inline void LegacyDepthwiseConvWithRounding(
   }
 #endif
 
-  ruy::profiler::ScopeLabel specialized_label("DepthwiseConv/8bit/General");
+  gemmlowp::ScopedProfilingLabel specialized_label(
+      "DepthwiseConv/8bit/General");
   depthwise_conv::DepthwiseConvGeneral(params, input_shape, input_data,
                                        filter_shape, filter_data, bias_shape,
                                        bias_data, output_shape, output_data,
@@ -441,7 +442,7 @@ inline void DepthwiseConv(
     const uint8* filter_data, const RuntimeShape& bias_shape,
     const int32* bias_data, const RuntimeShape& output_shape,
     uint8* output_data, gemmlowp::GemmContext* gemmlowp_context = nullptr) {
-  ruy::profiler::ScopeLabel label("DepthwiseConv");
+  gemmlowp::ScopedProfilingLabel label("DepthwiseConv");
 
   TFLITE_DCHECK_EQ(input_shape.DimensionsCount(), 4);
   TFLITE_DCHECK_EQ(filter_shape.DimensionsCount(), 4);
@@ -512,11 +513,10 @@ struct LegacyPerChannelDepthwiseConvWorkerTask : public gemmlowp::Task {
         thread_dim_(thread_dim) {}
 
   void Run() override {
-    CpuBackendContext backend_context;
     optimized_integer_ops::DepthwiseConvImpl(
         params_, output_multiplier_, output_shift_, input_shape_, input_data_,
         filter_shape_, filter_data_, bias_shape_, bias_data_, output_shape_,
-        output_data_, thread_start_, thread_end_, thread_dim_, backend_context);
+        output_data_, thread_start_, thread_end_, thread_dim_);
   }
 
  private:
@@ -543,7 +543,7 @@ inline void DepthwiseConvPerChannel(
     const int8* filter_data, const RuntimeShape& bias_shape,
     const int32* bias_data, const RuntimeShape& output_shape, int8* output_data,
     gemmlowp::GemmContext* gemmlowp_context = nullptr) {
-  ruy::profiler::ScopeLabel label("DepthwiseConvInt8");
+  gemmlowp::ScopedProfilingLabel label("DepthwiseConvInt8");
 
   TFLITE_DCHECK_EQ(input_shape.DimensionsCount(), 4);
   TFLITE_DCHECK_EQ(filter_shape.DimensionsCount(), 4);
@@ -569,12 +569,11 @@ inline void DepthwiseConvPerChannel(
   thread_count = std::max(1, std::min(thread_count, max_threads));
 
   if (thread_count == 1) {
-    CpuBackendContext backend_context;
     optimized_integer_ops::DepthwiseConvImpl(
         params, output_multiplier, output_shift, input_shape, input_data,
         filter_shape, filter_data, bias_shape, bias_data, output_shape,
         output_data, /*thread_start=*/0,
-        /*thread_end=*/output_rows, /*thread_dim=*/1, backend_context);
+        /*thread_end=*/output_rows, /*thread_dim=*/1);
   } else {
     std::vector<gemmlowp::Task*> tasks(thread_count);
     int thread_start = 0;
@@ -632,10 +631,10 @@ template <typename Lhs, typename Rhs, typename Result>
 void Gemm(const Eigen::MatrixBase<Lhs>& lhs, const Eigen::MatrixBase<Rhs>& rhs,
           Eigen::MatrixBase<Result>* result) {
   if (rhs.cols() == 1) {
-    ruy::profiler::ScopeLabel label("GEMV");
+    gemmlowp::ScopedProfilingLabel label("GEMV");
     result->col(0).noalias() = lhs * rhs.col(0);
   } else {
-    ruy::profiler::ScopeLabel label("GEMM");
+    gemmlowp::ScopedProfilingLabel label("GEMM");
     result->noalias() = lhs * rhs;
   }
 }
@@ -646,7 +645,7 @@ inline void FullyConnected(
     const float* weights_data, const RuntimeShape& bias_shape,
     const float* optional_bias_data, const RuntimeShape& output_shape,
     float* output_data) {
-  ruy::profiler::ScopeLabel label("FullyConnected");
+  gemmlowp::ScopedProfilingLabel label("FullyConnected");
   const float output_activation_min = params.float_activation_min;
   const float output_activation_max = params.float_activation_max;
 
@@ -777,7 +776,7 @@ inline void LegacyFullyConnectedAsGEMVWorkerImpl(
     int32 output_multiplier, int output_shift, int32 output_activation_min,
     int32 output_activation_max, const RuntimeShape& output_shape,
     uint8* output_data, int row_start, int row_end) {
-  ruy::profiler::ScopeLabel label("FullyConnectedAsGEMV/8bit");
+  gemmlowp::ScopedProfilingLabel label("FullyConnectedAsGEMV/8bit");
   TFLITE_DCHECK_GE(input_shape.DimensionsCount(), 1);
   TFLITE_DCHECK_GE(filter_shape.DimensionsCount(), 2);
   TFLITE_DCHECK_GE(output_shape.DimensionsCount(), 1);
@@ -1094,7 +1093,7 @@ inline void FullyConnected(
     const uint8* filter_data, const RuntimeShape& bias_shape,
     const int32* bias_data, const RuntimeShape& output_shape,
     uint8* output_data, gemmlowp::GemmContext* gemmlowp_context) {
-  ruy::profiler::ScopeLabel label("FullyConnected/8bit");
+  gemmlowp::ScopedProfilingLabel label("FullyConnected/8bit");
   const int32 input_offset = params.input_offset;
   const int32 filter_offset = params.weights_offset;
   const int32 output_offset = params.output_offset;
@@ -1104,7 +1103,7 @@ inline void FullyConnected(
   const int32 output_activation_max = params.quantized_activation_max;
   TFLITE_DCHECK_GE(filter_shape.DimensionsCount(), 2);
   TFLITE_DCHECK_GE(output_shape.DimensionsCount(), 1);
-  // TODO(b/62193649): This really should be:
+  // TODO(benoitjacob): This really should be:
   //     const int batches = ArraySize(output_dims, 1);
   // but the current --variable_batch hack consists in overwriting the 3rd
   // dimension with the runtime batch size, as we don't keep track for each
@@ -1160,7 +1159,7 @@ inline void GEMVForLstmCell(const RuntimeShape& input_shape,
                             const int32* bias_data, int32 accum_multiplier,
                             int accum_shift, const RuntimeShape& output_shape,
                             int16* output_data) {
-  ruy::profiler::ScopeLabel label("GEMVForLstmCell");
+  gemmlowp::ScopedProfilingLabel label("GEMVForLstmCell");
   TFLITE_DCHECK_GE(input_shape.DimensionsCount(), 1);
   TFLITE_DCHECK_GE(weights_shape.DimensionsCount(), 2);
   TFLITE_DCHECK_GE(output_shape.DimensionsCount(), 1);
@@ -1347,7 +1346,7 @@ inline void GEMVForLstmCellWithSymmetricRange(
     const RuntimeShape& bias_shape, const int32* bias_data,
     int32 accum_multiplier, int accum_shift, const RuntimeShape& output_shape,
     int16* output_data) {
-  ruy::profiler::ScopeLabel label("GEMVForLstmCellWithSymmetricRange");
+  gemmlowp::ScopedProfilingLabel label("GEMVForLstmCellWithSymmetricRange");
   TFLITE_DCHECK_GE(input_shape.DimensionsCount(), 1);
   TFLITE_DCHECK_GE(weights_shape.DimensionsCount(), 2);
   TFLITE_DCHECK_GE(output_shape.DimensionsCount(), 1);
@@ -1638,7 +1637,7 @@ inline void FullyConnected(
     const uint8* filter_data, const RuntimeShape& bias_shape,
     const int32* bias_data_int32, const RuntimeShape& output_shape,
     int16* output_data, gemmlowp::GemmContext* gemmlowp_context) {
-  ruy::profiler::ScopeLabel label("FullyConnected/Uint8Int16");
+  gemmlowp::ScopedProfilingLabel label("FullyConnected/Uint8Int16");
   const int32 input_offset = params.input_offset;
   const int32 filter_offset = params.weights_offset;
   const int32 output_offset = params.output_offset;
@@ -1654,7 +1653,7 @@ inline void FullyConnected(
   TFLITE_DCHECK_GE(filter_shape.DimensionsCount(), 2);
   TFLITE_DCHECK_GE(output_shape.DimensionsCount(), 1);
 
-  // TODO(b/62193649): This really should be:
+  // TODO(benoitjacob): This really should be:
   //     const int batches = ArraySize(output_dims, 1);
   // but the current --variable_batch hack consists in overwriting the 3rd
   // dimension with the runtime batch size, as we don't keep track for each
@@ -1799,7 +1798,7 @@ inline void LegacyInt8FullyConnectedAsGEMVWorkerImpl(
     int32 output_multiplier, int output_shift, int32 output_activation_min,
     int32 output_activation_max, const RuntimeShape& output_shape,
     int8_t* output_data, int row_start, int row_end) {
-  ruy::profiler::ScopeLabel label("FullyConnectedAsGEMVInt8/8bit");
+  gemmlowp::ScopedProfilingLabel label("FullyConnectedAsGEMVInt8/8bit");
   TFLITE_DCHECK_GE(input_shape.DimensionsCount(), 1);
   TFLITE_DCHECK_GE(filter_shape.DimensionsCount(), 2);
   TFLITE_DCHECK_GE(output_shape.DimensionsCount(), 1);
@@ -2108,7 +2107,7 @@ inline void FullyConnected(
     const int8* filter_data, const RuntimeShape& bias_shape,
     const int32* bias_data, const RuntimeShape& output_shape, int8* output_data,
     gemmlowp::GemmContext* gemmlowp_context) {
-  ruy::profiler::ScopeLabel label("FullyConnectedInt8/8bit");
+  gemmlowp::ScopedProfilingLabel label("FullyConnectedInt8/8bit");
 
 #ifdef USE_NEON
   const int32 input_offset = params.input_offset;
@@ -2120,7 +2119,7 @@ inline void FullyConnected(
   const int32 output_activation_max = params.quantized_activation_max;
   TFLITE_DCHECK_GE(filter_shape.DimensionsCount(), 2);
   TFLITE_DCHECK_GE(output_shape.DimensionsCount(), 1);
-  // TODO(b/62193649): This really should be:
+  // TODO(benoitjacob): This really should be:
   //     const int batches = ArraySize(output_dims, 1);
   // but the current --variable_batch hack consists in overwriting the 3rd
   // dimension with the runtime batch size, as we don't keep track for each
@@ -2218,7 +2217,7 @@ inline void ShuffledFullyConnected(
     const int32* bias_data, const RuntimeShape& output_shape,
     int16* output_data, uint8* shuffled_input_workspace_data,
     gemmlowp::GemmContext* gemmlowp_context) {
-  ruy::profiler::ScopeLabel label("ShuffledFullyConnected/8bit");
+  gemmlowp::ScopedProfilingLabel label("ShuffledFullyConnected/8bit");
   const int32 output_multiplier = params.output_multiplier;
   const int output_shift = params.output_shift;
   const int32 output_activation_min = params.quantized_activation_min;
@@ -2229,7 +2228,7 @@ inline void ShuffledFullyConnected(
   TFLITE_DCHECK_GE(input_shape.DimensionsCount(), 1);
   TFLITE_DCHECK_GE(weights_shape.DimensionsCount(), 2);
   TFLITE_DCHECK_GE(output_shape.DimensionsCount(), 1);
-  // TODO(b/62193649): This really should be:
+  // TODO(benoitjacob): This really should be:
   //     const int batches = ArraySize(output_dims, 1);
   // but the current --variable_batch hack consists in overwriting the 3rd
   // dimension with the runtime batch size, as we don't keep track for each
@@ -2438,7 +2437,7 @@ inline void Conv(const ConvParams& params, const RuntimeShape& input_shape,
 
   (void)im2col_data;
   (void)im2col_shape;
-  ruy::profiler::ScopeLabel label("Conv");
+  gemmlowp::ScopedProfilingLabel label("Conv");
 
   // NB: the float 0.0f value is represented by all zero bytes.
   const uint8 float_zero_byte = 0x00;
@@ -2506,13 +2505,13 @@ inline void Conv(const ConvParams& params, const RuntimeShape& input_shape,
   // The following special casing for when a or b is a vector is required
   // as Eigen seem to fail to make this optimization on its own.
   if (n == 1) {
-    ruy::profiler::ScopeLabel label("GEMV");
+    gemmlowp::ScopedProfilingLabel label("GEMV");
     matrix_c.col(0).noalias() = matrix_a * matrix_b.row(0).transpose();
   } else if (m == 1) {
-    ruy::profiler::ScopeLabel label("GEMV");
+    gemmlowp::ScopedProfilingLabel label("GEMV");
     matrix_c.row(0).noalias() = matrix_a.row(0) * matrix_b.transpose();
   } else {
-    ruy::profiler::ScopeLabel label("GEMM");
+    gemmlowp::ScopedProfilingLabel label("GEMM");
     matrix_c.noalias() = matrix_a * matrix_b.transpose();
   }
 
@@ -2554,10 +2553,8 @@ inline void HybridConv(const int8_t* input_data, const Dims<4>& input_dims,
                        int stride_width, int stride_height, int pad_width,
                        int pad_height, float* scaling_factors_ptr,
                        float output_activation_min, float output_activation_max,
-                       int32_t* scratch_data, const Dims<4>& scratch_dims,
                        float* output_data, const Dims<4>& output_dims,
-                       int8_t* im2col_data, const Dims<4>& im2col_dims,
-                       CpuBackendContext* context) {
+                       int8_t* im2col_data, const Dims<4>& im2col_dims) {
   tflite::ConvParams op_params;
   // Padding type is ignored, but still set.
   op_params.padding_type = PaddingType::kSame;
@@ -2570,9 +2567,8 @@ inline void HybridConv(const int8_t* input_data, const Dims<4>& input_dims,
 
   HybridConv(op_params, scaling_factors_ptr, DimsToShape(input_dims),
              input_data, DimsToShape(filter_dims), filter_data,
-             DimsToShape(bias_dims), bias_data, DimsToShape(scratch_dims),
-             scratch_data, DimsToShape(output_dims), output_data,
-             DimsToShape(im2col_dims), im2col_data, context);
+             DimsToShape(bias_dims), bias_data, DimsToShape(output_dims),
+             output_data, DimsToShape(im2col_dims), im2col_data);
 }
 
 template <FusedActivationFunctionType Ac>
@@ -2627,7 +2623,7 @@ inline void Conv(const ConvParams& params, const RuntimeShape& input_shape,
                  const int32* bias_data, const RuntimeShape& output_shape,
                  uint8* output_data, const RuntimeShape& im2col_shape,
                  uint8* im2col_data, gemmlowp::GemmContext* gemmlowp_context) {
-  ruy::profiler::ScopeLabel label("Conv/8bit");
+  gemmlowp::ScopedProfilingLabel label("Conv/8bit");
   const int stride_width = params.stride_width;
   const int stride_height = params.stride_height;
   const int dilation_width_factor = params.dilation_width_factor;
@@ -2846,7 +2842,7 @@ void ConvAsGemm(const float* input_data, const Dims<4>& input_dims,
                 const float* filter_data, const Dims<4>& filter_dims,
                 const float* bias_data, const Dims<4>& bias_dims,
                 float* output_data, const Dims<4>& output_dims) {
-  ruy::profiler::ScopeLabel label("ConvAsGemm");
+  gemmlowp::ScopedProfilingLabel label("ConvAsGemm");
 
   const auto input_matrix_map =
       MapAsMatrixWithFirstDimAsRows(input_data, input_dims);
@@ -2871,7 +2867,7 @@ void ConvAsGemm(const uint8* input_data, const Dims<4>& input_dims,
                 int32 output_activation_min, int32 output_activation_max,
                 uint8* output_data, const Dims<4>& output_dims,
                 gemmlowp::GemmContext* gemmlowp_context) {
-  ruy::profiler::ScopeLabel label("ConvAsGemm/8bit");
+  gemmlowp::ScopedProfilingLabel label("ConvAsGemm/8bit");
   static_assert(Ac == FusedActivationFunctionType::kNone ||
                     Ac == FusedActivationFunctionType::kRelu ||
                     Ac == FusedActivationFunctionType::kRelu6 ||
@@ -2910,7 +2906,7 @@ inline void TransposeConv(
     const float* input_data, const RuntimeShape& filter_shape,
     const float* filter_data, const RuntimeShape& output_shape,
     float* output_data, const RuntimeShape& im2col_shape, float* im2col_data) {
-  ruy::profiler::ScopeLabel label("TransposeConv");
+  gemmlowp::ScopedProfilingLabel label("TransposeConv");
   // Note we could use transposed weights with forward conv for unstrided
   // cases. But we are already getting good performance with this code as-is.
   TFLITE_DCHECK(im2col_data);
@@ -2946,18 +2942,6 @@ inline void TransposeConv(const float* input_data, const Dims<4>& input_dims,
                 output_data, DimsToShape(im2col_dims), im2col_data);
 }
 
-inline void TransposeConvV2(
-    const ConvParams& params, const RuntimeShape& input_shape,
-    const float* input_data, const RuntimeShape& hwoi_ordered_filter_shape,
-    const float* hwoi_ordered_filter_data, const RuntimeShape& output_shape,
-    float* output_data, const RuntimeShape& col2im_shape, float* col2im_data,
-    CpuBackendContext* cpu_backend_context) {
-  TransposeConvV2(params, input_shape, input_data, hwoi_ordered_filter_shape,
-                  hwoi_ordered_filter_data, /*bias_shape*/ RuntimeShape(),
-                  /*bias_data*/ nullptr, output_shape, output_data,
-                  col2im_shape, col2im_data, cpu_backend_context);
-}
-
 template <typename T>
 void TransposeIm2col(const T* input_data, const Dims<4>& input_dims,
                      const Dims<4>& filter_dims, int stride_width,
@@ -2988,7 +2972,7 @@ inline void LstmCell(
     const RuntimeShape& unextended_output_activ_shape, float* output_activ_data,
     const RuntimeShape& unextended_concat_temp_shape, float* concat_temp_data,
     const RuntimeShape& unextended_activ_temp_shape, float* activ_temp_data) {
-  ruy::profiler::ScopeLabel label("LstmCell");
+  gemmlowp::ScopedProfilingLabel label("LstmCell");
   TFLITE_DCHECK_LE(unextended_input_shape.DimensionsCount(), 4);
   TFLITE_DCHECK_LE(unextended_prev_activ_shape.DimensionsCount(), 4);
   TFLITE_DCHECK_LE(unextended_bias_shape.DimensionsCount(), 4);
@@ -3083,7 +3067,7 @@ inline void LstmCell(
       MapAsArrayWithLastDimAsRows(output_activ_data, output_activ_shape);
 
   // Combined memory state and final output calculation
-  ruy::profiler::ScopeLabel label2("MemoryStateAndFinalOutput");
+  gemmlowp::ScopedProfilingLabel label2("MemoryStateAndFinalOutput");
   output_state_map =
       input_gate_sm.unaryExpr(Eigen::internal::scalar_logistic_op<float>()) *
           new_input_sm.tanh() +
@@ -3135,7 +3119,7 @@ inline void LstmCell(
     uint8* concat_temp_data_uint8,
     const RuntimeShape& unextended_activ_temp_shape,
     int16* activ_temp_data_int16, gemmlowp::GemmContext* gemmlowp_context) {
-  ruy::profiler::ScopeLabel label(
+  gemmlowp::ScopedProfilingLabel label(
       "LstmCell/quantized (8bit external, 16bit internal)");
   int32 weights_zero_point = params.weights_zero_point;
   int32 accum_multiplier = params.accum_multiplier;
@@ -3441,9 +3425,9 @@ void BroadcastDiv(const T* input1_data, const Dims<4>& input1_dims,
   tflite::ArithmeticParams op_params;
   SetActivationParams(output_activation_min, output_activation_max, &op_params);
 
-  BroadcastDivSlow(op_params, DimsToShape(input1_dims), input1_data,
-                   DimsToShape(input2_dims), input2_data,
-                   DimsToShape(output_dims), output_data);
+  BroadcastDiv4DSlow(op_params, DimsToShape(input1_dims), input1_data,
+                     DimsToShape(input2_dims), input2_data,
+                     DimsToShape(output_dims), output_data);
 }
 
 template <FusedActivationFunctionType Ac>
@@ -3548,7 +3532,7 @@ template <FusedActivationFunctionType Ac>
 void Add(const int32* input1_data, const Dims<4>& input1_dims,
          const int32* input2_data, const Dims<4>& input2_dims,
          int32* output_data, const Dims<4>& output_dims) {
-  ruy::profiler::ScopeLabel label("Add/int32");
+  gemmlowp::ScopedProfilingLabel label("Add/int32");
   TFLITE_DCHECK(Ac == FusedActivationFunctionType::kNone);
 
   tflite::ArithmeticParams op_params;
@@ -3763,7 +3747,7 @@ inline void BroadcastMul(const uint8* input1_data, const Dims<4>& input1_dims,
                output_data, output_dims);
 }
 
-inline bool AveragePool(const float* input_data, const Dims<4>& input_dims,
+inline void AveragePool(const float* input_data, const Dims<4>& input_dims,
                         int stride_width, int stride_height, int pad_width,
                         int pad_height, int kwidth, int kheight,
                         float output_activation_min,
@@ -3778,37 +3762,35 @@ inline bool AveragePool(const float* input_data, const Dims<4>& input_dims,
   params.padding_values.width = pad_width;
   params.float_activation_min = output_activation_min;
   params.float_activation_max = output_activation_max;
-  return AveragePool(params, DimsToShape(input_dims), input_data,
-                     DimsToShape(output_dims), output_data);
+  AveragePool(params, DimsToShape(input_dims), input_data,
+              DimsToShape(output_dims), output_data);
 }
 
 // legacy, for compatibility with old checked-in code
 template <FusedActivationFunctionType Ac>
-bool AveragePool(const float* input_data, const Dims<4>& input_dims,
+void AveragePool(const float* input_data, const Dims<4>& input_dims,
                  int stride_width, int stride_height, int pad_width,
                  int pad_height, int kwidth, int kheight, float* output_data,
                  const Dims<4>& output_dims) {
   float output_activation_min, output_activation_max;
   GetActivationMinMax(Ac, &output_activation_min, &output_activation_max);
 
-  return AveragePool(input_data, input_dims, stride_width, stride_height,
-                     pad_width, pad_height, kwidth, kheight,
-                     output_activation_min, output_activation_max, output_data,
-                     output_dims);
+  AveragePool(input_data, input_dims, stride_width, stride_height, pad_width,
+              pad_height, kwidth, kheight, output_activation_min,
+              output_activation_max, output_data, output_dims);
 }
 
 // legacy, for compatibility with old checked-in code
 template <FusedActivationFunctionType Ac>
-bool AveragePool(const float* input_data, const Dims<4>& input_dims, int stride,
+void AveragePool(const float* input_data, const Dims<4>& input_dims, int stride,
                  int pad_width, int pad_height, int filter_width,
                  int filter_height, float* output_data,
                  const Dims<4>& output_dims) {
-  return AveragePool<Ac>(input_data, input_dims, stride, stride, pad_width,
-                         pad_height, filter_width, filter_height, output_data,
-                         output_dims);
+  AveragePool<Ac>(input_data, input_dims, stride, stride, pad_width, pad_height,
+                  filter_width, filter_height, output_data, output_dims);
 }
 
-inline bool AveragePool(const uint8* input_data, const Dims<4>& input_dims,
+inline void AveragePool(const uint8* input_data, const Dims<4>& input_dims,
                         int stride_width, int stride_height, int pad_width,
                         int pad_height, int filter_width, int filter_height,
                         int32 output_activation_min,
@@ -3823,13 +3805,13 @@ inline bool AveragePool(const uint8* input_data, const Dims<4>& input_dims,
   params.padding_values.width = pad_width;
   params.quantized_activation_min = output_activation_min;
   params.quantized_activation_max = output_activation_max;
-  return AveragePool(params, DimsToShape(input_dims), input_data,
-                     DimsToShape(output_dims), output_data);
+  AveragePool(params, DimsToShape(input_dims), input_data,
+              DimsToShape(output_dims), output_data);
 }
 
 // legacy, for compatibility with old checked-in code
 template <FusedActivationFunctionType Ac>
-bool AveragePool(const uint8* input_data, const Dims<4>& input_dims,
+void AveragePool(const uint8* input_data, const Dims<4>& input_dims,
                  int stride_width, int stride_height, int pad_width,
                  int pad_height, int filter_width, int filter_height,
                  int32 output_activation_min, int32 output_activation_max,
@@ -3843,23 +3825,21 @@ bool AveragePool(const uint8* input_data, const Dims<4>& input_dims,
     TFLITE_DCHECK_EQ(output_activation_min, 0);
     TFLITE_DCHECK_EQ(output_activation_max, 255);
   }
-  return AveragePool(input_data, input_dims, stride_width, stride_height,
-                     pad_width, pad_height, filter_width, filter_height,
-                     output_activation_min, output_activation_max, output_data,
-                     output_dims);
+  AveragePool(input_data, input_dims, stride_width, stride_height, pad_width,
+              pad_height, filter_width, filter_height, output_activation_min,
+              output_activation_max, output_data, output_dims);
 }
 
 // legacy, for compatibility with old checked-in code
 template <FusedActivationFunctionType Ac>
-bool AveragePool(const uint8* input_data, const Dims<4>& input_dims, int stride,
+void AveragePool(const uint8* input_data, const Dims<4>& input_dims, int stride,
                  int pad_width, int pad_height, int filter_width,
                  int filter_height, int32 output_activation_min,
                  int32 output_activation_max, uint8* output_data,
                  const Dims<4>& output_dims) {
-  return AveragePool<Ac>(input_data, input_dims, stride, stride, pad_width,
-                         pad_height, filter_width, filter_height,
-                         output_activation_min, output_activation_max,
-                         output_data, output_dims);
+  AveragePool<Ac>(input_data, input_dims, stride, stride, pad_width, pad_height,
+                  filter_width, filter_height, output_activation_min,
+                  output_activation_max, output_data, output_dims);
 }
 
 inline void MaxPool(const float* input_data, const Dims<4>& input_dims,
@@ -4010,7 +3990,7 @@ inline void Softmax(const SoftmaxParams& params,
   using FixedPointAccum = gemmlowp::FixedPoint<int32, kAccumulationIntegerBits>;
   using FixedPoint0 = gemmlowp::FixedPoint<int32, 0>;
 
-  ruy::profiler::ScopeLabel label("Softmax/8bit");
+  gemmlowp::ScopedProfilingLabel label("Softmax/8bit");
   const int trailing_dim = input_shape.DimensionsCount() - 1;
   const int outer_size =
       MatchingFlatSizeSkipDim(input_shape, trailing_dim, output_shape);
@@ -4252,8 +4232,7 @@ inline void LogSoftmax(const uint8* input_data, const RuntimeShape& input_shape,
   params.reverse_scaling_divisor = reverse_scaling_divisor;
   params.reverse_scaling_right_shift = reverse_scaling_right_shift;
   params.diff_min = diff_min;
-  reference_ops::LogSoftmax(params, input_shape, input_data, output_shape,
-                            output_data);
+  LogSoftmax(params, input_shape, input_data, output_shape, output_data);
 }
 
 inline void LogSoftmax(const uint8* input_data, const Dims<4>& input_dims,
@@ -4261,16 +4240,16 @@ inline void LogSoftmax(const uint8* input_data, const Dims<4>& input_dims,
                        int32 reverse_scaling_divisor,
                        int32 reverse_scaling_right_shift, int diff_min,
                        uint8* output_data, const Dims<4>& output_dims) {
-  reference_ops::LogSoftmax(
-      input_data, DimsToShape(input_dims), input_multiplier, input_left_shift,
-      reverse_scaling_divisor, reverse_scaling_right_shift, diff_min,
-      output_data, DimsToShape(output_dims));
+  LogSoftmax(input_data, DimsToShape(input_dims), input_multiplier,
+             input_left_shift, reverse_scaling_divisor,
+             reverse_scaling_right_shift, diff_min, output_data,
+             DimsToShape(output_dims));
 }
 
 inline void Logistic(const LogisticParams& params,
                      const RuntimeShape& input_shape, const uint8* input_data,
                      const RuntimeShape& output_shape, uint8* output_data) {
-  ruy::profiler::ScopeLabel label("Logistic/Uint8");
+  gemmlowp::ScopedProfilingLabel label("Logistic/Uint8");
   const int32 input_zero_point = params.input_zero_point;
   const int32 input_range_radius = params.input_range_radius;
   const int32 input_multiplier = params.input_multiplier;
@@ -4464,7 +4443,7 @@ inline void Tanh(const TanhParams& params, const RuntimeShape& input_shape,
                  const uint8* input_data, const RuntimeShape& output_shape,
                  uint8* output_data) {
   // Note that this is almost the exact same code as in Logistic().
-  ruy::profiler::ScopeLabel label("Tanh");
+  gemmlowp::ScopedProfilingLabel label("Tanh");
   const int32 input_zero_point = params.input_zero_point;
   const int32 input_range_radius = params.input_range_radius;
   const int32 input_multiplier = params.input_multiplier;
@@ -4807,7 +4786,6 @@ inline void ResizeBilinear(const float* input_data, const Dims<4>& input_dims,
                            const Dims<4>& output_dims, bool align_corners) {
   tflite::ResizeBilinearParams op_params;
   op_params.align_corners = align_corners;
-  op_params.half_pixel_centers = false;
   ResizeBilinear(op_params, DimsToShape(input_dims), input_data,
                  DimsToShape(output_size_dims), output_size_data,
                  DimsToShape(output_dims), output_data);
@@ -4819,7 +4797,6 @@ inline void ResizeBilinear(const uint8* input_data, const Dims<4>& input_dims,
                            const Dims<4>& output_dims, bool align_corners) {
   tflite::ResizeBilinearParams op_params;
   op_params.align_corners = align_corners;
-  op_params.half_pixel_centers = false;
   ResizeBilinear(op_params, DimsToShape(input_dims), input_data,
                  DimsToShape(output_size_dims), output_size_data,
                  DimsToShape(output_dims), output_data);
@@ -4939,60 +4916,6 @@ inline void Dequantize(const uint8* input_data, const Dims<4>& input_dims,
 
   Dequantize(op_params, DimsToShape(input_dims), input_data,
              DimsToShape(output_dims), output_data);
-}
-
-template <typename T>
-void Transpose(const T* input, const Dims<4>& input_dims, T* output,
-               const Dims<4>& output_dims, const int* permuted_axes) {
-  TransposeParams params;
-  params.perm_count = 4;
-  for (int i = 0; i < 4; ++i) {
-    params.perm[i] = 3 - permuted_axes[3 - i];
-  }
-  Transpose(params, DimsToShape(input_dims), input, DimsToShape(output_dims),
-            output);
-}
-
-template <typename T>
-inline void StridedSlice(const T* input_data, const Dims<4>& input_dims,
-                         int begin_mask, int end_mask, int shrink_axis_mask,
-                         const std::vector<int>& start_indices,
-                         const std::vector<int>& stop_indices,
-                         const std::vector<int>& strides, T* output_data,
-                         const Dims<4>& output_dims) {
-  TFLITE_DCHECK_EQ(start_indices.size(), 4);
-  auto op_params = strided_slice::BuildStridedSliceParams(
-      begin_mask, end_mask, shrink_axis_mask, start_indices, stop_indices,
-      strides);
-  reference_ops::StridedSliceReverseIndices(&op_params);
-
-  StridedSlice(op_params, DimsToShape(input_dims), input_data,
-               DimsToShape(output_dims), output_data);
-}
-
-template <typename T1, typename T2, typename T3>
-void ArgMax(const T3* axis, const T1* input_data,
-            const tflite::Dims<4>& input_dims, T2* output_data,
-            const tflite::Dims<4>& output_dims) {
-  // Assumes the input always has 4 dimensions, and therefore,
-  // output always has three dimensions.
-  auto output_shape = RuntimeShape(
-      {output_dims.sizes[2], output_dims.sizes[1], output_dims.sizes[0]});
-  // Another way to interpret this is that output_dims.sizes[4] is always 1.
-  TFLITE_DCHECK_EQ(output_shape.FlatSize(),
-                   DimsToShape(output_dims).FlatSize());
-  // Legacy path only supported this.
-  TFLITE_DCHECK_EQ(axis[0], 3);
-  ArgMinMax(DimsToShape(input_dims), input_data, axis, output_shape,
-            output_data, /*is_arg_max=*/true);
-}
-
-template <typename T1, typename T2, typename T3>
-void ArgMinMax(const T3* axis, const T1* input_data, const Dims<4>& input_dims,
-               T2* output_data, const Dims<4>& output_dims,
-               const bool is_arg_max) {
-  ArgMinMax(axis, DimsToShape(input_dims), input_data, DimsToShape(output_dims),
-            output_data, is_arg_max);
 }
 
 }  // namespace optimized_ops

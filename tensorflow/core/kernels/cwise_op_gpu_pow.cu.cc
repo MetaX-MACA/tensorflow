@@ -19,11 +19,7 @@ limitations under the License.
 
 namespace tensorflow {
 namespace functor {
-#if !defined(MLIR_GENERATED_GPU_KERNELS_ENABLED)
-DEFINE_BINARY3(pow, Eigen::half, float, double);
-DEFINE_BINARY1(safe_pow_ignore_error, int64);
-#endif
-DEFINE_BINARY1(pow, bfloat16);
+DEFINE_BINARY4(pow, Eigen::half, float, double, int64);
 }  // namespace functor
 }  // namespace tensorflow
 

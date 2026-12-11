@@ -14,13 +14,10 @@ limitations under the License.
 ==============================================================================*/
 #include "tensorflow/core/common_runtime/collective_executor_mgr.h"
 
-#include "absl/memory/memory.h"
 #include "tensorflow/core/common_runtime/base_collective_executor.h"
 #include "tensorflow/core/common_runtime/build_graph_options.h"
-#include "tensorflow/core/common_runtime/collective_param_resolver_local.h"
 #include "tensorflow/core/common_runtime/collective_rma_local.h"
 #include "tensorflow/core/common_runtime/device_mgr.h"
-#include "tensorflow/core/common_runtime/device_resolver_local.h"
 #include "tensorflow/core/framework/collective.h"
 #include "tensorflow/core/protobuf/config.pb.h"
 
@@ -29,14 +26,12 @@ namespace tensorflow {
 CollectiveExecutorMgr::CollectiveExecutorMgr(
     const ConfigProto& config, const DeviceMgr* dev_mgr,
     std::unique_ptr<DeviceResolverInterface> dev_resolver,
-    std::unique_ptr<ParamResolverInterface> param_resolver,
-    std::unique_ptr<NcclCommunicatorInterface> nccl_communicator)
+    std::unique_ptr<ParamResolverInterface> param_resolver)
     : dev_mgr_(dev_mgr),
       dev_resolver_(std::move(dev_resolver)),
       param_resolver_(std::move(param_resolver)),
       gpu_ring_order_(
           config.gpu_options().experimental().collective_ring_order()),
-      nccl_communicator_(std::move(nccl_communicator)),
       work_queue_(std::make_shared<UnboundedWorkQueue>(Env::Default(),
                                                        "collective_ops")) {}
 
@@ -46,7 +41,7 @@ CollectiveExecutorMgr::~CollectiveExecutorMgr() {
   }
 }
 
-CollectiveExecutor* CollectiveExecutorMgr::FindOrCreate(int64_t step_id) {
+CollectiveExecutor* CollectiveExecutorMgr::FindOrCreate(int64 step_id) {
   CollectiveExecutor* ce = nullptr;
   {
     mutex_lock l(exec_mu_);
@@ -62,13 +57,14 @@ CollectiveExecutor* CollectiveExecutorMgr::FindOrCreate(int64_t step_id) {
   return ce;
 }
 
-CollectiveExecutor* CollectiveExecutorMgr::Create(int64_t step_id) {
-  CollectiveRemoteAccessLocal* rma =
-      new CollectiveRemoteAccessLocal(dev_mgr_, dev_resolver_.get(), step_id);
-  return new BaseCollectiveExecutor(this, rma, step_id, dev_mgr_, work_queue_);
+CollectiveExecutor* CollectiveExecutorMgr::Create(int64 step_id) {
+  CollectiveRemoteAccessLocal* rma = new CollectiveRemoteAccessLocal(
+      dev_mgr_, dev_resolver_.get(), work_queue_, step_id);
+  return new BaseCollectiveExecutor(this, rma, step_id, dev_mgr_,
+                                    &gpu_ring_order_);
 }
 
-void CollectiveExecutorMgr::Cleanup(int64_t step_id) {
+void CollectiveExecutorMgr::Cleanup(int64 step_id) {
   CollectiveExecutor* ce = nullptr;
   {
     mutex_lock l(exec_mu_);
@@ -89,21 +85,9 @@ void CollectiveExecutorMgr::GetStepSequenceAsync(
 }
 
 void CollectiveExecutorMgr::RefreshStepIdSequenceAsync(
-    int64_t graph_key, const StatusCallback& done) {
+    int64 graph_key, const StatusCallback& done) {
   done(errors::Internal(
       "CollectiveExecutorMgr does not implement RefreshStepIdSequence."));
-}
-
-std::unique_ptr<CollectiveExecutorMgr> CreateProdLocalCollectiveExecutorMgr(
-    const ConfigProto& config, const DeviceMgr* device_mgr,
-    std::unique_ptr<NcclCommunicatorInterface> nccl_communicator) {
-  auto device_resolver = std::make_unique<DeviceResolverLocal>(device_mgr);
-  auto param_resolver = std::make_unique<CollectiveParamResolverLocal>(
-      config, device_mgr, device_resolver.get(), nccl_communicator.get(),
-      "/job:localhost/replica:0/task:0");
-  return std::make_unique<CollectiveExecutorMgr>(
-      config, device_mgr, std::move(device_resolver), std::move(param_resolver),
-      std::move(nccl_communicator));
 }
 
 }  // namespace tensorflow

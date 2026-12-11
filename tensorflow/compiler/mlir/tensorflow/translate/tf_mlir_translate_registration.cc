@@ -18,23 +18,21 @@ limitations under the License.
 // command-line option header is pulled in.
 
 #include <memory>
-#include <utility>
 
 #include "llvm/Support/FileSystem.h"
-#include "llvm/Support/MemoryBuffer.h"
-#include "mlir/Dialect/Func/IR/FuncOps.h"  // from @llvm-project
-#include "mlir/IR/BuiltinOps.h"  // from @llvm-project
-#include "mlir/Tools/mlir-translate/Translation.h"  // from @llvm-project
-#include "tensorflow/compiler/mlir/tensorflow/dialect_registration.h"
+#include "llvm/Support/ToolOutputFile.h"
+#include "mlir/IR/Module.h"  // TF:local_config_mlir
+#include "mlir/Translation.h"  // TF:local_config_mlir
 #include "tensorflow/compiler/mlir/tensorflow/translate/export_graphdef.h"
 #include "tensorflow/compiler/mlir/tensorflow/translate/mlir_roundtrip_flags.h"
 #include "tensorflow/compiler/mlir/tensorflow/translate/tf_mlir_translate.h"
 #include "tensorflow/compiler/mlir/tensorflow/translate/tf_mlir_translate_cl.h"
 #include "tensorflow/core/framework/graph.pb.h"
+#include "tensorflow/stream_executor/lib/statusor.h"
 
 namespace mlir {
-using tsl::Status;
-using tsl::StatusOr;
+using stream_executor::port::Status;
+using stream_executor::port::StatusOr;
 
 namespace {
 inline absl::string_view StringRefToView(llvm::StringRef ref) {
@@ -42,44 +40,44 @@ inline absl::string_view StringRefToView(llvm::StringRef ref) {
 }
 }  // namespace
 
-static OwningOpRef<mlir::ModuleOp> GraphdefToMlirTranslateFunction(
-    llvm::StringRef input, MLIRContext* context) {
-  auto module_or = tensorflow::GraphdefToMlirTranslateFunction(
-      input, debug_info_file, xla_compile_device_type, input_arrays,
-      input_dtypes, input_shapes, output_arrays, control_output_arrays,
-      prune_unused_nodes, convert_legacy_fed_inputs, graph_as_function,
-      upgrade_legacy, enable_shape_inference,
-      unconditionally_use_set_output_shapes, context);
-  if (!module_or.status().ok()) return nullptr;
-  return std::move(module_or).value();
+static OwningModuleRef GraphdefToMlirTranslateFunction(
+    llvm::StringRef input_filename, MLIRContext* context) {
+  return tensorflow::GraphdefToMlirTranslateFunction(
+      StringRefToView(input_filename), debug_info_file, input_arrays,
+      input_dtypes, input_shapes, output_arrays, inference_type, min_values,
+      max_values, prune_unused_nodes, convert_legacy_fed_inputs,
+      graph_as_function, context);
 }
 
 static TranslateToMLIRRegistration GraphdefToMlirTranslate(
-    "graphdef-to-mlir", "graphdef-to-mlir", GraphdefToMlirTranslateFunction);
+    "graphdef-to-mlir", GraphdefToMlirTranslateFunction);
 
-static OwningOpRef<mlir::ModuleOp> GraphdefToSplattedMlirTranslateFunction(
-    llvm::StringRef input, MLIRContext* context) {
-  auto module_or = tensorflow::GraphdefToSplattedMlirTranslateFunction(
-      input, debug_info_file, xla_compile_device_type, input_arrays,
-      input_dtypes, input_shapes, output_arrays, control_output_arrays,
-      prune_unused_nodes, convert_legacy_fed_inputs, graph_as_function,
-      upgrade_legacy, enable_shape_inference,
-      unconditionally_use_set_output_shapes, context);
-  if (!module_or.status().ok()) return nullptr;
-  return std::move(module_or).value();
+static OwningModuleRef GraphdefToSplattedMlirTranslateFunction(
+    llvm::StringRef input_filename, MLIRContext* context) {
+  return tensorflow::GraphdefToSplattedMlirTranslateFunction(
+      StringRefToView(input_filename), debug_info_file, input_arrays,
+      input_dtypes, input_shapes, output_arrays, inference_type, min_values,
+      max_values, prune_unused_nodes, convert_legacy_fed_inputs,
+      graph_as_function, context);
 }
 
 static TranslateToMLIRRegistration GraphdefToSplattedMlirTranslate(
-    "graphdef-to-splatted-mlir", "graphdef-to-splatted-mlir",
-    GraphdefToSplattedMlirTranslateFunction);
+    "graphdef-to-splatted-mlir", GraphdefToSplattedMlirTranslateFunction);
 
 static LogicalResult MlirToGraphdefTranslateFunction(
-    ModuleOp module, llvm::raw_ostream& output) {
+    ModuleOp module, llvm::StringRef output_filename) {
   if (!module) return failure();
 
+  std::error_code error;
+  auto result = std::make_unique<llvm::ToolOutputFile>(output_filename, error,
+                                                       llvm::sys::fs::F_None);
+  if (error) {
+    LOG(ERROR) << error.message();
+    return failure();
+  }
+
   // TODO(fengliuai): Add exporter flags.
-  tensorflow::GraphExportConfig confs;
-  confs.export_entry_func_to_flib = export_entry_func_to_flib;
+  tensorflow::ExporterConfigs confs;
   StatusOr<std::unique_ptr<tensorflow::GraphDef>> graphdef_or(
       tensorflow::ConvertMlirToGraphdef(module, confs));
   if (!graphdef_or.status().ok()) {
@@ -87,14 +85,12 @@ static LogicalResult MlirToGraphdefTranslateFunction(
     return mlir::failure();
   }
 
-  output << graphdef_or.value()->DebugString();
+  result->os() << graphdef_or.ValueOrDie()->DebugString();
+  result->keep();
   return success();
 }
 
 static TranslateFromMLIRRegistration mlir_to_graphdef_translate(
-    "mlir-to-graphdef", "mlir-to-graphdef", MlirToGraphdefTranslateFunction,
-    [](DialectRegistry& registry) {
-      mlir::RegisterAllTensorFlowDialects(registry);
-    });
+    "mlir-to-graphdef", MlirToGraphdefTranslateFunction);
 
 }  // namespace mlir

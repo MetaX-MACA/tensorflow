@@ -16,19 +16,11 @@ limitations under the License.
 
 #include <sys/mman.h>
 
-#include <algorithm>
-#include <functional>
-#include <initializer_list>
-#include <memory>
-
 #include <gtest/gtest.h>
-#include "tensorflow/lite/context_util.h"
-#include "tensorflow/lite/core/c/common.h"
-#include "tensorflow/lite/core/model.h"
-#include "tensorflow/lite/delegates/nnapi/nnapi_delegate_kernel.h"
-#include "tensorflow/lite/delegates/nnapi/nnapi_delegate_plugin.h"
+#include "tensorflow/lite/c/c_api_internal.h"
 #include "tensorflow/lite/interpreter.h"
 #include "tensorflow/lite/kernels/test_util.h"
+#include "tensorflow/lite/model.h"
 #include "tensorflow/lite/nnapi/NeuralNetworksTypes.h"
 #include "tensorflow/lite/nnapi/nnapi_implementation.h"
 
@@ -53,12 +45,19 @@ MATCHER(QuantizedNear, "") {
 
 class SingleOpModelWithNNAPI : public SingleOpModel {
  public:
-  SingleOpModelWithNNAPI() { options_.disallow_nnapi_cpu = false; }
+  SingleOpModelWithNNAPI() {
+    this->SetApplyDelegate([](Interpreter* interpreter) {
+      interpreter->ModifyGraphWithDelegate(NnApiDelegate());
+    });
+  }
 
   explicit SingleOpModelWithNNAPI(
       const StatefulNnApiDelegate::Options& options) {
-    options_ = options;
-    options_.disallow_nnapi_cpu = false;
+    stateful_delegate_.reset(new StatefulNnApiDelegate(options));
+    auto* delegate = stateful_delegate_.get();
+    this->SetApplyDelegate([delegate](Interpreter* interpreter) {
+      interpreter->ModifyGraphWithDelegate(delegate);
+    });
   }
 
   TfLiteStatus ResizeInputTensor(int tensor_index,
@@ -72,21 +71,7 @@ class SingleOpModelWithNNAPI : public SingleOpModel {
     interpreter_->SetBufferHandle(index, handle, stateful_delegate_.get());
   }
 
-  void MarkInputTensorDataStale(int index) {
-    interpreter_->tensor(index)->data_is_stale = true;
-  }
-
   TfLiteStatus AllocateTensors() { return interpreter_->AllocateTensors(); }
-
-  void SetTensorMaxSize(uint32_t tensor_index, size_t max_size) {
-    options_.tensor_max_size_hints.emplace(tensor_index, max_size);
-  }
-
-  void ApplyNNAPIDelegate() {
-    stateful_delegate_ = std::make_unique<StatefulNnApiDelegate>(options_);
-    SetDelegate(stateful_delegate_.get());
-    ApplyDelegate();
-  }
 
  protected:
   void SetData(int index, TensorType type, const std::vector<float>& data) {
@@ -124,24 +109,9 @@ class SingleOpModelWithNNAPI : public SingleOpModel {
     }
   }
 
-  void BuildInterpreterWithNNAPI(std::vector<std::vector<int>> input_shapes,
-                                 bool allow_fp32_relax_to_fp16 = false,
-                                 bool apply_delegate = true) {
-    // We skip those TfLite delegates that are applied by default in TfLite
-    // runtime by setting 'apply_delegate' to false. Afterwards, we explicitly
-    // call ApplyDelegate to apply the NNAPI delegate to meet the testing
-    // purpose.
-    BuildInterpreter(input_shapes, /*num_threads=*/-1, allow_fp32_relax_to_fp16,
-                     /*apply_delegate=*/false, /*allocate_and_delegate=*/true);
-    if (apply_delegate) {
-      ApplyNNAPIDelegate();
-    }
-  }
-
  private:
   // Stateful NNAPI delegate. This is valid only if the state-ful constructor is
   // used.
-  StatefulNnApiDelegate::Options options_;
   std::unique_ptr<StatefulNnApiDelegate> stateful_delegate_;
 };
 
@@ -183,8 +153,8 @@ class FloatAddOpModel : public SingleOpModelWithNNAPI {
     output_ = AddOutput(output);
     SetBuiltinOp(BuiltinOperator_ADD, BuiltinOptions_AddOptions,
                  CreateAddOptions(builder_, activation_type).Union());
-    BuildInterpreterWithNNAPI({GetShape(input1_), GetShape(input2_)},
-                              allow_fp32_relax_to_fp16);
+    BuildInterpreter({GetShape(input1_), GetShape(input2_)},
+                     allow_fp32_relax_to_fp16);
   }
 };
 
@@ -195,7 +165,7 @@ TEST(NNAPIDelegate, AddWithNoActivation) {
                     {TensorType_FLOAT32, {}}, ActivationFunctionType_NONE);
   m.PopulateTensor<float>(m.input1(), {-2.0, 0.2, 0.7, 0.8});
   m.PopulateTensor<float>(m.input2(), {0.1, 0.2, 0.3, 0.5});
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(m.GetOutput(), ElementsAreArray({-1.9, 0.4, 1.0, 1.3}));
 }
 
@@ -206,7 +176,7 @@ TEST(NNAPIDelegate, AddScalarWithNoActivation) {
                     ActivationFunctionType_NONE);
   m.PopulateTensor<float>(m.input1(), {-2.0, 0.2, 0.7, 0.7});
   m.PopulateTensor<float>(m.input2(), {0.1});
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(m.GetOutput(), ElementsAreArray({-1.9, 0.3, 0.8, 0.8}));
 }
 
@@ -219,7 +189,7 @@ TEST(NNAPIDelegate, AddWithNoActivationRelaxed) {
       {TensorType_FLOAT32, {}}, ActivationFunctionType_NONE, true);
   m.PopulateTensor<float>(m.input1(), {-2.0, -1.0, 1.0, 2.0});
   m.PopulateTensor<float>(m.input2(), {1.0, 2.0, 3.0, 4.0});
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(m.GetOutput(), ElementsAreArray({-1.0, 1.0, 4.0, 6.0}));
 }
 
@@ -230,7 +200,7 @@ TEST(NNAPIDelegate, AddWithRelu) {
                     {TensorType_FLOAT32, {}}, ActivationFunctionType_RELU);
   m.PopulateTensor<float>(m.input1(), {-2.0, 0.2, 0.7, 0.8});
   m.PopulateTensor<float>(m.input2(), {0.1, 0.2, 0.3, 0.5});
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(m.GetOutput(), ElementsAreArray({0.0, 0.4, 1.0, 1.3}));
 }
 
@@ -245,7 +215,7 @@ TEST(NNAPIDelegate, ResizeInputTensorsWorks) {
   EXPECT_EQ(m.AllocateTensors(), kTfLiteOk);
   m.PopulateTensor<float>(m.input1(), {-2.0, 0.2, 0.7, 0.8, 0.9, 0.7});
   m.PopulateTensor<float>(m.input2(), {0.1, 0.2, 0.3, 0.5, 0.2, 0.8});
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(m.GetOutput(), ElementsAreArray({-1.9, 0.4, 1.0, 1.3, 1.1, 1.5}));
 
   EXPECT_EQ(m.ResizeInputTensor(m.input1(), {1, 2, 2, 1}), kTfLiteOk);
@@ -253,76 +223,8 @@ TEST(NNAPIDelegate, ResizeInputTensorsWorks) {
   EXPECT_EQ(m.AllocateTensors(), kTfLiteOk);
   m.PopulateTensor<float>(m.input1(), {0.7, 0.8, 0.9, 0.7});
   m.PopulateTensor<float>(m.input2(), {0.3, 0.5, 0.2, 0.8});
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(m.GetOutput(), ElementsAreArray({1.0, 1.3, 1.1, 1.5}));
-}
-
-TEST(NNAPIDelegate, ResizeDynamicBatchInputTensorsWorks) {
-  StatefulNnApiDelegate::Options options;
-  options.allow_dynamic_dimensions = true;
-  options.max_execution_cache_size = 1;
-
-  FloatAddOpModel m(options,
-                    {TensorType_FLOAT32, /*shape=*/{1, 3, 2, 1}, /*min=*/0.0f,
-                     /*max=*/0.0f, /*scale=*/0.0f,
-                     /*zero_point=*/0, /*per_channel_quantization=*/false,
-                     /*per_channel_quantization_scales=*/{},
-                     /*per_channel_quantization_offsets=*/{},
-                     /*channel_index=*/0, /*traversal_order=*/{},
-                     /*format=*/{},
-                     /*block_size=*/{}, /*block_map=*/{},
-                     /*shape_signature=*/{1, -1, 2, 1}},
-                    {TensorType_FLOAT32, /*shape=*/{1, 3, 2, 1}, /*min=*/0.0f,
-                     /*max=*/0.0f, /*scale=*/0.0f,
-                     /*zero_point=*/0, /*per_channel_quantization=*/false,
-                     /*per_channel_quantization_scales=*/{},
-                     /*per_channel_quantization_offsets=*/{},
-                     /*channel_index=*/0, /*traversal_order=*/{},
-                     /*format=*/{},
-                     /*block_size=*/{}, /*block_map=*/{},
-                     /*shape_signature=*/{1, -1, 2, 1}},
-                    {TensorType_FLOAT32, /*shape=*/{}, /*min=*/0.0f,
-                     /*max=*/0.0f, /*scale=*/0.0f,
-                     /*zero_point=*/0, /*per_channel_quantization=*/false,
-                     /*per_channel_quantization_scales=*/{},
-                     /*per_channel_quantization_offsets=*/{},
-                     /*channel_index=*/0, /*traversal_order=*/{},
-                     /*format=*/{},
-                     /*block_size=*/{}, /*block_map=*/{},
-                     /*shape_signature=*/{1, -1, 2, 1}},
-                    ActivationFunctionType_NONE);
-
-  // Define 2 test cases, each with a different dynamic dimension value.
-  auto RunTestCase1 = [&m]() {
-    EXPECT_EQ(m.ResizeInputTensor(m.input1(), {1, 3, 2, 1}), kTfLiteOk);
-    EXPECT_EQ(m.ResizeInputTensor(m.input2(), {1, 3, 2, 1}), kTfLiteOk);
-    EXPECT_EQ(m.AllocateTensors(), kTfLiteOk);
-    m.PopulateTensor<float>(m.input1(), {-2.0, 0.2, 0.7, 0.8, 0.9, 0.7});
-    m.PopulateTensor<float>(m.input2(), {0.1, 0.2, 0.3, 0.5, 0.2, 0.8});
-    ASSERT_EQ(m.Invoke(), kTfLiteOk);
-    EXPECT_THAT(m.GetOutput(),
-                ElementsAreArray({-1.9, 0.4, 1.0, 1.3, 1.1, 1.5}));
-  };
-  auto RunTestCase2 = [&m]() {
-    EXPECT_EQ(m.ResizeInputTensor(m.input1(), {1, 2, 2, 1}), kTfLiteOk);
-    EXPECT_EQ(m.ResizeInputTensor(m.input2(), {1, 2, 2, 1}), kTfLiteOk);
-    EXPECT_EQ(m.AllocateTensors(), kTfLiteOk);
-    m.PopulateTensor<float>(m.input1(), {0.7, 0.8, 0.9, 0.7});
-    m.PopulateTensor<float>(m.input2(), {0.3, 0.5, 0.2, 0.8});
-    ASSERT_EQ(m.Invoke(), kTfLiteOk);
-    EXPECT_THAT(m.GetOutput(), ElementsAreArray({1.0, 1.3, 1.1, 1.5}));
-  };
-
-  // TODO(b/221070667): Find a way to test whether the execution has indeed been
-  // reused or not.
-  // This will create a new execution for case 1.
-  RunTestCase1();
-  // This will reuse the execution for case 1.
-  RunTestCase1();
-  // This will destroy case 1, and create a new execution for case 2.
-  RunTestCase2();
-  // This will destroy case 2, and create a new execution for case 1.
-  RunTestCase1();
 }
 
 // Sanity check for the state-ful NNAPI delegate.
@@ -336,7 +238,7 @@ TEST(NNAPIDelegate, StatefulDelegate) {
                     {TensorType_FLOAT32, {}}, ActivationFunctionType_NONE);
   m.PopulateTensor<float>(m.input1(), {-2.0, 0.2, 0.7, 0.8});
   m.PopulateTensor<float>(m.input2(), {0.1, 0.2, 0.3, 0.5});
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(m.GetOutput(), ElementsAreArray({-1.9, 0.4, 1.0, 1.3}));
 }
 
@@ -353,7 +255,7 @@ TEST(NNAPIDelegate, StatefulDelegateWithAcceleratorName) {
                     {TensorType_FLOAT32, {}}, ActivationFunctionType_NONE);
   m.PopulateTensor<float>(m.input1(), {-2.0, 0.2, 0.7, 0.8});
   m.PopulateTensor<float>(m.input2(), {0.1, 0.2, 0.3, 0.5});
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(m.GetOutput(), ElementsAreArray({-1.9, 0.4, 1.0, 1.3}));
 }
 
@@ -379,7 +281,7 @@ TEST(NNAPIDelegate, StatefulDelegateWithInvalidAcceleratorName) {
   // Execution should fall back to the default CPU path.
   m.PopulateTensor<float>(m.input1(), {-2.0, 0.2, 0.7, 0.8});
   m.PopulateTensor<float>(m.input2(), {0.1, 0.2, 0.3, 0.5});
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(m.GetOutput(), ElementsAreArray({-1.9, 0.4, 1.0, 1.3}));
 }
 
@@ -397,40 +299,18 @@ TEST(NNAPIDelegate, StatefulDelegateWithCompilationCaching) {
                     {TensorType_FLOAT32, {}}, ActivationFunctionType_NONE);
   m.PopulateTensor<float>(m.input1(), {-2.0, 0.2, 0.7, 0.8});
   m.PopulateTensor<float>(m.input2(), {0.1, 0.2, 0.3, 0.5});
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
-  EXPECT_THAT(m.GetOutput(), ElementsAreArray({-1.9, 0.4, 1.0, 1.3}));
-}
-
-// Sanity check for the state-ful NNAPI delegate with QoS hints.
-TEST(NNAPIDelegate, StatefulDelegateWithQoS) {
-  StatefulNnApiDelegate::Options options;
-  options.accelerator_name = "nnapi-reference";
-  options.execution_priority = ANEURALNETWORKS_PRIORITY_HIGH;
-  options.max_compilation_timeout_duration_ns = UINT64_MAX;
-  options.max_execution_timeout_duration_ns = UINT64_MAX;
-  options.max_execution_loop_timeout_duration_ns = UINT64_MAX;
-
-  FloatAddOpModel m(options, {TensorType_FLOAT32, {1, 2, 2, 1}},
-                    {TensorType_FLOAT32, {1, 2, 2, 1}},
-                    {TensorType_FLOAT32, {}}, ActivationFunctionType_NONE);
-  m.PopulateTensor<float>(m.input1(), {-2.0, 0.2, 0.7, 0.8});
-  m.PopulateTensor<float>(m.input2(), {0.1, 0.2, 0.3, 0.5});
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(m.GetOutput(), ElementsAreArray({-1.9, 0.4, 1.0, 1.3}));
 }
 
 // Sanity check for the state-ful NNAPI delegate using TfLiteBufferHandle.
-TEST(NNAPIDelegate, DISABLED_StatefulDelegateWithBufferHandles) {
+TEST(NNAPIDelegate, StatefulDelegateWithBufferHandles) {
   // Skip the test if Android specific functions could not be found.
   if (!NnApiImplementation()->ASharedMemory_create ||
       !NnApiImplementation()->ANeuralNetworksMemory_createFromFd) {
     GTEST_SKIP();
   }
-
   StatefulNnApiDelegate::Options options;
-  // Allow NNAPI CPU fallback path.
-  options.disallow_nnapi_cpu = false;
-  options.max_execution_cache_size = 2;
   FloatAddOpModel m(options, {TensorType_FLOAT32, {1, 2, 2, 1}},
                     {TensorType_FLOAT32, {1, 2, 2, 1}},
                     {TensorType_FLOAT32, {}}, ActivationFunctionType_NONE);
@@ -477,24 +357,10 @@ TEST(NNAPIDelegate, DISABLED_StatefulDelegateWithBufferHandles) {
   auto input1_handle = delegate->RegisterNnapiMemory(
       input1_memory, memory_callback, &memory_context);
   m.SetBufferHandle(m.input1(), input1_handle);
-  m.MarkInputTensorDataStale(m.input1());
   m.PopulateTensor<float>(m.input2(), {0.1, 0.2, 0.3, 0.5});
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(m.GetOutput(), ElementsAreArray({-1.9, 0.4, 1.0, 1.3}));
-
-  // Run the inference multiple times with the same buffer so that the execution
-  // can be reused.
-  for (int i = 0; i < 10; i++) {
-    // Change the value a little bit.
-    input1_data[0] = -2.0 + i;
-    memcpy(input1_memory_data, input1_data, kInput1ByteSize);
-    m.MarkInputTensorDataStale(m.input1());
-    ASSERT_EQ(m.Invoke(), kTfLiteOk);
-    EXPECT_THAT(m.GetOutput(), ElementsAreArray({-1.9 + i, 0.4, 1.0, 1.3}));
-  }
-
   // Run the inference multiple times and each time register a buffer.
-  // Each will destroy the previous cache and create a new execution.
   for (int i = 0; i < 10; i++) {
     // Change the value a little bit.
     input1_data[0] = -2.0 + i;
@@ -502,9 +368,8 @@ TEST(NNAPIDelegate, DISABLED_StatefulDelegateWithBufferHandles) {
     auto input1_handle = delegate->RegisterNnapiMemory(
         input1_memory, memory_callback, &memory_context);
     m.SetBufferHandle(m.input1(), input1_handle);
-    m.MarkInputTensorDataStale(m.input1());
     m.PopulateTensor<float>(m.input2(), {0.1, 0.2, 0.3, 0.5});
-    ASSERT_EQ(m.Invoke(), kTfLiteOk);
+    m.Invoke();
     EXPECT_THAT(m.GetOutput(), ElementsAreArray({-1.9 + i, 0.4, 1.0, 1.3}));
   }
 }
@@ -519,7 +384,7 @@ class FloatMulOpModel : public SingleOpModelWithNNAPI {
     output_ = AddOutput(output);
     SetBuiltinOp(BuiltinOperator_MUL, BuiltinOptions_MulOptions,
                  CreateMulOptions(builder_, activation_type).Union());
-    BuildInterpreterWithNNAPI({GetShape(input1_), GetShape(input2_)});
+    BuildInterpreter({GetShape(input1_), GetShape(input2_)});
   }
 
   int input1() { return input1_; }
@@ -539,7 +404,7 @@ TEST(NNAPIDelegate, MulWithNoActivation) {
                     {TensorType_FLOAT32, {}}, ActivationFunctionType_NONE);
   m.PopulateTensor<float>(m.input1(), {-2.0, 0.2, 0.7, 0.8});
   m.PopulateTensor<float>(m.input2(), {0.1, 0.2, 0.3, 0.5});
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(m.GetOutput(),
               ElementsAreArray(ArrayFloatNear({-0.2, 0.04, 0.21, 0.4})));
 }
@@ -558,7 +423,7 @@ class FloatPoolingOpModel : public SingleOpModelWithNNAPI {
                             filter_height, ActivationFunctionType_NONE)
             .Union());
 
-    BuildInterpreterWithNNAPI({GetShape(input_)});
+    BuildInterpreter({GetShape(input_)});
   }
 
   void SetInput(std::initializer_list<float> data) {
@@ -581,7 +446,7 @@ TEST(NNAPIDelegate, AveragePoolWithNoActivation) {
       0, 6, 2, 4,   //
       3, 2, 10, 7,  //
   });
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(m.GetOutput(), ElementsAreArray({2.75, 5.75}));
 }
 
@@ -594,7 +459,7 @@ TEST(NNAPIDelegate, MaxPoolWithNoActivation) {
       0, 6, 2, 4,   //
       3, 2, 10, 7,  //
   });
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(m.GetOutput(), ElementsAreArray({6, 10}));
 }
 
@@ -607,7 +472,7 @@ TEST(NNAPIDelegate, L2PoolWithNoActivation) {
       0, 6, 2, 4,   //
       3, 2, 10, 7,  //
   });
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(m.GetOutput(), ElementsAreArray({3.5, 6.5}));
 }
 
@@ -643,8 +508,7 @@ class ConvolutionOpModel : public SingleOpModelWithNNAPI {
                      dilation_width_factor, dilation_height_factor)
                      .Union());
 
-    BuildInterpreterWithNNAPI(
-        {GetShape(input_), GetShape(filter_), GetShape(bias_)});
+    BuildInterpreter({GetShape(input_), GetShape(filter_), GetShape(bias_)});
   }
 
   void SetInput(std::initializer_list<float> data) {
@@ -709,7 +573,7 @@ TEST(ConvolutionOpTest, SimpleTestQuantized) {
   });
   m.SetBias({1, 2, 3});
 
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
 
   EXPECT_THAT(m.GetOutput(), ElementsAreArray(ArrayFloatNear(
                                  {
@@ -725,39 +589,6 @@ TEST(ConvolutionOpTest, SimpleTestQuantized) {
                                           145, 129, 132,  //
                                           144, 131, 130,  //
                                           164, 131, 130,  //
-                                      }));
-}
-
-TEST(ConvolutionOpTest, SimpleTestQuantizedGrouped) {
-  ConvolutionOpModel m({TensorType_UINT8, {2, 2, 2, 2}, -63.5, 64},
-                       {TensorType_UINT8, {2, 2, 2, 1}, -63.5, 64},
-                       {TensorType_UINT8, {}, -127, 128});
-  m.SetInput({
-      // First batch
-      1, 1, 1, 1,  // row = 1
-      2, 2, 2, 2,  // row = 2
-      // Second batch
-      1, 2, 3, 4,  // row = 1
-      1, 2, 3, 4,  // row = 2
-  });
-  m.SetFilter({
-      1, 2, 3, 4,    // first 2x2 filter
-      -1, 1, -1, 1,  // second 2x2 filter
-  });
-  m.SetBias({1, 2});
-
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
-
-  EXPECT_THAT(m.GetOutput(), ElementsAreArray(ArrayFloatNear(
-                                 {
-                                     18, 2,  // first batch
-                                     23, 6   // second batch
-                                 },
-                                 1e-5)));
-  // For good  measure, let's also verify the quantized values:
-  EXPECT_THAT(m.GetQuantizedOutput(), ElementsAreArray({
-                                          145, 129,  //
-                                          150, 133,  //
                                       }));
 }
 
@@ -780,7 +611,7 @@ TEST(ConvolutionOpTest, FloatInputQuantizedWeights) {
   });
   m.SetBias({1, 2, 3});
 
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
 
   EXPECT_THAT(m.GetOutput(), ElementsAreArray(ArrayFloatNear(
                                  {
@@ -812,7 +643,7 @@ TEST(ConvolutionOpTest, NoActivation) {
   });
   m.SetBias({1, 2, 3});
 
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
 
   EXPECT_THAT(m.GetOutput(), ElementsAreArray({
                                  18, 2, 5,  // first batch, left
@@ -848,12 +679,12 @@ TEST(ConvolutionOpTest, SimpleTestQuantizedOutputMultiplierGreaterThan1) {
   quant_op.SetInput(input);
   quant_op.SetFilter(filter);
   quant_op.SetBias(bias);
-  ASSERT_EQ(quant_op.Invoke(), kTfLiteOk);
+  quant_op.Invoke();
 
   float_op.SetInput(input);
   float_op.SetFilter(filter);
   float_op.SetBias(bias);
-  ASSERT_EQ(float_op.Invoke(), kTfLiteOk);
+  float_op.Invoke();
 
   EXPECT_THAT(quant_op.GetOutput(),
               ElementsAreArray(ArrayFloatNear(float_op.GetOutput(), 1)));
@@ -907,7 +738,7 @@ TEST(ConvolutionOpTest, SimpleTestFloatWithDilation) {
   m.SetFilter({1, 2, 3, 4, 5, 6, 7, 8, 9});
   // Zero bias for this test.
   m.SetBias({0});
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
 
   // Since the dilation rate is 3 this will reduce the size of the output from
   // 10x10 to 3x3 of all 5s. Specifically:
@@ -992,7 +823,7 @@ TEST(ConvolutionOpTest, SimpleTestQuantizedWithDilation) {
   m.SetFilter({1, 2, 3, 4, 5, 6, 7, 8, 9});
   // Zero bias for this test.
   m.SetBias({0});
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
 
   // Since the dilation rate is 3 this will reduce the size of the output from
   // 10x10 to 3x3 of all 5s. Specifically:
@@ -1001,114 +832,6 @@ TEST(ConvolutionOpTest, SimpleTestQuantizedWithDilation) {
   // | 5 | 5 | 5 |
   EXPECT_THAT(m.GetQuantizedOutput(),
               ElementsAreArray({5, 5, 5, 5, 5, 5, 5, 5, 5}));
-}
-
-class PerChannelQuantizedConvolutionWithConstantFilterOpModel
-    : public SingleOpModelWithNNAPI {
- public:
-  PerChannelQuantizedConvolutionWithConstantFilterOpModel(
-      const TensorData& input, const TensorData& filter,
-      std::initializer_list<int8_t> filter_data,
-      std::initializer_list<int32_t> bias_data, const TensorData& output,
-      int stride_width = 2, int stride_height = 2,
-      enum Padding padding = Padding_VALID,
-      enum ActivationFunctionType activation = ActivationFunctionType_NONE,
-      int dilation_width_factor = 1, int dilation_height_factor = 1)
-      : input_type_(input.type), filter_type_(filter.type) {
-    CHECK(filter.per_channel_quantization);
-    input_ = AddInput(input);
-    filter_ = AddConstInput(filter, filter_data);
-
-    const int bias_size = GetShape(filter_)[0];
-    const int num_channels = filter.per_channel_quantization_scales.size();
-    const std::vector<int64_t> bias_offsets(num_channels, 0);
-    std::vector<float> bias_scales(num_channels);
-    for (int i = 0; i < num_channels; i++) {
-      bias_scales[i] = input.scale * filter.per_channel_quantization_scales[i];
-    }
-    const TensorData bias{TensorType_INT32,
-                          {bias_size},
-                          /*min=*/0,
-                          /*max=*/0,
-                          /*scale=*/0,
-                          /*zero_point=*/0,
-                          /*per_channel_quantization=*/true,
-                          /*per_channel_quantization_scales=*/bias_scales,
-                          /*per_channel_quantization_offsets=*/bias_offsets,
-                          /*channel_index==*/0};
-    bias_ = AddConstInput(bias, bias_data);
-
-    output_ = AddOutput(output);
-
-    SetBuiltinOp(BuiltinOperator_CONV_2D, BuiltinOptions_Conv2DOptions,
-                 CreateConv2DOptions(
-                     builder_, padding, stride_width, stride_height, activation,
-                     dilation_width_factor, dilation_height_factor)
-                     .Union());
-
-    BuildInterpreterWithNNAPI(
-        {GetShape(input_), GetShape(filter_), GetShape(bias_)});
-  }
-
-  void SetInput(std::initializer_list<float> data) {
-    QuantizeAndPopulate<int8_t>(input_, data);
-  }
-
-  std::vector<int8_t> GetOutput() { return ExtractVector<int8_t>(output_); }
-
- protected:
-  int input_;
-  int filter_;
-  int bias_;
-  int output_;
-
-  const TensorType input_type_;
-  const TensorType filter_type_;
-};
-
-TEST(ConvolutionOpTest, SimplePerChannelTest) {
-  PerChannelQuantizedConvolutionWithConstantFilterOpModel m(
-      {TensorType_INT8, {1, 2, 3, 2}, -63.5, 64, 0.5, -1},
-      {TensorType_INT8,
-       // [2 * 2 * 2 * 2] as [output_channel, y, x, input_channel]
-       {2, 2, 2, 2},
-       /*min=*/0,
-       /*max=*/0,
-       /*scale=*/0,
-       /*zero_point=*/0,
-       /*per_channel_quantization=*/true,
-       /*per_channel_quantization_scales=*/{1, 2},
-       /*per_channel_quantization_offsets=*/{0, 0},
-       /*channel_index=*/0},
-      /*filter_data=*/
-      {
-          // [2 * 2 * 2 * 2] as [output_channel, y, x, input_channel]
-          1, 2,  // out channel = 0, y = 0, x = 0
-          3, 4,  // out channel = 0, y = 0, x = 1
-          3, 4,  // out channel = 0, y = 1, x = 0
-          5, 6,  // out channel = 0, y = 1, x = 1
-          4, 4,  // out channel = 1, y = 0, x = 0
-          3, 3,  // out channel = 1, y = 0, x = 1
-          2, 2,  // out channel = 1, y = 1, x = 0
-          1, 1,  // out channel = 1, y = 1, x = 1
-      },
-      /*bias_data=*/{6, -2}, {TensorType_INT8, {}, -63.5, 64, 0.5, -1},
-      /*stride_width=*/1, /*stride_height=*/1);
-  m.SetInput({
-      // [1 * 2 * 3 * 2] as [batch, y, x, input_channel]
-      3, 2,    // batch = 0, y = 0, x = 0
-      1, -1,   // batch = 0, y = 0, x = 1
-      -2, -3,  // batch = 0, y = 0, x = 2
-      4, 3,    // batch = 0, y = 1, x = 0
-      2, -2,   // batch = 0, y = 1, x = 1
-      -3, -4,  // batch = 0, y = 1, x = 2
-  });
-
-  // Invoke and verify output.
-  // output has dimension [1 * 1 * 2 * 2] as [batch, y, x, output_channel]
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
-  EXPECT_THAT(m.GetOutput(),
-              testing::Pointwise(QuantizedNear(), {61, 127, -115, -93}));
 }
 
 class DepthwiseConvolutionOpModel : public SingleOpModelWithNNAPI {
@@ -1144,8 +867,7 @@ class DepthwiseConvolutionOpModel : public SingleOpModelWithNNAPI {
                                      ActivationFunctionType_NONE)
             .Union());
 
-    BuildInterpreterWithNNAPI(
-        {GetShape(input_), GetShape(filter_), GetShape(bias_)});
+    BuildInterpreter({GetShape(input_), GetShape(filter_), GetShape(bias_)});
   }
 
   void SetInput(std::initializer_list<float> data) {
@@ -1198,7 +920,7 @@ TEST(NNAPIDelegate, DepthwiseConv2DWithNoActivation) {
   });
   m.SetBias({1, 2, 3, 4});
 
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
 
   EXPECT_THAT(m.GetOutput(), ElementsAreArray({
                                  71, -34, 99, -20,  //
@@ -1231,12 +953,12 @@ TEST(QuantizedDepthwiseConv2DTest, FilterMultiplierGreaterThan1) {
   quant_op.SetInput(input);
   quant_op.SetFilter(filter);
   quant_op.SetBias(bias);
-  ASSERT_EQ(quant_op.Invoke(), kTfLiteOk);
+  quant_op.Invoke();
 
   float_op.SetInput(input);
   float_op.SetFilter(filter);
   float_op.SetBias(bias);
-  ASSERT_EQ(float_op.Invoke(), kTfLiteOk);
+  float_op.Invoke();
 
   EXPECT_THAT(quant_op.GetOutput(),
               ElementsAreArray(ArrayFloatNear(float_op.GetOutput(), 1)));
@@ -1269,8 +991,7 @@ class FullyConnectedOpModel : public SingleOpModelWithNNAPI {
     SetBuiltinOp(BuiltinOperator_FULLY_CONNECTED,
                  BuiltinOptions_FullyConnectedOptions,
                  CreateFullyConnectedOptions(builder_, activation).Union());
-    BuildInterpreterWithNNAPI(
-        {GetShape(input_), GetShape(weights_), GetShape(bias_)});
+    BuildInterpreter({GetShape(input_), GetShape(weights_), GetShape(bias_)});
   }
 
   void SetInput(std::initializer_list<float> data) {
@@ -1322,7 +1043,7 @@ TEST(FullyConnectedOpTest, SimpleTest) {
       1, 2, 3, 4, 5, 6, 7, -8, 9,  -10,  // b = 1
   });
 
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
 
   EXPECT_THAT(m.GetOutput(), ElementsAre(24, 25, 26, 58, 59, 60));
 }
@@ -1343,7 +1064,7 @@ TEST(FullyConnectedOpTest, FloatInputQuantizedWeights) {
       1, 2, 3, 4, 5, 6, 7, -8, 9,  -10,  // b = 1
   });
 
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
 
   EXPECT_THAT(m.GetOutput(),
               ElementsAreArray(ArrayFloatNear({24, 25, 26, 58, 59, 60}, 1.3)));
@@ -1368,7 +1089,7 @@ TEST(FullyConnectedOpTest, QuantizedOutputMultiplierGreaterThan1) {
       1, 2, 3, 4, 5, 6, 7, -8, 9,  -10,  // b = 1
   });
 
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
 
   EXPECT_THAT(m.GetOutput(), ElementsAreArray(ArrayFloatNear({
                                  24, 25, 26,  // first batch
@@ -1383,7 +1104,7 @@ class SoftmaxOpModel : public SingleOpModelWithNNAPI {
     output_ = AddOutput(input);
     SetBuiltinOp(BuiltinOperator_SOFTMAX, BuiltinOptions_SoftmaxOptions,
                  CreateSoftmaxOptions(builder_, beta).Union());
-    BuildInterpreterWithNNAPI({GetShape(input_)});
+    BuildInterpreter({GetShape(input_)});
   }
 
   void SetInput(std::initializer_list<float> data) {
@@ -1408,7 +1129,7 @@ TEST(SoftmaxOpTest, SimpleTest) {
       -1.0, -2.0, -3.0, -4.0, -5.0,  // b = 1
   });
 
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
 
   EXPECT_THAT(
       m.GetOutput(),
@@ -1424,7 +1145,7 @@ TEST(SoftmaxOpTest, Beta2) {
       1.0, 2.0, 3.0, 4.0, 5.0,  // b = 0
   });
 
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
 
   EXPECT_THAT(
       m.GetOutput(),
@@ -1442,7 +1163,7 @@ TEST(SoftmaxOpTest, 3dInput) {
       -5.0, -1.0, -2.0, -3.0, -4.0,  // b = 1
   });
 
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
 
   EXPECT_THAT(
       m.GetOutput(),
@@ -1463,7 +1184,7 @@ TEST(SoftmaxOpTest, 4dInput) {
       -5.0, -1.0, -2.0, -3.0, -4.0,  // b = 1
   });
 
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
 
   EXPECT_THAT(
       m.GetOutput(),
@@ -1487,8 +1208,7 @@ class ReshapeOpModel : public SingleOpModelWithNNAPI {
         BuiltinOperator_RESHAPE, BuiltinOptions_ReshapeOptions,
         CreateReshapeOptions(builder_, builder_.CreateVector<int>(new_shape))
             .Union());
-    BuildInterpreterWithNNAPI(
-        {input_shape, {static_cast<int>(new_shape.size())}});
+    BuildInterpreter({input_shape, {static_cast<int>(new_shape.size())}});
   }
 
   void SetInput(std::initializer_list<float> data) {
@@ -1506,7 +1226,7 @@ class ReshapeOpModel : public SingleOpModelWithNNAPI {
 TEST(NNAPIDelegate, ReshapeSimpleTest) {
   ReshapeOpModel m({1, 2, 4, 1}, {2, 2, 2});
   m.SetInput({1, 2, 3, 4, 5, 6, 7, 8});
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(m.GetOutput(), ElementsAreArray({1, 2, 3, 4, 5, 6, 7, 8}));
   EXPECT_THAT(m.GetOutputShape(), ElementsAreArray({2, 2, 2}));
 }
@@ -1521,7 +1241,7 @@ class SqueezeOpModel : public SingleOpModelWithNNAPI {
         BuiltinOperator_SQUEEZE, BuiltinOptions_SqueezeOptions,
         CreateSqueezeOptions(builder_, builder_.CreateVector<int>(axis))
             .Union());
-    BuildInterpreterWithNNAPI({GetShape(input_)});
+    BuildInterpreter({GetShape(input_)});
   }
 
   void SetInput(std::initializer_list<float> data) {
@@ -1544,7 +1264,7 @@ TEST(NNAPIDelegate, DISABLED_SqueezeSimpleTest) {
   SqueezeOpModel m({TensorType_FLOAT32, {1, 24, 1}}, {TensorType_FLOAT32, {24}},
                    {});
   m.SetInput(data);
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(m.GetOutputShape(), ElementsAreArray({24}));
   EXPECT_THAT(
       m.GetOutput(),
@@ -1560,7 +1280,7 @@ TEST(NNAPIDelegate, SqueezeWithAxisTest) {
   SqueezeOpModel m({TensorType_FLOAT32, {1, 24, 1}}, {TensorType_FLOAT32, {24}},
                    {2});
   m.SetInput(data);
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(m.GetOutputShape(), ElementsAreArray({1, 24}));
   EXPECT_THAT(
       m.GetOutput(),
@@ -1577,7 +1297,7 @@ class L2NormOpModel : public SingleOpModelWithNNAPI {
     output_ = AddOutput(output);
     SetBuiltinOp(BuiltinOperator_L2_NORMALIZATION, BuiltinOptions_L2NormOptions,
                  CreateL2NormOptions(builder_, activation_type).Union());
-    BuildInterpreterWithNNAPI({GetShape(input_)});
+    BuildInterpreter({GetShape(input_)});
   }
 
   void SetInput(std::initializer_list<float> data) {
@@ -1598,7 +1318,7 @@ TEST(NNAPIDelegate, L2NormSimpleTest) {
                   {TensorType_FLOAT32, {1, 1, 1, 6}},
                   ActivationFunctionType_NONE);
   m.SetInput(data);
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(m.GetOutputShape(), ElementsAreArray({1, 1, 1, 6}));
   EXPECT_THAT(m.GetOutput(),
               ElementsAreArray({-0.55, 0.3, 0.35, 0.6, -0.35, 0.05}));
@@ -1614,7 +1334,7 @@ class TransposeSimpleModel : public SingleOpModelWithNNAPI {
     output_ = AddOutput(TensorType_FLOAT32);
     SetBuiltinOp(BuiltinOperator_TRANSPOSE, BuiltinOptions_TransposeOptions,
                  CreateTransposeOptions(builder_).Union());
-    BuildInterpreterWithNNAPI({input_shape, perm_shape});
+    BuildInterpreter({input_shape, perm_shape});
   }
 
   void SetInput(std::initializer_list<float> data) {
@@ -1634,7 +1354,7 @@ TEST(NNAPIDelegate, TransposeSimpleTest) {
   TransposeSimpleModel m({2, 3, 4}, {3}, {2, 0, 1});
   m.SetInput({0,  1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11,
               12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23});
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(m.GetOutputShape(), ElementsAreArray({4, 2, 3}));
   EXPECT_THAT(m.GetOutput(),
               ElementsAreArray({0, 4, 8,  12, 16, 20, 1, 5, 9,  13, 17, 21,
@@ -1658,7 +1378,7 @@ class ElementwiseOpFloatModel : public ElementwiseOpBaseModel {
     input_ = AddInput(TensorType_FLOAT32);
     output_ = AddOutput(TensorType_FLOAT32);
     SetBuiltinOp(op, BuiltinOptions_NONE, 0);
-    BuildInterpreterWithNNAPI({input_shape});
+    BuildInterpreter({input_shape});
   }
 };
 
@@ -1668,7 +1388,7 @@ TEST(Elementwise, Abs) {
                                          0.f, -6.2f, 2.f, 4.f,  //
                                          3.f, -2.f, 10.f, 1.f,  //
                                      });
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(m.ExtractVector<float>(m.output()), ElementsAreArray({
                                                       0.f, 6.2f, 2.f, 4.f,  //
                                                       3.f, 2.f, 10.f, 1.f,  //
@@ -1679,7 +1399,7 @@ TEST(Elementwise, Abs) {
 TEST(Elementwise, Exp) {
   ElementwiseOpFloatModel m(BuiltinOperator_EXP, {3, 1, 2});
   m.PopulateTensor<float>(m.input(), {1.0, 0.0, -1.0, 1.0, 1.0, -1.0});
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(m.ExtractVector<float>(m.output()),
               ElementsAreArray(ArrayFloatNear(
                   {2.71828, 1, 0.367879, 2.71828, 2.71828, 0.367879})));
@@ -1689,7 +1409,7 @@ TEST(Elementwise, Exp) {
 TEST(Elementwise, Log) {
   ElementwiseOpFloatModel m(BuiltinOperator_LOG, {1, 1, 4, 1});
   m.PopulateTensor<float>(m.input(), {1, 3.1415926, 1, 1});
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(m.ExtractVector<float>(m.output()),
               ElementsAreArray(ArrayFloatNear({0, 1.14473, 0, 0})));
   EXPECT_THAT(m.GetTensorShape(m.output()), ElementsAreArray({1, 1, 4, 1}));
@@ -1698,7 +1418,7 @@ TEST(Elementwise, Log) {
 TEST(Elementwise, Rsqrt) {
   ElementwiseOpFloatModel m(BuiltinOperator_RSQRT, {1, 1, 4, 1});
   m.PopulateTensor<float>(m.input(), {1, 2, 4, 9});
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(m.ExtractVector<float>(m.output()),
               ElementsAreArray(ArrayFloatNear({1, 0.7071, 0.5, 0.33333})));
   EXPECT_THAT(m.GetTensorShape(m.output()), ElementsAreArray({1, 1, 4, 1}));
@@ -1707,7 +1427,7 @@ TEST(Elementwise, Rsqrt) {
 TEST(Elementwise, Sin) {
   ElementwiseOpFloatModel m(BuiltinOperator_SIN, {1, 1, 4, 1});
   m.PopulateTensor<float>(m.input(), {0, 3.1415926, -3.1415926, 1});
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(m.ExtractVector<float>(m.output()),
               ElementsAreArray(ArrayFloatNear({0, 0, 0, 0.84147})));
   EXPECT_THAT(m.GetTensorShape(m.output()), ElementsAreArray({1, 1, 4, 1}));
@@ -1716,7 +1436,7 @@ TEST(Elementwise, Sin) {
 TEST(Elementwise, Sqrt) {
   ElementwiseOpFloatModel m(BuiltinOperator_SQRT, {1, 1, 4, 1});
   m.PopulateTensor<float>(m.input(), {0, 1, 2, 4});
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(m.ExtractVector<float>(m.output()),
               ElementsAreArray(ArrayFloatNear({0, 1, 1.41421, 2})));
   EXPECT_THAT(m.GetTensorShape(m.output()), ElementsAreArray({1, 1, 4, 1}));
@@ -1732,7 +1452,7 @@ class FloatSubOpModel : public SingleOpModelWithNNAPI {
     output_ = AddOutput(output);
     SetBuiltinOp(BuiltinOperator_SUB, BuiltinOptions_SubOptions,
                  CreateMulOptions(builder_, activation_type).Union());
-    BuildInterpreterWithNNAPI({GetShape(input1_), GetShape(input2_)});
+    BuildInterpreter({GetShape(input1_), GetShape(input2_)});
   }
 
   int input1() { return input1_; }
@@ -1752,7 +1472,7 @@ TEST(NNAPIDelegate, SubWithNoActivation) {
                     {TensorType_FLOAT32, {}}, ActivationFunctionType_NONE);
   m.PopulateTensor<float>(m.input1(), {-2.0, 0.2, 0.7, 0.8});
   m.PopulateTensor<float>(m.input2(), {0.1, 0.2, 0.3, 0.5});
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(m.GetOutput(),
               ElementsAreArray(ArrayFloatNear({-2.1, 0.0, 0.4, 0.3})));
 }
@@ -1767,7 +1487,7 @@ class FloatDivOpModel : public SingleOpModelWithNNAPI {
     output_ = AddOutput(output);
     SetBuiltinOp(BuiltinOperator_DIV, BuiltinOptions_DivOptions,
                  CreateMulOptions(builder_, activation_type).Union());
-    BuildInterpreterWithNNAPI({GetShape(input1_), GetShape(input2_)});
+    BuildInterpreter({GetShape(input1_), GetShape(input2_)});
   }
 
   int input1() { return input1_; }
@@ -1787,7 +1507,7 @@ TEST(NNAPIDelegate, DivWithNoActivation) {
                     {TensorType_FLOAT32, {}}, ActivationFunctionType_NONE);
   m.PopulateTensor<float>(m.input1(), {-2.0, 0.2, 0.8, 0.8});
   m.PopulateTensor<float>(m.input2(), {0.1, 0.2, 0.4, 0.2});
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(m.GetOutput(), ElementsAreArray(ArrayFloatNear({-20, 1, 2, 4})));
 }
 
@@ -1807,7 +1527,7 @@ class BaseConcatenationOpModel : public SingleOpModelWithNNAPI {
         BuiltinOperator_CONCATENATION, BuiltinOptions_ConcatenationOptions,
         CreateConcatenationOptions(builder_, axis, ActivationFunctionType_NONE)
             .Union());
-    BuildInterpreterWithNNAPI(all_input_shapes);
+    BuildInterpreter(all_input_shapes);
   }
 
  protected:
@@ -1827,7 +1547,7 @@ TEST(NNAPIDelegate, ConcatenationThreeDimensionalOneInput) {
   ConcatenationOpModel m0({TensorType_FLOAT32, {2, 1, 2}}, /*axis=*/1,
                           /*num_inputs=*/1);
   m0.SetInput(0, {1.0f, 3.0f, 4.0f, 7.0f});
-  ASSERT_EQ(m0.Invoke(), kTfLiteOk);
+  m0.Invoke();
   EXPECT_THAT(m0.GetOutput(), ElementsAreArray({1, 3, 4, 7}));
 }
 
@@ -1838,7 +1558,7 @@ TEST(NNAPIDelegate, ConcatenationFourInputs) {
   m0.SetInput(1, {1.1f, 3.1f, 4.1f, 7.1f});
   m0.SetInput(2, {1.2f, 3.2f, 4.2f, 7.2f});
   m0.SetInput(3, {1.3f, 3.3f, 4.3f, 7.3f});
-  ASSERT_EQ(m0.Invoke(), kTfLiteOk);
+  m0.Invoke();
   EXPECT_THAT(m0.GetOutput(),
               ElementsAreArray({
                   1.0f, 3.0f, 1.1f, 3.1f, 1.2f, 3.2f, 1.3f, 3.3f,  //
@@ -1864,7 +1584,7 @@ class QuantizedConcatenationOpModel : public BaseConcatenationOpModel {
         BuiltinOperator_CONCATENATION, BuiltinOptions_ConcatenationOptions,
         CreateConcatenationOptions(builder_, axis, ActivationFunctionType_NONE)
             .Union());
-    BuildInterpreterWithNNAPI(all_input_shapes);
+    BuildInterpreter(all_input_shapes);
   }
   void SetInput(int index, std::initializer_list<float> data) {
     QuantizeAndPopulate<uint8_t>(index, data);
@@ -1885,7 +1605,7 @@ TEST(NNAPIDelegate, ConcatenationFourInputsQuantized) {
   m0.SetInput(1, {1.1f, 3.1f, 4.1f, 7.1f});
   m0.SetInput(2, {1.2f, 3.2f, 4.2f, 7.2f});
   m0.SetInput(3, {1.3f, 3.3f, 4.3f, 7.3f});
-  ASSERT_EQ(m0.Invoke(), kTfLiteOk);
+  m0.Invoke();
   EXPECT_THAT(m0.GetDequantizedOutput(),
               ElementsAreArray(ArrayFloatNear({
                   1.0f, 3.0f, 1.1f, 3.1f, 1.2f, 3.2f, 1.3f, 3.3f,  //
@@ -1909,7 +1629,7 @@ TEST(NNAPIDelegate, ConcatenationFourInputsQuantizedMixedRange) {
   m0.SetInput(1, {1.1f, 3.1f, 4.1f, 7.1f});
   m0.SetInput(2, {1.2f, 3.2f, 4.2f, 7.2f});
   m0.SetInput(3, {1.3f, 3.3f, 4.3f, 7.3f});
-  ASSERT_EQ(m0.Invoke(), kTfLiteOk);
+  m0.Invoke();
   EXPECT_THAT(m0.GetDequantizedOutput(),
               ElementsAreArray(ArrayFloatNear({
                   1.0f, 3.0f, 1.1f, 3.1f, 1.2f, 3.2f, 1.3f, 3.3f,  //
@@ -1930,7 +1650,7 @@ class DequantizeOpModel : public SingleOpModelWithNNAPI {
     SetBuiltinOp(BuiltinOperator_DEQUANTIZE, BuiltinOptions_DequantizeOptions,
                  CreateDequantizeOptions(builder_).Union());
 
-    BuildInterpreterWithNNAPI({GetShape(input_)});
+    BuildInterpreter({GetShape(input_)});
   }
 
   template <typename T>
@@ -1949,7 +1669,7 @@ TEST(NNAPIDelegate, DequantizeFourDimensionalUint8) {
   DequantizeOpModel m(TensorType_UINT8, {2, 5}, -63.5, 64);
 
   m.SetInput<uint8_t>({0, 1, 2, 3, 4, 251, 252, 253, 254, 255});
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(m.GetOutput(),
               ElementsAreArray(ArrayFloatNear(
                   {-63.5, -63, -62.5, -62, -61.5, 62, 62.5, 63, 63.5, 64})));
@@ -1960,7 +1680,7 @@ TEST(NNAPIDelegate, DequantizeFourDimensionalInt8Symm) {
   DequantizeOpModel m(TensorType_INT8, {2, 5}, -64, 63.5);
 
   m.SetInput<int8_t>({-128, -127, -126, -125, -124, 123, 124, 125, 126, 127});
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(m.GetOutput(),
               ElementsAreArray(ArrayFloatNear(
                   {-64, -63.5, -63, -62.5, -62, 61.5, 62, 62.5, 63, 63.5})));
@@ -1972,7 +1692,7 @@ class FloorOpModel : public SingleOpModelWithNNAPI {
     input_ = AddInput(TensorType_FLOAT32);
     output_ = AddOutput(TensorType_FLOAT32);
     SetBuiltinOp(BuiltinOperator_FLOOR, BuiltinOptions_NONE, 0);
-    BuildInterpreterWithNNAPI({
+    BuildInterpreter({
         input_shape,
     });
   }
@@ -1990,7 +1710,7 @@ class FloorOpModel : public SingleOpModelWithNNAPI {
 TEST(NNAPIDelegate, FloorSingleDim) {
   FloorOpModel model({2}, TensorType_FLOAT32);
   model.PopulateTensor<float>(model.input(), {8.5, 0.0});
-  ASSERT_EQ(model.Invoke(), kTfLiteOk);
+  model.Invoke();
   EXPECT_THAT(model.GetOutput(), ElementsAreArray({8, 0}));
   EXPECT_THAT(model.GetOutputShape(), ElementsAreArray({2}));
 }
@@ -2009,7 +1729,7 @@ TEST(NNAPIDelegate, FloorMultiDims) {
                                                  -9.9999,
                                                  -0.5,
                                              });
-  ASSERT_EQ(model.Invoke(), kTfLiteOk);
+  model.Invoke();
   EXPECT_THAT(model.GetOutput(),
               ElementsAreArray({0, 8, 0, 9, 0, -1, -9, -1, -10, -1}));
   EXPECT_THAT(model.GetOutputShape(), ElementsAreArray({2, 1, 1, 5}));
@@ -2026,7 +1746,7 @@ class LocalResponseNormOpModel : public SingleOpModelWithNNAPI {
                  CreateLocalResponseNormalizationOptions(builder_, radius, bias,
                                                          alpha, beta)
                      .Union());
-    BuildInterpreterWithNNAPI({input_shape});
+    BuildInterpreter({input_shape});
   }
 
   void SetInput(std::initializer_list<float> data) {
@@ -2044,7 +1764,7 @@ TEST(NNAPIDelegate, LocalResponseNormSameAsL2Norm) {
   LocalResponseNormOpModel m({1, 1, 1, 6}, /*radius=*/20, /*bias=*/0.0,
                              /*alpha=*/1.0, /*beta=*/0.5);
   m.SetInput({-1.1, 0.6, 0.7, 1.2, -0.7, 0.1});
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   // The result is every input divided by 2.
   EXPECT_THAT(
       m.GetOutput(),
@@ -2055,7 +1775,7 @@ TEST(NNAPIDelegate, LocalResponseNormWithAlpha) {
   LocalResponseNormOpModel m({1, 1, 1, 6}, /*radius=*/20, /*bias=*/0.0,
                              /*alpha=*/4.0, /*beta=*/0.5);
   m.SetInput({-1.1, 0.6, 0.7, 1.2, -0.7, 0.1});
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   // The result is every input divided by 3.
   EXPECT_THAT(m.GetOutput(), ElementsAreArray(ArrayFloatNear(
                                  {-0.275, 0.15, 0.175, 0.3, -0.175, 0.025})));
@@ -2065,7 +1785,7 @@ TEST(NNAPIDelegate, LocalResponseNormWithBias) {
   LocalResponseNormOpModel m({1, 1, 1, 6}, /*radius=*/20, /*bias=*/9.0,
                              /*alpha=*/4.0, /*beta=*/0.5);
   m.SetInput({-1.1, 0.6, 0.7, 1.2, -0.7, 0.1});
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   // The result is every input divided by 5.
   EXPECT_THAT(
       m.GetOutput(),
@@ -2076,7 +1796,7 @@ TEST(NNAPIDelegate, LocalResponseNormSmallRadius) {
   LocalResponseNormOpModel m({1, 1, 1, 6}, /*radius=*/2, /*bias=*/9.0,
                              /*alpha=*/4.0, /*beta=*/0.5);
   m.SetInput({-1.1, 0.6, 0.7, 1.2, -0.7, 0.1});
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(
       m.GetOutput(),
       ElementsAreArray(ArrayFloatNear(
@@ -2100,9 +1820,9 @@ class LSHProjectionOpModel : public SingleOpModelWithNNAPI {
                  BuiltinOptions_LSHProjectionOptions,
                  CreateLSHProjectionOptions(builder_, type).Union());
     if (weight_shape.size() > 0) {
-      BuildInterpreterWithNNAPI({hash_shape, input_shape, weight_shape});
+      BuildInterpreter({hash_shape, input_shape, weight_shape});
     } else {
-      BuildInterpreterWithNNAPI({hash_shape, input_shape});
+      BuildInterpreter({hash_shape, input_shape});
     }
 
     output_size_ = 1;
@@ -2141,15 +1861,9 @@ TEST(NNAPIDelegate, LSHProjectionDense1DInputs) {
   m.SetHash({0.123, 0.456, -0.321, 1.234, 5.678, -4.321});
   m.SetWeight({1.0, 1.0, 1.0, 1.0, 1.0});
 
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
 
-#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && \
-    __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
-  // Hash returns differently on machines with different endianness
-  EXPECT_THAT(m.GetOutput(), ElementsAre(0, 0, 1, 1, 1, 0));
-#else
   EXPECT_THAT(m.GetOutput(), ElementsAre(0, 0, 0, 1, 0, 0));
-#endif
 }
 
 TEST(NNAPIDelegate, LSHProjectionSparse1DInputs) {
@@ -2158,15 +1872,9 @@ TEST(NNAPIDelegate, LSHProjectionSparse1DInputs) {
   m.SetInput({12345, 54321, 67890, 9876, -12345678});
   m.SetHash({0.123, 0.456, -0.321, 1.234, 5.678, -4.321});
 
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
 
-#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && \
-    __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
-  // Hash returns differently on machines with different endianness
-  EXPECT_THAT(m.GetOutput(), ElementsAre(0 + 0, 4 + 3, 8 + 2));
-#else
   EXPECT_THAT(m.GetOutput(), ElementsAre(0 + 0, 4 + 1, 8 + 0));
-#endif
 }
 
 TEST(NNAPIDelegate, LSHProjectionSparse3DInputs) {
@@ -2177,22 +1885,16 @@ TEST(NNAPIDelegate, LSHProjectionSparse3DInputs) {
   m.SetHash({0.123, 0.456, -0.321, 1.234, 5.678, -4.321});
   m.SetWeight({0.12, 0.34, 0.56, 0.67, 0.78});
 
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
 
-#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && \
-    __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
-  // Hash returns differently on machines with different endianness
-  EXPECT_THAT(m.GetOutput(), ElementsAre(0 + 0, 4 + 3, 8 + 2));
-#else
   EXPECT_THAT(m.GetOutput(), ElementsAre(0 + 2, 4 + 1, 8 + 1));
-#endif
 }
 
 class BaseActivationsOpModel : public SingleOpModelWithNNAPI {
  public:
   // Most activations don't take any options, so this constructor works for
   // them.
-  BaseActivationsOpModel(BuiltinOperator type, const TensorData& input) {
+  BaseActivationsOpModel(BuiltinOperator type, TensorData input) {
     input_ = AddInput(input);
     if (input.type == TensorType_UINT8) {
       output_ = AddOutput({input.type, {}, 0, 0, 1. / 256});
@@ -2200,7 +1902,7 @@ class BaseActivationsOpModel : public SingleOpModelWithNNAPI {
       output_ = AddOutput({input.type, {}});
     }
     SetBuiltinOp(type, BuiltinOptions_NONE, 0);
-    BuildInterpreterWithNNAPI({GetShape(input_)});
+    BuildInterpreter({GetShape(input_)});
   }
 
   BaseActivationsOpModel(BuiltinOperator type, const TensorData& input,
@@ -2208,7 +1910,7 @@ class BaseActivationsOpModel : public SingleOpModelWithNNAPI {
     input_ = AddInput(input);
     output_ = AddOutput(output);
     SetBuiltinOp(type, BuiltinOptions_NONE, 0);
-    BuildInterpreterWithNNAPI({GetShape(input_)});
+    BuildInterpreter({GetShape(input_)});
   }
 
  protected:
@@ -2255,7 +1957,7 @@ TEST(NNAPIDelegate, Relu) {
       0, -6, 2, 4,   //
       3, -2, 10, 1,  //
   });
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(m.GetOutput(), ElementsAreArray({
                                  0, 0, 2, 4,   //
                                  3, 0, 10, 1,  //
@@ -2269,7 +1971,7 @@ TEST(NNAPIDelegate, Relu1) {
       0.0, -0.6, 0.2, -0.4,  //
       0.3, -2.0, 1.1, -0.1,  //
   });
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(m.GetOutput(), ElementsAreArray({
                                  0.0, -0.6, 0.2, -0.4,  //
                                  0.3, -1.0, 1.0, -0.1,  //
@@ -2283,7 +1985,7 @@ TEST(NNAPIDelegate, Relu6) {
       0, -6, 2, 4,   //
       3, -2, 10, 1,  //
   });
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(m.GetOutput(), ElementsAreArray({
                                  0, 0, 2, 4,  //
                                  3, 0, 6, 1,  //
@@ -2297,7 +1999,7 @@ TEST(NNAPIDelegate, LogisticFloat) {
       0, -6, 2, 4,   //
       3, -2, 10, 1,  //
   });
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(m.GetOutput(), ElementsAreArray(ArrayFloatNear({
                                  0.5, 0.002473, 0.880797, 0.982014,       //
                                  0.952574, 0.119203, 0.999955, 0.731059,  //
@@ -2312,7 +2014,7 @@ TEST(NNAPIDelegate, LogisticQuantized) {
       0, -6, 2, 4,   //
       3, -2, 10, 1,  //
   });
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(m.GetDequantizedOutput<uint8_t>(),
               ElementsAreArray(ArrayFloatNear(
                   {
@@ -2341,9 +2043,9 @@ class ResizeBilinearOpModel : public SingleOpModelWithNNAPI {
                  BuiltinOptions_ResizeBilinearOptions,
                  CreateResizeBilinearOptions(builder_).Union());
     if (const_size) {
-      BuildInterpreterWithNNAPI({GetShape(input_)});
+      BuildInterpreter({GetShape(input_)});
     } else {
-      BuildInterpreterWithNNAPI({GetShape(input_), GetShape(size_)});
+      BuildInterpreter({GetShape(input_), GetShape(size_)});
     }
   }
 
@@ -2368,7 +2070,7 @@ TEST(ResizeBilinear, Horizontal) {
   ResizeBilinearOpModel m({TensorType_FLOAT32, {1, 1, 2, 1}}, {});
   m.SetInput<float>({3, 6});
   m.SetSize({1, 3});
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(m.GetOutput<float>(),
               ElementsAreArray(ArrayFloatNear({3, 5, 6})));
 }
@@ -2376,7 +2078,7 @@ TEST(ResizeBilinear, Horizontal) {
 TEST(ResizeBilinear, HorizontalConstant) {
   ResizeBilinearOpModel const_m({TensorType_FLOAT32, {1, 1, 2, 1}}, {1, 3});
   const_m.SetInput<float>({3, 6});
-  ASSERT_EQ(const_m.Invoke(), kTfLiteOk);
+  const_m.Invoke();
   EXPECT_THAT(const_m.GetOutput<float>(),
               ElementsAreArray(ArrayFloatNear({3, 5, 6})));
 }
@@ -2385,7 +2087,7 @@ TEST(ResizeBilinear, Vertical) {
   ResizeBilinearOpModel m({TensorType_FLOAT32, {1, 2, 1, 1}}, {});
   m.SetInput<float>({3, 9});
   m.SetSize({3, 1});
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(m.GetOutput<float>(),
               ElementsAreArray(ArrayFloatNear({3, 7, 9})));
 }
@@ -2393,7 +2095,7 @@ TEST(ResizeBilinear, Vertical) {
 TEST(ResizeBilinear, VerticalConstant) {
   ResizeBilinearOpModel const_m({TensorType_FLOAT32, {1, 2, 1, 1}}, {3, 1});
   const_m.SetInput<float>({3, 9});
-  ASSERT_EQ(const_m.Invoke(), kTfLiteOk);
+  const_m.Invoke();
   EXPECT_THAT(const_m.GetOutput<float>(),
               ElementsAreArray(ArrayFloatNear({3, 7, 9})));
 }
@@ -2405,7 +2107,7 @@ TEST(ResizeBilinear, TwoDimensional) {
       9, 12  //
   });
   m.SetSize({3, 3});
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(m.GetOutput<float>(), ElementsAreArray(ArrayFloatNear({
                                         3, 5, 6,    //
                                         7, 9, 10,   //
@@ -2419,7 +2121,7 @@ TEST(ResizeBilinear, TwoDimensionalConstant) {
       3, 6,  //
       9, 12  //
   });
-  ASSERT_EQ(const_m.Invoke(), kTfLiteOk);
+  const_m.Invoke();
   EXPECT_THAT(const_m.GetOutput<float>(), ElementsAreArray(ArrayFloatNear({
                                               3, 5, 6,    //
                                               7, 9, 10,   //
@@ -2477,7 +2179,7 @@ class PadOpConstModel : public PadOpModel<float> {
 
     SetBuiltinOp(BuiltinOperator_PAD, BuiltinOptions_PadOptions,
                  CreatePadOptions(builder_).Union());
-    BuildInterpreterWithNNAPI({input.shape});
+    BuildInterpreter({input.shape});
   }
 };
 
@@ -2485,7 +2187,7 @@ TEST(NNAPIDelegate, PadAdvancedConstTest) {
   PadOpConstModel m({TensorType_FLOAT32, {1, 2, 3, 1}}, {4, 2},
                     {0, 0, 0, 2, 1, 3, 0, 0}, {TensorType_FLOAT32});
   m.SetInput({1, 2, 3, 4, 5, 6});
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(m.GetOutput(),
               ElementsAreArray({0, 1, 2, 3, 0, 0, 0, 0, 4, 5, 6, 0, 0, 0,
                                 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}));
@@ -2529,14 +2231,14 @@ class SpaceToBatchNDOpConstModel : public SpaceToBatchNDOpModel {
     SetBuiltinOp(BuiltinOperator_SPACE_TO_BATCH_ND,
                  BuiltinOptions_SpaceToBatchNDOptions,
                  CreateSpaceToBatchNDOptions(builder_).Union());
-    BuildInterpreterWithNNAPI({input_shape});
+    BuildInterpreter({input_shape});
   }
 };
 
 TEST(NNAPIDelegate, SpaceToBatchNDSimpleConstTest) {
   SpaceToBatchNDOpConstModel m({1, 4, 4, 1}, {2, 2}, {0, 0, 0, 0});
   m.SetInput({1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16});
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(m.GetOutputShape(), ElementsAreArray({4, 2, 2, 1}));
   EXPECT_THAT(m.GetOutput(), ElementsAreArray({1, 3, 9, 11, 2, 4, 10, 12, 5, 7,
                                                13, 15, 6, 8, 14, 16}));
@@ -2545,7 +2247,7 @@ TEST(NNAPIDelegate, SpaceToBatchNDSimpleConstTest) {
 TEST(NNAPIDelegate, SpaceToBatchNDMultipleInputBatchesConstTest) {
   SpaceToBatchNDOpConstModel m({2, 2, 4, 1}, {2, 2}, {0, 0, 0, 0});
   m.SetInput({1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16});
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(m.GetOutputShape(), ElementsAreArray({8, 1, 2, 1}));
   EXPECT_THAT(m.GetOutput(), ElementsAreArray({1, 3, 9, 11, 2, 4, 10, 12, 5, 7,
                                                13, 15, 6, 8, 14, 16}));
@@ -2554,7 +2256,7 @@ TEST(NNAPIDelegate, SpaceToBatchNDMultipleInputBatchesConstTest) {
 TEST(NNAPIDelegate, SpaceToBatchNDSimplePaddingConstTest) {
   SpaceToBatchNDOpConstModel m({1, 5, 2, 1}, {3, 2}, {1, 0, 2, 0});
   m.SetInput({1, 2, 3, 4, 5, 6, 7, 8, 9, 10});
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(m.GetOutputShape(), ElementsAreArray({6, 2, 2, 1}));
   EXPECT_THAT(m.GetOutput(), ElementsAreArray({
                                  0, 0, 0, 5, 0, 0, 0, 6, 0, 1, 0, 7,
@@ -2565,7 +2267,7 @@ TEST(NNAPIDelegate, SpaceToBatchNDSimplePaddingConstTest) {
 TEST(NNAPIDelegate, SpaceToBatchNDComplexPaddingConstTest) {
   SpaceToBatchNDOpConstModel m({1, 4, 2, 1}, {3, 2}, {1, 1, 2, 4});
   m.SetInput({1, 2, 3, 4, 5, 6, 7, 8});
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(m.GetOutputShape(), ElementsAreArray({6, 2, 4, 1}));
   EXPECT_THAT(m.GetOutput(), ElementsAreArray({
                                  0, 0, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 6, 0, 0,
@@ -2597,8 +2299,7 @@ class StridedSliceOpModel : public SingleOpModelWithNNAPI {
         CreateStridedSliceOptions(builder_, begin_mask, end_mask, ellipsis_mask,
                                   new_axis_mask, shrink_axis_mask)
             .Union());
-    BuildInterpreterWithNNAPI(
-        {input_shape, begin_shape, end_shape, strides_shape});
+    BuildInterpreter({input_shape, begin_shape, end_shape, strides_shape});
   }
 
   void SetInput(std::initializer_list<input_type> data) {
@@ -2621,7 +2322,7 @@ class StridedSliceOpModel : public SingleOpModelWithNNAPI {
 TEST(StridedSliceOpTest, In1D) {
   StridedSliceOpModel<> m({4}, {1}, {1}, {1}, {3}, {1}, {1}, 0, 0, 0, 0, 0);
   m.SetInput({1, 2, 3, 4});
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(m.GetOutputShape(), ElementsAreArray({2}));
   EXPECT_THAT(m.GetOutput(), ElementsAreArray({2, 3}));
 }
@@ -2629,7 +2330,7 @@ TEST(StridedSliceOpTest, In1D) {
 TEST(StridedSliceOpTest, In1D_BeginMask) {
   StridedSliceOpModel<> m({4}, {1}, {1}, {1}, {3}, {1}, {1}, 1, 0, 0, 0, 0);
   m.SetInput({1, 2, 3, 4});
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(m.GetOutputShape(), ElementsAreArray({3}));
   EXPECT_THAT(m.GetOutput(), ElementsAreArray({1, 2, 3}));
 }
@@ -2638,7 +2339,7 @@ TEST(StridedSliceOpTest, In2D_Stride2) {
   StridedSliceOpModel<> m({2, 3}, {2}, {0, 0}, {2}, {2, 3}, {2}, {2, 2}, 0, 0,
                           0, 0, 0);
   m.SetInput({1, 2, 3, 4, 5, 6});
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(m.GetOutputShape(), ElementsAreArray({1, 2}));
   EXPECT_THAT(m.GetOutput(), ElementsAreArray({1, 3}));
 }
@@ -2647,7 +2348,7 @@ TEST(StridedSliceOpTest, In2D_EndMask) {
   StridedSliceOpModel<> m({2, 3}, {2}, {1, 0}, {2}, {2, 2}, {2}, {1, 1}, 0, 2,
                           0, 0, 0);
   m.SetInput({1, 2, 3, 4, 5, 6});
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(m.GetOutputShape(), ElementsAreArray({1, 3}));
   EXPECT_THAT(m.GetOutput(), ElementsAreArray({4, 5, 6}));
 }
@@ -2656,7 +2357,7 @@ TEST(StridedSliceOpTest, In3D_IdentityShrinkAxis4) {
   StridedSliceOpModel<> m({2, 3, 2}, {3}, {0, 0, 0}, {3}, {2, 3, 1}, {3},
                           {1, 1, 1}, 0, 0, 0, 0, 4);
   m.SetInput({1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12});
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(m.GetOutputShape(), ElementsAreArray({2, 3}));
   EXPECT_THAT(m.GetOutput(), ElementsAreArray({1, 3, 5, 7, 9, 11}));
 }
@@ -2811,18 +2512,16 @@ class RNNOpModel : public SingleOpModelWithNNAPI {
     weights_ = AddInput(weights);
     recurrent_weights_ = AddInput(recurrent_weights);
     bias_ = AddInput(TensorType_FLOAT32);
-    hidden_state_ = AddVariableInput(TensorType_FLOAT32);
+    hidden_state_ = AddInput(TensorType_FLOAT32, true);
     output_ = AddOutput(TensorType_FLOAT32);
     SetBuiltinOp(
         BuiltinOperator_RNN, BuiltinOptions_RNNOptions,
         CreateRNNOptions(builder_, ActivationFunctionType_RELU).Union());
-    BuildInterpreterWithNNAPI({
-        {batches_, input_size_},  // input tensor
-        {units_, input_size_},    // weights tensor
-        {units_, units_},         // recurrent weights tensor
-        {units_},                 // bias tensor
-        {batches_, units_}        // hidden state tensor
-    });
+    BuildInterpreter({{batches_, input_size_},  // input tensor
+                      {units_, input_size_},    // weights tensor
+                      {units_, units_},         // recurrent weights tensor
+                      {units_},                 // bias tensor
+                      {batches_, units_}});     // hidden state tensor
   }
 
   void SetBias(std::initializer_list<float> f) { PopulateTensor(bias_, f); }
@@ -2877,7 +2576,7 @@ TEST(NNAPIDelegate, RnnBlackBoxTest) {
     rnn.SetInput(0, batch_start, batch_end);
     rnn.SetInput(rnn.input_size(), batch_start, batch_end);
 
-    ASSERT_EQ(rnn.Invoke(), kTfLiteOk);
+    rnn.Invoke();
 
     float* golden_start = rnn_golden_output + i * rnn.num_units();
     float* golden_end = golden_start + rnn.num_units();
@@ -3003,13 +2702,14 @@ class BaseSVDFOpModel : public SingleOpModelWithNNAPI {
     // when using NNAPI delegate.
     bias_ = AddInput(TensorType_FLOAT32);
     const int num_filters = units * rank;
-    activation_state_ = AddVariableInput(
-        TensorData{TensorType_FLOAT32, {batches, memory_size * num_filters}});
+    activation_state_ = AddInput(
+        TensorData{TensorType_FLOAT32, {batches, memory_size * num_filters}},
+        /*is_variable=*/true);
     output_ = AddOutput(TensorType_FLOAT32);
     SetBuiltinOp(
         BuiltinOperator_SVDF, BuiltinOptions_SVDFOptions,
         CreateSVDFOptions(builder_, rank, ActivationFunctionType_NONE).Union());
-    BuildInterpreterWithNNAPI({
+    BuildInterpreter({
         {batches_, input_size_},              // input tensor
         {units_ * rank, input_size_},         // weights_feature tensor
         {units_ * rank, memory_size_},        // weights_time tensor
@@ -3080,7 +2780,7 @@ class SVDFOpTest : public ::testing::Test {
       float* batch_end = batch_start + svdf_input_size * svdf_num_batches;
       svdf->SetInput(0, batch_start, batch_end);
 
-      ASSERT_EQ(svdf->Invoke(), kTfLiteOk);
+      svdf->Invoke();
 
       const float* golden_start =
           golden_output + i * svdf_num_units * svdf_num_batches;
@@ -3228,8 +2928,8 @@ class LSTMOpModel : public SingleOpModelWithNNAPI {
     }
 
     // Adding the 2 input state tensors.
-    input_activation_state_ = AddVariableInput(TensorType_FLOAT32);
-    input_cell_state_ = AddVariableInput(TensorType_FLOAT32);
+    input_activation_state_ = AddInput(TensorType_FLOAT32, true);
+    input_cell_state_ = AddInput(TensorType_FLOAT32, true);
 
     const bool use_layer_norm = input_shapes.size() > 20;
     // Layer norm weights.
@@ -3259,7 +2959,7 @@ class LSTMOpModel : public SingleOpModelWithNNAPI {
                  CreateLSTMOptions(builder_, ActivationFunctionType_TANH,
                                    cell_clip, proj_clip)
                      .Union());
-    BuildInterpreterWithNNAPI(input_shapes);
+    BuildInterpreter(input_shapes);
   }
 
   void SetInputToInputWeights(const std::vector<float>& f) {
@@ -3330,19 +3030,19 @@ class LSTMOpModel : public SingleOpModelWithNNAPI {
     PopulateTensor(projection_bias_, f);
   }
 
-  void SetInputLayerNormCoefficients(const std::vector<float>& f) {
+  void SetInputLayerNormCoefficients(std::vector<float> f) {
     PopulateTensor(input_layer_norm_coefficients_, f);
   }
 
-  void SetForgetLayerNormCoefficients(const std::vector<float>& f) {
+  void SetForgetLayerNormCoefficients(std::vector<float> f) {
     PopulateTensor(forget_layer_norm_coefficients_, f);
   }
 
-  void SetCellLayerNormCoefficients(const std::vector<float>& f) {
+  void SetCellLayerNormCoefficients(std::vector<float> f) {
     PopulateTensor(cell_layer_norm_coefficients_, f);
   }
 
-  void SetOutputLayerNormCoefficients(const std::vector<float>& f) {
+  void SetOutputLayerNormCoefficients(std::vector<float> f) {
     PopulateTensor(output_layer_norm_coefficients_, f);
   }
 
@@ -3458,7 +3158,7 @@ class BaseLstmTest : public ::testing::Test {
         lstm->SetInput(b * lstm->num_inputs(), batch_start, batch_end);
       }
 
-      ASSERT_EQ(lstm->Invoke(), kTfLiteOk);
+      lstm->Invoke();
 
       const int num_outputs = lstm->num_outputs();
       std::vector<float> expected;
@@ -4759,7 +4459,7 @@ class MeanOpDynamicModel : public BaseReduceOpModel {
     output_ = AddOutput(output);
     SetBuiltinOp(BuiltinOperator_MEAN, BuiltinOptions_ReducerOptions,
                  CreateReducerOptions(builder_, keep_dims).Union());
-    BuildInterpreterWithNNAPI({GetShape(input_)});
+    BuildInterpreter({GetShape(input_)});
   }
 };
 
@@ -4773,7 +4473,7 @@ TEST(DynamicFloatMeanOpTest, NotKeepDims) {
   std::vector<int> axis = {1, 0, -3, -3};
   m.SetAxis(axis);
   m.SetInput(data);
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(m.GetOutputShape(), ElementsAreArray({2}));
   EXPECT_THAT(m.GetOutput<float>(), ElementsAreArray(ArrayFloatNear({12, 13})));
 }
@@ -4789,7 +4489,7 @@ class MeanOpConstModel : public BaseReduceOpModel {
     output_ = AddOutput(output);
     SetBuiltinOp(BuiltinOperator_MEAN, BuiltinOptions_ReducerOptions,
                  CreateReducerOptions(builder_, keep_dims).Union());
-    BuildInterpreterWithNNAPI({GetShape(input_)});
+    BuildInterpreter({GetShape(input_)});
   }
 };
 
@@ -4801,7 +4501,7 @@ TEST(NNAPIDelegate, MeanFloatNotKeepDims) {
   MeanOpConstModel m({TensorType_FLOAT32, {4, 3, 2}}, {TensorType_FLOAT32, {2}},
                      {4}, {1, 0, -3, -3}, false);
   m.SetInput(data);
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(m.GetOutputShape(), ElementsAreArray({2}));
   EXPECT_THAT(m.GetOutput<float>(), ElementsAreArray(ArrayFloatNear({12, 13})));
 }
@@ -4813,7 +4513,7 @@ TEST(NNAPIDelegate, MeanFloatKeepDims) {
   MeanOpConstModel m({TensorType_FLOAT32, {4, 3, 2}}, {TensorType_FLOAT32, {3}},
                      {2}, {0, 2}, true);
   m.SetInput(data);
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(m.GetOutputShape(), ElementsAreArray({1, 3, 1}));
   EXPECT_THAT(m.GetOutput<float>(),
               ElementsAreArray(ArrayFloatNear({10.5, 12.5, 14.5})));
@@ -4828,7 +4528,7 @@ class BaseEmbeddingLookupOpModel : public SingleOpModelWithNNAPI {
     weight_ = AddInput(weight_type);
     output_ = AddOutput(TensorType_FLOAT32);
     SetBuiltinOp(BuiltinOperator_EMBEDDING_LOOKUP, BuiltinOptions_NONE, 0);
-    BuildInterpreterWithNNAPI({index_shape, weight_shape});
+    BuildInterpreter({index_shape, weight_shape});
   }
 
   void SetInput(std::initializer_list<int> data) {
@@ -4868,7 +4568,7 @@ TEST(NNAPIDelegate, EmbeddingLookupSimpleTest) {
   m.Set3DWeightMatrix(
       [](int i, int j, int k) { return i + j / 10.0f + k / 100.0f; });
 
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
 
   EXPECT_THAT(m.GetOutput(),
               ElementsAreArray(ArrayFloatNear({
@@ -4890,7 +4590,7 @@ class HashtableLookupOpModel : public SingleOpModelWithNNAPI {
     output_ = AddOutput(type);
     hit_ = AddOutput(TensorType_UINT8);
     SetBuiltinOp(BuiltinOperator_HASHTABLE_LOOKUP, BuiltinOptions_NONE, 0);
-    BuildInterpreterWithNNAPI({lookup_shape, key_shape, value_shape});
+    BuildInterpreter({lookup_shape, key_shape, value_shape});
   }
 
   void SetLookup(std::initializer_list<int> data) {
@@ -4953,7 +4653,7 @@ TEST(NNAPIDelegate, HashtableLookupTest2DInput) {
   m.SetHashtableKey({-11, 0, 1234});
   m.SetHashtableValue([](int i, int j) { return i + j / 10.0f; });
 
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
 
   EXPECT_THAT(m.GetOutput(), ElementsAreArray(ArrayFloatNear({
                                  2.0, 2.1,  // 2-nd item
@@ -4976,7 +4676,7 @@ TEST(NNAPIDelegate, HashtableLookupTest1DInput) {
   m.SetHashtableKey({-11, 0, 1234});
   m.SetHashtableValue([](int i) { return i * i / 10.0f; });
 
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
 
   EXPECT_THAT(m.GetOutput(), ElementsAreArray(ArrayFloatNear({
                                  0.4,  // 2-nd item
@@ -5002,7 +4702,7 @@ class PReluOpModel : public SingleOpModelWithNNAPI {
     alpha_ = AddInput(alpha);
     output_ = AddOutput({input.type, input.shape, input.min, input.max});
     SetBuiltinOp(BuiltinOperator_PRELU, BuiltinOptions_NONE, 0);
-    BuildInterpreterWithNNAPI({GetShape(input_), GetShape(alpha_)});
+    BuildInterpreter({GetShape(input_), GetShape(alpha_)});
   }
 
   void SetInput(std::initializer_list<float> data) {
@@ -5038,7 +4738,7 @@ TEST(NNAPIDelegate, PReluFloat) {
       -2.0f, -2.0f, -2.0f,  // Row 1, Column 2
   });
   m.SetAlpha({0.0f, 1.0f, 2.0f});
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(m.GetOutput(), ElementsAreArray({
                                  0.0f, 0.0f, 0.0f,    // Row 1, Column 1
                                  1.0f, 1.0f, 1.0f,    // Row 1, Column 2
@@ -5059,7 +4759,7 @@ TEST(NNAPIDelegate, PReluQuantized) {
       -0.25f, -0.25f, -0.25f,  // Row 1, Column 2
   });
   m.SetAlpha({0.0f, 0.5f, -0.5f});
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(m.GetOutput(), ElementsAreArray(ArrayFloatNear(
                                  {
                                      0.0f, 0.0f, 0.0f,       // Row 1, Column 1
@@ -5088,7 +4788,7 @@ class PadV2OpConstModel : public PadOpModel<T1> {
 
     this->SetBuiltinOp(BuiltinOperator_PADV2, BuiltinOptions_PadV2Options,
                        CreatePadV2Options(this->builder_).Union());
-    this->BuildInterpreterWithNNAPI({input.shape});
+    this->BuildInterpreter({input.shape});
   }
 
   PadV2OpConstModel(const TensorData& input,
@@ -5105,27 +4805,27 @@ class PadV2OpConstModel : public PadOpModel<T1> {
 
     this->SetBuiltinOp(BuiltinOperator_PADV2, BuiltinOptions_PadV2Options,
                        CreatePadV2Options(this->builder_).Union());
-    this->BuildInterpreterWithNNAPI({input.shape});
+    this->BuildInterpreter({input.shape});
   }
 };
 
 // Test case where paddings is a non-const tensor.
-template <typename RegularInputOutput>
-class PadV2OpDynamicModel : public PadOpModel<RegularInputOutput> {
+template <typename RegularInputOuput>
+class PadV2OpDynamicModel : public PadOpModel<RegularInputOuput> {
  public:
   PadV2OpDynamicModel(const TensorData& input,
                       std::initializer_list<int> paddings_shape,
-                      RegularInputOutput constant_values,
+                      RegularInputOuput constant_values,
                       const TensorData& output) {
     this->input_ = this->AddInput(input);
     this->paddings_ = this->AddInput(TensorType_INT32);
     this->constant_values_ = this->AddConstInput(
-        GetTensorType<RegularInputOutput>(), {constant_values}, {1});
+        GetTensorType<RegularInputOuput>(), {constant_values}, {1});
     this->output_ = this->AddOutput(output);
 
     this->SetBuiltinOp(BuiltinOperator_PADV2, BuiltinOptions_PadV2Options,
                        CreatePadV2Options(this->builder_).Union());
-    this->BuildInterpreterWithNNAPI({input.shape, paddings_shape});
+    this->BuildInterpreter({input.shape, paddings_shape});
   }
   PadV2OpDynamicModel(const TensorData& input,
                       std::initializer_list<int> paddings_shape,
@@ -5138,7 +4838,7 @@ class PadV2OpDynamicModel : public PadOpModel<RegularInputOutput> {
 
     this->SetBuiltinOp(BuiltinOperator_PADV2, BuiltinOptions_PadV2Options,
                        CreatePadV2Options(this->builder_).Union());
-    this->BuildInterpreterWithNNAPI({input.shape, paddings_shape});
+    this->BuildInterpreter({input.shape, paddings_shape});
   }
 };
 
@@ -5149,7 +4849,7 @@ TEST(PadV2OpTest, SimpleConstTest) {
                              {0, 0, 1, 1, 1, 1, 0, 0}, 0.0,
                              {TensorType_FLOAT32});
   m.SetInput({1, 2, 3, 4});
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(m.GetOutput(), ElementsAreArray({0, 0, 0, 0, 0, 1, 2, 0, 0, 3, 4,
                                                0, 0, 0, 0, 0}));
   EXPECT_THAT(m.GetOutputShape(), ElementsAreArray({1, 4, 4, 1}));
@@ -5161,7 +4861,7 @@ TEST(PadV2OpTest, SimpleConstFloat32ValuedTestUint8) {
   PadV2OpConstModel<float> m({TensorType_FLOAT32, {1, 2, 2, 1}}, {4, 2},
                              {0, 0, 1, 1, 1, 1, 0, 0}, 5, {TensorType_FLOAT32});
   m.SetInput({1, 2, 3, 4});
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(m.GetOutput(), ElementsAreArray({5, 5, 5, 5, 5, 1, 2, 5, 5, 3, 4,
                                                5, 5, 5, 5, 5}));
   EXPECT_THAT(m.GetOutputShape(), ElementsAreArray({1, 4, 4, 1}));
@@ -5173,7 +4873,7 @@ TEST(PadV2OpTest, Simple4DConstFloat32ValuedTest) {
   PadV2OpConstModel<float> m({TensorType_FLOAT32, {1, 1, 2, 1}}, {4, 2},
                              {0, 1, 0, 0, 0, 0, 0, 1}, 5, {TensorType_FLOAT32});
   m.SetInput({3, 3});
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(m.GetOutput(), ElementsAreArray({3, 5, 3, 5, 5, 5, 5, 5}));
   EXPECT_THAT(m.GetOutputShape(), ElementsAreArray({2, 1, 2, 2}));
 }
@@ -5183,7 +4883,7 @@ TEST(PadV2OpTest, SimpleDynamicTest) {
                                {TensorType_FLOAT32});
   m.SetInput({1, 2, 3, 4});
   m.SetPaddings({0, 0, 1, 1, 1, 1, 0, 0});
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(m.GetOutput(), ElementsAreArray({0, 0, 0, 0, 0, 1, 2, 0, 0, 3, 4,
                                                0, 0, 0, 0, 0}));
   EXPECT_THAT(m.GetOutputShape(), ElementsAreArray({1, 4, 4, 1}));
@@ -5194,7 +4894,7 @@ TEST(PadV2OpTest, SimpleDynamicValuedTest) {
                                {TensorType_FLOAT32});
   m.SetInput({1, 2, 3, 4});
   m.SetPaddings({0, 0, 1, 1, 1, 1, 0, 0});
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(m.GetOutput(), ElementsAreArray({5, 5, 5, 5, 5, 1, 2, 5, 5, 3, 4,
                                                5, 5, 5, 5, 5}));
   EXPECT_THAT(m.GetOutputShape(), ElementsAreArray({1, 4, 4, 1}));
@@ -5204,7 +4904,7 @@ TEST(PadV2OpTest, AdvancedConstTest) {
   PadV2OpConstModel<float> m({TensorType_FLOAT32, {1, 2, 3, 1}}, {4, 2},
                              {0, 0, 0, 2, 1, 3, 0, 0}, 0, {TensorType_FLOAT32});
   m.SetInput({1, 2, 3, 4, 5, 6});
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(m.GetOutput(),
               ElementsAreArray({0, 1, 2, 3, 0, 0, 0, 0, 4, 5, 6, 0, 0, 0,
                                 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}));
@@ -5216,7 +4916,7 @@ TEST(PadV2OpTest, AdvancedDynamicTest) {
                                {TensorType_FLOAT32});
   m.SetInput({1, 2, 3, 4, 5, 6});
   m.SetPaddings({0, 0, 0, 2, 1, 3, 0, 0});
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(m.GetOutput(),
               ElementsAreArray({0, 1, 2, 3, 0, 0, 0, 0, 4, 5, 6, 0, 0, 0,
                                 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}));
@@ -5238,7 +4938,7 @@ void SimpleConstTestV2() {
       {tensor_dtype, {1}, -1.0, 1.0}, {tensor_dtype, {}, -1.0, 1.0});
   m.template SetQuantizedInput<integer_type>({-0.8, 0.2, 0.9, 0.7});
   m.template SetQuantizedPadValue<integer_type>(0);
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(m.template GetDequantizedOutput<integer_type>(),
               ElementsAreArray(DequantizedArrayNear(
                   {0, 0, 0, 0, 0, -0.8, 0.2, 0, 0, 0.9, 0.7, 0, 0, 0, 0, 0},
@@ -5261,7 +4961,7 @@ void SimpleDynamicTestV2() {
   m.template SetQuantizedInput<integer_type>({-0.8, 0.2, 0.9, 0.7});
   m.template SetQuantizedPadValue<integer_type>(0);
   m.SetPaddings({0, 0, 1, 1, 1, 1, 0, 0});
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(m.template GetDequantizedOutput<integer_type>(),
               ElementsAreArray(DequantizedArrayNear(
                   {0, 0, 0, 0, 0, -0.8, 0.2, 0, 0, 0.9, 0.7, 0, 0, 0, 0, 0},
@@ -5283,7 +4983,7 @@ void AdvancedConstTestV2() {
       {tensor_dtype, {1}, -1.0, 1.0}, {tensor_dtype, {}, -1.0, 1.0});
   m.template SetQuantizedInput<integer_type>({-0.8, 0.2, 0.9, 0.7, 0.1, -0.3});
   m.template SetQuantizedPadValue<integer_type>(0);
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(m.template GetDequantizedOutput<integer_type>(),
               ElementsAreArray(DequantizedArrayNear(
                   {0, -0.8, 0.2, 0.9, 0, 0, 0, 0, 0.7, 0.1, -0.3, 0, 0, 0,
@@ -5307,7 +5007,7 @@ void AdvancedDynamicTestV2() {
   m.template SetQuantizedInput<integer_type>({-0.8, 0.2, 0.9, 0.7, 0.1, -0.3});
   m.template SetQuantizedPadValue<integer_type>(0);
   m.SetPaddings({0, 0, 0, 2, 1, 3, 0, 0});
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(m.template GetDequantizedOutput<integer_type>(),
               ElementsAreArray(DequantizedArrayNear(
                   {0, -0.8, 0.2, 0.9, 0, 0, 0, 0, 0.7, 0.1, -0.3, 0, 0, 0,
@@ -5332,7 +5032,7 @@ void SimpleConstValuedTest() {
       {tensor_dtype, {1}, -1.0, 1.0}, {tensor_dtype, {}, -1.0, 1.0});
   m.template SetQuantizedInput<integer_type>({-0.8, 0.2, 0.9, 0.7});
   m.template SetQuantizedPadValue<integer_type>(-0.5);
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(m.template GetDequantizedOutput<integer_type>(),
               ElementsAreArray(DequantizedArrayNear(
                   {-0.5, -0.5, -0.5, -0.5, -0.5, -0.8, 0.2, -0.5, -0.5, 0.9,
@@ -5356,7 +5056,7 @@ void SimpleDynamicValuedTest() {
   m.template SetQuantizedInput<integer_type>({-0.8, 0.2, 0.9, 0.7});
   m.template SetQuantizedPadValue<integer_type>(-0.5);
   m.SetPaddings({0, 0, 1, 1, 1, 1, 0, 0});
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(m.template GetDequantizedOutput<integer_type>(),
               ElementsAreArray(DequantizedArrayNear(
                   {-0.5, -0.5, -0.5, -0.5, -0.5, -0.8, 0.2, -0.5, -0.5, 0.9,
@@ -5379,7 +5079,7 @@ void AdvancedConstValuedTest() {
       {tensor_dtype, {1}, -1.0, 1.0}, {tensor_dtype, {}, -1.0, 1.0});
   m.template SetQuantizedInput<integer_type>({-0.8, 0.2, 0.9, 0.7, 0.1, -0.3});
   m.template SetQuantizedPadValue<integer_type>(-0.5);
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(m.template GetDequantizedOutput<integer_type>(),
               ElementsAreArray(DequantizedArrayNear(
                   {-0.5, -0.8, 0.2,  0.9,  -0.5, -0.5, -0.5, -0.5, 0.7,  0.1,
@@ -5404,7 +5104,7 @@ void AdvancedDynamicValuedTest() {
   m.template SetQuantizedInput<integer_type>({-0.8, 0.2, 0.9, 0.7, 0.1, -0.3});
   m.template SetQuantizedPadValue<integer_type>(-0.5);
   m.SetPaddings({0, 0, 0, 2, 1, 3, 0, 0});
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(m.template GetDequantizedOutput<integer_type>(),
               ElementsAreArray(DequantizedArrayNear(
                   {-0.5, -0.8, 0.2,  0.9,  -0.5, -0.5, -0.5, -0.5, 0.7,  0.1,
@@ -5421,292 +5121,11 @@ TEST(QuantizedPadV2OpTest, Int8AdvancedDynamicValuedTest) {
   AdvancedDynamicValuedTest<int8_t, TensorType_INT8>();
 }
 
-// A base class of Leaky ReLU op model. It provides the constructor for
-// FloatLeakyReluOpModel and QuantizedLeakyReluOpModel.
-class LeakyReluOpModel : public SingleOpModelWithNNAPI {
- public:
-  LeakyReluOpModel(const TensorData& input, const float alpha)
-      : input_type_(input.type) {
-    input_ = AddInput(input);
-    output_ = AddOutput({input.type, input.shape, input.min, input.max});
-
-    SetBuiltinOp(BuiltinOperator_LEAKY_RELU, BuiltinOptions_LeakyReluOptions,
-                 CreateLeakyReluOptions(builder_, alpha).Union());
-    BuildInterpreterWithNNAPI({GetShape(input_)});
-  }
-
-  void SetInput(std::initializer_list<float> data) {
-    SetData(input_, input_type_, data);
-  }
-
-  std::vector<float> GetOutput() {
-    std::vector<float> output;
-    GetData(output_, input_type_, &output);
-    return output;
-  }
-
- protected:
-  int input_;
-  int output_;
-
-  const TensorType input_type_;
-};
-
-TEST(NNAPIDelegate, LeakyReluFloat) {
-  LeakyReluOpModel m({TensorType_FLOAT32, {2, 3}}, 0.5f);
-
-  m.SetInput({
-      0.0f, 1.0f, 3.0f,    // Row 1
-      1.0f, -1.0f, -2.0f,  // Row 2
-  });
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
-  EXPECT_THAT(m.GetOutput(), ElementsAreArray({
-                                 0.0f, 1.0f, 3.0f,    // Row 1
-                                 1.0f, -0.5f, -1.0f,  // Row 2
-
-                             }));
-}
-
-TEST(NNAPIDelegate, LeakyReluQuantized) {
-  const float kMin = -1;
-  const float kMax = 127.f / 128.f;
-  LeakyReluOpModel m({TensorType_UINT8, {2, 3}, 8 * kMin, 8 * kMax}, 0.5f);
-  m.SetInput({
-      0.0f, 1.0f, 3.0f,    // Row 1
-      1.0f, -1.0f, -2.0f,  // Row 2
-  });
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
-  EXPECT_THAT(m.GetOutput(), ElementsAreArray(ArrayFloatNear(
-                                 {
-                                     0.0f, 1.0f, 3.0f,    // Row 1
-                                     1.0f, -0.5f, -1.0f,  // Row 2
-                                 },
-                                 kQuantizedTolerance)));
-}
-}  // namespace
-
-namespace ops {
-namespace builtin {
-TfLiteRegistration* Register_FLOOR();
-}  // namespace builtin
-}  // namespace ops
-
-namespace {
-
-std::vector<uint32_t> GetNNAPIDimensions(const TfLiteTensor* tensor) {
-  std::vector<uint32_t> dimensions;
-  dimensions.reserve(tensor->dims->size);
-  if (tensor->dims_signature != nullptr &&
-      tensor->dims_signature->size == tensor->dims->size) {
-    for (auto d : TfLiteIntArrayView(tensor->dims_signature)) {
-      uint32_t nnapi_dim = (d == -1) ? 0 : static_cast<uint32_t>(d);
-      dimensions.push_back(nnapi_dim);
-    }
-  } else {
-    dimensions.assign(tensor->dims->data,
-                      tensor->dims->data + tensor->dims->size);
-  }
-  return dimensions;
-}
-
-// The "nnapi-custom-op" is just float32 floor.
-static const char kTestCustomOp[] = "nnapi-custom-op";
-class NnapiTestVendorPlugin : public NnapiDelegateVendorPlugin {
- public:
-  NnapiTestVendorPlugin() {
-    ValidateNode = DoValidateNode;
-    MapNode = DoMapNode;
-    ConfigureCompilationHints = DoConfigureCompilationHints;
-    ConfigureExecutionHints = DoConfigureExecutionHints;
-  }
-
-  static bool DoValidateNode(const TfLiteContext* context,
-                             const TfLiteRegistration* registration,
-                             const TfLiteNode* node) {
-    if (strcmp(kTestCustomOp, registration->custom_name) != 0) {
-      return false;
-    }
-    if (node->inputs->size != 1 || node->outputs->size != 1) {
-      return false;
-    }
-    if (context->tensors[node->inputs->data[(0)]].type != kTfLiteFloat32 ||
-        context->tensors[node->outputs->data[(0)]].type != kTfLiteFloat32) {
-      return false;
-    }
-    return true;
-  }
-
-  static TfLiteStatus AddFloat32Tensor(const TfLiteContext* context,
-                                       int tensor_index,
-                                       NnapiMappingUtilCInterface* mapping,
-                                       std::vector<uint32_t>* indices,
-                                       ANeuralNetworksModel* model) {
-    int ann_tensor_index = mapping->TfLiteIndexToNnIndex(mapping, tensor_index);
-    if (ann_tensor_index != -1) {
-      indices->push_back(ann_tensor_index);
-      return kTfLiteOk;
-    }
-    // Allocate a new tensor index
-    ann_tensor_index = mapping->AddNewNnTensorIndex(mapping, tensor_index);
-    TfLiteTensor* tensor = &context->tensors[tensor_index];
-    auto dimensions = GetNNAPIDimensions(tensor);
-    ANeuralNetworksOperandType operand_type{
-        .type = ANEURALNETWORKS_TENSOR_FLOAT32,
-        .dimensionCount = static_cast<uint32_t>(dimensions.size()),
-        .dimensions = dimensions.data(),
-        .scale = 0.0f,
-        .zeroPoint = 0,
-    };
-    EXPECT_EQ(NnApiImplementation()->ANeuralNetworksModel_addOperand(
-                  model, &operand_type),
-              ANEURALNETWORKS_NO_ERROR);
-    if (tensor->allocation_type == kTfLiteMmapRo) {
-      EXPECT_EQ(NnApiImplementation()->ANeuralNetworksModel_setOperandValue(
-                    model, ann_tensor_index, tensor->data.data, tensor->bytes),
-                ANEURALNETWORKS_NO_ERROR);
-    }
-    indices->push_back(ann_tensor_index);
-    return kTfLiteOk;
-  }
-
-  static TfLiteStatus DoMapNode(TfLiteContext* context, const TfLiteNode* node,
-                                int node_index,
-                                NnapiMappingUtilCInterface* mapping,
-                                ANeuralNetworksModel* model) {
-    std::vector<uint32_t> input_indices;
-    std::vector<uint32_t> output_indices;
-    for (int input_pos = 0; input_pos < node->inputs->size; ++input_pos) {
-      const auto input_index = node->inputs->data[input_pos];
-      EXPECT_EQ(AddFloat32Tensor(context, input_index, mapping, &input_indices,
-                                 model),
-                kTfLiteOk);
-    }
-    for (int output_pos = 0; output_pos < node->outputs->size; ++output_pos) {
-      const auto output_index = node->outputs->data[output_pos];
-      EXPECT_EQ(AddFloat32Tensor(context, output_index, mapping,
-                                 &output_indices, model),
-                kTfLiteOk);
-    }
-    EXPECT_EQ(
-        NnApiImplementation()->ANeuralNetworksModel_addOperation(
-            model, ANEURALNETWORKS_FLOOR,
-            static_cast<uint32_t>(input_indices.size()), input_indices.data(),
-            static_cast<uint32_t>(output_indices.size()),
-            output_indices.data()),
-        ANEURALNETWORKS_NO_ERROR);
-    mapping->AddNnapiToTfliteOpMapping(mapping, node_index);
-    return kTfLiteOk;
-  }
-
-  static TfLiteStatus DoConfigureCompilationHints(
-      const char* compilation_hints, ANeuralNetworksCompilation* compilation) {
-    return kTfLiteOk;
-  }
-
-  static TfLiteStatus DoConfigureExecutionHints(
-      const char* execution_hints, ANeuralNetworksExecution* execution) {
-    return kTfLiteOk;
-  }
-};
-
-class CustomFloorOpModel : public SingleOpModelWithNNAPI {
- public:
-  CustomFloorOpModel(const StatefulNnApiDelegate::Options& options,
-                     const TensorData& input, const TensorData& output,
-                     bool allow_fp32_relax_to_fp16 = false,
-                     bool apply_delegate = true)
-      : SingleOpModelWithNNAPI(options) {
-    Init(input, output, allow_fp32_relax_to_fp16, apply_delegate);
-  }
-
-  int input() { return input_; }
-  int output() { return output_; }
-
-  std::vector<float> GetOutput() { return ExtractVector<float>(output_); }
-
- protected:
-  int input_;
-  int output_;
-
- private:
-  // Performs initialization logic shared across all constructors.
-  void Init(const TensorData& input, const TensorData& output,
-            bool allow_fp32_relax_to_fp16 = false, bool apply_delegate = true) {
-    input_ = AddInput(input);
-    output_ = AddOutput(output);
-    SetCustomOp(kTestCustomOp, {}, tflite::ops::builtin::Register_FLOOR);
-    BuildInterpreterWithNNAPI({GetShape(input_)}, allow_fp32_relax_to_fp16,
-                              apply_delegate);
-  }
-};
-
-TEST(NNAPIDelegate, CustomFloorVendorExtension) {
-  auto vendor_plugin = std::make_unique<NnapiTestVendorPlugin>();
-  StatefulNnApiDelegate::Options options;
-  options.accelerator_name = "nnapi-reference";
-  options.vendor_plugin = vendor_plugin.get();
-
-  CustomFloorOpModel m(options, {TensorType_FLOAT32, {1, 2, 2, 1}},
-                       {TensorType_FLOAT32, {1, 2, 2, 1}});
-  m.PopulateTensor<float>(m.input(), {0, 0.2, 1.7, 2.8});
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
-  EXPECT_THAT(m.GetOutput(), ElementsAreArray({0.0, 0.0, 1.0, 2.0}));
-}
-
-TEST(NNAPIDelegate, DISABLED_CustomFloorVendorExtensionDynamic) {
-  // Models with dynamic dimensions and vendor plugin is not supported before
-  // NNAPI 1.2 (API level 29).
-  if (NnApiImplementation()->android_sdk_version <
-      delegate::nnapi::kMinSdkVersionForNNAPI12) {
-    GTEST_SKIP();
-  }
-
-  auto vendor_plugin = std::make_unique<NnapiTestVendorPlugin>();
-  StatefulNnApiDelegate::Options options;
-  options.accelerator_name = "nnapi-reference";
-  options.vendor_plugin = vendor_plugin.get();
-  options.allow_dynamic_dimensions = true;
-
-  // Both input and output tensors have dynamic batch.
-  auto tensor_data = TensorData{TensorType_FLOAT32,
-                                /*shape=*/{1, 2, 2, 1},
-                                /*min=*/0.0f,
-                                /*max=*/0.0f,
-                                /*scale=*/0.0f,
-                                /*zero_point=*/0,
-                                /*per_channel_quantization=*/false,
-                                /*per_channel_quantization_scales=*/{},
-                                /*per_channel_quantization_offsets=*/{},
-                                /*channel_index=*/0,
-                                /*traversal_order=*/{},
-                                /*format=*/{},
-                                /*block_size=*/{},
-                                /*block_map=*/{},
-                                /*shape_signature=*/{-1, 2, 2, 1}};
-  size_t max_batch_size = 2;
-  size_t tensor_max_size = max_batch_size * 2 * 2 * 1 * sizeof(float);
-  CustomFloorOpModel m(options, tensor_data, tensor_data,
-                       /*allow_fp32_relax_to_fp16=*/false,
-                       /*apply_delegate=*/false);
-  m.SetTensorMaxSize(m.input(), tensor_max_size);
-  m.SetTensorMaxSize(m.output(), tensor_max_size);
-  m.ApplyNNAPIDelegate();
-
-  // Try the max batch size.
-  EXPECT_EQ(m.ResizeInputTensor(m.input(), {2, 2, 2, 1}), kTfLiteOk);
-  EXPECT_EQ(m.AllocateTensors(), kTfLiteOk);
-  m.PopulateTensor<float>(m.input(), {0, 0.2, 1.7, 2.8, 3.4, 4.1, 5.9, 6.3});
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
-  EXPECT_THAT(m.GetOutput(),
-              ElementsAreArray({0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0}));
-
-  // Try another batch size.
-  EXPECT_EQ(m.ResizeInputTensor(m.input(), {1, 2, 2, 1}), kTfLiteOk);
-  EXPECT_EQ(m.AllocateTensors(), kTfLiteOk);
-  m.PopulateTensor<float>(m.input(), {1.7, 2.8, 3.4, 4.1});
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
-  EXPECT_THAT(m.GetOutput(), ElementsAreArray({1.0, 2.0, 3.0, 4.0}));
-}
-
 }  // namespace
 }  // namespace tflite
+
+int main(int argc, char** argv) {
+  ::tflite::LogToStderr();
+  ::testing::InitGoogleTest(&argc, argv);
+  return RUN_ALL_TESTS();
+}

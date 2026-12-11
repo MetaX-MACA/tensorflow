@@ -1,5 +1,3 @@
-// 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
-
 /* Copyright 2015 The TensorFlow Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -118,18 +116,6 @@ struct Array {
       data[i] = DefaultValue;
     }
   }
-
-  EIGEN_DEVICE_FUNC EIGEN_STRONG_INLINE Array(T a0, T a1, T a2, T a3) {
-    data[0] = a0;
-    data[1] = a1;
-    data[2] = a2;
-    data[3] = a3;
-    for (int i = 4; i < IndexCount; i++) {
-      data[i] = DefaultValue;
-    }
-  }
-
-
   EIGEN_STRONG_INLINE Array(const std::array<T, IndexCount>& array) {
     for (int i = 0; i < IndexCount; i++) {
       data[i] = array[i];
@@ -148,8 +134,6 @@ struct Dimension : Array<int, IndexCount, 1> {
       : Base(a0, a1) {}
   EIGEN_DEVICE_FUNC EIGEN_STRONG_INLINE Dimension(int a0, int a1, int a2)
       : Base(a0, a1, a2) {}
-  EIGEN_DEVICE_FUNC EIGEN_STRONG_INLINE Dimension(int a0, int a1, int a2, int a3)
-    : Base(a0, a1, a2, a3) {}
   EIGEN_STRONG_INLINE Dimension(const std::array<int, IndexCount>& array)
       : Base(array) {}
 };
@@ -163,8 +147,6 @@ struct Index : Array<int, IndexCount, 0> {
   EIGEN_DEVICE_FUNC EIGEN_STRONG_INLINE Index(int a0, int a1) : Base(a0, a1) {}
   EIGEN_DEVICE_FUNC EIGEN_STRONG_INLINE Index(int a0, int a1, int a2)
       : Base(a0, a1, a2) {}
-  EIGEN_DEVICE_FUNC EIGEN_STRONG_INLINE Index(int a0, int a1, int a2, int a3)
-      : Base(a0, a1, a2, a3) {}
 };
 
 // A helper function that converts a tensor index into a flat array index.
@@ -200,10 +182,8 @@ EIGEN_DEVICE_FUNC EIGEN_STRONG_INLINE Index<IndexCount> FlatToTensorIndex(
 // Requires that nthreads is equal to the total number of elements in the input
 // tensor.
 template <typename T, int sp0, int sp1, int sp2, bool conjugate = false>
-__global__ void ShuffleInTensor3Simple(int nthreads,
-                                       const T* __restrict__ input,
-                                       Dimension<3> input_dims,
-                                       T* __restrict__ output) {
+__global__ void ShuffleInTensor3Simple(int nthreads, const T* input,
+                                       Dimension<3> input_dims, T* output) {
   Dimension<3> output_dims;
   output_dims[sp0] = input_dims[0];
   output_dims[sp1] = input_dims[1];
@@ -214,130 +194,6 @@ __global__ void ShuffleInTensor3Simple(int nthreads,
   // random reads that performs better compared to sequential reads and random
   // writes.
   GPU_1D_KERNEL_LOOP(output_index, nthreads) {
-    Index<3> output_tensor_index = FlatToTensorIndex(output_index, output_dims);
-
-    Index<3> input_tensor_index;
-    input_tensor_index[0] = output_tensor_index[sp0];
-    input_tensor_index[1] = output_tensor_index[sp1];
-    input_tensor_index[2] = output_tensor_index[sp2];
-
-    int input_index = TensorIndexToFlat(input_tensor_index, input_dims);
-
-    output[output_index] =
-        maybe_conj<T, conjugate>::run(ldg(input + input_index));
-  }
-}
-template <typename T, int sp0, int sp1, int sp2, int TileSizeX, int TileSizeY, int TileSizeZ, bool conjugate = false>
-__global__ void ShuffleInTensor3SimpleUsingTile(int nthreads,  // 数据总数
-                                       const T* __restrict__ input,  // 输入指针
-                                       Dimension<3> input_dims,  // 输入形状
-                                       T* __restrict__ output) {  // 输出指针
-  //0 分配共享内存 3维
-#if GOOGLE_CUDA
-  __shared__ __align__(alignof(T)) char shared_mem_raw[TileSizeX * TileSizeY * (TileSizeZ) * sizeof(T)];
-  typedef T(*SharedMemoryTile)[TileSizeY][TileSizeZ];
-  SharedMemoryTile shared_memory_tile = reinterpret_cast<SharedMemoryTile>(shared_mem_raw);
-#elif TENSORFLOW_USE_ROCM
-  __shared__ T shared_memory_tile[TileSizeX][TileSizeY][TileSizeZ];
-#endif
-
-  // 1 维度映射
-  // Dimension<3> input_dims;
-  
-  int x = threadIdx.x;
-  Index<3> input_tile_start = {
-    (int)blockIdx.z * TileSizeX, 
-    (int)blockIdx.y * TileSizeY, 
-    (int)blockIdx.x * TileSizeZ
-  };
-
-  Dimension<3> input_tile_dims = {TileSizeX, TileSizeY, TileSizeZ};
-  if (input_tile_start[0] + TileSizeX > input_dims[0]) input_tile_dims[0] = input_dims[0] - input_tile_start[0];
-  if (input_tile_start[1] + TileSizeY > input_dims[1]) input_tile_dims[1] = input_dims[1] - input_tile_start[1];
-  if (input_tile_start[2] + TileSizeZ > input_dims[2]) input_tile_dims[2] = input_dims[2] - input_tile_start[2];
-
-
-  const int real_tile_size = input_tile_dims[0] * input_tile_dims[1] * input_tile_dims[2];
-
-  Index<3> input_idx_in_tile, input_idx;
-  for (int bid = x; bid < real_tile_size; bid += blockDim.x) {
-    input_idx_in_tile = FlatToTensorIndex(bid, input_tile_dims);
-    input_idx[0] = input_tile_start[0] + input_idx_in_tile[0];
-    input_idx[1] = input_tile_start[1] + input_idx_in_tile[1];
-    input_idx[2] = input_tile_start[2] + input_idx_in_tile[2];
-    int input_index = TensorIndexToFlat(input_idx, input_dims);
-    shared_memory_tile[input_idx_in_tile[0]][input_idx_in_tile[1]][input_idx_in_tile[2]] = 
-      maybe_conj<T, conjugate>::run(ldg(input + input_index));
-  }
-
-  __syncthreads();
-
-  Dimension<3> output_dims;
-  output_dims[sp0] = input_dims[0];
-  output_dims[sp1] = input_dims[1];
-  output_dims[sp2] = input_dims[2];
-
-  Index<3> output_tile_start;
-  output_tile_start[sp0] = input_tile_start[0];
-  output_tile_start[sp1] = input_tile_start[1];
-  output_tile_start[sp2] = input_tile_start[2];
-
-  Dimension<3> output_tile_dims;
-  output_tile_dims[sp0] = input_tile_dims[0];
-  output_tile_dims[sp1] = input_tile_dims[1];
-  output_tile_dims[sp2] = input_tile_dims[2];
-
-
-  Index<3> output_idx_in_tile, output_idx;
-  for (int bid = x; bid < real_tile_size; bid += blockDim.x) {
-    output_idx_in_tile = FlatToTensorIndex(bid, output_tile_dims);
-    output_idx[0] = output_tile_start[0] + output_idx_in_tile[0];
-    output_idx[1] = output_tile_start[1] + output_idx_in_tile[1];
-    output_idx[2] = output_tile_start[2] + output_idx_in_tile[2];
-    int output_index = TensorIndexToFlat(output_idx, output_dims);
-    output[output_index] = 
-      shared_memory_tile[output_idx_in_tile[sp0]][output_idx_in_tile[sp1]][output_idx_in_tile[sp2]];
-  }
-
-}
-
-static constexpr int kUnroll = 4;
-
-template <typename T, int sp0, int sp1, int sp2, bool conjugate = false>
-__global__ void ShuffleInTensor3SimpleVector(int nthreads,
-                                             const T* __restrict__ input,
-                                             Dimension<3> input_dims,
-                                             T* __restrict__ output) {
-  Dimension<3> output_dims;
-  output_dims[sp0] = input_dims[0];
-  output_dims[sp1] = input_dims[1];
-  output_dims[sp2] = input_dims[2];
-
-  const int stride = blockDim.x * gridDim.x * kUnroll;
-  const int tid = blockIdx.x * blockDim.x + threadIdx.x;
-  T buf[kUnroll];
-
-  int output_index;
-  for (output_index = tid * kUnroll; output_index + kUnroll - 1 < nthreads;
-       output_index += stride) {
-#pragma unroll
-    for (int i = 0; i < kUnroll; i++) {
-      int output_index_i = output_index + i;
-      Index<3> output_tensor_index =
-          FlatToTensorIndex(output_index_i, output_dims);
-      Index<3> input_tensor_index;
-      input_tensor_index[0] = output_tensor_index[sp0];
-      input_tensor_index[1] = output_tensor_index[sp1];
-      input_tensor_index[2] = output_tensor_index[sp2];
-
-      int input_index_i = TensorIndexToFlat(input_tensor_index, input_dims);
-      buf[i] = maybe_conj<T, conjugate>::run(ldg(input + input_index_i));
-    }
-    float2* out = reinterpret_cast<float2*>(output + output_index);
-    *out = *reinterpret_cast<float2*>(buf);
-  }
-
-  for (; output_index < nthreads; ++output_index) {
     Index<3> output_tensor_index = FlatToTensorIndex(output_index, output_dims);
 
     Index<3> input_tensor_index;
@@ -507,549 +363,13 @@ __global__ void SwapDimension1And2InTensor3UsingTiles(
   }
 }
 
-template <typename T, int NumThreads, int TileSizeI, int TileSizeJ,  // J是input连续  I是output连续
-          bool conjugate = false>
-__global__ void SwapDimension1And2InTensor3UsingTiles_f4(
-    const T* __restrict__ input, // 输入指针
-    Dimension<3> input_dims, // 输入原始维度
-    T* __restrict__ output) { // 输出指针
-  eigen_assert(blockDim.x == NumThreads);
-  eigen_assert(blockDim.y == 1);
-  eigen_assert(blockDim.z == 1);
-  eigen_assert(gridDim.y == 1);
-  eigen_assert(gridDim.z == 1);
-  
-#if GOOGLE_CUDA
-  __shared__ __align__(
-      alignof(float4)) char shared_mem_raw[TileSizeI * (TileSizeJ) * sizeof(T)];
-  typedef T(*SharedMemoryTile)[TileSizeJ + 1];
-  SharedMemoryTile shared_memory_tile =
-      reinterpret_cast<SharedMemoryTile>(shared_mem_raw);
-#elif TENSORFLOW_USE_ROCM
-  __shared__ T shared_memory_tile[TileSizeI][TileSizeJ];
-#endif
-
-  int x = threadIdx.x;
-  Dimension<3> output_dims = {
-      input_dims[0],
-      input_dims[2],
-      input_dims[1],
-  };
-
-  Dimension<3> input_dims_in_tiles = {
-      input_dims[0],
-      (input_dims[1] + TileSizeI - 1) / TileSizeI,
-      (input_dims[2] + TileSizeJ - 1) / TileSizeJ,
-  };
-
-  // 当前block处理的tile的idx
-  Index<3> input_tile_index =
-      FlatToTensorIndex(blockIdx.x, input_dims_in_tiles);
-
-  // tile的起点坐标idx
-  Index<3> input_tile_origin = {
-      input_tile_index[0],
-      input_tile_index[1] * TileSizeI,
-      input_tile_index[2] * TileSizeJ,
-  };
-  int input_origin_flat_index =
-      TensorIndexToFlat(input_tile_origin, input_dims);
-
-  // 确定是否是一个full tile, 以及tile的width和height
-  bool full_tile = true;
-  int tile_width = TileSizeJ;
-  if (input_tile_index[2] == input_dims_in_tiles[2] - 1) {
-    tile_width = input_dims[2] - (input_dims_in_tiles[2] - 1) * TileSizeJ;
-    full_tile &= false;
-  }
-  int tile_height = TileSizeI;
-  if (input_tile_index[1] == input_dims_in_tiles[1] - 1) {
-    tile_height = input_dims[1] - (input_dims_in_tiles[1] - 1) * TileSizeI;
-    full_tile &= false;
-  }
-
-  int size_times = sizeof(float4) / sizeof(T);  // 对于8bit的数据来说最大是16, 一般是8或4
-
-  if (full_tile) {
-    int theardsperJ = TileSizeJ / size_times;
-    int ReadRowPerPass = NumThreads / theardsperJ;  // 一次处理几行?
-    int in_effective_thread_num = theardsperJ * ReadRowPerPass;
-    if (x < in_effective_thread_num) {
-      int ti = x / theardsperJ;  // tile中第几行(向量化后)
-      int tj = x % theardsperJ;  // tile中第几列(向量化后)
-      int input_index = input_origin_flat_index + ti * input_dims[2] + tj * size_times;  // 此线程处理的起始下标
-      int input_increment = ReadRowPerPass * input_dims[2];  // 一次跳多少下标
-      // 把数据搬运到shared中, 注意的是连续的thread搬运的是连续的数据, 并且写入也是连续的, 一共搬运ReadRowPerPass次
-      // 如 32 * 32的被256个进程搬运, 搬运4次, 每次一个bolck会搬运一个8 * 32这么大的数据
-        for (int i_loc = ti; i_loc < TileSizeI; i_loc += ReadRowPerPass) {  // 行号递增
-          const T* input_ptr = input + input_index;
-          const float4* input_ptr_f4 = (float4*)input_ptr;
-          float4 input_data_f4 = *input_ptr_f4;
-          T* ele_ptr = (T*)&input_data_f4;
-          // for (int f4_i = 0; f4_i < size_times; f4_i ++ ){
-          //   shared_memory_tile[i_loc][tj*size_times + f4_i] = maybe_conj<T, conjugate>::run(ele_ptr[f4_i]);
-          // }
-          // input_index += input_increment;
-          for (int f4_i = 0; f4_i < size_times; f4_i ++ ){
-            ele_ptr[f4_i] = maybe_conj<T, conjugate>::run(ele_ptr[f4_i]);
-          }
-          *(float4*)(shared_memory_tile[i_loc] + tj*size_times) = input_data_f4;
-          input_index += input_increment;
-        }
-    }
-  } else {
-    int ReadRowPerPass = NumThreads / TileSizeJ;  // 一次处理几行?
-    int in_effective_thread_num = TileSizeJ * ReadRowPerPass;
-    if (x < in_effective_thread_num) {
-      int ti = x / TileSizeJ;
-      int tj = x % TileSizeJ;
-      int input_index = input_origin_flat_index + ti * input_dims[2] + tj;
-      int input_increment = ReadRowPerPass * input_dims[2];
-      if (tj < tile_width) {
-        for (int i_loc = ti; i_loc < (tile_height); i_loc += ReadRowPerPass) {
-          shared_memory_tile[i_loc][tj] =
-              maybe_conj<T, conjugate>::run(input[input_index]);
-          input_index += input_increment;
-        }
-
-  // int ReadRowPerPass = NumThreads / TileSizeJ * size_times;  // 一次处理几行?
-  // // 线程根据TileSizeJ(input连续的维度)下取整
-  // int theardsperJ = TileSizeJ / size_times;
-  // int in_effective_thread_num = theardsperJ * ReadRowPerPass;
-
-  // int ti = x / theardsperJ;  // tile中第几行
-  // int tj = x % theardsperJ;  // tile中第几列
-  // int input_index = input_origin_flat_index + ti * input_dims[2] + tj * size_times;  // 此线程处理的起始下标
-  // int input_increment = ReadRowPerPass * input_dims[2];  // 一次跳多少下标
-
-  // if (x < in_effective_thread_num) {
-  //   // 把数据搬运到shared中, 注意的是连续的thread搬运的是连续的数据, 并且写入也是连续的, 一共搬运ReadRowPerPass次
-  //   // 如 32 * 32的被256个进程搬运, 搬运4次, 每次一个bolck会搬运一个8 * 32这么大的数据
-  //   if (full_tile) {
-  //     for (int i_loc = ti; i_loc < TileSizeI; i_loc += ReadRowPerPass) {  // 行号递增
-  //       const T* input_ptr = input + input_index; 
-  //       const float4* input_ptr_f4 = (float4*)input_ptr;
-  //       float4 input_data_f4 = *input_ptr_f4;
-  //       const T* ele_ptr = (T*)&input_data_f4;
-  //       for (int f4_i = 0; f4_i < size_times; f4_i ++ ){
-  //         shared_memory_tile[i_loc][tj*size_times + f4_i] = maybe_conj<T, conjugate>::run(ele_ptr[f4_i]);
-  //       }
-  //       input_index += input_increment;
-  //     }
-  //   } else {
-  //     for (int i_loc = ti; i_loc < TileSizeI; i_loc += ReadRowPerPass) {  // 行号递增
-  //       const T* input_ptr = input + input_index;
-  //       const float4* input_ptr_f4 = (float4*)input_ptr;
-  //       float4 input_data_f4 = *input_ptr_f4;
-  //       const T* ele_ptr = (T*)&input_data_f4;
-  //       for (int f4_i = 0; f4_i < size_times; f4_i ++ ){
-  //         shared_memory_tile[i_loc][tj*size_times + f4_i] = maybe_conj<T, conjugate>::run(ele_ptr[f4_i]);
-  //       }
-  //       input_index += input_increment;
-      }
-    }
-  }
-
-  __syncthreads();
-
-  Index<3> output_tile_index = {
-      input_tile_index[0],
-      input_tile_index[2],
-      input_tile_index[1],
-  };
-
-  Index<3> output_tile_origin = {
-      output_tile_index[0],
-      output_tile_index[1] * TileSizeJ,
-      output_tile_index[2] * TileSizeI,
-  };
-
-  int output_origin_flat_index =
-      TensorIndexToFlat(output_tile_origin, output_dims);
-
-  if (full_tile) {
-    
-    int theardsperI = TileSizeI / size_times;
-    int WriteRowPerPass = NumThreads / theardsperI;  // 一次处理几行?
-    int out_effective_thread_num = theardsperI * WriteRowPerPass;
-    if (x < out_effective_thread_num) { 
-
-  // int out_effective_thread_num = NumThreads / TileSizeI * TileSizeI;
-  // if (x < out_effective_thread_num) {  
-  //   if (full_tile) {
-  //     int WriteRowPerPass = NumThreads / TileSizeI * size_times;  // 一次处理几列?
-  //     int theardsperI = TileSizeI / size_times;
-      int ti = x / theardsperI;
-      int tj = x % theardsperI;
-      int output_index = output_origin_flat_index + ti * output_dims[2] + tj * size_times;
-      int output_increment = WriteRowPerPass * output_dims[2];
-      for (int i_loc = ti; i_loc < TileSizeJ; i_loc += WriteRowPerPass) {
-        float4 output_data_f4;
-        T* ele_ptr = (T*)&output_data_f4;
-        for (int f4_i = 0; f4_i < size_times; f4_i ++ ){
-          ele_ptr[f4_i] = shared_memory_tile[tj*size_times + f4_i][i_loc];
-        }
-
-        T* output_ptr = output + output_index;
-        float4* output_ptr_f4 = (float4*)output_ptr;
-        *output_ptr_f4 = output_data_f4;
-        output_index += output_increment;
-      }
-    }
-  } else {
-    int WriteRowPerPass = NumThreads / TileSizeI;  // 一次处理几行?
-    int out_effective_thread_num = TileSizeI * WriteRowPerPass;
-    if (x < out_effective_thread_num) { 
-      // int WriteRowPerPass = NumThreads / TileSizeI;  // 一次处理几列?
-      int ti = x / TileSizeI;
-      int tj = x % TileSizeI;
-      int output_index = output_origin_flat_index + ti * output_dims[2] + tj;
-      int output_increment = WriteRowPerPass * output_dims[2];
-      if (tj < tile_height) {
-        for (int i_loc = ti; i_loc < tile_width; i_loc += WriteRowPerPass) {
-          output[output_index] = shared_memory_tile[tj][i_loc];
-          output_index += output_increment;
-        }
-      }
-    }
-  }
-}
-template <typename T, int sp0, int sp1, int sp2, int sp3, bool conjugate = false>
-__global__ void Shuffle4Kernel(int nthreads,  // 数据总数
-                                const T* __restrict__ input,  // 输入指针
-                                Dimension<4> input_dims,  // 输入形状
-                                T* __restrict__ output) {  // 输出指针
-  Dimension<4> output_dims;
-  output_dims[sp0] = input_dims[0];
-  output_dims[sp1] = input_dims[1];
-  output_dims[sp2] = input_dims[2];
-  output_dims[sp3] = input_dims[3];
-
-  GPU_1D_KERNEL_LOOP(output_index, nthreads) {  // 用thread遍历nthreads,下标为output_index
-    Index<4> output_tensor_index = FlatToTensorIndex(output_index, output_dims);
-
-    Index<4> input_tensor_index;
-    input_tensor_index[0] = output_tensor_index[sp0];
-    input_tensor_index[1] = output_tensor_index[sp1];
-    input_tensor_index[2] = output_tensor_index[sp2];
-    input_tensor_index[3] = output_tensor_index[sp3];
-
-    int input_index = TensorIndexToFlat(input_tensor_index, input_dims);
-
-    output[output_index] =
-        maybe_conj<T, conjugate>::run(ldg(input + input_index));
-  }
-}
-
-template <typename T, int sp0, int sp1, int sp2, int sp3, bool conjugate = false>
-__global__ void Shuffle4Kernel_f4(int nthreads,  // 数据总数
-                                const T* __restrict__ input,  // 输入指针
-                                Dimension<4> input_dims,  // 输入形状
-                                T* __restrict__ output) {  // 输出指针
-  int size_times = sizeof(float4) / sizeof(T);
-  input_dims[3] /= size_times;
-  nthreads /= size_times;
-  float4* input_f4 = (float4*)input;
-  float4* output_f4 = (float4*)output;
-
-  Dimension<4> output_dims;
-  output_dims[sp0] = input_dims[0];
-  output_dims[sp1] = input_dims[1];
-  output_dims[sp2] = input_dims[2];
-  output_dims[sp3] = input_dims[3];
-
-  GPU_1D_KERNEL_LOOP(output_index, nthreads) {  // 用thread遍历nthreads,下标为output_index
-    Index<4> output_tensor_index = FlatToTensorIndex(output_index, output_dims);
-
-    Index<4> input_tensor_index;
-    input_tensor_index[0] = output_tensor_index[sp0];
-    input_tensor_index[1] = output_tensor_index[sp1];
-    input_tensor_index[2] = output_tensor_index[sp2];
-    input_tensor_index[3] = output_tensor_index[sp3];
-
-    int input_index = TensorIndexToFlat(input_tensor_index, input_dims);
-
-    float4 tmp_f4 = input_f4[input_index];
-    T* tmp_f4_ptr = (T*)&tmp_f4; 
-    for (int i = 0; i < size_times; i ++ ){
-      tmp_f4_ptr[i] = maybe_conj<T, conjugate>::run(tmp_f4_ptr[i]);
-    }
-    output_f4[output_index] = tmp_f4;
-  }
-}
-
-template <typename T, int NumThreads, int TileSizeI, int TileSizeJ,  // J是input连续  I是output连续
-          bool conjugate = false>
-__global__ void SwapDimension1And2InTensor3UsingTiles_int64(
-    const T* __restrict__ input, // 输入指针
-    Dimension<3> input_dims, // 输入原始维度
-    T* __restrict__ output) { // 输出指针
-  eigen_assert(blockDim.x == NumThreads);
-  eigen_assert(blockDim.y == 1);
-  eigen_assert(blockDim.z == 1);
-  eigen_assert(gridDim.y == 1);
-  eigen_assert(gridDim.z == 1);
-  
-#if GOOGLE_CUDA
-  __shared__ __align__(
-      alignof(int64_t)) char shared_mem_raw[TileSizeI * (TileSizeJ) * sizeof(T)];
-  typedef T(*SharedMemoryTile)[TileSizeJ];
-  SharedMemoryTile shared_memory_tile =
-      reinterpret_cast<SharedMemoryTile>(shared_mem_raw);
-#elif TENSORFLOW_USE_ROCM
-  __shared__ T shared_memory_tile[TileSizeI][TileSizeJ];
-#endif
-
-  int x = threadIdx.x;
-  Dimension<3> output_dims = {
-      input_dims[0],
-      input_dims[2],
-      input_dims[1],
-  };
-
-  Dimension<3> input_dims_in_tiles = {
-      input_dims[0],
-      (input_dims[1] + TileSizeI - 1) / TileSizeI,
-      (input_dims[2] + TileSizeJ - 1) / TileSizeJ,
-  };
-
-  // 当前block处理的tile的idx
-  Index<3> input_tile_index =
-      FlatToTensorIndex(blockIdx.x, input_dims_in_tiles);
-
-  // tile的起点坐标idx
-  Index<3> input_tile_origin = {
-      input_tile_index[0],
-      input_tile_index[1] * TileSizeI,
-      input_tile_index[2] * TileSizeJ,
-  };
-  int input_origin_flat_index =
-      TensorIndexToFlat(input_tile_origin, input_dims);
-
-  // 确定是否是一个full tile, 以及tile的width和height
-  bool full_tile = true;
-  int tile_width = TileSizeJ;
-  if (input_tile_index[2] == input_dims_in_tiles[2] - 1) {
-    tile_width = input_dims[2] - (input_dims_in_tiles[2] - 1) * TileSizeJ;
-    full_tile &= false;
-  }
-  int tile_height = TileSizeI;
-  if (input_tile_index[1] == input_dims_in_tiles[1] - 1) {
-    tile_height = input_dims[1] - (input_dims_in_tiles[1] - 1) * TileSizeI;
-    full_tile &= false;
-  }
-
-  int size_times = sizeof(int64_t) / sizeof(T);  // 对于8bit的数据来说最大是16, 一般是8或4
-
-
-  if (full_tile) {
-    int theardsperJ = TileSizeJ / size_times;  // 这里一定整除(size_times和TileSizeJ都是2的次幂)
-    int ReadRowPerPass = NumThreads / theardsperJ;  // 一次处理几行?
-    int in_effective_thread_num = theardsperJ * ReadRowPerPass;
-    if (x < in_effective_thread_num) {
-      int ti = x / theardsperJ;  // tile中第几行(向量化后)
-      int tj = x % theardsperJ;  // tile中第几列(向量化后)
-      int input_index = input_origin_flat_index + ti * input_dims[2] + tj * size_times;  // 此线程处理的起始下标
-      int input_increment = ReadRowPerPass * input_dims[2];  // 一次跳多少下标
-      // 把数据搬运到shared中, 注意的是连续的thread搬运的是连续的数据, 并且写入也是连续的, 一共搬运ReadRowPerPass次
-      // 如 32 * 32的被256个进程搬运, 搬运4次, 每次一个bolck会搬运一个8 * 32这么大的数据
-        for (int i_loc = ti; i_loc < TileSizeI; i_loc += ReadRowPerPass) {  // 行号递增
-          const T* input_ptr = input + input_index;
-          const int64_t* input_ptr_int64 = (int64_t*)input_ptr;
-          int64_t input_data_int64 = *input_ptr_int64;
-          T* ele_ptr = (T*)&input_data_int64;
-          // for (int int64_i = 0; int64_i < size_times; int64_i ++ ){
-          //   shared_memory_tile[i_loc][tj*size_times + int64_i] = maybe_conj<T, conjugate>::run(ele_ptr[int64_i]);
-          // }
-          // input_index += input_increment;
-          for (int int64_i = 0; int64_i < size_times; int64_i ++ ){
-            ele_ptr[int64_i] = maybe_conj<T, conjugate>::run(ele_ptr[int64_i]);
-          }
-          *(int64_t*)(shared_memory_tile[i_loc] + tj*size_times) = input_data_int64;
-          input_index += input_increment;
-        }
-    }
-  } else {
-    int ReadRowPerPass = NumThreads / TileSizeJ;  // 一次处理几行?
-    int in_effective_thread_num = TileSizeJ * ReadRowPerPass;
-    if (x < in_effective_thread_num) {
-      int ti = x / TileSizeJ;
-      int tj = x % TileSizeJ;
-      int input_index = input_origin_flat_index + ti * input_dims[2] + tj;
-      int input_increment = ReadRowPerPass * input_dims[2];
-      if (tj < tile_width) {
-        for (int i_loc = ti; i_loc < (tile_height); i_loc += ReadRowPerPass) {
-          shared_memory_tile[i_loc][tj] =
-              maybe_conj<T, conjugate>::run(input[input_index]);
-          input_index += input_increment;
-        }
-  // int ReadRowPerPass = NumThreads / TileSizeJ * size_times;  // 一次处理几行?
-  // // 线程根据TileSizeJ(input连续的维度)下取整
-  // int theardsperJ = TileSizeJ / size_times;
-  // int in_effective_thread_num = theardsperJ * ReadRowPerPass;
-
-  // int ti = x / theardsperJ;  // tile中第几行
-  // int tj = x % theardsperJ;  // tile中第几列
-  // int input_index = input_origin_flat_index + ti * input_dims[2] + tj * size_times;  // 此线程处理的起始下标
-  // int input_increment = ReadRowPerPass * input_dims[2];  // 一次跳多少下标
-
-  // if (x < in_effective_thread_num) {
-  //   // 把数据搬运到shared中, 注意的是连续的thread搬运的是连续的数据, 并且写入也是连续的, 一共搬运ReadRowPerPass次
-  //   // 如 32 * 32的被256个进程搬运, 搬运4次, 每次一个bolck会搬运一个8 * 32这么大的数据
-  //   if (full_tile) {
-  //     for (int i_loc = ti; i_loc < TileSizeI; i_loc += ReadRowPerPass) {  // 行号递增
-  //       const T* input_ptr = input + input_index; 
-  //       const int64_t* input_ptr_f4 = (int64_t*)input_ptr;
-  //       int64_t input_data_f4 = *input_ptr_f4;
-  //       const T* ele_ptr = (T*)&input_data_f4;
-  //       for (int f4_i = 0; f4_i < size_times; f4_i ++ ){
-  //         shared_memory_tile[i_loc][tj*size_times + f4_i] = maybe_conj<T, conjugate>::run(ele_ptr[f4_i]);
-  //       }
-  //       input_index += input_increment;
-  //     }
-  //   } else {
-  //     for (int i_loc = ti; i_loc < TileSizeI; i_loc += ReadRowPerPass) {  // 行号递增
-  //       const T* input_ptr = input + input_index;
-  //       const int64_t* input_ptr_f4 = (int64_t*)input_ptr;
-  //       int64_t input_data_f4 = *input_ptr_f4;
-  //       const T* ele_ptr = (T*)&input_data_f4;
-  //       for (int f4_i = 0; f4_i < size_times; f4_i ++ ){
-  //         shared_memory_tile[i_loc][tj*size_times + f4_i] = maybe_conj<T, conjugate>::run(ele_ptr[f4_i]);
-  //       }
-  //       input_index += input_increment;
-      }
-    }
-  }
-
-  __syncthreads();
-
-  Index<3> output_tile_index = {
-      input_tile_index[0],
-      input_tile_index[2],
-      input_tile_index[1],
-  };
-
-  Index<3> output_tile_origin = {
-      output_tile_index[0],
-      output_tile_index[1] * TileSizeJ,
-      output_tile_index[2] * TileSizeI,
-  };
-
-  int output_origin_flat_index =
-      TensorIndexToFlat(output_tile_origin, output_dims);
-
-  // int out_effective_thread_num = NumThreads / TileSizeI * TileSizeI;
-  // if (x < out_effective_thread_num) {  
-  //   if (full_tile) {
-  //     int WriteRowPerPass = NumThreads / TileSizeI * size_times;  // 一次处理几列?
-  //     int theardsperI = TileSizeI / size_times;
-  //     int ti = x / theardsperI;
-  //     int tj = x % theardsperI;
-  //     int output_index = output_origin_flat_index + ti * output_dims[2] + tj * size_times;
-  //     int output_increment = WriteRowPerPass * output_dims[2];
-  //     for (int i_loc = ti; i_loc < TileSizeJ; i_loc += WriteRowPerPass) {
-  //       int64_t output_data_f4;
-  //       T* ele_ptr = (T*)&output_data_f4;
-  //       for (int f4_i = 0; f4_i < size_times; f4_i ++ ){
-  //         ele_ptr[f4_i] = shared_memory_tile[tj*size_times + f4_i][i_loc];
-  //       }
-
-  if (full_tile) {
-    int theardsperI = TileSizeI / size_times;  // 一行有几个int64_t, 
-    int WriteRowPerPass = NumThreads / theardsperI;  // 一轮所有线程处理几行数据
-    int out_effective_thread_num = theardsperI * WriteRowPerPass; // 一轮中有几个线程在处理数据
-    if (x < out_effective_thread_num) { 
-      int ti = x / theardsperI;  // 计算当前线程的处理第几行
-      int tj = x % theardsperI;  // 计算当前线程处理这一行中的第几个int64_t数据
-      int output_index = output_origin_flat_index + ti * output_dims[2] + tj * size_times;  // 在基础左上角坐标上计算benthread处理的起始index(T)
-      int output_increment = WriteRowPerPass * output_dims[2];  // 下次处理增加多少(T)
-      for (int i_loc = ti; i_loc < TileSizeJ; i_loc += WriteRowPerPass) {  // 计算当前行号(tile内的), 
-        int64_t output_data_int64;
-        T* ele_ptr = (T*)&output_data_int64;
-        for (int int64_i = 0; int64_i < size_times; int64_i ++ ){
-          ele_ptr[int64_i] = shared_memory_tile[tj*size_times + int64_i][i_loc];
-        }
-
-        T* output_ptr = output + output_index;
-        int64_t* output_ptr_int64 = (int64_t*)output_ptr;
-        *output_ptr_int64 = output_data_int64;
-        // int64_t* output_ptr_f4 = (int64_t*)output_ptr;
-        // *output_ptr_f4 = output_data_f4;
-        output_index += output_increment;
-      }
-    }
-  } else {
-    int WriteRowPerPass = NumThreads / TileSizeI;  // 一次处理几行?
-    int out_effective_thread_num = TileSizeI * WriteRowPerPass;
-    if (x < out_effective_thread_num) { 
-
-      // int WriteRowPerPass = NumThreads / TileSizeI;  // 一次处理几列?
-      int ti = x / TileSizeI;
-      int tj = x % TileSizeI;
-      int output_index = output_origin_flat_index + ti * output_dims[2] + tj;
-      int output_increment = WriteRowPerPass * output_dims[2];
-      if (tj < tile_height) {
-        for (int i_loc = ti; i_loc < tile_width; i_loc += WriteRowPerPass) {
-          output[output_index] = shared_memory_tile[tj][i_loc];
-          output_index += output_increment;
-        }
-      }
-    }
-  }
-}
-
-
 // A Gpu custom kernel that convert input to output, given proper padding on
-// the left and the top.
+// the left and the top. The padded value is zero.
 template <typename T, int NDIMS>
-__global__ void PadInputCustomKernelNHWC_f4(
-    int nthreads, 
-    const T* __restrict__ input, 
-    Dimension<NDIMS> input_dims,
-    T* __restrict__ output, 
-    Dimension<NDIMS> output_dims,
-    Dimension<NDIMS - 2> padding_left) {
-  int size_times = sizeof(float4) / sizeof(T);
-  int v_nthreads = nthreads / size_times;
-  float4* input_f4 = (float4*)input;
-  float4* output_f4 = (float4*)output;
-  output_dims[NDIMS - 1] /= size_times;
-  input_dims[NDIMS - 1] /= size_times;
-
-  GPU_1D_KERNEL_LOOP(index, v_nthreads) {
-    int output_index = index;
-    Index<NDIMS> output_tensor_index =
-        FlatToTensorIndex(output_index, output_dims);
-
-    // 输入index计算, 如果超界限就记录ok=false
-    Index<NDIMS> input_tensor_index;
-    input_tensor_index[0] = output_tensor_index[0];  // batch
-    bool ok = true;
-    for (int i = 1; i < NDIMS - 1; i++) {  // 除了第一维和最后一维
-      input_tensor_index[i] = output_tensor_index[i] - padding_left[i - 1];
-      ok &=
-          (input_tensor_index[i] >= 0 && input_tensor_index[i] < input_dims[i]);
-    }
-    input_tensor_index[NDIMS - 1] = output_tensor_index[NDIMS - 1];  // channels
-
-    // 把输入对应位置搬运到输出, 如果不ok就初始化为0
-    if (ok) {
-      const int input_index = TensorIndexToFlat(input_tensor_index, input_dims);
-      output_f4[output_index] = input_f4[input_index];
-    } else {
-      output_f4[output_index] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    }
-  }
-}
-
-template <typename T, int NDIMS>
-
-
-
-__global__ void PadInputCustomKernelNHWC(
-    int nthreads, const T* __restrict__ input, Dimension<NDIMS> input_dims,
-    T* __restrict__ output, Dimension<NDIMS> output_dims,
-    Dimension<NDIMS - 2> padding_left, T padding_value) {
+__global__ void PadInputCustomKernelNHWC(int nthreads, const T* input,
+                                         Dimension<NDIMS> input_dims, T* output,
+                                         Dimension<NDIMS> output_dims,
+                                         Dimension<NDIMS - 2> padding_left) {
   GPU_1D_KERNEL_LOOP(index, nthreads) {
     int output_index = index;
     Index<NDIMS> output_tensor_index =
@@ -1069,16 +389,16 @@ __global__ void PadInputCustomKernelNHWC(
       const int input_index = TensorIndexToFlat(input_tensor_index, input_dims);
       output[output_index] = input[input_index];
     } else {
-      output[output_index] = padding_value;
+      output[output_index] = T(0);
     }
   }
 }
 
 template <typename T, int NDIMS>
-__global__ void PadInputCustomKernelNCHW(
-    int nthreads, const T* __restrict__ input, Dimension<NDIMS> input_dims,
-    T* __restrict__ output, Dimension<NDIMS> output_dims,
-    Dimension<NDIMS - 2> padding_left, T padding_value) {
+__global__ void PadInputCustomKernelNCHW(int nthreads, const T* input,
+                                         Dimension<NDIMS> input_dims, T* output,
+                                         Dimension<NDIMS> output_dims,
+                                         Dimension<NDIMS - 2> padding_left) {
   GPU_1D_KERNEL_LOOP(index, nthreads) {
     int output_index = index;
     Index<NDIMS> output_tensor_index =
@@ -1098,7 +418,7 @@ __global__ void PadInputCustomKernelNCHW(
       const int input_index = TensorIndexToFlat(input_tensor_index, input_dims);
       output[output_index] = input[input_index];
     } else {
-      output[output_index] = padding_value;
+      output[output_index] = T(0);
     }
   }
 }
@@ -1121,51 +441,17 @@ struct TransformFilter<GPUDevice, T, int, NDIMS> {
     GpuLaunchConfig config = GetGpuLaunchConfig(out.size(), d);
 
     if (dst_filter_format == FORMAT_OIHW) {
-      if constexpr (sizeof(T) > 2){
-        TF_CHECK_OK(GpuLaunchKernel(ShuffleInTensor3Simple<T, 2, 1, 0>,
-                                    config.block_count, config.thread_per_block,
-                                    0, d.stream(), config.virtual_thread_count,
-                                    in.data(), combined_dims, out.data()));
-      } else {
-        //std::cout << "using tile! A" <<std::endl;
-        dim3 blockSize(1024, 1, 1);
-        const int TileSizeX = 16;
-        const int TileSizeY = 32;
-        const int TileSizeZ = 32;
-        dim3 gridSize((combined_dims[2] + TileSizeZ - 1) / TileSizeZ, 
-                      (combined_dims[1] + TileSizeY - 1) / TileSizeY, 
-                      (combined_dims[0] + TileSizeX - 1) / TileSizeX);
-        
-        TF_CHECK_OK(GpuLaunchKernel(ShuffleInTensor3SimpleUsingTile<T, 2, 1, 0, TileSizeX, TileSizeY, TileSizeZ>,
-                                    gridSize, blockSize,
-                                    0, d.stream(), config.virtual_thread_count,
-                                    in.data(), combined_dims, out.data()));
-      }
+      TF_CHECK_OK(GpuLaunchKernel(ShuffleInTensor3Simple<T, 2, 1, 0>,
+                                  config.block_count, config.thread_per_block,
+                                  0, d.stream(), config.virtual_thread_count,
+                                  in.data(), combined_dims, out.data()));
 
     } else if (dst_filter_format == FORMAT_OHWI) {
-      // TF_CHECK_OK(GpuLaunchKernel(ShuffleInTensor3Simple<T, 1, 2, 0>,
-      //                             config.block_count, config.thread_per_block,
-      //                             0, d.stream(), config.virtual_thread_count,
-      //                             in.data(), combined_dims, out.data()));
-      if constexpr (sizeof(T) > 2){
-        TF_CHECK_OK(GpuLaunchKernel(ShuffleInTensor3Simple<T, 1, 2, 0>,
-                                    config.block_count, config.thread_per_block,
-                                    0, d.stream(), config.virtual_thread_count,
-                                    in.data(), combined_dims, out.data()));
-      } else {
-        //std::cout << "using tile! B" <<std::endl;
-        dim3 blockSize(1024, 1, 1);
-        const int TileSizeX = 64;
-        const int TileSizeY = 8;
-        const int TileSizeZ = 32;
-        dim3 gridSize((combined_dims[2] + TileSizeZ - 1) / TileSizeZ, 
-                      (combined_dims[1] + TileSizeY - 1) / TileSizeY, 
-                      (combined_dims[0] + TileSizeX - 1) / TileSizeX);
-        TF_CHECK_OK(GpuLaunchKernel(ShuffleInTensor3SimpleUsingTile<T, 1, 2, 0, TileSizeX, TileSizeY, TileSizeZ>,
-                                    gridSize, blockSize,
-                                    0, d.stream(), config.virtual_thread_count,
-                                    in.data(), combined_dims, out.data()));
-      }
+      TF_CHECK_OK(GpuLaunchKernel(ShuffleInTensor3Simple<T, 1, 2, 0>,
+                                  config.block_count, config.thread_per_block,
+                                  0, d.stream(), config.virtual_thread_count,
+                                  in.data(), combined_dims, out.data()));
+
     } else {
       LOG(ERROR) << "Unsupported filter format: "
                  << ToString(dst_filter_format);
@@ -1192,24 +478,11 @@ struct ReverseTransformFilter<GPUDevice, T, NDIMS> {
       }
 
       GpuLaunchConfig config = GetGpuLaunchConfig(out.size(), d);
-      if constexpr (sizeof(T) > 2){
-        TF_CHECK_OK(GpuLaunchKernel(ShuffleInTensor3Simple<T, 2, 1, 0>,
-                                    config.block_count, config.thread_per_block,
-                                    0, d.stream(), config.virtual_thread_count,
-                                    in.data(), combined_dims, out.data()));
-      } else {
-        dim3 blockSize(1024, 1, 1);
-        const int TileSizeX = 16;
-        const int TileSizeY = 32;
-        const int TileSizeZ = 32;
-        dim3 gridSize((combined_dims[2] + TileSizeZ - 1) / TileSizeZ, 
-                      (combined_dims[1] + TileSizeY - 1) / TileSizeY, 
-                      (combined_dims[0] + TileSizeX - 1) / TileSizeX);
-        TF_CHECK_OK(GpuLaunchKernel(ShuffleInTensor3SimpleUsingTile<T, 2, 1, 0, TileSizeX, TileSizeY, TileSizeZ>,
-                                    gridSize, blockSize,
-                                    0, d.stream(), config.virtual_thread_count,
-                                    in.data(), combined_dims, out.data()));
-      }
+      TF_CHECK_OK(GpuLaunchKernel(ShuffleInTensor3Simple<T, 2, 1, 0>,
+                                  config.block_count, config.thread_per_block,
+                                  0, d.stream(), config.virtual_thread_count,
+                                  in.data(), combined_dims, out.data()));
+
     } else if (src_filter_format == FORMAT_OHWI) {
       combined_dims[0] = in.dimension(0);  // output filters
       combined_dims[1] = in.dimension(1);  // spatial dimensions
@@ -1219,29 +492,11 @@ struct ReverseTransformFilter<GPUDevice, T, NDIMS> {
       combined_dims[2] = in.dimension(NDIMS - 1);  // input filters
 
       GpuLaunchConfig config = GetGpuLaunchConfig(out.size(), d);
-      // TF_CHECK_OK(GpuLaunchKernel(ShuffleInTensor3Simple<T, 2, 0, 1>,
-      //                             config.block_count, config.thread_per_block,
-      //                             0, d.stream(), config.virtual_thread_count,
-      //                             in.data(), combined_dims, out.data()));
-      if constexpr (sizeof(T) > 2){
-        TF_CHECK_OK(GpuLaunchKernel(ShuffleInTensor3Simple<T, 2, 0, 1>,
-                                    config.block_count, config.thread_per_block,
-                                    0, d.stream(), config.virtual_thread_count,
-                                    in.data(), combined_dims, out.data()));
-      } else {
-        //std::cout << "using tile! C" <<std::endl;
-        dim3 blockSize(1024, 1, 1);
-        const int TileSizeX = 4;
-        const int TileSizeY = 128;
-        const int TileSizeZ = 32;
-        dim3 gridSize((combined_dims[2] + TileSizeZ - 1) / TileSizeZ, 
-                      (combined_dims[1] + TileSizeY - 1) / TileSizeY, 
-                      (combined_dims[0] + TileSizeX - 1) / TileSizeX);
-        TF_CHECK_OK(GpuLaunchKernel(ShuffleInTensor3SimpleUsingTile<T, 2, 0, 1, TileSizeX, TileSizeY, TileSizeZ>,
-                                    gridSize, blockSize,
-                                    0, d.stream(), config.virtual_thread_count,
-                                    in.data(), combined_dims, out.data()));
-      }
+      TF_CHECK_OK(GpuLaunchKernel(ShuffleInTensor3Simple<T, 2, 0, 1>,
+                                  config.block_count, config.thread_per_block,
+                                  0, d.stream(), config.virtual_thread_count,
+                                  in.data(), combined_dims, out.data()));
+
     } else {
       // TODO(ezhulenev): Set error status in OpKernelContext instead.
       LOG(FATAL) << "Unsupported filter format: "
@@ -1260,7 +515,7 @@ struct PadInput<GPUDevice, T, int, NDIMS> {
                   const std::array<int, NDIMS - 2>& padding_left,
                   const std::array<int, NDIMS - 2>& padding_right,
                   typename TTypes<T, NDIMS, int>::Tensor out,
-                  TensorFormat format, const T& padding_value) {
+                  TensorFormat format) {
     GpuLaunchConfig config = GetGpuLaunchConfig(out.size(), d);
     Dimension<NDIMS> input_dims;
     for (int i = 0; i < NDIMS; ++i) {
@@ -1274,30 +529,15 @@ struct PadInput<GPUDevice, T, int, NDIMS> {
     const Dimension<NDIMS - 2> padding_left_dim(padding_left);
 
     if (format == FORMAT_NHWC) {
-      const int size_times = sizeof(float4)/sizeof(T);
-      if (input_dims[NDIMS - 1] % size_times){
-        const int new_blk_count = std::min(config.block_count*8, (out.size() + config.thread_per_block - 1) / config.thread_per_block);
-        TF_CHECK_OK(GpuLaunchKernel(
-          PadInputCustomKernelNHWC<T, NDIMS>, new_blk_count,
-          config.thread_per_block, 0, d.stream(), config.virtual_thread_count,
-          in.data(), input_dims, out.data(), output_dims, padding_left_dim,padding_value));
-
-
-      }
-      else{
-        const int new_blk_count = std::min(config.block_count*8, ((out.size() + config.thread_per_block - 1) / config.thread_per_block + size_times - 1) / size_times);
-        TF_CHECK_OK(GpuLaunchKernel(
-          PadInputCustomKernelNHWC_f4<T, NDIMS>, new_blk_count,
+      TF_CHECK_OK(GpuLaunchKernel(
+          PadInputCustomKernelNHWC<T, NDIMS>, config.block_count,
           config.thread_per_block, 0, d.stream(), config.virtual_thread_count,
           in.data(), input_dims, out.data(), output_dims, padding_left_dim));
-
-      }
     } else if (format == FORMAT_NCHW) {
       TF_CHECK_OK(GpuLaunchKernel(
           PadInputCustomKernelNCHW<T, NDIMS>, config.block_count,
           config.thread_per_block, 0, d.stream(), config.virtual_thread_count,
-          in.data(), input_dims, out.data(), output_dims, padding_left_dim,
-          padding_value));
+          in.data(), input_dims, out.data(), output_dims, padding_left_dim));
     } else {
       LOG(FATAL) << "Invalid data format: " << format;
     }
@@ -1400,7 +640,7 @@ constexpr bool TileSizeOnNonLongSideFrontier(int TileLongSide,
 }
 
 // Helper function to launch a batch narrow matirx transpose kernel.
-template <typename T, int TileLongSide, int TileShortSide, bool conjugate>
+template <typename T, int TileLongSide, int TileShortSide>
 void LaunchBatchNarrowMatrixTransposeKernel(
     const GPUDevice& d, int tile_size_i, int tile_size_j, int total_tiles_count,
     const T* input, const Dimension<3>& input_dims, T* output) {
@@ -1408,13 +648,13 @@ void LaunchBatchNarrowMatrixTransposeKernel(
   if (tile_size_i <= TileLongSide && tile_size_j <= TileShortSide) {
     TF_CHECK_OK(GpuLaunchKernel(
         SwapDimension1And2InTensor3UsingTiles<T, NumThreads, TileLongSide,
-                                              TileShortSide, conjugate>,
+                                              TileShortSide>,
         total_tiles_count, NumThreads, 0, d.stream(), input, input_dims,
         output));
   } else {
     TF_CHECK_OK(GpuLaunchKernel(
         SwapDimension1And2InTensor3UsingTiles<T, NumThreads, TileShortSide,
-                                              TileLongSide, conjugate>,
+                                              TileLongSide>,
         total_tiles_count, NumThreads, 0, d.stream(), input, input_dims,
         output));
   }
@@ -1436,7 +676,7 @@ void LaunchBatchNarrowMatrixTransposeKernel(
 // can only increment the short side len.
 // - It lies on the long side frontier. We launch the kernel without checking if
 // the request is satisfied or not.
-template <typename T, int TileLongSide, int TileShortSide, bool conjugate,
+template <typename T, int TileLongSide, int TileShortSide,
           typename dummy = void>
 struct BatchNarrowMatrixTransposeDispatcher {
   static void DoIt(const GPUDevice& d, int tile_size_i, int tile_size_j,
@@ -1450,8 +690,7 @@ struct BatchNarrowMatrixTransposeDispatcher {
         std::min(tile_size_i, tile_size_j) <= TileShortSide;
 
     if (request_satisfied) {
-      LaunchBatchNarrowMatrixTransposeKernel<T, TileLongSide, TileShortSide,
-                                             conjugate>(
+      LaunchBatchNarrowMatrixTransposeKernel<T, TileLongSide, TileShortSide>(
           d, tile_size_i, tile_size_j, total_tiles_count, input, input_dims,
           output);
       return;
@@ -1464,26 +703,22 @@ struct BatchNarrowMatrixTransposeDispatcher {
         std::max(tile_size_i, tile_size_j) > TileLongSide;
 
     if (long_side_request_not_satisfied) {
-      BatchNarrowMatrixTransposeDispatcher<T, TileLongSide * 2, TileShortSide,
-                                           conjugate>::DoIt(d, tile_size_i,
-                                                            tile_size_j,
-                                                            total_tiles_count,
-                                                            input, input_dims,
-                                                            output);
+      BatchNarrowMatrixTransposeDispatcher<
+          T, TileLongSide * 2, TileShortSide>::DoIt(d, tile_size_i, tile_size_j,
+                                                    total_tiles_count, input,
+                                                    input_dims, output);
     } else {
-      BatchNarrowMatrixTransposeDispatcher<T, TileLongSide, TileShortSide + 1,
-                                           conjugate>::DoIt(d, tile_size_i,
-                                                            tile_size_j,
-                                                            total_tiles_count,
-                                                            input, input_dims,
-                                                            output);
+      BatchNarrowMatrixTransposeDispatcher<
+          T, TileLongSide, TileShortSide + 1>::DoIt(d, tile_size_i, tile_size_j,
+                                                    total_tiles_count, input,
+                                                    input_dims, output);
     }
   }
 };
 
-template <typename T, int TileLongSide, int TileShortSide, bool conjugate>
+template <typename T, int TileLongSide, int TileShortSide>
 struct BatchNarrowMatrixTransposeDispatcher<
-    T, TileLongSide, TileShortSide, conjugate,
+    T, TileLongSide, TileShortSide,
     typename std::enable_if<TileSizeOnNonLongSideFrontier(
                                 TileLongSide, TileShortSide, sizeof(T)),
                             void>::type> {
@@ -1498,8 +733,7 @@ struct BatchNarrowMatrixTransposeDispatcher<
         std::min(tile_size_i, tile_size_j) <= TileShortSide;
 
     if (request_satisfied) {
-      LaunchBatchNarrowMatrixTransposeKernel<T, TileLongSide, TileShortSide,
-                                             conjugate>(
+      LaunchBatchNarrowMatrixTransposeKernel<T, TileLongSide, TileShortSide>(
           d, tile_size_i, tile_size_j, total_tiles_count, input, input_dims,
           output);
       return;
@@ -1508,18 +742,16 @@ struct BatchNarrowMatrixTransposeDispatcher<
     // If the execution reaches here, then the kernel was not launched; since
     // we are on the non long side frontier, we increment the short dimension
     // and try again.
-    BatchNarrowMatrixTransposeDispatcher<T, TileLongSide, TileShortSide + 1,
-                                         conjugate>::DoIt(d, tile_size_i,
-                                                          tile_size_j,
-                                                          total_tiles_count,
-                                                          input, input_dims,
-                                                          output);
+    BatchNarrowMatrixTransposeDispatcher<
+        T, TileLongSide, TileShortSide + 1>::DoIt(d, tile_size_i, tile_size_j,
+                                                  total_tiles_count, input,
+                                                  input_dims, output);
   }
 };
 
-template <typename T, int TileLongSide, int TileShortSide, bool conjugate>
+template <typename T, int TileLongSide, int TileShortSide>
 struct BatchNarrowMatrixTransposeDispatcher<
-    T, TileLongSide, TileShortSide, conjugate,
+    T, TileLongSide, TileShortSide,
     typename std::enable_if<TileSizeOnLongSideFrontier(
                                 TileLongSide, TileShortSide, sizeof(T)),
                             void>::type> {
@@ -1530,8 +762,7 @@ struct BatchNarrowMatrixTransposeDispatcher<
         (TileLongSide & (TileLongSide - 1)) == 0,
         "The length of the longer side of the tile is always a power of 2.");
 
-    LaunchBatchNarrowMatrixTransposeKernel<T, TileLongSide, TileShortSide,
-                                           conjugate>(
+    LaunchBatchNarrowMatrixTransposeKernel<T, TileLongSide, TileShortSide>(
         d, tile_size_i, tile_size_j, total_tiles_count, input, input_dims,
         output);
   }
@@ -1604,11 +835,11 @@ struct TransposeElemType<4> {
 };
 template <>
 struct TransposeElemType<8> {
-  using type = float2;
+  using type = uint64;
 };
 template <>
 struct TransposeElemType<16> {
-  using type = double2;
+  using type = float4;
 };
 
 // A helper function to make RunSwapDimension1And2InTensor3 concise. This
@@ -1689,7 +920,7 @@ void SwapDimension1And2InTensor3WithNarrowMatrices(
 
   using ElemType = typename TransposeElemType<sizeof(T)>::type;
   static_assert(alignof(T) >= alignof(ElemType), "Unexpected data alignment.");
-  BatchNarrowMatrixTransposeDispatcher<ElemType, 32, 2, conjugate>::DoIt(
+  BatchNarrowMatrixTransposeDispatcher<ElemType, 32, 2>::DoIt(
       d, requested_tile_size_i, requested_tile_size_j, total_tiles_count,
       reinterpret_cast<const ElemType*>(input), input_dims,
       reinterpret_cast<ElemType*>(output));
@@ -1715,88 +946,22 @@ void RunSwapDimension1And2InTensor3(const GPUDevice& d, const T* input,
     // We get best performance when kTileSize is the number of threads in a warp
     // (32 on our GPUs) and NumSubTiles is 8, so our block size is 8 * 32 = 256
     // threads.
+    constexpr int kTileSize = 32;
+    constexpr int kNumThreads = 256;
 
+    Dimension<3> input_dims_in_tiles = {
+        input_dims[0],
+        MathUtil::CeilOfRatio<int>(input_dims[1], kTileSize),
+        MathUtil::CeilOfRatio<int>(input_dims[2], kTileSize),
+    };
 
-if constexpr (sizeof(T) < 4) {
-      const int size_times = sizeof(float4) / sizeof(T);
-      // if (input_dims[1] % size_times || input_dims[2] % size_times){
-        constexpr int kTileSize = 64;
-        constexpr int kNumThreads = 512;
-        
-
-        Dimension<3> input_dims_in_tiles = {
-            input_dims[0],
-            MathUtil::CeilOfRatio<int>(input_dims[1], kTileSize),
-            MathUtil::CeilOfRatio<int>(input_dims[2], kTileSize),
-        };
-
-        int total_tiles_count = input_dims_in_tiles[0] * input_dims_in_tiles[1] *
-                                input_dims_in_tiles[2];
-
-          TF_CHECK_OK(GpuLaunchKernel(
-            SwapDimension1And2InTensor3UsingTiles<T, kNumThreads, kTileSize,
-                                                  kTileSize, conjugate>,
-            total_tiles_count, kNumThreads, 0, d.stream(), input, input_dims,
-            output));
-
-
-    }
-    else if constexpr (sizeof(T) < sizeof(float4)) {
-      const int size_times = sizeof(float4) / sizeof(T);
-      if (input_dims[1] % size_times || input_dims[2] % size_times){
-        constexpr int kTileSize = 64;
-        constexpr int kNumThreads = 512;
-
-        Dimension<3> input_dims_in_tiles = {
-            input_dims[0],
-            MathUtil::CeilOfRatio<int>(input_dims[1], kTileSize),
-            MathUtil::CeilOfRatio<int>(input_dims[2], kTileSize),
-        };
-
-        int total_tiles_count = input_dims_in_tiles[0] * input_dims_in_tiles[1] *
-                                input_dims_in_tiles[2];
-        TF_CHECK_OK(GpuLaunchKernel(
-            SwapDimension1And2InTensor3UsingTiles<T, kNumThreads, kTileSize,
-                                                  kTileSize, conjugate>,
-            total_tiles_count, kNumThreads, 0, d.stream(), input, input_dims,
-            output));
-      } else {
-        constexpr int kTileSize = 64;
-        constexpr int kNumThreads = 512;
-
-        Dimension<3> input_dims_in_tiles = {
-            input_dims[0],
-            MathUtil::CeilOfRatio<int>(input_dims[1], kTileSize),
-            MathUtil::CeilOfRatio<int>(input_dims[2], kTileSize),
-        };
-
-        int total_tiles_count = input_dims_in_tiles[0] * input_dims_in_tiles[1] *
-                                input_dims_in_tiles[2];
-        TF_CHECK_OK(GpuLaunchKernel(
-            SwapDimension1And2InTensor3UsingTiles<T, kNumThreads, kTileSize,
-                                                  kTileSize, conjugate>,
-            total_tiles_count, kNumThreads, 0, d.stream(), input, input_dims,
-            output));
-      }
-    }
-    else {
-      constexpr int kTileSize = 32;
-      constexpr int kNumThreads = 256;
-
-      Dimension<3> input_dims_in_tiles = {
-          input_dims[0],
-          MathUtil::CeilOfRatio<int>(input_dims[1], kTileSize),
-          MathUtil::CeilOfRatio<int>(input_dims[2], kTileSize),
-      };
-
-      int total_tiles_count = input_dims_in_tiles[0] * input_dims_in_tiles[1] *
-                              input_dims_in_tiles[2];
-      TF_CHECK_OK(GpuLaunchKernel(
-          SwapDimension1And2InTensor3UsingTiles<T, kNumThreads, kTileSize,
-                                                kTileSize, conjugate>,
-          total_tiles_count, kNumThreads, 0, d.stream(), input, input_dims,
-          output));
-    }
+    int total_tiles_count = input_dims_in_tiles[0] * input_dims_in_tiles[1] *
+                            input_dims_in_tiles[2];
+    TF_CHECK_OK(GpuLaunchKernel(
+        SwapDimension1And2InTensor3UsingTiles<T, kNumThreads, kTileSize,
+                                              kTileSize, conjugate>,
+        total_tiles_count, kNumThreads, 0, d.stream(), input, input_dims,
+        output));
 
   } else if (narrow_matrix) {
     SwapDimension1And2InTensor3WithNarrowMatrices<T, conjugate>(
@@ -1804,25 +969,10 @@ if constexpr (sizeof(T) < 4) {
   } else {
     int total_element_count = input_dims[0] * input_dims[1] * input_dims[2];
     GpuLaunchConfig config = GetGpuLaunchConfig(total_element_count, d);
-    if constexpr (sizeof(T) > 2){
-        TF_CHECK_OK(GpuLaunchKernel(ShuffleInTensor3Simple<T, 0, 2, 1, conjugate>,
+    TF_CHECK_OK(GpuLaunchKernel(ShuffleInTensor3Simple<T, 0, 2, 1, conjugate>,
                                 config.block_count, config.thread_per_block, 0,
                                 d.stream(), config.virtual_thread_count, input,
                                 input_dims, output));
-      } else {
-        //std::cout << "using tile! E" <<std::endl;
-        dim3 blockSize(1024, 1, 1);
-        const int TileSizeX = 32;
-        const int TileSizeY = 32;
-        const int TileSizeZ = 32;
-        dim3 gridSize((input_dims[2] + TileSizeZ - 1) / TileSizeZ, 
-                      (input_dims[1] + TileSizeY - 1) / TileSizeY, 
-                      (input_dims[0] + TileSizeX - 1) / TileSizeX);
-        TF_CHECK_OK(GpuLaunchKernel(ShuffleInTensor3SimpleUsingTile<T, 0, 2, 1, TileSizeX, TileSizeY, TileSizeZ, conjugate>,
-                                    gridSize, blockSize,
-                                    0, d.stream(), config.virtual_thread_count, input,
-                                    input_dims, output));
-      }
   }
 }
 
@@ -1832,7 +982,7 @@ template <typename T, bool conjugate>
 struct SwapDimension1And2InTensor3<GPUDevice, T, conjugate> {
   typedef GPUDevice Device;
   void operator()(const Device& d, const T* in,
-                  const gtl::ArraySlice<int64_t>& combined_dims, T* out) {
+                  const gtl::ArraySlice<int64>& combined_dims, T* out) {
     Dimension<3> input_dims = {static_cast<int>(combined_dims[0]),
                                static_cast<int>(combined_dims[1]),
                                static_cast<int>(combined_dims[2])};
@@ -1846,107 +996,19 @@ template <typename T, bool conjugate>
 struct SwapDimension0And2InTensor3<GPUDevice, T, conjugate> {
   typedef GPUDevice Device;
   void operator()(const Device& d, const T* in,
-                  const gtl::ArraySlice<int64_t>& combined_dims, T* out) {
+                  const gtl::ArraySlice<int64>& combined_dims, T* out) {
     Dimension<3> input_dims = {static_cast<int>(combined_dims[0]),
                                static_cast<int>(combined_dims[1]),
                                static_cast<int>(combined_dims[2])};
     size_t total_size = combined_dims[0] * combined_dims[1] * combined_dims[2];
     GpuLaunchConfig config = GetGpuLaunchConfig(total_size, d);
-
-    auto out_ptr = reinterpret_cast<uintptr_t>(out);
-    bool aligned = out_ptr % 16 == 0;
-
-    bool use_vector = false;
-    bool use_custom_config = false;
-    if ((input_dims[0] <= 128 && input_dims[2] <= 128) ||
-        input_dims[0] * input_dims[1] <= 128 ||
-        input_dims[1] * input_dims[2] <= 8) {
-      use_vector = true;
-      use_custom_config = true;
-    } else if (input_dims[1] * input_dims[2] <= 16384) {
-      use_vector = true;
-    }
-
-    if (sizeof(T) == 2 && aligned && use_vector) {
-      int block_count;
-      if (use_custom_config) {
-        block_count = (total_size + config.thread_per_block - 1) /
-                      config.thread_per_block;
-      } else {
-        block_count = config.block_count;
-      }
-
-      TF_CHECK_OK(
-          GpuLaunchKernel(ShuffleInTensor3SimpleVector<T, 2, 1, 0, conjugate>,
-                          block_count, config.thread_per_block / kUnroll, 0,
-                          d.stream(), total_size, in, input_dims, out));
-    } else {
-      // TF_CHECK_OK(GpuLaunchKernel(ShuffleInTensor3Simple<T, 2, 1, 0, conjugate>,
-      if constexpr (sizeof(T) > 2){
-        TF_CHECK_OK(GpuLaunchKernel(ShuffleInTensor3Simple<T, 2, 1, 0, conjugate>,
-                                  config.block_count, config.thread_per_block,
-                                  0, d.stream(), config.virtual_thread_count,
-                                  in, input_dims, out));
-      } else {
-        //std::cout << "using tile! F" <<std::endl;
-        dim3 blockSize(1024, 1, 1);
-        const int TileSizeX = 32;
-        const int TileSizeY = 32;
-        const int TileSizeZ = 32;
-        dim3 gridSize((input_dims[2] + TileSizeZ - 1) / TileSizeZ, 
-                      (input_dims[1] + TileSizeY - 1) / TileSizeY, 
-                      (input_dims[0] + TileSizeX - 1) / TileSizeX);
-        TF_CHECK_OK(GpuLaunchKernel(ShuffleInTensor3SimpleUsingTile<T, 2, 1, 0, TileSizeX, TileSizeY, TileSizeZ, conjugate>,
-                                    gridSize, blockSize,
-                                    0, d.stream(), config.virtual_thread_count,
-                                    in, input_dims, out));
-      }                          
-    }
-  }
-};
-template <typename T, bool conjugate>
-struct Shuffle4Test0213<GPUDevice, T, conjugate> {
-  typedef GPUDevice Device;
-  void operator()(const Device& d, const T* in,
-                  const gtl::ArraySlice<int64>& combined_dims, T* out) {
-    Dimension<4> input_dims(static_cast<int>(combined_dims[0]),
-                     static_cast<int>(combined_dims[1]),
-                     static_cast<int>(combined_dims[2]),
-                     static_cast<int>(combined_dims[3]));
-    size_t total_size = combined_dims[0] * combined_dims[1] * combined_dims[2] * combined_dims[3];
-    GpuLaunchConfig config = GetGpuLaunchConfig(total_size, d);
-    int size_times = sizeof(float4) / sizeof(T);
-    if (input_dims[3] % size_times){
-      TF_CHECK_OK(
-          GpuLaunchKernel(Shuffle4Kernel<T, 0, 2, 1, 3, conjugate>,
-                          config.block_count, config.thread_per_block, 0,
-                          d.stream(), total_size, in, input_dims, out));
-    } else {
-      TF_CHECK_OK(
-          GpuLaunchKernel(Shuffle4Kernel_f4<T, 0, 2, 1, 3, conjugate>,
-                          config.block_count, config.thread_per_block, 0,
-                          d.stream(), total_size, in, input_dims, out));
-    }
+    TF_CHECK_OK(GpuLaunchKernel(ShuffleInTensor3Simple<T, 2, 1, 0, conjugate>,
+                                config.block_count, config.thread_per_block, 0,
+                                d.stream(), config.virtual_thread_count, in,
+                                input_dims, out));
   }
 };
 
-template <typename T, bool conjugate>
-struct Shuffle4Test0321<GPUDevice, T, conjugate> {
-  typedef GPUDevice Device;
-  void operator()(const Device& d, const T* in,
-                  const gtl::ArraySlice<int64>& combined_dims, T* out) {
-    Dimension<4> input_dims(static_cast<int>(combined_dims[0]),
-                     static_cast<int>(combined_dims[1]),
-                     static_cast<int>(combined_dims[2]),
-                     static_cast<int>(combined_dims[3]));
-    size_t total_size = combined_dims[0] * combined_dims[1] * combined_dims[2] * combined_dims[3];
-    GpuLaunchConfig config = GetGpuLaunchConfig(total_size, d);
-    TF_CHECK_OK(
-          GpuLaunchKernel(Shuffle4Kernel<T, 0, 3, 2, 1, conjugate>,
-                          config.block_count, config.thread_per_block, 0,
-                          d.stream(), total_size, in, input_dims, out));
-  }
-};
 // A GPU helper functor that converts NHWC TensorFlow data format to
 // NCHW format that is accepted by Cudnn.
 template <typename T, int NDIMS>

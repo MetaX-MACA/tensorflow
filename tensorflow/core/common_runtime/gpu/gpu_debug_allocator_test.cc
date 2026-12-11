@@ -21,47 +21,38 @@ limitations under the License.
 #include <algorithm>
 #include <vector>
 
-#include "tensorflow/compiler/xla/stream_executor/device_id_utils.h"
-#include "tensorflow/compiler/xla/stream_executor/gpu/gpu_init.h"
-#include "tensorflow/compiler/xla/stream_executor/platform.h"
-#include "tensorflow/compiler/xla/stream_executor/stream_executor.h"
-#include "tensorflow/core/common_runtime/device/device_mem_allocator.h"
 #include "tensorflow/core/common_runtime/gpu/gpu_bfc_allocator.h"
+#include "tensorflow/core/common_runtime/gpu/gpu_id.h"
+#include "tensorflow/core/common_runtime/gpu/gpu_id_utils.h"
+#include "tensorflow/core/common_runtime/gpu/gpu_init.h"
 #include "tensorflow/core/framework/typed_allocator.h"
-#include "tensorflow/tsl/framework/device_id.h"
-#include "tensorflow/tsl/lib/gtl/inlined_vector.h"
-#include "tensorflow/tsl/platform/logging.h"
-#include "tensorflow/tsl/platform/test.h"
-#include "tensorflow/tsl/platform/types.h"
+#include "tensorflow/core/lib/gtl/inlined_vector.h"
+#include "tensorflow/core/platform/logging.h"
+#include "tensorflow/core/platform/stream_executor.h"
+#include "tensorflow/core/platform/test.h"
+#include "tensorflow/core/platform/types.h"
 
 namespace tensorflow {
 namespace {
 
-se::StreamExecutor* ExecutorForPlatformDeviceId(
-    tsl::PlatformDeviceId platform_device_id) {
-  return se::DeviceIdUtil::ExecutorForPlatformDeviceId(se::GPUMachineManager(),
-                                                       platform_device_id)
-      .value();
-}
-
 TEST(GPUDebugAllocatorTest, OverwriteDetection_None) {
-  const tsl::PlatformDeviceId platform_device_id(0);
-  auto stream_exec = ExecutorForPlatformDeviceId(platform_device_id);
-  GPUDebugAllocator a(
-      new GPUBFCAllocator(absl::WrapUnique(new DeviceMemAllocator(
-                              stream_exec, platform_device_id,
-                              false /*use_unified_memory*/, {}, {})),
-                          1 << 30, "", {}),
-      platform_device_id);
+  const PlatformGpuId platform_gpu_id(0);
+  GPUMemAllocator* sub_allocator = new GPUMemAllocator(
+      GpuIdUtil::ExecutorForPlatformGpuId(platform_gpu_id).ValueOrDie(),
+      platform_gpu_id, false /*use_unified_memory*/, {}, {});
+  GPUDebugAllocator a(new GPUBFCAllocator(sub_allocator, 1 << 30, ""),
+                      platform_gpu_id);
+  auto stream_exec =
+      GpuIdUtil::ExecutorForPlatformGpuId(platform_gpu_id).ValueOrDie();
 
   for (int s : {8}) {
-    std::vector<int64_t> cpu_array(s);
-    memset(&cpu_array[0], 0, cpu_array.size() * sizeof(int64_t));
-    int64_t* gpu_array =
-        TypedAllocator::Allocate<int64_t>(&a, cpu_array.size(), {});
-    se::DeviceMemory<int64_t> gpu_array_ptr{se::DeviceMemoryBase{gpu_array}};
+    std::vector<int64> cpu_array(s);
+    memset(&cpu_array[0], 0, cpu_array.size() * sizeof(int64));
+    int64* gpu_array =
+        TypedAllocator::Allocate<int64>(&a, cpu_array.size(), {});
+    se::DeviceMemory<int64> gpu_array_ptr{se::DeviceMemoryBase{gpu_array}};
     ASSERT_TRUE(stream_exec->SynchronousMemcpy(&gpu_array_ptr, &cpu_array[0],
-                                               s * sizeof(int64_t)));
+                                               s * sizeof(int64)));
     EXPECT_TRUE(a.CheckHeader(gpu_array));
     EXPECT_TRUE(a.CheckFooter(gpu_array));
 
@@ -74,27 +65,26 @@ TEST(GPUDebugAllocatorTest, OverwriteDetection_Header) {
   for (int s : {8, 211}) {
     EXPECT_DEATH(
         {
-          const tsl::PlatformDeviceId platform_device_id(0);
-          auto stream_exec = ExecutorForPlatformDeviceId(platform_device_id);
-          GPUDebugAllocator a(
-              new GPUBFCAllocator(absl::WrapUnique(new DeviceMemAllocator(
-                                      stream_exec, platform_device_id,
-                                      false /*use_unified_memory*/, {}, {})),
-                                  1 << 30, "", {}),
-              platform_device_id);
+          const PlatformGpuId platform_gpu_id(0);
+          GPUMemAllocator* sub_allocator = new GPUMemAllocator(
+              GpuIdUtil::ExecutorForPlatformGpuId(platform_gpu_id).ValueOrDie(),
+              platform_gpu_id, false /*use_unified_memory*/, {}, {});
+          GPUDebugAllocator a(new GPUBFCAllocator(sub_allocator, 1 << 30, ""),
+                              platform_gpu_id);
+          auto stream_exec =
+              GpuIdUtil::ExecutorForPlatformGpuId(platform_gpu_id).ValueOrDie();
 
-          std::vector<int64_t> cpu_array(s);
-          memset(&cpu_array[0], 0, cpu_array.size() * sizeof(int64_t));
-          int64_t* gpu_array =
-              TypedAllocator::Allocate<int64_t>(&a, cpu_array.size(), {});
+          std::vector<int64> cpu_array(s);
+          memset(&cpu_array[0], 0, cpu_array.size() * sizeof(int64));
+          int64* gpu_array =
+              TypedAllocator::Allocate<int64>(&a, cpu_array.size(), {});
 
-          se::DeviceMemory<int64_t> gpu_array_ptr{
+          se::DeviceMemory<int64> gpu_array_ptr{
               se::DeviceMemoryBase{gpu_array}};
           ASSERT_TRUE(stream_exec->SynchronousMemcpy(
-              &gpu_array_ptr, &cpu_array[0],
-              cpu_array.size() * sizeof(int64_t)));
+              &gpu_array_ptr, &cpu_array[0], cpu_array.size() * sizeof(int64)));
 
-          se::DeviceMemory<int64_t> gpu_hdr_ptr{
+          se::DeviceMemory<int64> gpu_hdr_ptr{
               se::DeviceMemoryBase{gpu_array - 1}};
           // Clobber first word of the header.
           float pi = 3.1417;
@@ -112,28 +102,27 @@ TEST(GPUDebugAllocatorTest, OverwriteDetection_Footer) {
   for (int s : {8, 22}) {
     EXPECT_DEATH(
         {
-          const tsl::PlatformDeviceId platform_device_id(0);
-          auto stream_exec = ExecutorForPlatformDeviceId(platform_device_id);
-          GPUDebugAllocator a(
-              new GPUBFCAllocator(absl::WrapUnique(new DeviceMemAllocator(
-                                      stream_exec, platform_device_id,
-                                      false /*use_unified_memory*/, {}, {})),
-                                  1 << 30, "", {}),
-              platform_device_id);
+          const PlatformGpuId platform_gpu_id(0);
+          GPUMemAllocator* sub_allocator = new GPUMemAllocator(
+              GpuIdUtil::ExecutorForPlatformGpuId(platform_gpu_id).ValueOrDie(),
+              platform_gpu_id, false /*use_unified_memory*/, {}, {});
+          GPUDebugAllocator a(new GPUBFCAllocator(sub_allocator, 1 << 30, ""),
+                              platform_gpu_id);
+          auto stream_exec =
+              GpuIdUtil::ExecutorForPlatformGpuId(platform_gpu_id).ValueOrDie();
 
-          std::vector<int64_t> cpu_array(s);
-          memset(&cpu_array[0], 0, cpu_array.size() * sizeof(int64_t));
-          int64_t* gpu_array =
-              TypedAllocator::Allocate<int64_t>(&a, cpu_array.size(), {});
+          std::vector<int64> cpu_array(s);
+          memset(&cpu_array[0], 0, cpu_array.size() * sizeof(int64));
+          int64* gpu_array =
+              TypedAllocator::Allocate<int64>(&a, cpu_array.size(), {});
 
-          se::DeviceMemory<int64_t> gpu_array_ptr{
+          se::DeviceMemory<int64> gpu_array_ptr{
               se::DeviceMemoryBase{gpu_array}};
           ASSERT_TRUE(stream_exec->SynchronousMemcpy(
-              &gpu_array_ptr, &cpu_array[0],
-              cpu_array.size() * sizeof(int64_t)));
+              &gpu_array_ptr, &cpu_array[0], cpu_array.size() * sizeof(int64)));
 
           // Clobber word of the footer.
-          se::DeviceMemory<int64_t> gpu_ftr_ptr{
+          se::DeviceMemory<int64> gpu_ftr_ptr{
               se::DeviceMemoryBase{gpu_array + s}};
           float pi = 3.1417;
           ASSERT_TRUE(
@@ -147,14 +136,14 @@ TEST(GPUDebugAllocatorTest, OverwriteDetection_Footer) {
 }
 
 TEST(GPUDebugAllocatorTest, ResetToNan) {
-  const tsl::PlatformDeviceId platform_device_id(0);
-  auto stream_exec = ExecutorForPlatformDeviceId(platform_device_id);
-  GPUNanResetAllocator a(
-      new GPUBFCAllocator(absl::WrapUnique(new DeviceMemAllocator(
-                              stream_exec, platform_device_id,
-                              false /*use_unified_memory*/, {}, {})),
-                          1 << 30, "", {}),
-      platform_device_id);
+  const PlatformGpuId platform_gpu_id(0);
+  GPUMemAllocator* sub_allocator = new GPUMemAllocator(
+      GpuIdUtil::ExecutorForPlatformGpuId(platform_gpu_id).ValueOrDie(),
+      platform_gpu_id, false /*use_unified_memory*/, {}, {});
+  GPUNanResetAllocator a(new GPUBFCAllocator(sub_allocator, 1 << 30, ""),
+                         platform_gpu_id);
+  auto stream_exec =
+      GpuIdUtil::ExecutorForPlatformGpuId(platform_gpu_id).ValueOrDie();
 
   std::vector<float> cpu_array(1024);
   std::vector<float> cpu_array_result(1024);
@@ -191,15 +180,17 @@ TEST(GPUDebugAllocatorTest, ResetToNan) {
 }
 
 TEST(GPUDebugAllocatorTest, ResetToNanWithHeaderFooter) {
-  const tsl::PlatformDeviceId platform_device_id(0);
-  auto stream_exec = ExecutorForPlatformDeviceId(platform_device_id);
+  const PlatformGpuId platform_gpu_id(0);
   // NaN reset must be the outer-most allocator.
+  GPUMemAllocator* sub_allocator = new GPUMemAllocator(
+      GpuIdUtil::ExecutorForPlatformGpuId(platform_gpu_id).ValueOrDie(),
+      platform_gpu_id, false /*use_unified_memory*/, {}, {});
   GPUNanResetAllocator a(
-      new GPUBFCAllocator(absl::WrapUnique(new DeviceMemAllocator(
-                              stream_exec, platform_device_id,
-                              false /*use_unified_memory*/, {}, {})),
-                          1 << 30, "", {}),
-      platform_device_id);
+      new GPUDebugAllocator(new GPUBFCAllocator(sub_allocator, 1 << 30, ""),
+                            platform_gpu_id),
+      platform_gpu_id);
+  auto stream_exec =
+      GpuIdUtil::ExecutorForPlatformGpuId(platform_gpu_id).ValueOrDie();
 
   std::vector<float> cpu_array(1024);
   std::vector<float> cpu_array_result(1024);
@@ -236,26 +227,24 @@ TEST(GPUDebugAllocatorTest, ResetToNanWithHeaderFooter) {
 }
 
 TEST(GPUDebugAllocatorTest, TracksSizes) {
-  const tsl::PlatformDeviceId platform_device_id(0);
-  auto stream_exec = ExecutorForPlatformDeviceId(platform_device_id);
-  GPUDebugAllocator a(
-      new GPUBFCAllocator(absl::WrapUnique(new DeviceMemAllocator(
-                              stream_exec, platform_device_id,
-                              false /*use_unified_memory*/, {}, {})),
-                          1 << 30, "", {}),
-      platform_device_id);
+  const PlatformGpuId platform_gpu_id(0);
+  GPUMemAllocator* sub_allocator = new GPUMemAllocator(
+      GpuIdUtil::ExecutorForPlatformGpuId(platform_gpu_id).ValueOrDie(),
+      platform_gpu_id, false /*use_unified_memory*/, {}, {});
+  GPUDebugAllocator a(new GPUBFCAllocator(sub_allocator, 1 << 30, ""),
+                      platform_gpu_id);
   EXPECT_EQ(true, a.TracksAllocationSizes());
 }
 
 TEST(GPUDebugAllocatorTest, AllocatedVsRequested) {
-  const tsl::PlatformDeviceId platform_device_id(0);
-  auto stream_exec = ExecutorForPlatformDeviceId(platform_device_id);
-  GPUDebugAllocator a(
-      new GPUBFCAllocator(absl::WrapUnique(new DeviceMemAllocator(
-                              stream_exec, platform_device_id,
-                              false /*use_unified_memory*/, {}, {})),
-                          1 << 30, "", {}),
-      platform_device_id);
+  const PlatformGpuId platform_gpu_id(0);
+  GPUMemAllocator* sub_allocator = new GPUMemAllocator(
+      GpuIdUtil::ExecutorForPlatformGpuId(platform_gpu_id).ValueOrDie(),
+      platform_gpu_id, false /*use_unified_memory*/, {}, {});
+  GPUNanResetAllocator a(
+      new GPUDebugAllocator(new GPUBFCAllocator(sub_allocator, 1 << 30, ""),
+                            platform_gpu_id),
+      platform_gpu_id);
   float* t1 = TypedAllocator::Allocate<float>(&a, 1, {});
   EXPECT_EQ(4, a.RequestedSize(t1));
   EXPECT_EQ(256, a.AllocatedSize(t1));

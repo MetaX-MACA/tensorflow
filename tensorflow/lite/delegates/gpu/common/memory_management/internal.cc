@@ -15,20 +15,8 @@ limitations under the License.
 
 #include "tensorflow/lite/delegates/gpu/common/memory_management/internal.h"
 
-#include <algorithm>
-#include <cstddef>
-#include <vector>
-
-#include "tensorflow/lite/delegates/gpu/common/memory_management/types.h"
-#include "tensorflow/lite/delegates/gpu/common/types.h"
-
 namespace tflite {
 namespace gpu {
-
-bool CompareBySize(const TensorUsageWithIndex<size_t>& first,
-                   const TensorUsageWithIndex<size_t>& second) {
-  return first.usage_record->tensor_size > second.usage_record->tensor_size;
-}
 
 bool IsCoveringObject(const uint2& first_object, const uint2& second_object) {
   return first_object.x >= second_object.x && first_object.y >= second_object.y;
@@ -37,11 +25,6 @@ bool IsCoveringObject(const uint2& first_object, const uint2& second_object) {
 bool IsCoveringObject(const uint3& first_object, const uint3& second_object) {
   return first_object.x >= second_object.x &&
          first_object.y >= second_object.y && first_object.z >= second_object.z;
-}
-
-size_t AbsDiffInElements(const size_t first_size, const size_t second_size) {
-  return first_size >= second_size ? first_size - second_size
-                                   : second_size - first_size;
 }
 
 size_t AbsDiffInElements(const uint2& first_size, const uint2& second_size) {
@@ -79,7 +62,7 @@ std::vector<TaskProfile> CalculateTaskProfiles(
   // Records in each TaskProfile must be sorted in non-increasing order of
   // corresponding tensors sizes.
   for (auto& task_profile : task_profiles) {
-    std::stable_sort(task_profile.begin(), task_profile.end(), CompareBySize);
+    std::sort(task_profile.begin(), task_profile.end(), CompareBySize);
   }
   return task_profiles;
 }

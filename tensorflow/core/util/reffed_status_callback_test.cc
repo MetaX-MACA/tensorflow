@@ -18,12 +18,12 @@ limitations under the License.
 #include <atomic>
 
 #include "absl/strings/match.h"
+#include "tensorflow/core/lib/core/error_codes.pb.h"
 #include "tensorflow/core/lib/core/errors.h"
 #include "tensorflow/core/lib/core/notification.h"
 #include "tensorflow/core/lib/core/threadpool.h"
 #include "tensorflow/core/platform/env.h"
 #include "tensorflow/core/platform/test.h"
-#include "tensorflow/core/protobuf/error_codes.pb.h"
 
 namespace tensorflow {
 namespace {
@@ -44,7 +44,7 @@ TEST(TestReffedStatusCallback, CallsBackOK) {
 
 TEST(TestReffedStatusCallback, CallsBackFail) {
   bool called = false;
-  Status status = OkStatus();
+  Status status = Status::OK();
   auto done = [&called, &status](const Status& s) {
     called = true;
     status = s;
@@ -55,17 +55,16 @@ TEST(TestReffedStatusCallback, CallsBackFail) {
   EXPECT_FALSE(called);
   cb->Unref();
   EXPECT_TRUE(called);
-  // Should be one of the two given error codes.
-  EXPECT_THAT(status.code(),
-              ::testing::AnyOf(error::INTERNAL, error::INVALID_ARGUMENT));
+  // Equal to the first error.
+  EXPECT_EQ(status.code(), error::INTERNAL);
   // Both errors are reported.
-  EXPECT_TRUE(absl::StrContains(status.message(), "1"));
-  EXPECT_TRUE(absl::StrContains(status.message(), "2"));
+  EXPECT_TRUE(absl::StrContains(status.error_message(), "Internal: 1"));
+  EXPECT_TRUE(absl::StrContains(status.error_message(), "Invalid argument: 2"));
 }
 
 TEST(TestReffedStatusCallback, RefMulti) {
   int called = false;
-  Status status = OkStatus();
+  Status status = Status::OK();
   auto done = [&called, &status](const Status& s) {
     called = true;
     status = s;
@@ -81,8 +80,8 @@ TEST(TestReffedStatusCallback, RefMulti) {
   cb->Unref();  // Created by constructor.
   EXPECT_TRUE(called);
   // Both errors are reported.
-  EXPECT_TRUE(absl::StrContains(status.message(), "1"));
-  EXPECT_TRUE(absl::StrContains(status.message(), "2"));
+  EXPECT_TRUE(absl::StrContains(status.error_message(), "Internal: 1"));
+  EXPECT_TRUE(absl::StrContains(status.error_message(), "Internal: 2"));
 }
 
 TEST(TestReffedStatusCallback, MultiThreaded) {
@@ -114,7 +113,8 @@ TEST(TestReffedStatusCallback, MultiThreaded) {
 
   EXPECT_EQ(num_called.load(), 1);
   EXPECT_EQ(status.code(), error::INVALID_ARGUMENT);
-  EXPECT_TRUE(absl::StrContains(status.message(), "err"));
+  EXPECT_TRUE(
+      absl::StrContains(status.error_message(), "Invalid argument: err"));
 }
 
 }  // namespace

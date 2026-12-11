@@ -14,43 +14,39 @@
 # ==============================================================================
 """Experimental API for TensorFlow's "Eager" mode of execution."""
 
-from tensorflow.python import pywrap_tfe
+from __future__ import absolute_import
+from __future__ import division
+from __future__ import print_function
+
+from tensorflow.python import pywrap_tensorflow
 from tensorflow.python.framework import errors
-from tensorflow.python.platform import tf_logging as logging
 
 # Trace of execution and memory usage.
 _active_trace = None
 
 
-def _status_to_exception(status):
+def _status_to_exception(code, message):
   try:
-    error_class = errors.exception_type_from_error_code(status.code)
-    e = error_class(None, None, status.message, status.payloads)
-    logging.error_log("%s: %s" % (e.__class__.__name__, e))
-    return e
+    error_class = errors.exception_type_from_error_code(code)
+    return error_class(None, None, message)
   except KeyError:
-    e = errors.UnknownError(
-        None, None, status.message, status.code, status.payloads
-    )
-    logging.error_log("%s: %s" % (e.__class__.__name__, e))
-    return e
+    return errors.UnknownError(None, None, message, code)
 
 
 class _NotOkStatusException(Exception):
   """Exception class to handle not ok Status."""
 
-  def __init__(self, message, code, payloads):
+  def __init__(self, message, code):
     super(_NotOkStatusException, self).__init__()
     self.message = message
     self.code = code
-    self.payloads = payloads
 
   def __str__(self):
-    e = _status_to_exception(self)
+    e = _status_to_exception(self.code, self.message)
     return "%s: %s" % (e.__class__.__name__, e)
 
 
-pywrap_tfe.TFE_Py_RegisterExceptionClass(_NotOkStatusException)
+pywrap_tensorflow.TFE_Py_RegisterExceptionClass(_NotOkStatusException)
 
 
 class _FallbackException(Exception):
@@ -75,4 +71,4 @@ class _SymbolicException(Exception):
   pass
 
 
-pywrap_tfe.TFE_Py_RegisterFallbackExceptionClass(_FallbackException)
+pywrap_tensorflow.TFE_Py_RegisterFallbackExceptionClass(_FallbackException)

@@ -32,13 +32,13 @@ namespace toco {
   const auto concat_it = model->operators.begin() + op_index;
   auto* concat_op = concat_it->get();
   if (concat_op->type != OperatorType::kConcatenation) {
-    return ::tensorflow::OkStatus();
+    return ::tensorflow::Status::OK();
   }
   if (concat_op->inputs.size() != 1) {
-    return ::tensorflow::OkStatus();
+    return ::tensorflow::Status::OK();
   }
   *modified = RemoveTrivialPassthroughOp(this, model, op_index);
-  return ::tensorflow::OkStatus();
+  return ::tensorflow::Status::OK();
 }
 
 }  // namespace toco

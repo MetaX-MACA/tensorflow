@@ -16,102 +16,68 @@ limitations under the License.
 #include "tensorflow/compiler/xla/shape_util.h"
 
 #include <algorithm>
-#include <climits>
 #include <functional>
 #include <numeric>
-#include <optional>
-#include <ostream>
-#include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
-#include "absl/algorithm/container.h"
 #include "absl/container/inlined_vector.h"
-#include "absl/synchronization/blocking_counter.h"
+#include "absl/strings/ascii.h"
+#include "absl/strings/numbers.h"
+#include "absl/strings/str_cat.h"
+#include "absl/strings/str_join.h"
+#include "absl/strings/str_split.h"
+#include "absl/strings/string_view.h"
+#include "absl/strings/strip.h"
+#include "absl/types/optional.h"
 #include "tensorflow/compiler/xla/index_util.h"
 #include "tensorflow/compiler/xla/layout_util.h"
 #include "tensorflow/compiler/xla/overflow_util.h"
-#include "tensorflow/compiler/xla/permutation_util.h"
 #include "tensorflow/compiler/xla/primitive_util.h"
-#include "tensorflow/compiler/xla/printer.h"
 #include "tensorflow/compiler/xla/status_macros.h"
 #include "tensorflow/compiler/xla/types.h"
 #include "tensorflow/compiler/xla/util.h"
-#include "tensorflow/tsl/platform/threadpool.h"
+#include "tensorflow/core/lib/core/errors.h"
+#include "tensorflow/core/lib/gtl/iterator_range.h"
+#include "tensorflow/core/lib/hash/hash.h"
+#include "tensorflow/core/lib/strings/numbers.h"
+#include "tensorflow/core/platform/logging.h"
+#include "tensorflow/core/platform/protobuf.h"
+#include "tensorflow/core/platform/regexp.h"
 
 namespace xla {
 
+using absl::StrAppend;
 using absl::StrCat;
 
-namespace {
-// An array that is indexed by PrimitiveType, and returns
-// the size of each element of that primitive type, or 0
-// if the PrimitiveType is not a primitive type
-constexpr uint8_t primitive_byte_size[PrimitiveType_ARRAYSIZE] = {
-    0,                   // PRIMITIVE_TYPE_INVALID = 0,
-    sizeof(int8_t),      // PRED = 1
-    sizeof(int8_t),      // S8 = 2
-    sizeof(int16_t),     // S16 = 3
-    sizeof(int32_t),     // S32 = 4
-    sizeof(int64_t),     // S64 = 5
-    sizeof(uint8_t),     // U8 = 6
-    sizeof(uint16_t),    // U16 = 7
-    sizeof(uint32_t),    // U32 = 8
-    sizeof(uint64_t),    // U64 = 9
-    sizeof(float) / 2,   // F16 = 10
-    sizeof(float),       // F32 = 11
-    sizeof(double),      // F64 = 12
-    0,                   // TUPLE = 13
-    0,                   // OPAQUE_TYPE = 14
-    sizeof(complex64),   // C64 = 15
-    sizeof(float) / 2,   // BF16 = 16
-    0,                   // TOKEN = 17
-    sizeof(complex128),  // C128 = 18
-    sizeof(float) / 4,   // F8E5M2 = 19
-    sizeof(float) / 4,   // F8E4M3FN = 20
-    sizeof(int8_t),      // S4 = 21
-    sizeof(int8_t),      // U4 = 22
-};
-constexpr int64_t kAnnotationPrintInterval = 5;
+string ShapeIndex::ToString() const { return ShapeIndexView(*this).ToString(); }
 
-template <bool kPrintLayout>
-void PrintShape(Printer* printer, const Shape& shape) {
-  if constexpr (kPrintLayout) {
-    ShapeUtil::PrintHumanStringWithLayout(printer, shape);
-  } else {
-    ShapeUtil::PrintHumanString(printer, shape);
-  }
+string ShapeIndexView::ToString() const {
+  return StrCat("{", absl::StrJoin(indices_, ","), "}");
 }
 
-template <bool kPrintLayout>
-void PrintTupleShapes(Printer* printer, absl::Span<const Shape> tuple_shapes) {
-  if (ABSL_PREDICT_FALSE(tuple_shapes.empty())) {
-    printer->Append("()");
-    return;
-  }
-  printer->Append("(");
-  PrintShape<kPrintLayout>(printer, tuple_shapes[0]);
-  for (int64_t i = 1; i < tuple_shapes.size(); ++i) {
-    if (i % kAnnotationPrintInterval == 0) {
-      printer->Append(absl::StrFormat(", /*index=%lld*/", i));
-    } else {
-      printer->Append(", ");
-    }
-    PrintShape<kPrintLayout>(printer, tuple_shapes[i]);
-  }
-  printer->Append(")");
+bool ShapeIndexView::operator==(const ShapeIndexView& other) const {
+  return indices_ == other.indices_;
 }
 
-}  // namespace
-
-std::string ShapeIndex::ToString() const {
-  return StrCat("{", absl::StrJoin(*this, ","), "}");
+bool ShapeIndexView::operator!=(const ShapeIndexView& other) const {
+  return !(*this == other);
 }
 
 std::ostream& operator<<(std::ostream& out, const ShapeIndex& shape_index) {
   out << shape_index.ToString();
   return out;
+}
+
+std::ostream& operator<<(std::ostream& out, const ShapeIndexView& shape_index) {
+  out << shape_index.ToString();
+  return out;
+}
+
+bool ShapeIndexView::StartsWith(ShapeIndexView prefix) const {
+  return size() >= prefix.size() &&
+         indices_.subspan(0, prefix.size()) == prefix.indices_;
 }
 
 /* static */ bool ShapeUtil::IsArrayPrimitiveType(
@@ -123,55 +89,32 @@ namespace {
 // Constructs and returns the new shape with the given minor_to_major order in
 // its Layout.
 StatusOr<Shape> MakeShapeWithLayoutInternal(
-    PrimitiveType element_type, absl::Span<const int64_t> dimensions,
-    absl::Span<const int64_t> minor_to_major,
-    absl::Span<const DimLevelType> dim_level_types,
-    absl::Span<const bool> dim_unique, absl::Span<const bool> dim_ordered,
-    absl::Span<const Tile> tiles, PrimitiveType index_primitive_type,
-    PrimitiveType pointer_primitive_type, int64_t memory_space,
-    std::optional<Shape> physical_shape) {
+    PrimitiveType element_type, absl::Span<const int64> dimensions,
+    absl::Span<const int64> minor_to_major, absl::Span<const Tile> tiles,
+    int64 element_size_in_bits, int64 memory_space) {
   if (dimensions.size() != minor_to_major.size()) {
     return InvalidArgument("Dimensions size is %ld, but layout size is %ld.",
                            dimensions.size(), minor_to_major.size());
   }
-  if (element_type == OPAQUE_TYPE || element_type == TUPLE ||
-      element_type == TOKEN) {
+  if (element_type == OPAQUE_TYPE || element_type == TUPLE) {
     return InvalidArgument("Unsupported element type: %s",
                            PrimitiveType_Name(element_type));
   }
   TF_ASSIGN_OR_RETURN(Shape shape,
                       ShapeUtil::MakeValidatedShape(element_type, dimensions));
+  if (element_size_in_bits ==
+      ShapeUtil::ByteSizeOfPrimitiveType(element_type) * 8) {
+    // Only set element_size_in_bits if it's different from the default value.
+    element_size_in_bits = 0;
+  }
   *shape.mutable_layout() = LayoutUtil::MakeLayout(
-      minor_to_major, dim_level_types, dim_unique, dim_ordered, tiles,
-      index_primitive_type, pointer_primitive_type, memory_space,
-      std::move(physical_shape));
+      minor_to_major, tiles, element_size_in_bits, memory_space);
+  if (!shape.has_layout()) {
+    return InvalidArgument("Shape has no layout.");
+  }
   TF_RETURN_IF_ERROR(ShapeUtil::ValidateShape(shape));
   return shape;
 }
-
-template <typename T>
-const T& Deref(const T* ptr) {
-  DCHECK(ptr != nullptr);
-  return *ptr;
-}
-
-template <typename T>
-const T& Deref(const T& ref) {
-  return ref;
-}
-
-template <typename ShapePtrOrRef>
-Shape MakeTupleShapeImpl(absl::Span<ShapePtrOrRef> shapes) {
-  Shape result;
-  result.set_element_type(TUPLE);
-  result.mutable_tuple_shapes()->reserve(shapes.size());
-  for (const auto& shape : shapes) {
-    ShapeUtil::AppendShapeToTuple(Deref(shape), &result);
-  }
-  TF_DCHECK_OK(ShapeUtil::ValidateShapeWithOptionalLayout(result));
-  return result;
-}
-
 }  // namespace
 
 /* static */ bool ShapeUtil::Equal(const Shape& lhs, const Shape& rhs) {
@@ -180,17 +123,6 @@ Shape MakeTupleShapeImpl(absl::Span<ShapePtrOrRef> shapes) {
   if (!equal && VLOG_IS_ON(3)) {
     VLOG(3) << "ShapeUtil::Equal differ: lhs = " << lhs.ShortDebugString()
             << ", rhs = " << rhs.ShortDebugString();
-  }
-
-  return equal;
-}
-
-/* static */ bool ShapeUtil::EqualIgnoringElementType(const Shape& lhs,
-                                                      const Shape& rhs) {
-  bool equal = Shape::Equal().IgnoreElementType()(lhs, rhs);
-  if (!equal && VLOG_IS_ON(3)) {
-    VLOG(3) << "ShapeUtil::EqualIgnoringElementType differ: lhs = "
-            << lhs.ShortDebugString() << ", rhs = " << rhs.ShortDebugString();
   }
 
   return equal;
@@ -207,63 +139,15 @@ Shape MakeTupleShapeImpl(absl::Span<ShapePtrOrRef> shapes) {
   return equal;
 }
 
-/* static */ bool ShapeUtil::EqualStructure(const Shape& lhs,
-                                            const Shape& rhs) {
-  bool equal = true;
-  ForEachSubshape(lhs, [&](const Shape& /*subshape*/, const ShapeIndex& index) {
-    equal &= IndexIsValid(rhs, index);
-  });
-  ForEachSubshape(rhs, [&](const Shape& /*subshape*/, const ShapeIndex& index) {
-    equal &= IndexIsValid(lhs, index);
-  });
-
-  return equal;
-}
-
-/* static */ int64_t ShapeUtil::TrueRank(const Shape& shape) {
-  int64_t accum = 0;
-  for (int64_t dimension : shape.dimensions()) {
+/* static */ int64 ShapeUtil::TrueRank(const Shape& shape) {
+  int64 accum = 0;
+  for (int64 dimension : shape.dimensions()) {
     // We do not count zero dimensions.
     if (dimension != 1) {
       accum += 1;
     }
   }
   return accum;
-}
-
-/* static */ bool ShapeUtil::FillNewShape(PrimitiveType element_type,
-                                          absl::Span<const int64_t> dimensions,
-                                          Shape* shape) {
-  const int eint = static_cast<int>(element_type);
-  int64_t dense_shape_size = ((eint >= 0 && eint < PrimitiveType_ARRAYSIZE)
-                                  ? primitive_byte_size[eint]
-                                  : 0);  // Out of range: force a failure
-  if (dense_shape_size <= 0) {
-    return false;
-  }
-
-  // Verify that array-based lookup is consistent with public API.
-  DCHECK_EQ(dense_shape_size, ByteSizeOfPrimitiveType(element_type))
-      << element_type;
-
-  shape->set_element_type(element_type);
-  const int ndims = dimensions.size();
-  auto layout = shape->mutable_layout();
-  auto* minor_to_major = layout->mutable_minor_to_major();
-  for (int i = 0; i < ndims; i++) {
-    const int64_t d = dimensions[i];
-    if (d < 0) {
-      return false;
-    }
-    dense_shape_size = MultiplyWithoutOverflow(dense_shape_size, d);
-    if (dense_shape_size < 0) {
-      return false;
-    }
-
-    shape->add_dimensions(d);
-    minor_to_major->push_back(ndims - 1 - i);
-  }
-  return true;
 }
 
 /* static */ ProgramShape ShapeUtil::MakeProgramShape(
@@ -277,181 +161,99 @@ Shape MakeTupleShapeImpl(absl::Span<ShapePtrOrRef> shapes) {
 }
 
 /* static */ Shape ShapeUtil::MakeShape(PrimitiveType element_type,
-                                        absl::Span<const int64_t> dimensions) {
-  Shape shape;
-  CHECK(FillNewShape(element_type, dimensions, &shape));
-  return shape;
-}
-
-/* static */ Shape ShapeUtil::MakeScalarShape(PrimitiveType element_type) {
-  return MakeShape(element_type, {});
+                                        absl::Span<const int64> dimensions) {
+  return MakeValidatedShape(element_type, dimensions).ValueOrDie();
 }
 
 /* static */ Shape ShapeUtil::MakeShape(
-    PrimitiveType element_type, absl::Span<const int64_t> dimensions,
+    PrimitiveType element_type, absl::Span<const int64> dimensions,
     const std::vector<bool>& dynamic_dimensions) {
   return MakeValidatedShape(element_type, dimensions, dynamic_dimensions)
-      .value();
-}
-
-/* static */ Shape ShapeUtil::MakeShapeWithStaticDimensions(
-    const Shape& shape) {
-  Shape output = shape;
-  output.clear_dynamic_dimensions();
-  return output;
+      .ValueOrDie();
 }
 
 /* static */ StatusOr<Shape> ShapeUtil::MakeValidatedShape(
-    PrimitiveType element_type, absl::Span<const int64_t> dimensions) {
-  Shape shape;
-  if (!FillNewShape(element_type, dimensions, &shape)) {
-    return InvalidArgument("invalid shape type=%d, dims=[%s]",
-                           static_cast<int>(element_type),
-                           absl::StrJoin(dimensions, ","));
-  }
-  return shape;
+    PrimitiveType element_type, absl::Span<const int64> dimensions) {
+  CHECK(IsArrayPrimitiveType(element_type)) << element_type;
+  Shape result;
+  TF_RETURN_IF_ERROR(PopulateShape(element_type, dimensions, &result));
+  return result;
 }
 
 /* static */ StatusOr<Shape> ShapeUtil::MakeValidatedShape(
-    PrimitiveType element_type, absl::Span<const int64_t> dimensions,
+    PrimitiveType element_type, absl::Span<const int64> dimensions,
     const std::vector<bool>& dynamic_dimensions) {
-  if (dynamic_dimensions.size() != dimensions.size()) {
-    return InvalidArgument(
-        "dynamic dimensions size %d did not match number of dimensions %d",
-        dynamic_dimensions.size(), dimensions.size());
-  }
-
-  Shape shape;
-  if (!FillNewShape(element_type, dimensions, &shape)) {
-    return InvalidArgument("invalid shape type=%d, dims=[%s]",
-                           static_cast<int>(element_type),
-                           absl::StrJoin(dimensions, ","));
-  }
-  for (int i = 0, n = dimensions.size(); i < n; i++) {
+  TF_ASSIGN_OR_RETURN(Shape shape,
+                      MakeValidatedShape(element_type, dimensions));
+  for (int i = 0; i < dynamic_dimensions.size(); ++i) {
     shape.set_dynamic_dimension(i, dynamic_dimensions[i]);
   }
   return shape;
 }
 
-/* static */ Shape ShapeUtil::MakeShapeWithDenseLayout(
-    PrimitiveType element_type, absl::Span<const int64_t> dimensions,
-    absl::Span<const int64_t> minor_to_major, absl::Span<const Tile> tiles,
-    int64_t memory_space) {
-  auto ret = MakeShapeWithLayoutInternal(
-      element_type, dimensions, minor_to_major, /*dim_level_types=*/{},
-      /*dim_unique=*/{}, /*dim_ordered=*/{}, tiles,
-      /*index_primitive_type=*/PRIMITIVE_TYPE_INVALID,
-      /*pointer_primitive_type=*/PRIMITIVE_TYPE_INVALID, memory_space,
-      /*physical_shape=*/std::nullopt);
-  if (!ret.ok()) LOG(ERROR) << ret.status();
-  return ret.value();
-}
-
-/* static */ Shape ShapeUtil::MakeShapeWithSparseLayout(
-    PrimitiveType element_type, absl::Span<const int64_t> dimensions,
-    absl::Span<const int64_t> minor_to_major,
-    absl::Span<const DimLevelType> dim_level_types,
-    absl::Span<const bool> dim_unique, absl::Span<const bool> dim_ordered,
-    PrimitiveType index_primitive_type, PrimitiveType pointer_primitive_type,
-    int64_t memory_space, std::optional<Shape> physical_shape) {
-  auto ret = MakeShapeWithLayoutInternal(
-      element_type, dimensions, minor_to_major, dim_level_types, dim_unique,
-      dim_ordered, /*tiles=*/{}, index_primitive_type, pointer_primitive_type,
-      memory_space, std::move(physical_shape));
-  if (!ret.ok()) LOG(ERROR) << ret.status();
-  return ret.value();
-}
-
-/* static */ Shape ShapeUtil::MoveDimToMajor(const Shape& shape, int64_t dim) {
-  if (shape.IsTuple()) {
-    std::vector<Shape> result_shapes;
-    result_shapes.reserve(shape.tuple_shapes_size());
-    for (const Shape& s : shape.tuple_shapes()) {
-      result_shapes.push_back(MoveDimToMajor(s, dim));
-    }
-    return ShapeUtil::MakeTupleShape(result_shapes);
-  }
-
-  Shape ret = shape;
-  if (!ret.has_layout()) {
-    LayoutUtil::SetToDefaultLayout(&ret);
-  }
-  *ret.mutable_layout() = LayoutUtil::MoveDimToMajor(ret.layout(), dim);
-  DimensionVector minor_to_major;
-  for (int64_t d : LayoutUtil::MinorToMajor(ret)) {
-    if (d != dim) {
-      minor_to_major.push_back(d);
-    }
-  }
-  minor_to_major.push_back(dim);
-  *ret.mutable_layout() = LayoutUtil::MakeLayout(minor_to_major);
-  return ret;
+/* static */ Shape ShapeUtil::MakeShapeWithLayout(
+    PrimitiveType element_type, absl::Span<const int64> dimensions,
+    absl::Span<const int64> minor_to_major, absl::Span<const Tile> tiles,
+    int64 element_size_in_bits, int64 memory_space) {
+  return MakeShapeWithLayoutInternal(element_type, dimensions, minor_to_major,
+                                     tiles, element_size_in_bits, memory_space)
+      .ValueOrDie();
 }
 
 /* static */ Shape ShapeUtil::MakeShapeWithDescendingLayout(
-    PrimitiveType element_type, absl::Span<const int64_t> dimensions) {
-  std::vector<int64_t> layout(dimensions.size());
-  std::iota(layout.rbegin(), layout.rend(), static_cast<int64_t>(0));
-  return MakeShapeWithDenseLayout(element_type, dimensions, layout);
+    PrimitiveType element_type, absl::Span<const int64> dimensions) {
+  std::vector<int64> layout(dimensions.size());
+  std::iota(layout.rbegin(), layout.rend(), static_cast<int64>(0));
+  return MakeShapeWithLayout(element_type, dimensions, layout);
+}
+
+/* static */ Shape ShapeUtil::MakeShapeWithSparseLayout(
+    PrimitiveType element_type, absl::Span<const int64> dimensions,
+    int64 max_sparse_elements) {
+  CHECK(IsArrayPrimitiveType(element_type));
+  Shape shape = ShapeUtil::MakeShape(element_type, dimensions);
+  *shape.mutable_layout() = LayoutUtil::MakeSparseLayout(max_sparse_elements);
+  TF_DCHECK_OK(ShapeUtil::ValidateShape(shape));
+  return shape;
 }
 
 /* static */ Shape
 ShapeUtil::MakeShapeWithDescendingLayoutAndSamePhysicalLayout(
     const Shape& shape) {
-  std::vector<int64_t> dims(shape.dimensions_size());
+  std::vector<int64> dims(shape.dimensions_size());
   for (int i = 0; i < shape.dimensions_size(); ++i) {
-    int dim = i;
-    if (shape.has_layout()) {
-      dim = LayoutUtil::Major(shape.layout(), dim);
-    }
-    dims[i] = shape.dimensions(dim);
+    dims[i] = shape.dimensions(LayoutUtil::Major(shape.layout(), i));
   }
   Shape new_shape = MakeShapeWithDescendingLayout(shape.element_type(), dims);
   // Since the physical layout is kept the same, the tiles and element size are
   // the same also.
-  if (shape.has_layout()) {
-    new_shape.mutable_layout()->mutable_tiles()->assign(
-        shape.layout().tiles().begin(), shape.layout().tiles().end());
-  }
-  for (int i = 0; i < shape.dimensions_size(); ++i) {
-    new_shape.set_dynamic_dimension(i, shape.is_dynamic_dimension(i));
-  }
+  *new_shape.mutable_layout()->mutable_tiles() = shape.layout().tiles();
+  new_shape.mutable_layout()->set_element_size_in_bits(
+      shape.layout().element_size_in_bits());
   return new_shape;
 }
 
-/* static */ Status ShapeUtil::PopulateShape(
-    PrimitiveType element_type, absl::Span<const int64_t> dimensions,
-    Shape* shape) {
+/* static */ Status ShapeUtil::PopulateShape(PrimitiveType element_type,
+                                             absl::Span<const int64> dimensions,
+                                             Shape* shape) {
   shape->Clear();
   shape->set_element_type(element_type);
-  for (int64_t dimension : dimensions) {
+  for (int64 dimension : dimensions) {
     shape->add_dimensions(dimension);
   }
   LayoutUtil::SetToDefaultLayout(shape);
   return ValidateShape(*shape);
 }
 
-/* static */ Shape ShapeUtil::MakeStaticShape(const Shape& original) {
-  Shape result = original;
-  result.clear_dynamic_dimensions();
-  return result;
-}
-
 /* static */ Shape ShapeUtil::MakeTupleShape(absl::Span<const Shape> shapes) {
-  return MakeTupleShapeImpl(shapes);
-}
-
-/* static */ Shape ShapeUtil::MakeTupleShapeWithPtrs(
-    absl::Span<const Shape* const> shapes) {
-  return MakeTupleShapeImpl(shapes);
-}
-
-/* static */ Shape ShapeUtil::MakeMaybeTupleShape(
-    absl::Span<const Shape> shapes) {
-  if (shapes.size() == 1) {
-    return shapes[0];
+  Shape result;
+  result.set_element_type(TUPLE);
+  result.mutable_tuple_shapes()->reserve(shapes.size());
+  for (const auto& shape : shapes) {
+    AppendShapeToTuple(shape, &result);
   }
-  return MakeTupleShape(shapes);
+  TF_DCHECK_OK(ValidateShapeWithOptionalLayout(result));
+  return result;
 }
 
 /* static */ Shape ShapeUtil::MakeOpaqueShape() {
@@ -474,77 +276,11 @@ ShapeUtil::MakeShapeWithDescendingLayoutAndSamePhysicalLayout(
   *tuple_shape->add_tuple_shapes() = shape;
 }
 
-/* static */ void ShapeUtil::UpdateTupleShape(const Shape& shape, int64_t index,
-                                              Shape* tuple_shape) {
-  CHECK(index < tuple_shape->tuple_shapes_size());
-  *tuple_shape->mutable_tuple_shapes(index) = shape;
-}
-
-/* static */ void ShapeUtil::UpdateDynamicDimension(Shape* shape,
-                                                    ShapeIndexView index,
-                                                    int64_t dim,
-                                                    bool is_dynamic) {
-  if (index.empty()) {
-    CHECK(!shape->IsTuple());
-    shape->set_dynamic_dimension(dim, is_dynamic);
-    return;
-  }
-
-  UpdateDynamicDimension(shape->mutable_tuple_shapes(index.front()),
-                         index.subspan(1), dim, is_dynamic);
-}
-
 /* static */ void ShapeUtil::AppendMajorDimension(int bound, Shape* shape) {
   CHECK(LayoutUtil::IsDenseArray(*shape));
-  if (shape->has_layout()) {
-    shape->mutable_layout()->add_minor_to_major(shape->rank());
-  }
+  shape->mutable_layout()->add_minor_to_major(shape->rank());
   shape->add_dimensions(bound);
   TF_DCHECK_OK(ValidateShape(*shape));
-}
-
-/* static */ void ShapeUtil::AppendMinorDimension(int bound, Shape* shape) {
-  CHECK(LayoutUtil::IsDenseArray(*shape));
-
-  if (shape->has_layout()) {
-    // Bump up all values in the layout by one.
-    for (int dim_idx = 0; dim_idx < shape->layout().minor_to_major_size();
-         dim_idx++) {
-      int layout_idx = shape->layout().minor_to_major(dim_idx);
-      shape->mutable_layout()->set_minor_to_major(dim_idx, layout_idx + 1);
-    }
-    // Then we can safely add zero.
-    shape->mutable_layout()->add_minor_to_major(0);
-  }
-  shape->add_dimensions(bound);
-  TF_DCHECK_OK(ValidateShape(*shape));
-}
-
-/* static */ void ShapeUtil::CopyDynamicDimensions(Shape* to,
-                                                   const Shape& from) {
-  CHECK_EQ(to->rank(), from.rank());
-  for (int64_t i = 0; i < from.rank(); ++i) {
-    to->set_dynamic_dimension(i, from.is_dynamic_dimension(i));
-  }
-  TF_DCHECK_OK(ValidateShape(*to));
-}
-
-/* static */ bool ShapeUtil::IsEffectivelyMostMajorDimension(
-    const Shape& shape, int64_t dimension) {
-  // Check if the dimension is most major as returned by LayoutUtil::Major(0).
-  // If not, and the most major dimension's size is 1, then we can repeat the
-  // same check for next most major dimension as returned by
-  // LayoutUtil::Major(1) and so on.
-  for (int64_t i = 0; i < shape.dimensions_size(); ++i) {
-    int64_t major_dimension = LayoutUtil::Major(shape.layout(), i);
-    if (major_dimension == dimension) {
-      return true;
-    }
-    if (shape.dimensions(major_dimension) != 1) {
-      return false;
-    }
-  }
-  return false;
 }
 
 /* static */ bool ShapeUtil::ElementIsIntegral(const Shape& shape) {
@@ -552,7 +288,7 @@ ShapeUtil::MakeShapeWithDescendingLayoutAndSamePhysicalLayout(
 }
 
 /* static */ bool ShapeUtil::ElementIsIntegralWithBits(const Shape& shape,
-                                                       int32_t bits) {
+                                                       int32 bits) {
   return ElementIsIntegral(shape) && ElementHasBitWidth(shape, bits);
 }
 
@@ -565,13 +301,10 @@ ShapeUtil::MakeShapeWithDescendingLayoutAndSamePhysicalLayout(
 
 /* static */ bool ShapeUtil::ElementIsSigned(const Shape& shape) {
   switch (shape.element_type()) {
-    case S4:
     case S8:
     case S16:
     case S32:
     case S64:
-    case F8E5M2:
-    case F8E4M3FN:
     case F16:
     case BF16:
     case F32:
@@ -579,7 +312,6 @@ ShapeUtil::MakeShapeWithDescendingLayoutAndSamePhysicalLayout(
       return true;
 
     case PRED:
-    case U4:
     case U8:
     case U16:
     case U32:
@@ -611,34 +343,35 @@ ShapeUtil::MakeShapeWithDescendingLayoutAndSamePhysicalLayout(
 }
 
 /* static */ bool ShapeUtil::IsEmptyTuple(const Shape& shape) {
-  return shape.IsTuple() && shape.tuple_shapes().empty();
+  return shape.IsTuple() && TupleElementCount(shape) == 0;
 }
 
-/* static */ int64_t ShapeUtil::TupleElementCount(const Shape& shape) {
+/* static */ int64 ShapeUtil::TupleElementCount(const Shape& shape) {
   CHECK(shape.IsTuple()) << HumanString(shape);
   return shape.tuple_shapes_size();
 }
 
 /* static */ const Shape& ShapeUtil::GetTupleElementShape(const Shape& shape,
-                                                          int64_t index) {
+                                                          int64 index) {
+  CHECK(shape.IsTuple());
   CHECK_GT(TupleElementCount(shape), index);
   TF_DCHECK_OK(ValidateShapeWithOptionalLayout(shape.tuple_shapes(index)));
   return shape.tuple_shapes(index);
 }
 
-/* static */ int64_t ShapeUtil::SubshapeCount(const Shape& shape) {
-  int64_t n = 0;
+/* static */ int64 ShapeUtil::SubshapeCount(const Shape& shape) {
+  int64 n = 0;
   ForEachSubshape(shape, [&](const Shape& literal_subshape,
                              const ShapeIndex& index) { ++n; });
   return n;
 }
 
-/* static */ Shape ShapeUtil::SliceTuple(const Shape& tuple, int64_t start,
-                                         int64_t limit) {
+/* static */ Shape ShapeUtil::SliceTuple(const Shape& tuple, int64 start,
+                                         int64 limit) {
   TF_DCHECK_OK(ValidateShapeWithOptionalLayout(tuple));
   CHECK(tuple.IsTuple());
-  CHECK_LE(start, tuple.tuple_shapes_size());
-  CHECK_LE(limit, tuple.tuple_shapes_size());
+  CHECK_LE(start, TupleElementCount(tuple));
+  CHECK_LE(limit, TupleElementCount(tuple));
 
   std::vector<Shape> new_elements(tuple.tuple_shapes().begin() + start,
                                   tuple.tuple_shapes().begin() + limit);
@@ -653,12 +386,23 @@ ShapeUtil::MakeShapeWithDescendingLayoutAndSamePhysicalLayout(
                                               complex_shape.element_type()));
 }
 
-/* static */ int64_t ShapeUtil::ElementsInRecursive(const Shape& shape) {
+/* static */ int64 ShapeUtil::ElementsIn(const Shape& shape) {
+  DCHECK(shape.IsArray()) << ShapeUtil::HumanString(shape);
+  DCHECK_EQ(shape.dimensions_size(), shape.rank());
+  if (shape.dimensions().size() == 1) {
+    return shape.dimensions()[0];
+  }
+  return std::accumulate<decltype(shape.dimensions().begin()), int64>(
+      shape.dimensions().begin(), shape.dimensions().end(), 1LL,
+      std::multiplies<int64>());
+}
+
+/* static */ int64 ShapeUtil::ElementsInRecursive(const Shape& shape) {
   CHECK(shape.IsArray() || shape.IsTuple());
   if (shape.IsArray()) {
     return ElementsIn(shape);
   }
-  int64_t count = 0;
+  int64 count = 0;
   for (const Shape& element_shape : shape.tuple_shapes()) {
     count += ElementsInRecursive(element_shape);
   }
@@ -679,8 +423,7 @@ ShapeUtil::MakeShapeWithDescendingLayoutAndSamePhysicalLayout(
 }
 
 /* static */ bool ShapeUtil::IsZeroElementArray(const Shape& shape) {
-  return shape.IsArray() &&
-         absl::c_any_of(shape.dimensions(), [](int64_t d) { return d == 0; });
+  return shape.IsArray() && ElementsIn(shape) == 0;
 }
 
 /* static */ bool ShapeUtil::IsScalarWithElementType(
@@ -688,93 +431,71 @@ ShapeUtil::MakeShapeWithDescendingLayoutAndSamePhysicalLayout(
   return IsScalar(shape) && shape.element_type() == element_type;
 }
 
-/* static */ void ShapeUtil::PrintHumanString(xla::Printer* printer,
-                                              const Shape& shape) {
+/* static */ string ShapeUtil::HumanString(const Shape& shape) {
   if (shape.IsTuple()) {
-    PrintTupleShapes</*kPrintLayout=*/false>(printer, shape.tuple_shapes());
-    return;
-  }
-  printer->Append(
-      primitive_util::LowercasePrimitiveTypeName(shape.element_type()));
-  if (shape.dimensions().empty()) {
-    printer->Append("[]");
-    return;
-  }
-  printer->Append("[");
-  auto print_one = [&](int i) {
-    if (shape.is_dynamic_dimension(i)) {
-      printer->Append("<=");
+    string text = "(";
+    const char* prefix = "";
+    for (const Shape& elem_shape : shape.tuple_shapes()) {
+      StrAppend(&text, prefix, HumanString(elem_shape));
+      prefix = ", ";
     }
-    printer->Append(shape.dimensions(i));
-  };
-  print_one(0);
-  for (int i = 1, n = shape.dimensions_size(); i < n; ++i) {
-    printer->Append(",");
-    print_one(i);
+    text += ")";
+    return text;
   }
-  printer->Append("]");
+  std::vector<string> dim_elements;
+  for (int i = 0; i < shape.dimensions_size(); ++i) {
+    if (shape.is_dynamic_dimension(i)) {
+      dim_elements.push_back(StrCat("<=", shape.dimensions(i)));
+    } else {
+      dim_elements.push_back(StrCat(shape.dimensions(i)));
+    }
+  }
+  return StrCat(
+      primitive_util::LowercasePrimitiveTypeName(shape.element_type()), "[",
+      absl::StrJoin(dim_elements, ","), "]");
 }
 
-/* static */ void ShapeUtil::PrintHumanStringWithLayout(xla::Printer* printer,
-                                                        const Shape& shape) {
+/* static */ string ShapeUtil::HumanStringWithLayout(const Shape& shape) {
   if (shape.IsTuple()) {
-    PrintTupleShapes</*kPrintLayout=*/true>(printer, shape.tuple_shapes());
-    return;
+    string text = "(";
+    const char* prefix = "";
+    for (const Shape& elem_shape : shape.tuple_shapes()) {
+      StrAppend(&text, prefix, HumanStringWithLayout(elem_shape));
+      prefix = ", ";
+    }
+    text += ")";
+    return text;
   }
-  PrintHumanString(printer, shape);
-  if (!shape.has_layout()) return;
+  string result = StrCat(
+      primitive_util::LowercasePrimitiveTypeName(shape.element_type()), "[");
+  for (int i = 0; i < shape.dimensions().size(); i++) {
+    StrAppend(&result, (i > 0) ? "," : "",
+              shape.is_dynamic_dimension(i) ? "<=" : "", shape.dimensions(i));
+  }
+  result += "]";
   if (IsScalar(shape)) {
-    std::string layout_str = LayoutUtil::HumanString(shape.layout());
+    string layout_str = LayoutUtil::HumanString(shape.layout());
     // Don't print "{}" as layout for scalars.
     if (layout_str != "{}") {
-      printer->Append(layout_str);
+      StrAppend(&result, layout_str);
     }
-  } else if (shape.IsArray()) {
-    LayoutUtil::PrintHumanString(printer, shape.layout());
+  } else if (shape.IsArray() && LayoutUtil::HasLayout(shape)) {
+    StrAppend(&result, LayoutUtil::HumanString(shape.layout()));
   }
+  return result;
 }
 
-/* static */ void ShapeUtil::PrintHumanString(
-    xla::Printer* printer, const ProgramShape& program_shape) {
-  printer->Append("(");
-  const auto& shape_parameters = program_shape.parameters();
-  if (!shape_parameters.empty()) {
-    auto print_one = [&](int i) {
-      if (i < program_shape.parameter_names_size()) {
-        printer->Append(program_shape.parameter_names(i));
-      } else {
-        printer->Append("(unknown)");
-      }
-      printer->Append(": ");
-      PrintHumanString(printer, shape_parameters[i]);
-    };
-    print_one(0);
-    for (int i = 1; i < shape_parameters.size(); ++i) {
-      printer->Append(", ");
-      print_one(i);
-    }
+/* static */ string ShapeUtil::HumanString(const ProgramShape& program_shape) {
+  std::vector<string> parameters;
+  for (auto& shape : program_shape.parameters()) {
+    const int i = parameters.size();
+    parameters.push_back(StrCat(i < program_shape.parameter_names_size()
+                                    ? program_shape.parameter_names(i)
+                                    : "(unknown)",
+                                ": ", HumanString(shape)));
   }
-  printer->Append(") -> ");
-  PrintHumanString(printer, program_shape.result());
-}
-
-/* static */ std::string ShapeUtil::HumanString(const Shape& shape) {
-  StringPrinter printer;
-  PrintHumanString(&printer, shape);
-  return std::move(printer).ToString();
-}
-
-/* static */ std::string ShapeUtil::HumanStringWithLayout(const Shape& shape) {
-  StringPrinter printer;
-  PrintHumanStringWithLayout(&printer, shape);
-  return std::move(printer).ToString();
-}
-
-/* static */ std::string ShapeUtil::HumanString(
-    const ProgramShape& program_shape) {
-  StringPrinter printer;
-  PrintHumanString(&printer, program_shape);
-  return std::move(printer).ToString();
+  return StrCat("(", absl::StrJoin(parameters, ", "), ") -> ",
+                HumanString(program_shape.result()));
 }
 
 /* static */ bool ShapeUtil::SameDimensions(const Shape& lhs,
@@ -784,48 +505,27 @@ ShapeUtil::MakeShapeWithDescendingLayoutAndSamePhysicalLayout(
   return absl::c_equal(lhs.dimensions(), rhs.dimensions());
 }
 
-/* static */ bool ShapeUtil::SameRank(const Shape& lhs, const Shape& rhs) {
-  CHECK(lhs.IsArray());
-  CHECK(rhs.IsArray());
-  return lhs.rank() == rhs.rank();
-}
-
 /* static */ bool ShapeUtil::Compatible(const Shape& lhs, const Shape& rhs) {
-  return Shape::Equal().IgnoreDynamicDimension().IgnoreLayout()(lhs, rhs);
+  return Shape::Equal().IgnoreLayout()(lhs, rhs);
 }
 
 /* static */ bool ShapeUtil::CompatibleIgnoringElementType(const Shape& lhs,
                                                            const Shape& rhs) {
-  return Shape::Equal()
-      .IgnoreDynamicDimension()
-      .IgnoreElementType()
-      .IgnoreLayout()(lhs, rhs);
-}
-
-/* static */ bool ShapeUtil::CompatibleKind(const Shape& lhs,
-                                            const Shape& rhs) {
-  return Shape::Equal()
-      .IgnoreElementType()
-      .IgnoreLayout()
-      .IgnoreDimensions()
-      .IgnoreDynamicDimension()(lhs, rhs);
+  return Shape::Equal().IgnoreElementType().IgnoreLayout()(lhs, rhs);
 }
 
 /* static */ bool ShapeUtil::CompatibleIgnoringFpPrecision(const Shape& lhs,
                                                            const Shape& rhs) {
-  return Shape::Equal()
-      .IgnoreDynamicDimension()
-      .IgnoreFpPrecision()
-      .IgnoreLayout()(lhs, rhs);
+  return Shape::Equal().IgnoreFpPrecision().IgnoreLayout()(lhs, rhs);
 }
 
-/* static */ int64_t ShapeUtil::GetDimension(const Shape& shape,
-                                             int64_t dimension_number) {
+/* static */ int64 ShapeUtil::GetDimension(const Shape& shape,
+                                           int64 dimension_number) {
   return shape.dimensions(GetDimensionNumber(shape, dimension_number));
 }
 
-/* static */ int64_t ShapeUtil::GetDimensionNumber(const Shape& shape,
-                                                   int64_t dimension_number) {
+/* static */ int64 ShapeUtil::GetDimensionNumber(const Shape& shape,
+                                                 int64 dimension_number) {
   if (dimension_number < 0) {
     dimension_number += shape.rank();
   }
@@ -833,18 +533,62 @@ ShapeUtil::MakeShapeWithDescendingLayoutAndSamePhysicalLayout(
   return dimension_number;
 }
 
-/* static */ int64_t ShapeUtil::ByteSizeOfPrimitiveType(
+/* static */ int64 ShapeUtil::ByteSizeOfPrimitiveType(
     PrimitiveType primitive_type) {
-  return primitive_util::ByteWidth(primitive_type);
+  switch (primitive_type) {
+    case PRED:
+      return sizeof(int8);
+    case S8:
+      return sizeof(int8);
+    case S16:
+      return sizeof(int16);
+    case S32:
+      return sizeof(int32);
+    case S64:
+      return sizeof(int64);
+    case U8:
+      return sizeof(uint8);
+    case U16:
+      return sizeof(uint16);
+    case U32:
+      return sizeof(uint32);
+    case U64:
+      return sizeof(uint64);
+    case BF16:
+      return sizeof(float) / 2;
+    case F16:
+      return sizeof(float) / 2;
+    case F32:
+      return sizeof(float);
+    case F64:
+      return sizeof(double);
+    case C64:
+      return sizeof(complex64);
+    case C128:
+      return sizeof(complex128);
+    case TOKEN:
+      // Tokens require no space.
+      return 0;
+    case TUPLE:
+    case OPAQUE_TYPE:
+      LOG(FATAL) << PrimitiveType_Name(primitive_type)
+                 << " primitive type has no definitive size";
+    default:
+      LOG(FATAL) << "Unhandled primitive type " << primitive_type;
+  }
 }
 
-/* static */ int64_t ShapeUtil::ByteSizeOf(const Shape& shape,
-                                           int64_t pointer_size) {
+/* static */ int64 ShapeUtil::ByteSizeOf(const Shape& shape,
+                                         int64 pointer_size) {
   TF_DCHECK_OK(ValidateShape(shape));
   if (shape.element_type() == TUPLE) {
     return ByteSizeOfTupleIndexTable(shape, pointer_size);
   } else if (shape.IsArray()) {
-    return ByteSizeOfElements(shape);
+    int64 byte_size = ByteSizeOfElements(shape);
+    if (LayoutUtil::IsSparseArray(shape)) {
+      byte_size += ByteSizeOfSparseIndices(shape);
+    }
+    return byte_size;
   } else if (shape.element_type() == TOKEN) {
     return 0;
   } else if (shape.element_type() == OPAQUE_TYPE) {
@@ -855,22 +599,34 @@ ShapeUtil::MakeShapeWithDescendingLayoutAndSamePhysicalLayout(
              << " primitive type has no definitive size";
 }
 
-/* static */ int64_t ShapeUtil::ByteSizeOfTupleIndexTable(
-    const Shape& shape, int64_t pointer_size) {
+/* static */ int64 ShapeUtil::ByteSizeOfTupleIndexTable(const Shape& shape,
+                                                        int64 pointer_size) {
   TF_DCHECK_OK(ValidateShape(shape));
   CHECK_EQ(TUPLE, shape.element_type());
   CHECK_GT(pointer_size, 0);
   return pointer_size * shape.tuple_shapes_size();
 }
 
-/* static */ int64_t ShapeUtil::ByteSizeOfElements(const Shape& shape) {
+/* static */ int64 ShapeUtil::ByteSizeOfElements(const Shape& shape) {
   TF_DCHECK_OK(ValidateShape(shape));
-  int64_t allocated_element_count;
+  CHECK(shape.IsArray());
+  int64 allocated_element_count;
 
-  CHECK(LayoutUtil::IsDenseArray(shape)) << shape.ShortDebugString();
-  allocated_element_count = ElementsIn(shape);
+  if (LayoutUtil::IsSparseArray(shape)) {
+    allocated_element_count = LayoutUtil::MaxSparseElements(shape.layout());
+  } else {
+    CHECK(LayoutUtil::IsDenseArray(shape)) << shape.ShortDebugString();
+    allocated_element_count = ElementsIn(shape);
+  }
   return allocated_element_count *
          ByteSizeOfPrimitiveType(shape.element_type());
+}
+
+/* static */ int64 ShapeUtil::ByteSizeOfSparseIndices(const Shape& shape) {
+  TF_DCHECK_OK(ValidateShape(shape));
+  CHECK(LayoutUtil::IsSparseArray(shape));
+  return LayoutUtil::MaxSparseElements(shape.layout()) * shape.rank() *
+         sizeof(int64);
 }
 
 /* static */ Status ShapeUtil::ValidateShapeWithOptionalLayoutInternal(
@@ -888,7 +644,7 @@ ShapeUtil::MakeShapeWithDescendingLayoutAndSamePhysicalLayout(
       TF_RETURN_IF_ERROR(
           ValidateShapeWithOptionalLayoutInternal(element_shape));
     }
-    return OkStatus();
+    return Status::OK();
   }
 
   // Non-tuple shape.
@@ -910,11 +666,14 @@ ShapeUtil::MakeShapeWithDescendingLayoutAndSamePhysicalLayout(
           primitive_util::LowercasePrimitiveTypeName(shape.element_type()),
           shape.ShortDebugString());
     }
-    return OkStatus();
+    return Status::OK();
   }
 
-  for (int64_t i = 0; i < shape.rank(); ++i) {
-    int64_t dimension = shape.dimensions(i);
+  if (LayoutUtil::IsSparseArray(shape) && shape.rank() == 0) {
+    return InvalidArgument("sparse arrays must have rank > 0");
+  }
+  for (int64 i = 0; i < shape.rank(); ++i) {
+    int64 dimension = shape.dimensions(i);
     if (dimension < 0) {
       return InvalidArgument(
           "shape's dimensions must not be < 0; dimension at index %d was %d", i,
@@ -923,24 +682,61 @@ ShapeUtil::MakeShapeWithDescendingLayoutAndSamePhysicalLayout(
   }
 
   TF_RETURN_IF_ERROR(ValidateShapeSize(shape));
-  return OkStatus();
+  return Status::OK();
 }
 
 /* static */ Status ShapeUtil::ValidateShapeSize(const Shape& shape) {
   VLOG(3) << "Validating shape size: " << ShapeUtil::HumanString(shape);
 
   if (!shape.IsArray()) {
-    return OkStatus();
+    return Status::OK();
   }
 
-  int64_t shape_size = [&]() {
-    int64_t dense_shape_size = 1;
+  // We can only reason about some aspects of array's shape if it has a valid
+  // layout, these aspects will be ignored otherwise.
+  bool shape_has_valid_layout = LayoutUtil::HasLayout(shape) &&
+                                LayoutUtil::ValidateLayoutInShape(shape).ok();
+
+  int64 shape_size = [&]() {
+    if (shape_has_valid_layout && LayoutUtil::IsSparseArray(shape)) {
+      int64 max_sparse_elements = LayoutUtil::MaxSparseElements(shape.layout());
+      if (max_sparse_elements < 0) {
+        return max_sparse_elements;
+      }
+      int64 sparse_elements_size = MultiplyWithoutOverflow(
+          max_sparse_elements, ByteSizeOfPrimitiveType(shape.element_type()));
+      if (sparse_elements_size < 0) {
+        return sparse_elements_size;
+      }
+      int64 sparse_indices_size =
+          MultiplyWithoutOverflow(max_sparse_elements, shape.rank());
+      if (sparse_indices_size < 0) {
+        return sparse_indices_size;
+      }
+      sparse_indices_size =
+          MultiplyWithoutOverflow(sparse_indices_size, sizeof(int64));
+      if (sparse_indices_size < 0) {
+        return sparse_indices_size;
+      }
+      // At this point, both sparse_indices_size and sparse_elements_size are
+      // non-negative, so we can easily check if adding them wraps.
+      if (static_cast<uint64>(sparse_elements_size) +
+              static_cast<uint64>(sparse_indices_size) >
+          INT64_MAX) {
+        return static_cast<int64>(-1);
+      }
+    }
+
+    // This is intentionally unconditional: even if the shape is sparse, we want
+    // to verify the densified version has a reasonable size.
+    int64 dense_shape_size = 1;
     if (shape.dimensions().empty()) {
       return dense_shape_size;
     }
 
-    absl::Span<const int64_t> shape_max_dimensions = shape.dimensions();
-    for (int64_t dim : shape_max_dimensions) {
+    absl::Span<const int64> shape_max_dimensions =
+        AsInt64Slice(shape.dimensions());
+    for (int64 dim : shape_max_dimensions) {
       dense_shape_size = MultiplyWithoutOverflow(dense_shape_size, dim);
       if (dense_shape_size < 0) {
         return dense_shape_size;
@@ -952,12 +748,12 @@ ShapeUtil::MakeShapeWithDescendingLayoutAndSamePhysicalLayout(
   }();
 
   if (shape_size < 0) {
-    return InvalidArgument("Shape %s size may overflow int64_t.",
+    return InvalidArgument("Shape %s size may overflow int64.",
                            ShapeUtil::HumanString(shape));
   }
 
   VLOG(3) << "Shape size is valid: " << shape_size;
-  return OkStatus();
+  return Status::OK();
 }
 
 /* static */ Status ShapeUtil::ValidateShapeWithOptionalLayout(
@@ -976,18 +772,9 @@ ShapeUtil::MakeShapeWithDescendingLayoutAndSamePhysicalLayout(
 
 /* static */ Shape ShapeUtil::ChangeElementType(const Shape& original,
                                                 PrimitiveType type) {
-  if (original.IsTuple()) {
-    std::vector<Shape> new_operands;
-    new_operands.reserve(original.tuple_shapes_size());
-    for (const Shape& operand : original.tuple_shapes()) {
-      new_operands.push_back(ChangeElementType(operand, type));
-    }
-    return MakeTupleShape(new_operands);
-  } else {
-    Shape new_shape = original;
-    new_shape.set_element_type(type);
-    return new_shape;
-  }
+  Shape new_shape = original;
+  new_shape.set_element_type(type);
+  return new_shape;
 }
 
 /* static */ bool ShapeUtil::IndexIsValid(const Shape& shape,
@@ -1007,7 +794,7 @@ ShapeUtil::MakeShapeWithDescendingLayoutAndSamePhysicalLayout(
   const Shape* return_shape = &shape;
   for (auto i : index) {
     CHECK(return_shape->IsTuple())
-        << "Invalid index " << ShapeIndex(index) << " for shape " << shape;
+        << "Invalid index " << index << " for shape " << shape;
     return_shape = &return_shape->tuple_shapes(i);
   }
   return *return_shape;
@@ -1021,7 +808,7 @@ ShapeUtil::MakeShapeWithDescendingLayoutAndSamePhysicalLayout(
         i >= return_shape->tuple_shapes_size()) {
       return InvalidArgument(
           "Shape index %s not a valid subshape index for tuple with shape %s",
-          ShapeIndex(index).ToString(), shape.DebugString());
+          index.ToString(), shape.DebugString());
     }
     return_shape = &return_shape->tuple_shapes(i);
   }
@@ -1043,11 +830,11 @@ bool ShapeUtil::IsLeafIndex(const Shape& shape, const ShapeIndex& index) {
   return !GetSubshape(shape, index).IsTuple();
 }
 
-/* static */ int64_t ShapeUtil::GetLeafCount(const Shape& shape) {
+/* static */ int64 ShapeUtil::GetLeafCount(const Shape& shape) {
   if (!shape.IsTuple()) {
     return 1;
   }
-  int64_t count = 0;
+  int64 count = 0;
   for (const Shape& subshape : shape.tuple_shapes()) {
     count += GetLeafCount(subshape);
   }
@@ -1072,19 +859,94 @@ bool ShapeUtil::IsLeafIndex(const Shape& shape, const ShapeIndex& index) {
 
 /* static */ Shape ShapeUtil::DropDegenerateDimensions(const Shape& shape) {
   return FilterDimensions(
-      [&](int64_t dim) -> bool { return shape.dimensions()[dim] != 1; }, shape);
+      [&](int64 dim) -> bool { return shape.dimensions()[dim] != 1; }, shape);
+}
+
+namespace {
+
+// Helper for ForEachSubshape which visits the subshapes of the given shape in
+// DFS pre-order starting with the index.
+Status ForEachSubshapeHelper(const Shape& shape,
+                             const ShapeUtil::StatusVisitorFunction& func,
+                             ShapeIndex* index) {
+  TF_RETURN_IF_ERROR(func(shape, *index));
+  if (shape.IsTuple()) {
+    for (int64 i = 0; i < ShapeUtil::TupleElementCount(shape); ++i) {
+      index->push_back(i);
+      TF_RETURN_IF_ERROR(ForEachSubshapeHelper(
+          ShapeUtil::GetTupleElementShape(shape, i), func, index));
+      index->pop_back();
+    }
+  }
+  return Status::OK();
+}
+
+// Helper for ForEachMutableSubshape which visits the subshapes of the given
+// shape in DFS pre-order starting with the index.
+Status ForEachMutableSubshapeHelper(
+    Shape* shape, const ShapeUtil::MutatingStatusVisitorFunction& func,
+    ShapeIndex* index) {
+  TF_RETURN_IF_ERROR(func(shape, *index));
+  if (shape->IsTuple()) {
+    for (int64 i = 0; i < ShapeUtil::TupleElementCount(*shape); ++i) {
+      index->push_back(i);
+      TF_RETURN_IF_ERROR(ForEachMutableSubshapeHelper(
+          shape->mutable_tuple_shapes(i), func, index));
+      index->pop_back();
+    }
+  }
+  return Status::OK();
+}
+
+}  // namespace
+
+/* static */ void ShapeUtil::ForEachSubshape(const Shape& shape,
+                                             const VisitorFunction& func) {
+  ShapeIndex index;
+  ForEachSubshapeHelper(
+      shape,
+      [&func](const Shape& subshape, const ShapeIndex& index) {
+        func(subshape, index);
+        return Status::OK();
+      },
+      &index)
+      .IgnoreError();
+}
+
+/* static */ void ShapeUtil::ForEachMutableSubshape(
+    Shape* shape, const MutatingVisitorFunction& func) {
+  ShapeIndex index;
+  ForEachMutableSubshapeHelper(
+      shape,
+      [&func](Shape* subshape, const ShapeIndex& index) {
+        func(subshape, index);
+        return Status::OK();
+      },
+      &index)
+      .IgnoreError();
+}
+
+/* static */ Status ShapeUtil::ForEachSubshapeWithStatus(
+    const Shape& shape, const StatusVisitorFunction& func) {
+  ShapeIndex index;
+  return ForEachSubshapeHelper(shape, func, &index);
+}
+
+/* static */ Status ShapeUtil::ForEachMutableSubshapeWithStatus(
+    Shape* shape, const MutatingStatusVisitorFunction& func) {
+  ShapeIndex index;
+  return ForEachMutableSubshapeHelper(shape, func, &index);
 }
 
 /* static */ Shape ShapeUtil::PermuteDimensions(
-    absl::Span<const int64_t> permutation, const Shape& shape) {
+    absl::Span<const int64> permutation, const Shape& shape) {
   Shape new_shape = shape;
   new_shape.clear_dimensions();
-  for (auto dim : Permute(shape.dimensions(), permutation)) {
+  for (auto dim : Permute(permutation, shape.dimensions())) {
     new_shape.add_dimensions(dim);
   }
-  auto inv_permutation = InversePermutation(permutation);
-  for (int64_t i = 0; i < shape.rank(); i++) {
-    new_shape.set_dynamic_dimension(inv_permutation[i],
+  for (int64 i = 0; i < shape.rank(); i++) {
+    new_shape.set_dynamic_dimension(permutation[i],
                                     shape.is_dynamic_dimension(i));
   }
 
@@ -1098,18 +960,17 @@ bool ShapeUtil::IsLeafIndex(const Shape& shape, const ShapeIndex& index) {
   // `shape`'s list of dimensions is isomorphic to the identity I.
   //
   // Let `shape`'s layout be L.  A layout is a permutation which maps a
-  // minor-to-major physical dimension ordering to a shape's logical dimension
-  // ordering.  Therefore the inverse of a layout maps from logical to physical
-  // dims, and so the physical ordering of I is simply L'.I = L', where L' is
-  // the inverse of L.
+  // minor-to-major physical layout to the order of a shape's logical dims.
+  // Therefore inverse of a layout maps from logical to physical dims, and so
+  // the physical layout of I is simply L'.I = L', where L' is the inverse of L.
   //
   // Let the argument `permutation` be P.  This is a permutation over `shape`'s
   // dimensions, so our return value will be a shape with dims P.I = P.  Our
-  // goal is to construct a layout permutation L* for this shape. The physical
-  // dimension ordering of this returned shape must be the same as that of the
-  // original shape, namely L'.
+  // goal is to construct a layout permutation L* that we can apply to P such
+  // that the physical dimension ordering of the returned shape is the same
+  // as that of the original shape, namely L'.
   //
-  // Our returned shape has dims P and layout L*, so its in-memory ordering is
+  // Our returned shape has dims P and layout L*, so its in-memory layout is
   // L*'.P.  Setting this equal to L' and solving for L*, we get:
   //
   //   L*'.P = L'    =>
@@ -1119,14 +980,15 @@ bool ShapeUtil::IsLeafIndex(const Shape& shape, const ShapeIndex& index) {
   if (shape.has_layout()) {
     CHECK(LayoutUtil::IsDenseArray(shape));
     Layout* new_layout = new_shape.mutable_layout();
+    new_layout->set_format(DENSE);
     new_layout->clear_minor_to_major();
-    for (auto index : ComposePermutations(inv_permutation,
-                                          shape.layout().minor_to_major())) {
+    for (auto index : ComposePermutations(
+             permutation, AsInt64Slice(shape.layout().minor_to_major()))) {
       new_layout->add_minor_to_major(index);
     }
     // The permutation accepted by TransposeIsBitcast is the inverse of the
     // permutation here.
-    CHECK(TransposeIsBitcast(shape, new_shape, permutation))
+    CHECK(TransposeIsBitcast(shape, new_shape, InversePermutation(permutation)))
         << "shape=" << HumanStringWithLayout(shape)
         << ", new_shape=" << HumanStringWithLayout(new_shape)
         << ", permutation={" << absl::StrJoin(permutation, ",") << "}";
@@ -1134,23 +996,25 @@ bool ShapeUtil::IsLeafIndex(const Shape& shape, const ShapeIndex& index) {
   return new_shape;
 }
 
-/* static */ std::optional<ShapeUtil::ShapeEqualityDescriptor>
+/* static */ std::tuple<bool, std::vector<int64>, std::vector<int64>>
 ShapeUtil::InsertedOrDeleted1SizedDimensions(const Shape& shape_pre,
                                              const Shape& shape_post) {
   CHECK(shape_pre.IsArray());
   CHECK(shape_post.IsArray());
 
-  std::vector<int64_t> deleted_indices;
-  std::vector<int64_t> inserted_indices;
+  auto nil = std::make_tuple(false, std::vector<int64>(), std::vector<int64>());
+
+  std::vector<int64> deleted_indices;
+  std::vector<int64> inserted_indices;
   // Returns false if any input/output index between prior_unmodified_dim_pair
   // and unmodified_dim_pair have size >1. Otherwise, returns true and appends
   // the degerenate input/output dimensions in the gap to
   // deleted_indices/inserted_indices respectively.
   auto check_modified_dims =
       [&shape_pre, &shape_post, &deleted_indices, &inserted_indices](
-          std::pair<int64_t, int64_t> prior_unmodified_dim_pair,
-          std::pair<int64_t, int64_t> unmodified_dim_pair) {
-        for (int64_t modified_input_dim = prior_unmodified_dim_pair.first + 1;
+          std::pair<int64, int64> prior_unmodified_dim_pair,
+          std::pair<int64, int64> unmodified_dim_pair) {
+        for (int64 modified_input_dim = prior_unmodified_dim_pair.first + 1;
              modified_input_dim < unmodified_dim_pair.first;
              ++modified_input_dim) {
           if (shape_pre.dimensions(modified_input_dim) > 1) {
@@ -1158,7 +1022,7 @@ ShapeUtil::InsertedOrDeleted1SizedDimensions(const Shape& shape_pre,
           }
           deleted_indices.push_back(modified_input_dim);
         }
-        for (int64_t modified_output_dim = prior_unmodified_dim_pair.second + 1;
+        for (int64 modified_output_dim = prior_unmodified_dim_pair.second + 1;
              modified_output_dim < unmodified_dim_pair.second;
              ++modified_output_dim) {
           if (shape_post.dimensions(modified_output_dim) > 1) {
@@ -1169,7 +1033,7 @@ ShapeUtil::InsertedOrDeleted1SizedDimensions(const Shape& shape_pre,
         return true;
       };
 
-  std::vector<std::pair<int64_t, int64_t>> unmodified_dims =
+  std::vector<std::pair<int64, int64>> unmodified_dims =
       DimensionsUnmodifiedByReshape(shape_pre, shape_post);
   // Returns nil if the reshape modifies any non-degenerate input/output
   // dimension. DimensionsUnmodifiedByReshape gives us all unmodified
@@ -1179,28 +1043,28 @@ ShapeUtil::InsertedOrDeleted1SizedDimensions(const Shape& shape_pre,
     // Check (modified) dimensions between unmodified_dims[i-1] and
     // unmodified_dims[i].
     auto prior_unmodified_dim_pair =
-        i > 0 ? unmodified_dims[i - 1] : std::pair<int64_t, int64_t>(-1, -1);
+        i > 0 ? unmodified_dims[i - 1] : std::make_pair(-1LL, -1LL);
     auto unmodified_dim_pair =
         i < unmodified_dims.size()
             ? unmodified_dims[i]
             : std::make_pair(shape_pre.rank(), shape_post.rank());
     if (!check_modified_dims(prior_unmodified_dim_pair, unmodified_dim_pair)) {
-      return std::nullopt;
+      return nil;
     }
   }
 
-  return ShapeEqualityDescriptor{deleted_indices, inserted_indices};
+  return std::make_tuple(true, deleted_indices, inserted_indices);
 }
 
-/* static */ std::vector<std::pair<int64_t, int64_t>>
+/* static */ std::vector<std::pair<int64, int64>>
 ShapeUtil::DimensionsUnmodifiedByReshape(const Shape& input_shape,
                                          const Shape& output_shape) {
   CHECK(input_shape.IsArray());
   CHECK(output_shape.IsArray());
 
   // Unmodified dimensions are merely common factors of rank 1.
-  auto common_factors =
-      CommonFactors(input_shape.dimensions(), output_shape.dimensions());
+  auto common_factors = CommonFactors(AsInt64Slice(input_shape.dimensions()),
+                                      AsInt64Slice(output_shape.dimensions()));
   for (size_t i = 0; i < common_factors.size() - 1;) {
     if (1 != common_factors[i + 1].first - common_factors[i].first ||
         1 != common_factors[i + 1].second - common_factors[i].second) {
@@ -1211,23 +1075,20 @@ ShapeUtil::DimensionsUnmodifiedByReshape(const Shape& input_shape,
   }
   // `CommonFactors(a, b).back() == (a.rank, b.rank)` so we must pop it.
   common_factors.pop_back();
-  return std::vector<std::pair<int64_t, int64_t>>(common_factors.begin(),
-                                                  common_factors.end());
+  return common_factors;
 }
 
-/* static */ std::optional<std::vector<int64_t>>
+/* static */ absl::optional<std::vector<int64>>
 ShapeUtil::ReshapeLeavesDimensionsUnmodified(
     const Shape& from_shape, const Shape& to_shape,
-    absl::Span<const int64_t> input_dim_indices) {
-  if (!std::is_sorted(input_dim_indices.begin(), input_dim_indices.end())) {
-    return std::nullopt;
-  }
+    absl::Span<const int64> input_dim_indices) {
+  CHECK(std::is_sorted(input_dim_indices.begin(), input_dim_indices.end()));
 
-  std::vector<int64_t> output_dim_indices;
-  std::vector<std::pair<int64_t, int64_t>> unmodified_dims =
+  std::vector<int64> output_dim_indices;
+  std::vector<std::pair<int64, int64>> unmodified_dims =
       ShapeUtil::DimensionsUnmodifiedByReshape(from_shape, to_shape);
   size_t i = 0;  // index to unmodified_dims
-  for (int64_t input_dim_index : input_dim_indices) {
+  for (int64 input_dim_index : input_dim_indices) {
     // Search unmodified_dims for input_dim_index. We can search from the last
     // matching position because input_dim_indices is guaranteed to be sorted.
     while (i < unmodified_dims.size() &&
@@ -1236,7 +1097,7 @@ ShapeUtil::ReshapeLeavesDimensionsUnmodified(
     }
     if (i >= unmodified_dims.size() ||
         unmodified_dims[i].first != input_dim_index) {
-      return std::nullopt;
+      return absl::nullopt;
     }
     output_dim_indices.push_back(unmodified_dims[i].second);
   }
@@ -1245,13 +1106,11 @@ ShapeUtil::ReshapeLeavesDimensionsUnmodified(
 
 /* static */ bool ShapeUtil::TransposeIsBitcast(
     const Shape& input_shape, const Shape& output_shape,
-    absl::Span<const int64_t> dimension_mapping, bool ignore_element_type) {
-  CHECK(LayoutUtil::IsDenseArray(input_shape)) << input_shape.ToString(true);
-  CHECK(LayoutUtil::IsDenseArray(output_shape)) << output_shape.ToString(true);
-  CHECK(input_shape.has_layout()) << input_shape.ToString(true);
-  CHECK(output_shape.has_layout()) << output_shape.ToString(true);
+    absl::Span<const int64> dimension_mapping) {
+  CHECK(LayoutUtil::HasLayout(input_shape) &&
+        LayoutUtil::HasLayout(output_shape));
 
-  if (!ignore_element_type && !SameElementType(input_shape, output_shape)) {
+  if (!SameElementType(input_shape, output_shape)) {
     return false;
   }
 
@@ -1271,46 +1130,22 @@ ShapeUtil::ReshapeLeavesDimensionsUnmodified(
   //   input_dimensions = dimension_mapping * output_dimensions
   return absl::c_equal(
       ComposePermutations(dimension_mapping,
-                          output_shape.layout().minor_to_major()),
+                          AsInt64Slice(output_shape.layout().minor_to_major())),
       input_shape.layout().minor_to_major());
 }
 
-/* static */ bool ShapeUtil::IsReshapeOrTransposeBitcast(
-    const Shape& a, const Shape& b, bool ignore_element_type) {
-  if (!ignore_element_type && !SameElementType(a, b)) {
-    return false;
-  }
-  if (ShapeUtil::EqualIgnoringElementType(a, b)) {
-    return true;
-  }
-  if (ReshapeIsBitcast(a, b, /*ignore_element_type=*/true)) {
-    return true;
-  }
-  if (std::optional<std::vector<int64_t>> dimensions =
-          ShapeUtil::DeduceTransposeDimensionsForBitcast(a, b)) {
-    return TransposeIsBitcast(b, a, *dimensions,
-                              /*ignore_element_type=*/true);
-  }
-  return false;
-}
-
 /* static */ bool ShapeUtil::ReshapeIsBitcast(const Shape& input_shape,
-                                              const Shape& output_shape,
-                                              bool ignore_element_type) {
-  CHECK(LayoutUtil::IsDenseArray(input_shape)) << input_shape.ToString(true);
-  CHECK(LayoutUtil::IsDenseArray(output_shape)) << output_shape.ToString(true);
-  CHECK(input_shape.has_layout()) << input_shape.ToString(true);
-  CHECK(output_shape.has_layout()) << output_shape.ToString(true);
+                                              const Shape& output_shape) {
+  CHECK(input_shape.IsArray());
+  CHECK(output_shape.IsArray());
+  CHECK(LayoutUtil::HasLayout(input_shape));
+  CHECK(LayoutUtil::HasLayout(output_shape));
 
-  if (!ignore_element_type && !SameElementType(input_shape, output_shape)) {
+  if (!SameElementType(input_shape, output_shape)) {
     return false;
   }
 
-  if (ElementsIn(input_shape) != ElementsIn(output_shape)) {
-    VLOG(3) << "input_shape=" << input_shape.ShortDebugString()
-            << ", output_shape=" << output_shape.ShortDebugString();
-    return false;
-  }
+  CHECK_EQ(ElementsIn(input_shape), ElementsIn(output_shape));
   if (ElementsIn(input_shape) == 0) {
     return true;
   }
@@ -1426,22 +1261,22 @@ ShapeUtil::ReshapeLeavesDimensionsUnmodified(
     // shapes are used for conversion between logical linear indices and
     // multi-dimensional indices.
     Shape input_shape_dim0_major = MakeShapeWithDescendingLayout(
-        input_shape.element_type(), input_shape.dimensions());
+        input_shape.element_type(), AsInt64Slice(input_shape.dimensions()));
     Shape output_shape_dim0_major = MakeShapeWithDescendingLayout(
-        output_shape.element_type(), output_shape.dimensions());
+        output_shape.element_type(), AsInt64Slice(output_shape.dimensions()));
 
-    for (int64_t input_dim = 0; input_dim < input_shape.rank(); ++input_dim) {
+    for (int64 input_dim = 0; input_dim < input_shape.rank(); ++input_dim) {
       if (input_shape.dimensions(input_dim) <= 1) {
         continue;
       }
 
-      std::vector<int64_t> input_unit_index(input_shape.rank(), 0);
+      std::vector<int64> input_unit_index(input_shape.rank(), 0);
       input_unit_index[input_dim] = 1;
-      int64_t logical_linear_index =
+      int64 logical_linear_index =
           IndexUtil::MultidimensionalIndexToLinearIndex(input_shape_dim0_major,
                                                         input_unit_index);
       // output_index has the same logical linear index as input_unit_index.
-      std::vector<int64_t> output_index =
+      std::vector<int64> output_index =
           IndexUtil::LinearIndexToMultidimensionalIndex(output_shape_dim0_major,
                                                         logical_linear_index);
       // Check input_unit_index and output_index have the same physical linear
@@ -1459,32 +1294,7 @@ ShapeUtil::ReshapeLeavesDimensionsUnmodified(
          check_input_unit_indices(output_shape, input_shape);
 }
 
-static absl::Span<const int64_t> LayoutPerm(const Shape& s) {
-  return s.layout().minor_to_major();
-}
-
-/* static */ std::optional<std::vector<int64_t>>
-ShapeUtil::DeduceTransposeDimensionsForBitcast(const Shape& input_shape,
-                                               const Shape& output_shape) {
-  if (output_shape.rank() != input_shape.rank()) {
-    return std::nullopt;
-  }
-
-  std::vector<int64_t> transpose_perm = ComposePermutations(
-      LayoutPerm(input_shape), InversePermutation(LayoutPerm(output_shape)));
-
-  std::vector<int64_t> new_dims =
-      ComposePermutations(input_shape.dimensions(), transpose_perm);
-  if (!absl::c_equal(output_shape.dimensions(), new_dims)) {
-    return std::nullopt;
-  }
-  CHECK(TransposeIsBitcast(
-      input_shape, ChangeElementType(output_shape, input_shape.element_type()),
-      transpose_perm));
-  return transpose_perm;
-}
-
-/* static */ std::optional<Shape> ShapeUtil::AlignLayouts(
+/* static */ absl::optional<Shape> ShapeUtil::AlignLayouts(
     const Shape& input_shape, const Shape& output_shape) {
   CHECK(input_shape.IsArray());
   CHECK(output_shape.IsArray());
@@ -1496,27 +1306,26 @@ ShapeUtil::DeduceTransposeDimensionsForBitcast(const Shape& input_shape,
         AlignLayouts(DropDegenerateDimensions(input_shape),
                      DropDegenerateDimensions(output_shape));
     if (!simple_output_shape) {
-      return std::nullopt;
+      return absl::nullopt;
     }
 
-    std::vector<int64_t> layout =
-        SpanToVector(simple_output_shape->layout().minor_to_major());
+    auto layout = simple_output_shape->layout().minor_to_major();
     // For each one sized dimension in the output, increment the dimension
     // numbers in layout that are more minor than the one.
-    absl::InlinedVector<int64_t, 8> dim_map;
+    absl::InlinedVector<int64, 8> dim_map;
     dim_map.reserve(simple_output_shape->rank());
-    for (int64_t i = 0; i < output_shape.rank(); ++i) {
+    for (int64 i = 0; i < output_shape.rank(); ++i) {
       if (output_shape.dimensions(i) != 1) {
         dim_map.push_back(i);
       }
     }
-    for (int64_t& d : layout) {
+    for (int64& d : layout) {
       d = dim_map[d];
     }
 
     // Add the ones in descending order to the layout. Descending layouts tend
     // to reduce the number of copies inserted in layout assignment.
-    for (int64_t i = output_shape.rank() - 1; i >= 0; --i) {
+    for (int64 i = output_shape.rank() - 1; i >= 0; --i) {
       if (output_shape.dimensions(i) == 1) {
         layout.push_back(i);
       }
@@ -1526,44 +1335,106 @@ ShapeUtil::DeduceTransposeDimensionsForBitcast(const Shape& input_shape,
     return output_shape_with_layout;
   }
 
-  auto common_factors =
-      CommonFactors(input_shape.dimensions(), output_shape.dimensions());
-  const int64_t input_rank = input_shape.rank();
-  DimensionVector input_to_factor(input_rank);
-  for (int64_t pos = 0; pos < common_factors.size() - 1; ++pos) {
-    const int64_t input_start = common_factors[pos].first;
-    const int64_t input_end = common_factors[pos + 1].first;
-    int64_t input_physical =
-        PositionInContainer(input_shape.layout().minor_to_major(), input_start);
-    input_to_factor[input_start] = pos;
-    for (int64_t i = input_start + 1; i < input_end; ++i) {
-      --input_physical;
-      if (input_physical < 0 ||
-          input_shape.layout().minor_to_major(input_physical) != i) {
-        return std::nullopt;
+  int64 input_rank = input_shape.rank();
+  int64 output_rank = output_shape.rank();
+
+  // First, calculate an alignment of the dimensions. A consecutive sequence of
+  // input dimensions and output dimensions belong to the same alignment part if
+  // the products of their dimension bounds are the same. In the easiest case,
+  // an alignment part consists of one input dimension and one output dimension
+  // which both have the same dimension bound. An alignment part specifies which
+  // dimensions need to be kept together in a physical layout if we want a
+  // reshape to be a bitcast. The order of the alignment parts is defined by the
+  // physical layout of the input shape, so when we construct the layout for the
+  // output shape we just process the alignment parts in this order, and then
+  // layout the dimensions belonging to each part in descending (major to minor)
+  // order.
+
+  // Stores the input and output dimension numbers where each alignment part
+  // starts.
+  std::vector<std::pair<int64, int64>> alignment;
+  alignment.push_back({0, 0});
+
+  // Stores a mapping from the input dimension to the alignment part it belongs
+  // to.
+  std::vector<int64> dimension_to_alignment_index(input_rank);
+  int64 input_dimension_product = 1, output_dimension_product = 1;
+  for (int64 i = 0, j = 0; i < input_rank || j < output_rank;) {
+    // Check if we have reached the end of an alignment part.
+    if (input_dimension_product == output_dimension_product &&
+        input_dimension_product > 1) {
+      alignment.push_back({i, j});
+      input_dimension_product = output_dimension_product = 1;
+    }
+    if (input_dimension_product < output_dimension_product ||
+        j == output_rank) {
+      if (i == input_rank) {
+        return absl::nullopt;
       }
-      input_to_factor[i] = pos;
+      dimension_to_alignment_index[i] = alignment.size() - 1;
+      input_dimension_product *= input_shape.dimensions(i);
+      ++i;
+    } else {
+      output_dimension_product *= output_shape.dimensions(j);
+      ++j;
     }
   }
+  if (input_dimension_product != output_dimension_product) {
+    return absl::nullopt;
+  }
 
-  int64_t output_rank = output_shape.rank();
-  DimensionVector output_layout;
+  // We also need to store an end element so that we know where the last
+  // alignment part ends.
+  alignment.push_back({input_rank, output_rank});
+  // Now check if the physical layout can potentially be aligned to the output
+  // shape by changing the physical layout of the output shape. We need to check
+  // that all dimension numbers that belong to the same alignment part appear
+  // consecutively, and are in descending order. However we can ignore any
+  // trivial dimension bounds of 1, because they can be placed anywhere.
+  auto input_dimension_numbers = input_shape.layout().minor_to_major();
+  std::vector<int64> output_layout;
   output_layout.reserve(output_rank);
-  int64_t input_minor = 0;
-  while (output_layout.size() < output_rank) {
-    const int64_t input_dim = input_shape.layout().minor_to_major(input_minor);
-    const int64_t common_factor = input_to_factor[input_dim];
-    const auto start_factor = common_factors[common_factor];
-    const auto end_factor = common_factors[common_factor + 1];
-    for (int64_t dim = end_factor.second - 1; dim >= start_factor.second;
-         --dim) {
-      output_layout.push_back(dim);
-    }
-    input_minor += end_factor.first - start_factor.first;
-  }
+  for (int64 i = 0; i < input_rank;) {
+    int64 current_dimension_number = input_dimension_numbers[i];
 
-  Shape output_shape_with_layout = MakeShapeWithDenseLayout(
-      output_shape.element_type(), output_shape.dimensions(), output_layout);
+    // Trivial dimensions are stripped.
+    CHECK_NE(input_shape.dimensions(current_dimension_number), 1);
+    const int64 current_alignment_index =
+        dimension_to_alignment_index[current_dimension_number];
+    // Because of the special end element that we added, we can be sure that
+    // 'current_alignment_index' is < alignment.size() - 1.
+    CHECK_LT(current_alignment_index, alignment.size() - 1);
+
+    // Check that the following 'num_non_trivial_dimensions_in_alignment_part'
+    // dimension numbers (ignoring dimension numbers with dimension bound 1) are
+    // in descending order and belong to the current alignment part.
+    for (int64 j = 0; j < alignment[current_alignment_index + 1].first -
+                              alignment[current_alignment_index].first;
+         ++i, ++j) {
+      if (i == input_rank) {
+        return absl::nullopt;
+      }
+      // If the current dimension number belongs to a different alignment part,
+      // or the dimension numbers are not in descending order, we can return
+      // early.
+      if (dimension_to_alignment_index[input_dimension_numbers[i]] !=
+              current_alignment_index ||
+          input_dimension_numbers[i] > current_dimension_number) {
+        return absl::nullopt;
+      }
+      current_dimension_number = input_dimension_numbers[i];
+    }
+    // The output dimension numbers that belong to the current alignment part
+    // need to appear in the same descending order as in the input.
+    for (int64 j = alignment[current_alignment_index + 1].second - 1;
+         j >= alignment[current_alignment_index].second; --j) {
+      output_layout.push_back(j);
+    }
+  }
+  CHECK_EQ(output_layout.size(), output_rank);
+  Shape output_shape_with_layout = MakeShapeWithLayout(
+      output_shape.element_type(), AsInt64Slice(output_shape.dimensions()),
+      output_layout);
   CHECK(ReshapeIsBitcast(input_shape, output_shape_with_layout))
       << "reshape is not a bitcast for input_shape: "
       << ShapeUtil::HumanStringWithLayout(input_shape)
@@ -1572,464 +1443,51 @@ ShapeUtil::DeduceTransposeDimensionsForBitcast(const Shape& input_shape,
   return output_shape_with_layout;
 }
 
-/* static */ Shape ShapeUtil::DeleteDimension(int64_t dim_to_delete,
+/* static */ Shape ShapeUtil::DeleteDimension(int64 dim_to_delete,
                                               Shape shape) {
   CHECK(shape.IsArray());
   shape.DeleteDimension(dim_to_delete);
   return shape;
 }
 
-/* static */ bool ShapeUtil::DynamicArrayShapeIsCompatible(
-    const xla::Shape& dynamic_shape, const xla::Shape& bounded_shape) {
-  if (dynamic_shape.rank() != bounded_shape.rank()) {
-    return false;
-  }
-  for (int64_t i = 0; i < dynamic_shape.rank(); ++i) {
-    if (dynamic_shape.dimensions(i) > bounded_shape.dimensions(i)) {
-      return false;
+/* static */ Shape ShapeUtil::FilterDimensions(
+    const std::function<bool(int64)>& p, Shape shape) {
+  CHECK(shape.IsArray());
+  std::vector<int64> dims_to_delete;
+  for (int64 i = shape.dimensions().size() - 1; i >= 0; --i) {
+    if (!p(i)) {
+      dims_to_delete.push_back(i);
     }
   }
-  return true;
-}
-
-/* static */ bool ShapeUtil::DynamicShapeIsCompatible(
-    const xla::Shape& dynamic_shape, const xla::Shape& bounded_shape) {
-  bool compatible = true;
-  xla::ShapeUtil::ForEachSubshape(
-      dynamic_shape, [&](const Shape& sub_shape, const ShapeIndex& index) {
-        if (compatible) {
-          auto subshape_result = TryGetSubshape(bounded_shape, index);
-          if (subshape_result.ok()) {
-            const Shape* bounded_sub_shape = std::move(subshape_result).value();
-            if (sub_shape.IsTuple()) {
-              if (!bounded_sub_shape->IsTuple()) {
-                compatible = false;
-              }
-            } else {
-              if (bounded_sub_shape->IsTuple()) {
-                compatible = false;
-              } else if (!sub_shape.is_static() &&
-                         !DynamicArrayShapeIsCompatible(sub_shape,
-                                                        *bounded_sub_shape)) {
-                compatible = false;
-              }
-            }
-          } else {
-            compatible = false;
-          }
-        }
-      });
-  return compatible;
-}
-
-/* static */ Status ShapeUtil::ForEachIndexWithStatus(
-    const Shape& shape, absl::Span<const int64_t> base,
-    absl::Span<const int64_t> count, absl::Span<const int64_t> incr,
-    const ForEachVisitorFunction& visitor_function) {
-  return ForEachIndexInternal(shape, base, count, incr, visitor_function);
-}
-
-/* static */ void ShapeUtil::ForEachIndex(
-    const Shape& shape, absl::Span<const int64_t> base,
-    absl::Span<const int64_t> count, absl::Span<const int64_t> incr,
-    const ForEachVisitorFunction& visitor_function) {
-  ForEachIndexWithStatus(shape, base, count, incr, visitor_function)
-      .IgnoreError();
-}
-
-/* static */ void ShapeUtil::ForEachIndexNoStatus(
-    const Shape& shape, absl::Span<const int64_t> base,
-    absl::Span<const int64_t> count, absl::Span<const int64_t> incr,
-    const ForEachVisitorFunctionNoStatus& visitor_function) {
-  ForEachIndexInternalNoStatus(shape, base, count, incr, visitor_function);
-}
-
-/* static */ void ShapeUtil::ForEachIndexParallel(
-    const Shape& shape, absl::Span<const int64_t> base,
-    absl::Span<const int64_t> count, absl::Span<const int64_t> incr,
-    const ForEachParallelVisitorFunction& visitor_function) {
-  // The parallel version of ForEachIndexInternal can never fail.
-  CHECK(
-      ForEachIndexParallelWithStatus(shape, base, count, incr, visitor_function)
-          .ok());
-}
-
-/* static */ Status ShapeUtil::ForEachIndexParallelWithStatus(
-    const Shape& shape, absl::Span<const int64_t> base,
-    absl::Span<const int64_t> count, absl::Span<const int64_t> incr,
-    const ForEachParallelVisitorFunction& visitor_function) {
-  // The parallel version of ForEachIndexInternal can never fail.
-  return ForEachIndexInternalParallel(shape, base, count, incr,
-                                      visitor_function);
-}
-
-/* static */ void ShapeUtil::ForEachIndexParallel(
-    const Shape& shape,
-    const ForEachParallelVisitorFunction& visitor_function) {
-  CHECK(ForEachIndexParallelWithStatus(shape, visitor_function).ok());
-}
-
-/* static */ Status ShapeUtil::ForEachIndexParallelWithStatus(
-    const Shape& shape,
-    const ForEachParallelVisitorFunction& visitor_function) {
-  std::vector<int64_t> base(shape.dimensions_size());
-  std::vector<int64_t> incr(shape.dimensions_size(), 1);
-  return ForEachIndexParallelWithStatus(shape, base,
-                                        /*count=*/shape.dimensions(), incr,
-                                        visitor_function);
-}
-
-/* static */ Status ShapeUtil::ForEachIndexInternal(
-    const Shape& shape, absl::Span<const int64_t> base,
-    absl::Span<const int64_t> count, absl::Span<const int64_t> incr,
-    const ForEachVisitorFunction& visitor_function) {
-  ForEachState s(shape, base, count, incr);
-  if (s.IsZeroElementArray()) {
-    return OkStatus();
-  }
-  // Allows handling R0 arrays, such that the visitor function will be called
-  // once with the proper empty indexes.
-  int64_t n = -1;
-  int64_t rank = s.rank;
-  while (n < rank) {
-    TF_ASSIGN_OR_RETURN(bool should_continue, visitor_function(s.indexes_span));
-    if (TF_PREDICT_FALSE(!should_continue)) {
-      break;
-    }
-    // Increments dimensions in minor to major order.
-    n = s.IncrementDim();
-  }
-  return OkStatus();
-}
-
-/* static */ void ShapeUtil::ForEachIndexInternalNoStatus(
-    const Shape& shape, absl::Span<const int64_t> base,
-    absl::Span<const int64_t> count, absl::Span<const int64_t> incr,
-    const ForEachVisitorFunctionNoStatus& visitor_function) {
-  ForEachState s(shape, base, count, incr);
-  if (s.IsZeroElementArray()) {
-    return;
-  }
-  // Allows handling R0 arrays, such that the visitor function will be called
-  // once with the proper empty indexes.
-  int64_t n = -1;
-  int64_t rank = s.rank;
-  while (n < rank) {
-    bool should_continue = visitor_function(s.indexes_span);
-    if (TF_PREDICT_FALSE(!should_continue)) {
-      break;
-    }
-    // Increments dimensions in minor to major order.
-    n = s.IncrementDim();
-  }
-}
-
-namespace {
-
-struct ParallelState {
-  explicit ParallelState(int64_t task_count) : counter(task_count) {
-    // If this method is changed, please remember to change
-    // GetForEachIndexParallelThreadCount() as well.
-    static auto* global_pool = new tsl::thread::ThreadPool(
-        tsl::Env::Default(), "foreach", tsl::port::MaxParallelism());
-    pool = global_pool;
-  }
-  ~ParallelState() = default;
-  void Wait() { counter.Wait(); }
-  void TaskComplete() { counter.DecrementCount(); }
-
-  absl::Mutex mu;
-  tsl::thread::ThreadPool* pool;
-  Status status;  // Guarded by mu
-  absl::BlockingCounter counter;
-};
-
-}  // anonymous namespace
-
-/* static */ Status ShapeUtil::ForEachIndexInternalParallel(
-    const Shape& shape, absl::Span<const int64_t> base,
-    absl::Span<const int64_t> count, absl::Span<const int64_t> incr,
-    const ForEachParallelVisitorFunction& visitor_function) {
-  ForEachState s(shape, base, count, incr);
-  ParallelState pstate(s.CalculateNumSteps());
-  if (s.IsZeroElementArray()) {
-    return pstate.status;
-  }
-  // Allows handling R0 arrays, such that the visitor function will be called
-  // once with the proper empty indexes.
-  int64_t n = -1;
-  while (n < s.rank) {
-    auto indexes_copy = s.indexes;
-    pstate.pool->Schedule([indexes_copy, &visitor_function, &pstate] {
-      const int thread_id = pstate.pool->CurrentThreadId();
-      StatusOr<bool> result = visitor_function(indexes_copy, thread_id);
-      if (!result.ok()) {
-        absl::MutexLock lock(&pstate.mu);
-        if (pstate.status.ok()) {
-          pstate.status = result.status();
-        }
-      }
-      pstate.TaskComplete();
-    });
-    // Increments dimensions in minor to major order.
-    n = s.IncrementDim();
-  }
-
-  pstate.Wait();
-  return pstate.status;
-}
-
-/* static */ int ShapeUtil::GetForEachIndexParallelThreadCount() {
-  ParallelState pstate(/*task_count=*/0);
-  return pstate.pool->NumThreads();
-}
-
-/* static */ Shape ShapeUtil::DeleteDimensions(
-    absl::Span<int64_t const> dims_to_delete, Shape shape) {
-  std::vector<int64_t> dims_to_delete_v(dims_to_delete.begin(),
-                                        dims_to_delete.end());
-  absl::c_sort(dims_to_delete_v, std::greater<int64_t>());
-  for (int64_t dim : dims_to_delete_v) {
+  for (int64 dim : dims_to_delete) {
     shape = DeleteDimension(dim, shape);
   }
   return shape;
 }
 
-/* static */ Shape ShapeUtil::FilterDimensions(
-    absl::FunctionRef<bool(int64_t)> p, Shape shape) {
-  CHECK(shape.IsArray());
-  std::vector<int64_t> dims_to_delete;
-  for (int64_t i = shape.dimensions().size() - 1; i >= 0; --i) {
-    if (!p(i)) {
-      dims_to_delete.push_back(i);
-    }
-  }
-  return DeleteDimensions(dims_to_delete, shape);
-}
+/*static*/ size_t ShapeUtil::Hash(const Shape& shape) {
+  using tensorflow::hash;
+  using tensorflow::Hash64Combine;
 
-// Returns the indices of the first elements of all consecutive subarrays of the
-// given array. For example:
-// ConsecutiveSegments({m, m+1, m+2, n, k, k+1}) = {0, 3, 4}
-static std::vector<size_t> ConsecutiveSegments(absl::Span<const int64_t> xs) {
-  std::vector<size_t> is = {0};
-  for (size_t i = 1; i < xs.size(); ++i) {
-    if (1 != xs[i] - xs[i - 1]) {
-      is.push_back(i);
-    }
-  }
-  return is;
-}
+  size_t hash_value = hash<PrimitiveType>()(shape.element_type());
 
-// Merges the sequences of dimensions of the given shape which start at the
-// given indices `segs`.
-static Shape MergeDimensions(absl::Span<const size_t> segs,
-                             const Shape& shape) {
-  std::vector<int64_t> dimensions;
-  const auto size = segs.size();
-  dimensions.reserve(size);
-  for (size_t i = 1; i <= size; ++i) {
-    dimensions.push_back(std::accumulate(
-        shape.dimensions().begin() + segs[i - 1],
-        shape.dimensions().begin() +
-            (segs.size() == i ? shape.dimensions().size() : segs[i]),
-        int64_t{1}, std::multiplies<int64_t>()));
-  }
-  return ShapeUtil::MakeShapeWithDescendingLayout(shape.element_type(),
-                                                  dimensions);
-}
-
-static std::vector<int64_t> MajorToMinorLayout(const Shape& s) {
-  absl::Span<const int64_t> minor_to_major = LayoutUtil::MinorToMajor(s);
-  return std::vector<int64_t>{minor_to_major.rbegin(), minor_to_major.rend()};
-}
-
-static std::optional<Vector3> GetNormalizedTransposeShapeHelper(
-    const Shape& input_shape, absl::Span<int64_t const> output_to_input,
-    const Vector3& permutation) {
-  // 'permutation' should not be the identity permutation.
-  if (permutation[0] == 0 && permutation[1] == 1 && permutation[2] == 2) {
-    return std::nullopt;
-  }
-  std::vector<size_t> segments = ConsecutiveSegments(output_to_input);
-  if (segments.size() > 3) {
-    return std::nullopt;
-  }
-
-  Shape normalized_input_shape =
-      ShapeUtil::MakeShapeWithDescendingLayoutAndSamePhysicalLayout(
-          input_shape);
-  Shape normalized_shape = MergeDimensions(segments, normalized_input_shape);
-  std::vector<int64_t> normalized_dims{normalized_shape.dimensions().begin(),
-                                       normalized_shape.dimensions().end()};
-  if (segments.size() == 2) {
-    // If we have two segments, we know that at least one transpose is
-    // happening, otherwise we would have only 1 segment.
-    int64_t untransposed = 0;
-    while (untransposed < permutation.size() &&
-           permutation[untransposed] != untransposed) {
-      ++untransposed;
+  if (shape.tuple_shapes().empty()) {
+    for (int i = 0; i < shape.dimensions_size(); ++i) {
+      hash_value =
+          Hash64Combine(hash_value, hash<int64>()(shape.dimensions(i)));
+      hash_value = Hash64Combine(hash_value,
+                                 hash<bool>()(shape.is_dynamic_dimension(i)));
     }
-    // The desired permutation may not contain any untransposed dimension. With
-    // just 2 segments, we cannot uniquely match that.
-    if (untransposed == permutation.size()) {
-      return std::nullopt;
-    }
-    // Insert a 1-dimension at the position of the untransposed dimension.
-    normalized_dims.insert(normalized_dims.begin() + untransposed, 1);
-  } else if (segments.size() == 3) {
-    // Derive the order from the segments.
-    Vector3 segment_order{output_to_input[segments[0]],
-                          output_to_input[segments[1]],
-                          output_to_input[segments[2]]};
-    // We expect the same relative order.
-    for (int64_t i = 1; i < 3; ++i) {
-      if ((segment_order[i] > segment_order[i - 1]) !=
-          (permutation[i] > permutation[i - 1])) {
-        return std::nullopt;
-      }
-    }
-  }
-  if (normalized_dims.size() == 3) {
-    return Vector3{normalized_dims[permutation[0]],
-                   normalized_dims[permutation[1]],
-                   normalized_dims[permutation[2]]};
-  }
-  return std::nullopt;
-}
 
-/* static */ std::optional<Vector3>
-ShapeUtil::GetNormalizedLogicalTransposeShape(
-    const Shape& input_shape, const Shape& output_shape,
-    absl::Span<int64_t const> dimensions, const Vector3& permutation) {
-  if (!LayoutUtil::IsMonotonicWithDim0Major(input_shape.layout()) ||
-      !LayoutUtil::IsMonotonicWithDim0Major(output_shape.layout())) {
-    // Only works on default layouts.
-    return std::nullopt;
-  }
-  // Drop degenerate dimensions.
-  std::vector<int64_t> delta(input_shape.rank() + 1, 0);
-  for (int i = 0; i < input_shape.rank(); ++i) {
-    delta[i + 1] = delta[i];
-    if (input_shape.dimensions(i) == static_cast<int64_t>(1)) {
-      ++delta[i + 1];
-    }
-  }
-  std::vector<int64_t> new_dimensions;
-  for (int i = 0; i < dimensions.size(); i++) {
-    if (output_shape.dimensions(i) != 1) {
-      new_dimensions.push_back(dimensions[i] - delta[dimensions[i]]);
+    hash_value = Hash64Combine(hash_value, LayoutUtil::Hash(shape.layout()));
+  } else {
+    hash_value = 0;
+    for (const Shape& subshape : shape.tuple_shapes()) {
+      hash_value = Hash64Combine(hash_value, ShapeUtil::Hash(subshape));
     }
   }
 
-  return GetNormalizedTransposeShapeHelper(
-      DropDegenerateDimensions(input_shape), InversePermutation(new_dimensions),
-      permutation);
-}
-
-/* static */ std::optional<Vector3> ShapeUtil::GetNormalizedTransposeShape(
-    const Shape& input_shape, const Shape& output_shape,
-    const Vector3& permutation) {
-  if (!ShapeUtil::CompatibleIgnoringElementType(input_shape, output_shape)) {
-    return std::nullopt;
-  }
-
-  std::vector<int64_t> major_to_minor_input = MajorToMinorLayout(input_shape);
-  std::vector<int64_t> major_to_minor_output = MajorToMinorLayout(output_shape);
-  std::vector<int64_t> output_to_input = ComposePermutations(
-      InversePermutation(major_to_minor_output), major_to_minor_input);
-
-  return GetNormalizedTransposeShapeHelper(input_shape, output_to_input,
-                                           permutation);
-}
-
-Shape ShapeUtil::DeviceShapeToHostShape(Shape s) {
-  ForEachMutableSubshape(&s, [](Shape* subshape, const ShapeIndex& index) {
-    if (subshape->IsArray() && subshape->has_layout()) {
-      subshape->mutable_layout()->clear_tiles();
-      subshape->mutable_layout()->set_memory_space(Layout::kDefaultMemorySpace);
-      subshape->mutable_layout()->clear_physical_shape();
-    }
-  });
-  return s;
-}
-
-/*static*/ bool ShapeUtil::ElementCanUpcast(const Shape& from,
-                                            const Shape& to) {
-  return HigherPrecisionElementType(from, to) == to.element_type();
-}
-
-/*static*/
-Status ShapeUtil::ByteStrides(const Shape& shape, absl::Span<int64_t> strides) {
-  TF_RET_CHECK(shape.IsArray());
-  TF_RET_CHECK(shape.has_layout());
-  TF_RET_CHECK(shape.dimensions_size() == strides.size());
-
-  int64_t stride = ByteSizeOfPrimitiveType(shape.element_type());
-  for (int i : shape.layout().minor_to_major()) {
-    strides.at(i) = stride;
-    stride *= shape.dimensions(i);
-  }
-  return OkStatus();
-}
-
-/*static*/ int64_t ShapeUtil::ArraySize(const Shape& shape) {
-  CHECK(LayoutUtil::IsDenseArray(shape));
-  if (shape.layout().tiles().empty()) {
-    return ByteSizeOfElements(shape);
-  }
-
-  auto tile_dimensions = shape.layout().tiles(0).dimensions();
-  auto shape_dimensions = shape.dimensions();
-  auto minor_to_major = shape.layout().minor_to_major();
-  int64_t shape_dim_size = shape_dimensions.size();
-  int64_t tile_dim_size = tile_dimensions.size();
-
-  // Use the top-level tile for shape size calculation. We assume the
-  // sub-tiles won't cause additional padding.
-  int64_t num_of_elements = 1;
-  int64_t dim = 0;
-  for (dim = 0; dim < tile_dim_size; dim++) {
-    int64_t dim_size =
-        dim < shape_dim_size ? shape_dimensions[minor_to_major[dim]] : 1;
-    num_of_elements *=
-        RoundUpTo(dim_size, tile_dimensions[tile_dim_size - dim - 1]);
-  }
-  for (; dim < shape_dim_size; dim++) {
-    int64_t dim_size = shape_dimensions[minor_to_major[dim]];
-    num_of_elements *= dim_size;
-  }
-  return num_of_elements * ByteSizeOfPrimitiveType(shape.element_type());
-}
-
-/*static*/ int64_t ShapeUtil::ArrayDataSize(const Shape& shape) {
-  CHECK(LayoutUtil::IsDenseArray(shape));
-  absl::InlinedVector<int64_t, 4> indices;
-  for (int64_t dim : shape.dimensions()) {
-    indices.push_back(dim - 1);
-  }
-  int64_t size = LayoutUtil::LinearIndex(shape, indices) + 1;
-  int64_t num_bits = size * primitive_util::BitWidth(shape.element_type());
-
-  return CeilOfRatio<int64_t>(num_bits, CHAR_BIT);
-}
-
-int64_t ShapeUtil::ForEachState::CalculateNumSteps() const {
-  if (IsZeroElementArray()) return 0;
-
-  int64_t size = 1;
-  // This works for rank = 0 as well.
-  for (int64_t i = 0; i < rank; ++i) {
-    // When the count is zero, it can mean that the given dimension is fixed,
-    // but we still iterate over the others.
-    if (count[i] == 0) {
-      continue;
-    }
-
-    CHECK_NE(incr[i], 0);
-    int64_t dim = 1 + (count[i] - 1) / incr[i];
-    size *= dim;
-  }
-  return size;
+  return hash_value;
 }
 
 }  // namespace xla

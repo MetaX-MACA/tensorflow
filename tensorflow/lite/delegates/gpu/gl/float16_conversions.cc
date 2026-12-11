@@ -16,10 +16,9 @@ limitations under the License.
 #include "tensorflow/lite/delegates/gpu/gl/float16_conversions.h"
 
 #include <cstdint>
-#include <variant>
 #include <vector>
 
-#include "fp16.h"  // from @FP16
+#include <fp16.h>
 #include "absl/types/variant.h"
 #include "tensorflow/lite/delegates/gpu/common/data_type.h"
 #include "tensorflow/lite/delegates/gpu/common/tensor.h"
@@ -62,7 +61,7 @@ struct ConverterToFloat16 {
 
 bool MaybeConvertToFloat16(Object* object) {
   if (object->data_type == DataType::FLOAT32 &&
-      std::visit(ConverterToFloat16(), object->object)) {
+      absl::visit(ConverterToFloat16(), object->object)) {
     object->data_type = DataType::FLOAT16;
     return true;
   }

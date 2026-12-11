@@ -12,8 +12,6 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
-#include <limits>
-#include <vector>
 
 #include "tensorflow/core/framework/common_shape_fns.h"
 #include "tensorflow/core/framework/numeric_op.h"
@@ -47,7 +45,7 @@ REGISTER_OP("AddN")
 
       if (dtype != DT_VARIANT) {
         // Exit early if not DT_VARIANT.
-        return OkStatus();
+        return Status::OK();
       } else {
         // DT_VARIANT shape handle shape inference.  All sizes and dtypes must
         // be the same; all shapes must be compatible via Merge.
@@ -68,8 +66,8 @@ REGISTER_OP("AddN")
           } else if (shapes_and_types && shapes_and_types_i) {
             if (shapes_and_types_i->size() != shapes_and_types->size()) {
               return errors::InvalidArgument(
-                  "shapes_and_types[", i,
-                  "].size() == ", shapes_and_types_i->size(),
+                  "shapes_and_types[", i, "].size() == ",
+                  shapes_and_types_i->size(),
                   " != shapes_and_types[0].size() == ",
                   shapes_and_types->size());
             }
@@ -94,7 +92,7 @@ REGISTER_OP("AddN")
         if (shapes_and_types) {
           c->set_output_handle_shapes_and_types(0, cur_shapes_and_types);
         }
-        return OkStatus();
+        return Status::OK();
       }
     });
 
@@ -133,24 +131,7 @@ REGISTER_OP("BatchMatMulV2")
     .Input("y: T")
     .Output("output: T")
     .Attr(
-        "T: {bfloat16, half, float, double, int16, int32, int64, uint8, "
-        "uint16, uint32, uint64, complex64, complex128}")
-    .Attr("adj_x: bool = false")
-    .Attr("adj_y: bool = false")
-    .SetShapeFn(shape_inference::BatchMatMulV2Shape);
-
-REGISTER_OP("BatchMatMulV3")
-    .Input("x: Ta")
-    .Input("y: Tb")
-    .Output("output: Tout")
-    .Attr(
-        "Ta: {bfloat16, half, float, double, uint8, int8, int16, int32, int64, "
-        "complex64, complex128}")
-    .Attr(
-        "Tb: {bfloat16, half, float, double, uint8, int8, int16, int32, int64, "
-        "complex64, complex128}")
-    .Attr(
-        "Tout: {bfloat16, half, float, double, int16, int32, int64, complex64, "
+        "T: {bfloat16, half, float, double, int32, int64, complex64, "
         "complex128}")
     .Attr("adj_x: bool = false")
     .Attr("adj_y: bool = false")
@@ -161,7 +142,9 @@ REGISTER_OP("_MklBatchMatMul")
     .Input("x: T")
     .Input("y: T")
     .Output("output: T")
-    .Attr("T: {bfloat16, float}")
+    .Attr(
+        "T: {bfloat16, half, float, double, int32, int64, complex64, "
+        "complex128}")
     .Attr("adj_x: bool = false")
     .Attr("adj_y: bool = false")
     .SetShapeFn(shape_inference::BatchMatMulShape);
@@ -170,7 +153,9 @@ REGISTER_OP("_MklBatchMatMulV2")
     .Input("x: T")
     .Input("y: T")
     .Output("output: T")
-    .Attr("T: {bfloat16, float}")
+    .Attr(
+        "T: {bfloat16, half, float, double, int32, int64, complex64, "
+        "complex128}")
     .Attr("adj_x: bool = false")
     .Attr("adj_y: bool = false")
     .SetShapeFn(shape_inference::BatchMatMulV2Shape);
@@ -189,8 +174,6 @@ REGISTER_OP("Cast")
     .Attr("SrcT: type")
     .Attr("DstT: type")
     .Attr("Truncate: bool = false")
-    .SetTypeConstructor(full_type::NoOp())
-    .SetForwardTypeFn(full_type::KeepExisting())
     .SetShapeFn(shape_inference::UnchangedShape);
 
 REGISTER_OP("_HostCast")
@@ -199,8 +182,6 @@ REGISTER_OP("_HostCast")
     .Attr("SrcT: type")
     .Attr("DstT: type")
     .Attr("Truncate: bool = false")
-    .SetTypeConstructor(full_type::NoOp())
-    .SetForwardTypeFn(full_type::KeepExisting())
     .SetShapeFn(shape_inference::UnchangedShape)
     .Doc(R"doc(
 Cast x of type SrcT to y of DstT.
@@ -224,20 +205,12 @@ REGISTER_OP("ComplexAbs")
     .SetShapeFn(shape_inference::UnchangedShape);
 
 // Declares cwise unary operations signature: 't -> 't
-#define UNARY()                                                            \
-  Input("x: T")                                                            \
-      .Output("y: T")                                                      \
-      .Attr(                                                               \
-          "T: {bfloat16, half, float, double, int8, int16, int32, int64, " \
-          "complex64, complex128}")                                        \
-      .SetShapeFn(shape_inference::UnchangedShape)
-
-#define UNARY_UNSIGNED()                                                   \
-  Input("x: T")                                                            \
-      .Output("y: T")                                                      \
-      .Attr(                                                               \
-          "T: {bfloat16, half, float, double, int8, int16, int32, int64, " \
-          "uint8, uint16, uint32, uint64, complex64, complex128}")         \
+#define UNARY()                                                          \
+  Input("x: T")                                                          \
+      .Output("y: T")                                                    \
+      .Attr(                                                             \
+          "T: {bfloat16, half, float, double, int32, int64, complex64, " \
+          "complex128}")                                                 \
       .SetShapeFn(shape_inference::UnchangedShape)
 
 #define UNARY_REAL()                              \
@@ -269,7 +242,7 @@ REGISTER_OP("Reciprocal").UNARY();
 
 REGISTER_OP("ReciprocalGrad").UNARY_GRADIENT_COMPLEX();
 
-REGISTER_OP("Square").UNARY_UNSIGNED();
+REGISTER_OP("Square").UNARY();
 
 REGISTER_OP("Sqrt").UNARY_COMPLEX();
 
@@ -308,8 +281,7 @@ REGISTER_OP("Lgamma").UNARY_REAL();
 REGISTER_OP("Digamma").UNARY_REAL();
 
 REGISTER_OP("Erf").UNARY_REAL();
-REGISTER_OP("Erfinv").UNARY_REAL();
-REGISTER_OP("Ndtri").UNARY_REAL();
+
 REGISTER_OP("Erfc").UNARY_REAL();
 
 REGISTER_OP("Sigmoid").UNARY_COMPLEX();
@@ -320,13 +292,17 @@ REGISTER_OP("Sin").UNARY_COMPLEX();
 
 REGISTER_OP("Cos").UNARY_COMPLEX();
 
-REGISTER_OP("Tan").UNARY_COMPLEX();
+REGISTER_OP("Tan").UNARY();
 
-REGISTER_OP("Asin").UNARY_COMPLEX();
+REGISTER_OP("Asin").UNARY();
 
-REGISTER_OP("Acos").UNARY_COMPLEX();
+REGISTER_OP("Acos").UNARY();
 
-REGISTER_OP("Atan").UNARY_COMPLEX();
+REGISTER_OP("Atan").UNARY();
+
+REGISTER_OP("BesselI0e").UNARY_REAL();
+
+REGISTER_OP("BesselI1e").UNARY_REAL();
 
 REGISTER_OP("_UnaryOpsComposition")
     .Input("x: T")
@@ -365,8 +341,8 @@ REGISTER_OP("Sign")
     .Input("x: T")
     .Output("y: T")
     .Attr(
-        "T: {bfloat16, half, float, double, int8, int16, int32, int64, "
-        "complex64, complex128}")
+        "T: {bfloat16, half, float, double, int32, int64, complex64, "
+        "complex128}")
     .SetShapeFn(shape_inference::UnchangedShape);
 
 REGISTER_OP("Floor")
@@ -392,7 +368,7 @@ REGISTER_OP("Rint")
 #define BINARY_MORE()                                                          \
   Input("x: T").Input("y: T").Output("z: T").Attr(                             \
       "T: {bfloat16, half, float, double, uint8, int8, uint16, int16, int32, " \
-      "uint32, uint64, int64, complex64, complex128}")
+      "int64, complex64, complex128}")
 
 #define BINARY_FEWER()                                               \
   Input("x: T").Input("y: T").Output("z: T").Attr(                   \
@@ -413,8 +389,8 @@ REGISTER_OP("AddV2")
     .Input("y: T")
     .Output("z: T")
     .Attr(
-        "T: {bfloat16, half, float, double, uint8, uint16, uint32, uint64, "
-        "int8, int16, int32, int64, complex64, complex128}")
+        "T: {bfloat16, half, float, double, uint8, int8, int16, int32, int64, "
+        "complex64, complex128}")
     .SetShapeFn(shape_inference::BroadcastBinaryOpShapeFn)
     .SetIsAggregate()
     .SetIsCommutative();
@@ -450,22 +426,11 @@ REGISTER_OP("_MklAddV2")
         "complex64, complex128}")
     .SetShapeFn(shape_inference::BroadcastBinaryOpShapeFn)
     .SetIsAggregate()
-    .SetIsCommutative()
-    .Doc(R"doc(
-Returns `x` + `y` element-wise.
-*NOTE*: `tf.math.add` supports broadcasting. `tf.math.add_n` does not. More about broadcasting
-[here](http://docs.scipy.org/doc/numpy/user/basics.broadcasting.html).
-)doc");
+    .SetIsCommutative();
 #endif  // INTEL_MKL
 
-REGISTER_OP("Sub")
-    .Input("x: T")
-    .Input("y: T")
-    .Output("z: T")
-    .Attr(
-        "T: {bfloat16, half, float, double, uint8, int8, uint16, int16, int32, "
-        "int64, complex64, complex128, uint32, uint64}")
-    .SetShapeFn(shape_inference::BroadcastBinaryOpShapeFn);
+REGISTER_OP("Sub").BINARY_MORE().SetShapeFn(
+    shape_inference::BroadcastBinaryOpShapeFn);
 
 REGISTER_OP("_MklSub")
     .BINARY_FEWER()
@@ -487,7 +452,7 @@ REGISTER_OP("MulNoNan")
     .Input("x: T")
     .Input("y: T")
     .Output("z: T")
-    .Attr("T: {bfloat16, half, float, double, complex64, complex128}")
+    .Attr("T: {half, float, double, complex64, complex128}")
     .SetShapeFn(shape_inference::BroadcastBinaryOpShapeFn);
 
 // Note: This op is not commutative w.r.t. to all its inputs.
@@ -511,7 +476,7 @@ REGISTER_OP("DivNoNan")
     .Input("x: T")
     .Input("y: T")
     .Output("z: T")
-    .Attr("T: {half, float, bfloat16, double, complex64, complex128}")
+    .Attr("T: {half, float, double, complex64, complex128}")
     .SetShapeFn(shape_inference::BroadcastBinaryOpShapeFn);
 
 REGISTER_OP("FloorDiv")
@@ -525,7 +490,6 @@ REGISTER_OP("TruncateDiv")
 REGISTER_OP("RealDiv").BINARY_MORE().SetShapeFn(
     shape_inference::BroadcastBinaryOpShapeFn);
 
-// Note SquaredDifference implements conj(x - y)*(x - y).
 REGISTER_OP("SquaredDifference")
     .BINARY_FEWER()
     .SetIsCommutative()
@@ -549,21 +513,14 @@ REGISTER_OP("Xlogy")
     .Input("x: T")
     .Input("y: T")
     .Output("z: T")
-    .Attr("T: {half, bfloat16, float, double, complex64, complex128}")
-    .SetShapeFn(shape_inference::BroadcastBinaryOpShapeFn);
-
-REGISTER_OP("Xlog1py")
-    .Input("x: T")
-    .Input("y: T")
-    .Output("z: T")
-    .Attr("T: {half, bfloat16, float, double, complex64, complex128}")
+    .Attr("T: {half, float, double, complex64, complex128}")
     .SetShapeFn(shape_inference::BroadcastBinaryOpShapeFn);
 
 REGISTER_OP("Xdivy")
     .Input("x: T")
     .Input("y: T")
     .Output("z: T")
-    .Attr("T: {half, bfloat16, float, double, complex64, complex128}")
+    .Attr("T: {half, float, double, complex64, complex128}")
     .SetShapeFn(shape_inference::BroadcastBinaryOpShapeFn);
 
 #undef BINARY_FEWER
@@ -573,11 +530,10 @@ REGISTER_OP("Maximum")
     .Input("x: T")
     .Input("y: T")
     .Output("z: T")
-    .Attr(
-        "T: {bfloat16, half, float, double, int8, uint8, int16, uint16, "
-        "int32, uint32, int64, uint64}")
+    .Attr("T: {bfloat16, half, float, double, int32, int64}")
     .SetShapeFn(shape_inference::BroadcastBinaryOpShapeFn);
 
+// Note: This op is not commutative w.r.t. to all its inputs.
 REGISTER_OP("_MklMaximum")
     .Input("x: T")
     .Input("y: T")
@@ -598,9 +554,7 @@ REGISTER_OP("Minimum")
     .Input("x: T")
     .Input("y: T")
     .Output("z: T")
-    .Attr(
-        "T: {bfloat16, half, float, double, int8, uint8, int16, uint16, "
-        "int32, uint32, int64, uint64}")
+    .Attr("T: {bfloat16, half, float, double, int32, int64}")
     .SetShapeFn(shape_inference::BroadcastBinaryOpShapeFn);
 
 REGISTER_OP("Mod")
@@ -614,9 +568,7 @@ REGISTER_OP("FloorMod")
     .Input("x: T")
     .Input("y: T")
     .Output("z: T")
-    .Attr(
-        "T: {int8, int16, int32, int64, uint8, uint16, uint32, uint64, "
-        "bfloat16, half, float, double}")
+    .Attr("T: {int32, int64, bfloat16, half, float, double}")
     .SetShapeFn(shape_inference::BroadcastBinaryOpShapeFn);
 
 REGISTER_OP("TruncateMod")
@@ -631,22 +583,22 @@ REGISTER_OP("Pow")
     .Input("y: T")
     .Output("z: T")
     .Attr(
-        "T: {bfloat16, float, half, double, int8, int16, int32, int64, "
-        "complex64, complex128}")
+        "T: {bfloat16, float, half, double, int32, int64, complex64, "
+        "complex128}")
     .SetShapeFn(shape_inference::BroadcastBinaryOpShapeFn);
 
 REGISTER_OP("Igammac")
     .Input("a: T")
     .Input("x: T")
     .Output("z: T")
-    .Attr("T: {bfloat16, half, float, double}")
+    .Attr("T: {float, double}")
     .SetShapeFn(shape_inference::BroadcastBinaryOpShapeFn);
 
 REGISTER_OP("Igamma")
     .Input("a: T")
     .Input("x: T")
     .Output("z: T")
-    .Attr("T: {bfloat16, half, float, double}")
+    .Attr("T: {float, double}")
     .SetShapeFn(shape_inference::BroadcastBinaryOpShapeFn);
 
 REGISTER_OP("IgammaGradA")
@@ -713,7 +665,7 @@ REGISTER_OP("Betainc")
       }
 
       c->set_output(0, output);
-      return OkStatus();
+      return Status::OK();
     });
 
 // --------------------------------------------------------------------------
@@ -739,24 +691,27 @@ REGISTER_OP("GreaterEqual").COMPARISON();
 
 // --------------------------------------------------------------------------
 
-#define EQUALITY_COMPARISON()                                      \
-  Input("x: T")                                                    \
-      .Input("y: T")                                               \
-      .Output("z: bool")                                           \
-      .SetIsCommutative()                                          \
-      .Attr("T: type")                                             \
-      .Attr("incompatible_shape_error: bool = true")               \
-      .SetShapeFn([](InferenceContext* c) {                        \
-        ShapeHandle x = c->input(0);                               \
-        ShapeHandle y = c->input(1);                               \
-        ShapeHandle output;                                        \
-        bool incompatible_shape_error;                             \
-        TF_RETURN_IF_ERROR(c->GetAttr("incompatible_shape_error",  \
-                                      &incompatible_shape_error)); \
-        TF_RETURN_IF_ERROR(BroadcastBinaryOpOutputShapeFnHelper(   \
-            c, x, y, incompatible_shape_error, &output));          \
-        c->set_output(0, output);                                  \
-        return OkStatus();                                         \
+#define EQUALITY_COMPARISON()                                              \
+  Input("x: T")                                                            \
+      .Input("y: T")                                                       \
+      .Output("z: bool")                                                   \
+      .SetIsCommutative()                                                  \
+      .Attr(                                                               \
+          "T: {bfloat16, half, float, double, uint8, int8, int16, int32, " \
+          "int64, complex64, quint8, qint8, qint32, string, bool, "        \
+          "complex128}")                                                   \
+      .Attr("incompatible_shape_error: bool = true")                       \
+      .SetShapeFn([](InferenceContext* c) {                                \
+        ShapeHandle x = c->input(0);                                       \
+        ShapeHandle y = c->input(1);                                       \
+        ShapeHandle output;                                                \
+        bool incompatible_shape_error;                                     \
+        TF_RETURN_IF_ERROR(c->GetAttr("incompatible_shape_error",          \
+                                      &incompatible_shape_error));         \
+        TF_RETURN_IF_ERROR(BroadcastBinaryOpOutputShapeFnHelper(           \
+            c, x, y, incompatible_shape_error, &output));                  \
+        c->set_output(0, output);                                          \
+        return Status::OK();                                               \
       })
 
 REGISTER_OP("Equal").EQUALITY_COMPARISON();
@@ -848,19 +803,19 @@ REGISTER_OP("Select")
 
       if (!c->RankKnown(cond) || !c->RankKnown(data)) {
         c->set_output(0, data);
-        return OkStatus();
+        return Status::OK();
       }
 
       // rank of shape and data is known.
 
-      const int32_t cond_rank = c->Rank(cond);
-      const int32_t data_rank = c->Rank(data);
+      const int32 cond_rank = c->Rank(cond);
+      const int32 data_rank = c->Rank(data);
 
       if (cond_rank == 0) {
         // The rank of 'cond' is a scalar.
         // t and e can have any shape.
         c->set_output(0, data);
-        return OkStatus();
+        return Status::OK();
       }
 
       if (cond_rank != 1) {
@@ -868,14 +823,14 @@ REGISTER_OP("Select")
         // then shape must match 'then' and 'else'
         TF_RETURN_IF_ERROR(c->Merge(data, cond, &data));
         c->set_output(0, data);
-        return OkStatus();
+        return Status::OK();
       }
 
       if (data_rank == 0) {
         // if 'then' and 'else' are scalar also the cond must be
         TF_RETURN_IF_ERROR(c->Merge(data, cond, &data));
         c->set_output(0, data);
-        return OkStatus();
+        return Status::OK();
       }
 
       if (cond_rank == 1) {
@@ -883,12 +838,12 @@ REGISTER_OP("Select")
         // the first dimension of 'then' and 'else'
         TF_RETURN_IF_ERROR(c->Merge(cond, c->Vector(c->Dim(data, 0)), &cond));
         c->set_output(0, data);
-        return OkStatus();
+        return Status::OK();
       }
 
       c->set_output(0, data);
 
-      return OkStatus();
+      return Status::OK();
     });
 
 REGISTER_OP("SelectV2")
@@ -939,7 +894,7 @@ REGISTER_OP("SelectV2")
       TF_RETURN_IF_ERROR(
           BroadcastBinaryOpOutputShapeFnHelper(c, cond, other, true, &output));
       c->set_output(0, output);
-      return OkStatus();
+      return Status::OK();
     });
 
 // --------------------------------------------------------------------------
@@ -951,8 +906,8 @@ REGISTER_OP("MatMul")
     .Attr("transpose_a: bool = false")
     .Attr("transpose_b: bool = false")
     .Attr(
-        "T: {bfloat16, half, float, double, int32, int64, uint8, "
-        "uint16, uint32, uint64, complex64, complex128}")
+        "T: {bfloat16, half, float, double, int32, int64, complex64, "
+        "complex128}")
     .SetShapeFn(shape_inference::MatMulShape);
 
 #ifdef INTEL_MKL
@@ -962,7 +917,7 @@ REGISTER_OP("_MklMatMul")
     .Output("product: T")
     .Attr("transpose_a: bool = false")
     .Attr("transpose_b: bool = false")
-    .Attr("T: {bfloat16, float}")
+    .Attr("T: {float, double, complex64, complex128}")
     .SetShapeFn(shape_inference::MatMulShape);
 #endif  // INTEL_MKL
 
@@ -985,33 +940,14 @@ REGISTER_OP("_FusedMatMul")
     .Output("product: T")
     .Attr("transpose_a: bool = false")
     .Attr("transpose_b: bool = false")
-    .Attr("T: {bfloat16, half, float}")
+    .Attr("T: {float}")
     .Attr("num_args: int >= 0")
     .Attr("fused_ops: list(string) = []")
     // Attributes for the FusedBatchNorm ----------- //
     .Attr("epsilon: float = 0.0001")
-    // Attributes for the LeakyRelu ---------------- //
-    .Attr("leakyrelu_alpha: float = 0.2")
     // --------------------------------------------- //
     .SetShapeFn(shape_inference::MatMulShape)
     .Doc(R"doc(
-Performs a MatMul followed by a specified series of operations.
-
-The inputs to the MatMul are specified by `a` and `b`. The series of operations
-that follows is specified by the `fused_ops` attribute, which is a list of TF op
-names specified as strings (e.g. "Relu"). They are performed in order, where the
-(first) input to each op is the output of the preceding op. The first input and
-the output of each fused_op must be of type T.
-
-Currently supported fused_op combinations are: ["BiasAdd"] and ["BiasAdd",A],
-where A is one of {"Elu","Relu","Relu6"}.
-
-* The first input to BiasAdd is the MatMul result, and the additional BiasAdd
-input is specified by `args`.
-* If there is an op A specified, the output of the BiasAdd is the input to op A,
-and op A produces the _FusedConv2D output. Otherwise, the BiasAdd produces the
-_FusedConv2D output.
-
 *NOTE*: Do not invoke this operator directly in Python. Grappler is
 expected to create these operators.
 )doc");
@@ -1061,7 +997,7 @@ REGISTER_OP("Min")
     .Input("reduction_indices: Tidx")
     .Output("output: T")
     .Attr("keep_dims: bool = false")
-    .Attr("T: {realnumbertype, quantizedtype}")
+    .Attr("T: numbertype")
     .Attr("Tidx: {int32, int64} = DT_INT32")
     .SetShapeFn(shape_inference::ReductionShape);
 
@@ -1070,7 +1006,7 @@ REGISTER_OP("Max")
     .Input("reduction_indices: Tidx")
     .Output("output: T")
     .Attr("keep_dims: bool = false")
-    .Attr("T: {realnumbertype, quantizedtype}")
+    .Attr("T: numbertype")
     .Attr("Tidx: {int32, int64} = DT_INT32")
     .SetShapeFn(shape_inference::ReductionShape);
 
@@ -1085,7 +1021,7 @@ Status ArgOpShape(shape_inference::InferenceContext* c) {
     return shape_inference::UnknownShape(c);
   }
 
-  const int32_t input_rank = c->Rank(input_shape);
+  const int32 input_rank = c->Rank(input_shape);
   if (input_rank <= 1) {
     // Reducing a scalar/vector must return a scalar.
     return shape_inference::ScalarShape(c);
@@ -1102,17 +1038,17 @@ Status ArgOpShape(shape_inference::InferenceContext* c) {
     }
 
     c->set_output(0, c->MakeShape(dims));
-    return OkStatus();
+    return Status::OK();
   }
 
-  int64_t dimension_val;
+  int64 dimension_val;
   if (dim_t->dtype() == DT_INT32) {
     dimension_val = dim_t->scalar<int32>()();
   } else {
-    dimension_val = dim_t->scalar<int64_t>()();
+    dimension_val = dim_t->scalar<int64>()();
   }
 
-  int64_t axis = dimension_val < 0 ? dimension_val + input_rank : dimension_val;
+  int64 axis = dimension_val < 0 ? dimension_val + input_rank : dimension_val;
   if (axis < 0 || axis >= input_rank) {
     return errors::InvalidArgument(
         "Dimension (", dimension_val, ") must be in the range [", -input_rank,
@@ -1128,7 +1064,7 @@ Status ArgOpShape(shape_inference::InferenceContext* c) {
     }
   }
   c->set_output(0, c->MakeShape(dims));
-  return OkStatus();
+  return Status::OK();
 }
 
 }  // namespace
@@ -1137,16 +1073,16 @@ REGISTER_OP("ArgMax")
     .Input("input: T")
     .Input("dimension: Tidx")
     .Output("output: output_type")
-    .Attr("T: {realnumbertype, quantizedtype, bool}")
-    .Attr("Tidx: {int16, int32, int64} = DT_INT32")
-    .Attr("output_type: {int16, uint16, int32, int64} = DT_INT64")
+    .Attr("T: numbertype")
+    .Attr("Tidx: {int32, int64} = DT_INT32")
+    .Attr("output_type: {int32, int64} = DT_INT64")
     .SetShapeFn(ArgOpShape);
 
 REGISTER_OP("ArgMin")
     .Input("input: T")
     .Input("dimension: Tidx")
     .Output("output: output_type")
-    .Attr("T: {realnumbertype, quantizedtype, bool}")
+    .Attr("T: numbertype")
     .Attr("Tidx: {int32, int64} = DT_INT32")
     .Attr("output_type: {int32, int64} = DT_INT64")
     .SetShapeFn(ArgOpShape);
@@ -1166,7 +1102,7 @@ Status SegmentReductionShapeFn(InferenceContext* c) {
   TF_RETURN_IF_ERROR(
       c->Concatenate(c->Vector(InferenceContext::kUnknownDim), subshape, &out));
   c->set_output(0, out);
-  return OkStatus();
+  return Status::OK();
 }
 
 Status SparseSegmentReductionShapeFn(InferenceContext* c) {
@@ -1190,7 +1126,7 @@ Status SparseSegmentReductionShapeFn(InferenceContext* c) {
   TF_RETURN_IF_ERROR(
       c->Concatenate(c->Vector(InferenceContext::kUnknownDim), subshape, &out));
   c->set_output(0, out);
-  return OkStatus();
+  return Status::OK();
 }
 
 Status SparseSegmentReductionGradShapeFn(InferenceContext* c) {
@@ -1228,7 +1164,7 @@ Status SparseSegmentReductionGradShapeFn(InferenceContext* c) {
   ShapeHandle out;
   TF_RETURN_IF_ERROR(c->Concatenate(dim0_shape, subshape, &out));
   c->set_output(0, out);
-  return OkStatus();
+  return Status::OK();
 }
 
 Status SparseSegmentReductionWithNumSegmentsShapeFn(InferenceContext* c) {
@@ -1267,7 +1203,7 @@ Status SparseSegmentReductionWithNumSegmentsShapeFn(InferenceContext* c) {
     TF_RETURN_IF_ERROR(c->Concatenate(c->Vector(dim0_value), subshape, &out));
   }
   c->set_output(0, out);
-  return OkStatus();
+  return Status::OK();
 }
 }  // namespace
 
@@ -1278,17 +1214,6 @@ REGISTER_OP("SegmentSum")
     .Attr("T: numbertype")
     .Attr("Tindices: {int32,int64}")
     .SetShapeFn(SegmentReductionShapeFn);
-
-// TODO(hinsu): Introduce Segment{Min,Max}V2 ops, similarly.
-REGISTER_OP("SegmentSumV2")
-    .Input("data: T")
-    .Input("segment_ids: Tindices")
-    .Input("num_segments: Tnumsegments")
-    .Output("output: T")
-    .Attr("T: numbertype")
-    .Attr("Tindices: {int32,int64}")
-    .Attr("Tnumsegments: {int32,int64} = DT_INT32")
-    .SetShapeFn(shape_inference::SegmentReductionWithNumSegmentsShapeFn);
 
 REGISTER_OP("SegmentMean")
     .Input("data: T")
@@ -1306,16 +1231,6 @@ REGISTER_OP("SegmentProd")
     .Attr("Tindices: {int32,int64}")
     .SetShapeFn(SegmentReductionShapeFn);
 
-REGISTER_OP("SegmentProdV2")
-    .Input("data: T")
-    .Input("segment_ids: Tindices")
-    .Input("num_segments: Tnumsegments")
-    .Output("output: T")
-    .Attr("T: numbertype")
-    .Attr("Tindices: {int32,int64}")
-    .Attr("Tnumsegments: {int32,int64} = DT_INT32")
-    .SetShapeFn(shape_inference::SegmentReductionWithNumSegmentsShapeFn);
-
 REGISTER_OP("SegmentMin")
     .Input("data: T")
     .Input("segment_ids: Tindices")
@@ -1323,16 +1238,6 @@ REGISTER_OP("SegmentMin")
     .Attr("T: realnumbertype")
     .Attr("Tindices: {int32,int64}")
     .SetShapeFn(SegmentReductionShapeFn);
-
-REGISTER_OP("SegmentMinV2")
-    .Input("data: T")
-    .Input("segment_ids: Tindices")
-    .Input("num_segments: Tnumsegments")
-    .Output("output: T")
-    .Attr("T: realnumbertype")
-    .Attr("Tindices: {int32,int64}")
-    .Attr("Tnumsegments: {int32,int64} = DT_INT32")
-    .SetShapeFn(shape_inference::SegmentReductionWithNumSegmentsShapeFn);
 
 REGISTER_OP("SegmentMax")
     .Input("data: T")
@@ -1342,25 +1247,15 @@ REGISTER_OP("SegmentMax")
     .Attr("Tindices: {int32,int64}")
     .SetShapeFn(SegmentReductionShapeFn);
 
-REGISTER_OP("SegmentMaxV2")
-    .Input("data: T")
-    .Input("segment_ids: Tindices")
-    .Input("num_segments: Tnumsegments")
-    .Output("output: T")
-    .Attr("T: realnumbertype")
-    .Attr("Tindices: {int32,int64}")
-    .Attr("Tnumsegments: {int32,int64} = DT_INT32")
-    .SetShapeFn(shape_inference::SegmentReductionWithNumSegmentsShapeFn);
-
 REGISTER_OP("UnsortedSegmentSum")
     .Input("data: T")
     .Input("segment_ids: Tindices")
     .Input("num_segments: Tnumsegments")
     .Output("output: T")
     .Attr("T: numbertype")
-    .Attr("Tindices: {int16,int32,int64}")
+    .Attr("Tindices: {int32,int64}")
     .Attr("Tnumsegments: {int32,int64} = DT_INT32")
-    .SetShapeFn(shape_inference::SegmentReductionWithNumSegmentsShapeFn);
+    .SetShapeFn(shape_inference::UnsortedSegmentReductionShapeFn);
 
 REGISTER_OP("UnsortedSegmentMax")
     .Input("data: T")
@@ -1370,7 +1265,7 @@ REGISTER_OP("UnsortedSegmentMax")
     .Attr("T: realnumbertype")
     .Attr("Tindices: {int32,int64}")
     .Attr("Tnumsegments: {int32,int64} = DT_INT32")
-    .SetShapeFn(shape_inference::SegmentReductionWithNumSegmentsShapeFn);
+    .SetShapeFn(shape_inference::UnsortedSegmentReductionShapeFn);
 
 REGISTER_OP("UnsortedSegmentMin")
     .Input("data: T")
@@ -1380,7 +1275,7 @@ REGISTER_OP("UnsortedSegmentMin")
     .Attr("T: realnumbertype")
     .Attr("Tindices: {int32,int64}")
     .Attr("Tnumsegments: {int32,int64} = DT_INT32")
-    .SetShapeFn(shape_inference::SegmentReductionWithNumSegmentsShapeFn);
+    .SetShapeFn(shape_inference::UnsortedSegmentReductionShapeFn);
 
 REGISTER_OP("UnsortedSegmentProd")
     .Input("data: T")
@@ -1390,105 +1285,86 @@ REGISTER_OP("UnsortedSegmentProd")
     .Attr("T: numbertype")
     .Attr("Tindices: {int32,int64}")
     .Attr("Tnumsegments: {int32,int64} = DT_INT32")
-    .SetShapeFn(shape_inference::SegmentReductionWithNumSegmentsShapeFn);
+    .SetShapeFn(shape_inference::UnsortedSegmentReductionShapeFn);
 
 REGISTER_OP("SparseSegmentSum")
     .Input("data: T")
     .Input("indices: Tidx")
-    .Input("segment_ids: Tsegmentids")
+    .Input("segment_ids: int32")
     .Output("output: T")
     .Attr("T: realnumbertype")
     .Attr("Tidx: {int32, int64} = DT_INT32")
-    .Attr("Tsegmentids: {int32, int64} = DT_INT32")
     .SetShapeFn(SparseSegmentReductionShapeFn);
 
 REGISTER_OP("SparseSegmentSumWithNumSegments")
     .Input("data: T")
     .Input("indices: Tidx")
-    .Input("segment_ids: Tsegmentids")
+    .Input("segment_ids: int32")
     .Input("num_segments: Tnumsegments")
     .Output("output: T")
     .Attr("T: realnumbertype")
     .Attr("Tidx: {int32, int64} = DT_INT32")
     .Attr("Tnumsegments: {int32,int64} = DT_INT32")
-    .Attr("Tsegmentids: {int32, int64} = DT_INT32")
     .SetShapeFn(SparseSegmentReductionWithNumSegmentsShapeFn);
-
-REGISTER_OP("SparseSegmentSumGrad")
-    .Input("grad: T")
-    .Input("indices: Tidx")
-    .Input("segment_ids: Tsegmentids")
-    .Input("output_dim0: int32")
-    .Output("output: T")
-    .Attr("T: {bfloat16, half, float, double}")
-    .Attr("Tidx: {int32, int64} = DT_INT32")
-    .Attr("Tsegmentids: {int32, int64} = DT_INT32")
-    .SetShapeFn(SparseSegmentReductionGradShapeFn);
 
 REGISTER_OP("SparseSegmentMean")
     .Input("data: T")
     .Input("indices: Tidx")
-    .Input("segment_ids: Tsegmentids")
+    .Input("segment_ids: int32")
     .Output("output: T")
-    .Attr("T: {bfloat16, half, float, double}")
+    .Attr("T: {float, double}")
     .Attr("Tidx: {int32, int64} = DT_INT32")
-    .Attr("Tsegmentids: {int32, int64} = DT_INT32")
     .SetShapeFn(SparseSegmentReductionShapeFn);
 
 REGISTER_OP("SparseSegmentMeanWithNumSegments")
     .Input("data: T")
     .Input("indices: Tidx")
-    .Input("segment_ids: Tsegmentids")
+    .Input("segment_ids: int32")
     .Input("num_segments: Tnumsegments")
     .Output("output: T")
-    .Attr("T: {bfloat16, half, float, double}")
+    .Attr("T: {float, double}")
     .Attr("Tidx: {int32, int64} = DT_INT32")
     .Attr("Tnumsegments: {int32,int64} = DT_INT32")
-    .Attr("Tsegmentids: {int32, int64} = DT_INT32")
     .SetShapeFn(SparseSegmentReductionWithNumSegmentsShapeFn);
 
 REGISTER_OP("SparseSegmentMeanGrad")
     .Input("grad: T")
     .Input("indices: Tidx")
-    .Input("segment_ids: Tsegmentids")
+    .Input("segment_ids: int32")
     .Input("output_dim0: int32")
     .Output("output: T")
-    .Attr("T: {bfloat16, half, float, double}")
+    .Attr("T: {float, double}")
     .Attr("Tidx: {int32, int64} = DT_INT32")
-    .Attr("Tsegmentids: {int32, int64} = DT_INT32")
     .SetShapeFn(SparseSegmentReductionGradShapeFn);
 
 REGISTER_OP("SparseSegmentSqrtN")
     .Input("data: T")
     .Input("indices: Tidx")
-    .Input("segment_ids: Tsegmentids")
+    .Input("segment_ids: int32")
     .Output("output: T")
-    .Attr("T: {bfloat16, half, float, double}")
+    .Attr("T: {float, double}")
     .Attr("Tidx: {int32, int64} = DT_INT32")
-    .Attr("Tsegmentids: {int32, int64} = DT_INT32")
     .SetShapeFn(SparseSegmentReductionShapeFn);
 
 REGISTER_OP("SparseSegmentSqrtNWithNumSegments")
     .Input("data: T")
     .Input("indices: Tidx")
-    .Input("segment_ids: Tsegmentids")
+    .Input("segment_ids: int32")
     .Input("num_segments: Tnumsegments")
     .Output("output: T")
-    .Attr("T: {bfloat16, half, float, double}")
+    .Attr("T: {float, double}")
     .Attr("Tidx: {int32, int64} = DT_INT32")
     .Attr("Tnumsegments: {int32,int64} = DT_INT32")
-    .Attr("Tsegmentids: {int32, int64} = DT_INT32")
     .SetShapeFn(SparseSegmentReductionWithNumSegmentsShapeFn);
 
 REGISTER_OP("SparseSegmentSqrtNGrad")
     .Input("grad: T")
     .Input("indices: Tidx")
-    .Input("segment_ids: Tsegmentids")
+    .Input("segment_ids: int32")
     .Input("output_dim0: int32")
     .Output("output: T")
-    .Attr("T: {bfloat16, half, float, double}")
+    .Attr("T: {float, double}")
     .Attr("Tidx: {int32, int64} = DT_INT32")
-    .Attr("Tsegmentids: {int32, int64} = DT_INT32")
     .SetShapeFn(SparseSegmentReductionGradShapeFn);
 
 REGISTER_OP("All")
@@ -1517,34 +1393,24 @@ Status RangeSize(const Tensor* start_t, const Tensor* limit_t,
   T start = start_t->scalar<T>()();
   T limit = limit_t->scalar<T>()();
   T delta = delta_t->scalar<T>()();
-  if (start > limit && delta > T(0)) {
-    return errors::InvalidArgument(
-        "Requires start <= limit when delta > 0: ", start, "/", limit);
+  if (start > limit && delta > 0) {
+    return errors::InvalidArgument("Requires start <= limit when delta > 0: ",
+                                   start, "/", limit);
   }
-  if (start < limit && delta < T(0)) {
-    return errors::InvalidArgument(
-        "Requires start >= limit when delta < 0: ", start, "/", limit);
+  if (start < limit && delta < 0) {
+    return errors::InvalidArgument("Requires start >= limit when delta < 0: ",
+                                   start, "/", limit);
   }
-  if (delta == T(0)) {
+  if (delta == 0) {
     return errors::InvalidArgument("Requires delta != 0");
   }
 
-  int64_t size;
-  if (std::is_integral<T>::value) {
-    size = Eigen::divup(static_cast<int64_t>(Eigen::numext::abs(limit - start)),
-                        static_cast<int64_t>(Eigen::numext::abs(delta)));
-  } else {
-    auto size_auto =
-        Eigen::numext::ceil(Eigen::numext::abs((limit - start) / delta));
-    if (size_auto > std::numeric_limits<int64_t>::max()) {
-      return errors::InvalidArgument("Requires ((limit - start) / delta) <= ",
-                                     std::numeric_limits<int64_t>::max());
-    }
-    size = static_cast<int64_t>(size_auto);
-  }
-
-  c->set_output(0, c->Vector(static_cast<int64_t>(size)));
-  return OkStatus();
+  int64 size =
+      (std::is_integral<T>::value
+           ? ((std::abs(limit - start) + std::abs(delta) - 1) / std::abs(delta))
+           : std::ceil(std::abs((limit - start) / delta)));
+  c->set_output(0, c->Vector(size));
+  return Status::OK();
 }
 
 }  // namespace
@@ -1554,11 +1420,7 @@ REGISTER_OP("Range")
     .Input("limit: Tidx")
     .Input("delta: Tidx")
     .Output("output: Tidx")
-    .Attr(
-        "Tidx: "
-        "{bfloat16, half, float, double, int8, int16, int32, int64, uint16, "
-        "uint32} = "
-        "DT_INT32")
+    .Attr("Tidx: {bfloat16, float, double, int32, int64} = DT_INT32")
     .SetShapeFn([](InferenceContext* c) {
       ShapeHandle unused;
       TF_RETURN_WITH_CONTEXT_IF_ERROR(c->WithRank(c->input(0), 0, &unused),
@@ -1574,30 +1436,18 @@ REGISTER_OP("Range")
       TF_RETURN_IF_ERROR(c->GetAttr("Tidx", &dtype));
       if (start_t == nullptr || limit_t == nullptr || delta_t == nullptr) {
         c->set_output(0, c->Vector(InferenceContext::kUnknownDim));
-        return OkStatus();
+        return Status::OK();
       }
       if (dtype == DT_INT32) {
         return RangeSize<int32>(start_t, limit_t, delta_t, c);
-      } else if (dtype == DT_INT16) {
-        return RangeSize<int16>(start_t, limit_t, delta_t, c);
-      } else if (dtype == DT_INT8) {
-        return RangeSize<int8>(start_t, limit_t, delta_t, c);
       } else if (dtype == DT_INT64) {
-        return RangeSize<int64_t>(start_t, limit_t, delta_t, c);
-      } else if (dtype == DT_UINT16) {
-        return RangeSize<uint16>(start_t, limit_t, delta_t, c);
-      } else if (dtype == DT_UINT32) {
-        return RangeSize<uint32>(start_t, limit_t, delta_t, c);
+        return RangeSize<int64>(start_t, limit_t, delta_t, c);
       } else if (dtype == DT_FLOAT) {
         return RangeSize<float>(start_t, limit_t, delta_t, c);
-      } else if (dtype == DT_DOUBLE) {
-        return RangeSize<double>(start_t, limit_t, delta_t, c);
-      } else if (dtype == DT_BFLOAT16) {
-        return RangeSize<bfloat16>(start_t, limit_t, delta_t, c);
       } else {
-        return errors::InvalidArgument("Unsupported dtype", dtype);
+        return RangeSize<double>(start_t, limit_t, delta_t, c);
       }
-      return OkStatus();
+      return Status::OK();
     });
 
 REGISTER_OP("LinSpace")
@@ -1605,7 +1455,7 @@ REGISTER_OP("LinSpace")
     .Input("stop: T")
     .Input("num: Tidx")
     .Output("output: T")
-    .Attr("T: {bfloat16, half, float, double}")
+    .Attr("T: {bfloat16, float, double}")
     .Attr("Tidx: {int32, int64} = DT_INT32")
     .SetShapeFn([](InferenceContext* c) {
       ShapeHandle unused;
@@ -1618,18 +1468,18 @@ REGISTER_OP("LinSpace")
       const Tensor* num_t = c->input_tensor(2);
       if (num_t == nullptr) {
         c->set_output(0, c->Vector(InferenceContext::kUnknownDim));
-        return OkStatus();
+        return Status::OK();
       }
 
-      int64_t num;
+      int64 num;
       if (num_t->dtype() == DT_INT32) {
         num = num_t->scalar<int32>()();
       } else {
-        num = num_t->scalar<int64_t>()();
+        num = num_t->scalar<int64>()();
       }
       if (num <= 0) return errors::InvalidArgument("Requires num > 0: ", num);
       c->set_output(0, c->Vector(num));
-      return OkStatus();
+      return Status::OK();
     });
 
 REGISTER_OP("Complex")
@@ -1671,7 +1521,7 @@ REGISTER_OP("Conj")
       if (handle_data != nullptr) {
         c->set_output_handle_shapes_and_types(0, *handle_data);
       }
-      return OkStatus();
+      return Status::OK();
     });
 
 // --------------------------------------------------------------------------
@@ -1698,7 +1548,7 @@ REGISTER_OP("Cross")
         TF_RETURN_IF_ERROR(c->WithValue(dim, 3, &dim));
       }
       c->set_output(0, a_shape);
-      return OkStatus();
+      return Status::OK();
     });
 
 // --------------------------------------------------------------------------
@@ -1725,7 +1575,7 @@ REGISTER_OP("HistogramFixedWidth")
       // If nbins is available, set the shape from nbins.
       const Tensor* nbins_input = c->input_tensor(2);
       if (nbins_input != nullptr) {
-        int64_t nbins;
+        int64 nbins;
         TF_RETURN_IF_ERROR(c->GetScalarFromTensor(nbins_input, &nbins));
         // nbins has to be positive.
         if (nbins <= 0) {
@@ -1735,7 +1585,7 @@ REGISTER_OP("HistogramFixedWidth")
       } else {
         c->set_output(0, c->UnknownShapeOfRank(1));
       }
-      return OkStatus();
+      return Status::OK();
     });
 
 REGISTER_OP("Bincount")
@@ -1753,140 +1603,17 @@ REGISTER_OP("Bincount")
       if (size_tensor == nullptr) {
         // Return unknown shape if size is not known.
         c->set_output(0, c->UnknownShapeOfRank(1));
-        return OkStatus();
-      }
-
-      if (size_tensor->dims() != 0) {
-        return errors::InvalidArgument("Shape must be rank 0 but is rank ",
-                                       size_tensor->dims());
+        return Status::OK();
       }
 
       // Return `[size]` shape if size is known.
-      int32_t size_val = size_tensor->scalar<int32>()();
+      int32 size_val = size_tensor->scalar<int32>()();
       if (size_val < 0) {
         return errors::InvalidArgument("size (", size_val,
                                        ") must be non-negative");
       }
       c->set_output(0, c->MakeShape({size_val}));
-      return OkStatus();
-    });
-
-REGISTER_OP("DenseBincount")
-    .Input("input: Tidx")
-    .Input("size: Tidx")
-    .Input("weights: T")
-    .Attr("Tidx: {int32, int64}")
-    .Attr("T: {int32, int64, float32, float64}")
-    .Attr("binary_output: bool = false")
-    .Output("output: T")
-    .SetShapeFn([](InferenceContext* c) {
-      ShapeHandle unused;
-      // The input `input` must be at most matrix.
-      TF_RETURN_IF_ERROR(c->WithRankAtMost(c->input(0), 2, &unused));
-      // The input `size` must be a scalar.
-      TF_RETURN_IF_ERROR(c->WithRank(c->input(1), 0, &unused));
-
-      const Tensor* size_tensor = c->input_tensor(1);
-      if (size_tensor == nullptr) {
-        // Return unknown shape if size is not known.
-        c->set_output(0, c->UnknownShape());
-        return OkStatus();
-      }
-      if (size_tensor->dims() != 0) {
-        return errors::InvalidArgument("Shape must be rank 0 but is rank ",
-                                       size_tensor->dims());
-      }
-
-      int64_t size_val;
-      DataType dtype;
-      TF_RETURN_IF_ERROR(c->GetAttr("Tidx", &dtype));
-      if (dtype == DT_INT32) {
-        size_val = static_cast<int64_t>(size_tensor->scalar<int32>()());
-      } else if (dtype == DT_INT64) {
-        size_val = size_tensor->scalar<int64_t>()();
-      } else {
-        return errors::InvalidArgument("size dtype must be int32 or int64");
-      }
-      // Return `[size]` shape if size is known.
-      if (size_val < 0) {
-        return errors::InvalidArgument("size (", size_val,
-                                       ") must be non-negative");
-      }
-      if (c->Rank(c->input(0)) == 1) {
-        c->set_output(0, c->MakeShape({size_val}));
-      } else if (c->Rank(c->input(0)) == 2) {
-        c->set_output(0, c->MakeShape({c->Dim(c->input(0), 0), size_val}));
-      }
-      return OkStatus();
-    });
-
-REGISTER_OP("SparseBincount")
-    .Input("indices: int64")
-    .Input("values: Tidx")
-    .Input("dense_shape: int64")
-    .Input("size: Tidx")
-    .Input("weights: T")
-    .Attr("Tidx: {int32, int64}")
-    .Attr("T: {int32, int64, float32, float64}")
-    .Attr("binary_output: bool = false")
-    .Output("output: T")
-    .SetShapeFn([](InferenceContext* c) {
-      const Tensor* size_tensor = c->input_tensor(3);
-      if (size_tensor == nullptr) {
-        // Return unknown shape if size is not known.
-        c->set_output(0, c->UnknownShape());
-        return OkStatus();
-      }
-      if (size_tensor->dims() != 0) {
-        return errors::InvalidArgument("Shape must be rank 0 but is rank ",
-                                       size_tensor->dims());
-      }
-
-      int64_t size_val;
-      DataType dtype;
-      TF_RETURN_IF_ERROR(c->GetAttr("Tidx", &dtype));
-      if (dtype == DT_INT32) {
-        size_val = static_cast<int64_t>(size_tensor->scalar<int32>()());
-      } else if (dtype == DT_INT64) {
-        size_val = size_tensor->scalar<int64_t>()();
-      } else {
-        return errors::InvalidArgument("size dtype must be int32 or int64");
-      }
-      // Return `[size]` shape if size is known.
-      if (size_val < 0) {
-        return errors::InvalidArgument("size (", size_val,
-                                       ") must be non-negative");
-      }
-
-      const Tensor* shape_tensor = c->input_tensor(2);
-      if (shape_tensor == nullptr) {
-        // Return unknown shape if size is not known.
-        c->set_output(0, c->UnknownShape());
-        return OkStatus();
-      }
-      if (shape_tensor->NumElements() == 1) {
-        c->set_output(0, c->MakeShape({size_val}));
-      } else if (shape_tensor->NumElements() == 2) {
-        c->set_output(
-            0, c->MakeShape({shape_tensor->flat<int64_t>()(0), size_val}));
-      } else {
-        return errors::InvalidArgument("Input must be less than rank 2");
-      }
-      return OkStatus();
-    });
-
-REGISTER_OP("RaggedBincount")
-    .Input("splits: int64")
-    .Input("values: Tidx")
-    .Input("size: Tidx")
-    .Input("weights: T")
-    .Attr("Tidx: {int32, int64}")
-    .Attr("T: {int32, int64, float32, float64}")
-    .Attr("binary_output: bool = false")
-    .Output("output: T")
-    .SetShapeFn([](InferenceContext* c) {
-      c->set_output(0, c->UnknownShape());
-      return OkStatus();
+      return Status::OK();
     });
 
 REGISTER_OP("Cumsum")
@@ -1915,7 +1642,7 @@ REGISTER_OP("CumulativeLogsumexp")
     .Attr("exclusive: bool = false")
     .Attr("reverse: bool = false")
     .Output("out: T")
-    .Attr("T: {bfloat16, float16, float32, float64}")
+    .Attr("T: {float16, float32, float64}")
     .Attr("Tidx: {int32, int64} = DT_INT32")
     .SetShapeFn(shape_inference::UnchangedShape);
 
@@ -1945,7 +1672,7 @@ REGISTER_OP("QuantizedMatMul")
 
       c->set_output(1, c->Scalar());
       c->set_output(2, c->Scalar());
-      return OkStatus();
+      return Status::OK();
     });
 
 // Note: This op is not commutative w.r.t. to all its inputs.
@@ -1966,7 +1693,7 @@ REGISTER_OP("QuantizedMul")
       TF_RETURN_IF_ERROR(shape_inference::BroadcastBinaryOpShapeFn(c));
       c->set_output(1, c->Scalar());
       c->set_output(2, c->Scalar());
-      return OkStatus();
+      return Status::OK();
     });
 
 // Note: This op is not commutative w.r.t. to all its inputs.
@@ -1994,7 +1721,7 @@ REGISTER_OP("QuantizedAdd")
 
       c->set_output(1, c->Scalar());
       c->set_output(2, c->Scalar());
-      return OkStatus();
+      return Status::OK();
     });
 
 REGISTER_OP("QuantizeDownAndShrinkRange")
@@ -2013,7 +1740,7 @@ REGISTER_OP("QuantizeDownAndShrinkRange")
       TF_RETURN_IF_ERROR(c->WithRank(c->input(2), 0, &unused));
       c->set_output(1, c->Scalar());
       c->set_output(2, c->Scalar());
-      return OkStatus();
+      return Status::OK();
     });
 
 REGISTER_OP("Requantize")
@@ -2036,7 +1763,33 @@ REGISTER_OP("Requantize")
       TF_RETURN_IF_ERROR(c->WithRank(c->input(4), 0, &unused));
       c->set_output(1, c->Scalar());
       c->set_output(2, c->Scalar());
-      return OkStatus();
+      return Status::OK();
+    });
+
+REGISTER_OP("CompareAndBitpack")
+    .Input("input: T")
+    .Input("threshold: T")
+    .Output("output: uint8")
+    .Attr("T: {bool, float16, float32, float64, int8, int16, int32, int64}")
+    .SetShapeFn([](InferenceContext* c) {
+      ShapeHandle input;
+      TF_RETURN_IF_ERROR(c->WithRankAtLeast(c->input(0), 1, &input));
+      ShapeHandle unused;
+      TF_RETURN_IF_ERROR(c->WithRank(c->input(1), 0, &unused));
+      ShapeHandle output = input;
+      if (c->RankKnown(input)) {
+        int rank = c->Rank(input);
+        auto inner_dim = c->Dim(input, rank - 1);
+        DimensionHandle inferred_dim;
+        TF_RETURN_IF_ERROR(c->Divide(inner_dim, 8,
+                                     /* evenly_divisible */ true,
+                                     &inferred_dim));
+        TF_RETURN_IF_ERROR(
+            c->ReplaceDim(output, rank - 1, inferred_dim, &output));
+      }
+      c->set_output(0, output);
+
+      return Status::OK();
     });
 
 REGISTER_OP("RequantizationRange")
@@ -2052,7 +1805,7 @@ REGISTER_OP("RequantizationRange")
       TF_RETURN_IF_ERROR(c->WithRank(c->input(2), 0, &unused));
       c->set_output(0, c->Scalar());
       c->set_output(1, c->Scalar());
-      return OkStatus();
+      return Status::OK();
     });
 
 // --------------------------------------------------------------------------
@@ -2089,7 +1842,7 @@ REGISTER_OP("_MklAddN")
                                         " with other shapes.");
       }
       c->set_output(0, cur);
-      return OkStatus();
+      return Status::OK();
     })
     .Doc(R"doc(
 Add two input tensors element wise using mkl kernel sum.
@@ -2118,7 +1871,7 @@ REGISTER_OP("RequantizePerChannel")
       TF_RETURN_IF_ERROR(c->WithRank(c->input(4), 0, &unused));
       c->set_output(1, c->Scalar());
       c->set_output(2, c->Scalar());
-      return OkStatus();
+      return Status::OK();
     });
 REGISTER_OP("RequantizationRangePerChannel")
     .Input("input: T")
@@ -2134,7 +1887,7 @@ REGISTER_OP("RequantizationRangePerChannel")
       TF_RETURN_IF_ERROR(c->WithRank(c->input(2), 1, &unused));
       c->set_output(0, c->Scalar());
       c->set_output(1, c->Scalar());
-      return OkStatus();
+      return Status::OK();
     });
 
 REGISTER_OP("NextAfter")
@@ -2143,33 +1896,5 @@ REGISTER_OP("NextAfter")
     .Input("x2: T")
     .Output("output: T")
     .SetShapeFn(shape_inference::BroadcastBinaryOpShapeFn);
-
-REGISTER_OP("SobolSample")
-    .Input("dim: int32")
-    .Input("num_results: int32")
-    .Input("skip: int32")
-    .Attr("dtype: {float, double} = DT_FLOAT")
-    .Output("samples: dtype")
-    .SetShapeFn([](shape_inference::InferenceContext* c) {
-      ShapeHandle unused;
-
-      // inputs must be scalars
-      TF_RETURN_IF_ERROR(c->WithRank(c->input(0), 0, &unused));
-      TF_RETURN_IF_ERROR(c->WithRank(c->input(1), 0, &unused));
-      TF_RETURN_IF_ERROR(c->WithRank(c->input(2), 0, &unused));
-
-      const Tensor* dim_t = c->input_tensor(0);
-      const Tensor* num_results_t = c->input_tensor(1);
-
-      int32_t dim = dim_t == nullptr ? InferenceContext::kUnknownDim
-                                     : dim_t->scalar<int32>()();
-
-      int32_t num_results = num_results_t == nullptr
-                                ? InferenceContext::kUnknownDim
-                                : num_results_t->scalar<int32>()();
-
-      c->set_output(0, c->Matrix(num_results, dim));
-      return OkStatus();
-    });
 
 }  // namespace tensorflow

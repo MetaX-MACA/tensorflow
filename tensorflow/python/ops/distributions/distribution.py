@@ -14,11 +14,16 @@
 # ==============================================================================
 """Base classes for probability distributions."""
 
+from __future__ import absolute_import
+from __future__ import division
+from __future__ import print_function
+
 import abc
 import contextlib
 import types
 
 import numpy as np
+import six
 
 from tensorflow.python.eager import context
 from tensorflow.python.framework import dtypes
@@ -64,7 +69,8 @@ _DISTRIBUTION_PUBLIC_METHOD_WRAPPERS = [
 ]
 
 
-class _BaseDistribution(metaclass=abc.ABCMeta):
+@six.add_metaclass(abc.ABCMeta)
+class _BaseDistribution(object):
   """Abstract base class needed for resolving subclass hierarchy."""
   pass
 
@@ -207,7 +213,7 @@ class _DistributionMeta(abc.ABCMeta):
 
 
 @tf_export(v1=["distributions.ReparameterizationType"])
-class ReparameterizationType:
+class ReparameterizationType(object):
   """Instances of this class represent how sampling is reparameterized.
 
   Two static instances exist in the distributions library, signifying
@@ -236,12 +242,12 @@ class ReparameterizationType:
     self._rep_type = rep_type
 
   def __repr__(self):
-    return "<Reparameterization Type: %s>" % self._rep_type
+    return "<Reparameteriation Type: %s>" % self._rep_type
 
   def __eq__(self, other):
     """Determine if this `ReparameterizationType` is equal to another.
 
-    Since ReparameterizationType instances are constant static global
+    Since RepaparameterizationType instances are constant static global
     instances, equality checks if two instances' id() values are equal.
 
     Args:
@@ -269,8 +275,9 @@ tf_export(v1=["distributions.NOT_REPARAMETERIZED"]).export_constant(
     __name__, "NOT_REPARAMETERIZED")
 
 
+@six.add_metaclass(_DistributionMeta)
 @tf_export(v1=["distributions.Distribution"])
-class Distribution(_BaseDistribution, metaclass=_DistributionMeta):
+class Distribution(_BaseDistribution):
   """A generic probability distribution base class.
 
   `Distribution` is a base class for constructing and organizing properties
@@ -455,7 +462,7 @@ class Distribution(_BaseDistribution, metaclass=_DistributionMeta):
     """
     graph_parents = [] if graph_parents is None else graph_parents
     for i, t in enumerate(graph_parents):
-      if t is None or not tensor_util.is_tf_type(t):
+      if t is None or not tensor_util.is_tensor(t):
         raise ValueError("Graph parent item %d is not a Tensor; %s." % (i, t))
     if not name or name[-1] != "/":  # `name` is not a name scope
       non_unique_name = name or type(self).__name__

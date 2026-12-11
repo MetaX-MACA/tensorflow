@@ -15,7 +15,6 @@ limitations under the License.
 // See docs in ../ops/data_flow_ops.cc.
 
 #include <limits.h>
-
 #include <unordered_map>
 #include <vector>
 
@@ -58,7 +57,7 @@ class Barrier : public ResourceBase {
         value_component_types_(value_component_types),
         value_component_shapes_(value_component_shapes),
         name_(name),
-        input_index_(std::numeric_limits<int64_t>::min()) {
+        input_index_(std::numeric_limits<int64>::min()) {
     DataTypeVector queue_component_types;
     std::vector<TensorShape> queue_component_shapes;
 
@@ -142,7 +141,7 @@ class Barrier : public ResourceBase {
       // This probably won't happen before the heat death of the
       // universe, but who knows?  Moore's law FTW.
       OP_REQUIRES_ASYNC(
-          ctx, input_index_ != std::numeric_limits<int64_t>::max(),
+          ctx, input_index_ != std::numeric_limits<int64>::max(),
           errors::Internal(
               "Barrier has had ", input_index_,
               " insertions and can no longer keep track of new ones."),
@@ -188,7 +187,7 @@ class Barrier : public ResourceBase {
           }
           {
             mutex_lock lock(mu_);
-            int32_t ready = ready_size();
+            int32 ready = ready_size();
             if (closed_ && incomplete_.empty() && queue_closed_ && ready > 0) {
               CloseQueueLocked(ctx, false, callback);
             } else {
@@ -199,7 +198,7 @@ class Barrier : public ResourceBase {
         });
   }
 
-  void TryTakeMany(int num_elements, bool allow_small_batch, int64_t timeout,
+  void TryTakeMany(int num_elements, bool allow_small_batch, int64 timeout,
                    OpKernelContext* ctx,
                    const IndicesKeysValuesCallback& callback) {
     int num_elements_to_deliver = num_elements;
@@ -294,7 +293,7 @@ class Barrier : public ResourceBase {
     return value_component_shapes_;
   }
 
-  ~Barrier() override TF_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+  ~Barrier() override EXCLUSIVE_LOCKS_REQUIRED(mu_) {
     mutex_lock lock(mu_);
     incomplete_.clear();
     ready_queue_->Unref();
@@ -308,11 +307,11 @@ class Barrier : public ResourceBase {
                          const Tensor& values, const TensorShape& element_shape,
                          int component_index, int i,
                          std::vector<Tuple>* ready_tuples, bool* new_elements)
-      TF_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+      EXCLUSIVE_LOCKS_REQUIRED(mu_) {
     auto keys_vec = keys.flat<tstring>();
     auto values_matrix = values.flat_outer_dims<T>();
 
-    TensorTuple* element_ptr;
+    PersistentTuple* element_ptr;
     if (closed_) {
       element_ptr = gtl::FindOrNull(incomplete_, keys_vec(i));
       if (element_ptr == nullptr) {
@@ -326,9 +325,9 @@ class Barrier : public ResourceBase {
       }
     } else {
       element_ptr =
-          &gtl::LookupOrInsert(&incomplete_, keys_vec(i), TensorTuple());
+          &gtl::LookupOrInsert(&incomplete_, keys_vec(i), PersistentTuple());
     }
-    TensorTuple& element = *element_ptr;
+    PersistentTuple& element = *element_ptr;
 
     if (element.empty()) {  // Never seen before key
       // Added a new element, for keeping track of the insertion index
@@ -340,22 +339,24 @@ class Barrier : public ResourceBase {
       // The first entry in element is the priority: the
       // input_index_, so that tensors that entered the Barrier
       // earlier have higher priority in the queue.
-      Tensor allocate_index_tensor;
-      TF_RETURN_IF_ERROR(ctx->allocate_temp(DT_INT64, TensorShape({}),
-                                            &allocate_index_tensor));
+      PersistentTensor index_persistent_tensor;
+      Tensor* allocate_index_tensor;
+      TF_RETURN_IF_ERROR(ctx->allocate_persistent(DT_INT64, TensorShape({}),
+                                                  &index_persistent_tensor,
+                                                  &allocate_index_tensor));
 
       Tensor index_tensor(DT_INT64, TensorShape({}));
-      allocate_index_tensor.scalar<int64_t>()() = input_index_;
-      element.push_back(allocate_index_tensor);
+      allocate_index_tensor->scalar<int64>()() = input_index_;
+      element.push_back(index_persistent_tensor);
 
       // The rest of the element stores uninitialized Tensors with
       // the appropriate dtype.
       for (int j = 0; j < num_components(); ++j) {
         Tensor uninitialized(component_type(j));
-        element.push_back(Tensor(uninitialized));
+        element.push_back(PersistentTensor(uninitialized));
       }
     }
-    const Tensor& component = element[1 + component_index];
+    const PersistentTensor& component = element[1 + component_index];
     if (component.IsInitialized() && component.NumElements() > 0) {
       return errors::InvalidArgument("Key ", keys_vec(i),
                                      " already has a value for component ",
@@ -364,11 +365,12 @@ class Barrier : public ResourceBase {
 
     // Extract the slice corresponding to the value from the value Tensor,
     // and store it in the incomplete tuple at component_index.
-    Tensor next_element;
-    TF_RETURN_IF_ERROR(
-        ctx->allocate_temp(values.dtype(), element_shape, &next_element));
+    PersistentTensor next_element;
+    Tensor* allocated_element;
+    TF_RETURN_IF_ERROR(ctx->allocate_persistent(
+        values.dtype(), element_shape, &next_element, &allocated_element));
     element[1 + component_index] = next_element;
-    next_element.flat<T>() = values_matrix.template chip<0>(i);
+    allocated_element->flat<T>() = values_matrix.template chip<0>(i);
 
     // Check the components of the tuple to see if it has become complete
     // (i.e. all of its components are initialized). If so, add it to the
@@ -384,24 +386,26 @@ class Barrier : public ResourceBase {
       Tuple ready_tuple;
       ready_tuple.reserve(2 + num_components());  // index, key, rest
       // Build a tensor for the key. TODO(mrry): Something more efficient.
-      Tensor key;
-      TF_RETURN_IF_ERROR(ctx->allocate_temp(DT_STRING, TensorShape({}), &key));
-      ready_tuple.push_back(element[0]);                 // index
-      ready_tuple.push_back(key);                        // key
-      ready_tuple[1].scalar<tstring>()() = keys_vec(i);  // set the key
+      PersistentTensor key;
+      Tensor* allocated_key;
+      TF_RETURN_IF_ERROR(ctx->allocate_persistent(DT_STRING, TensorShape({}),
+                                                  &key, &allocated_key));
+      ready_tuple.push_back(*element[0].AccessTensor(ctx));  // index
+      ready_tuple.push_back(*allocated_key);                 // key
+      ready_tuple[1].scalar<tstring>()() = keys_vec(i);      // set the key
       for (int j = 1; j < num_components() + 1; ++j) {
-        ready_tuple.push_back(element[j]);
+        ready_tuple.push_back(*element[j].AccessTensor(ctx));
       }
       incomplete_.erase(incomplete_.find(keys_vec(i)));
       TF_RETURN_IF_ERROR(ready_queue_->ValidateTuple(ready_tuple));
       ready_tuples->push_back(ready_tuple);
     }
-    return OkStatus();
+    return Status::OK();
   }
 
   void CloseQueueLocked(OpKernelContext* ctx, bool cancel_pending_enqueues,
                         const DoneCallback& callback)
-      TF_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+      EXCLUSIVE_LOCKS_REQUIRED(mu_) {
     // CloseQueueLocked may only be called with mu_ held.
     if (!cancel_pending_enqueues && queue_closed_) {
       callback();
@@ -419,17 +423,17 @@ class Barrier : public ResourceBase {
   }
 
  private:
-  typedef std::vector<Tensor> TensorTuple;
+  typedef std::vector<PersistentTensor> PersistentTuple;
   mutex mu_;
-  bool closed_ TF_GUARDED_BY(mu_);
-  bool queue_closed_ TF_GUARDED_BY(mu_);
-  bool queue_cancelled_ TF_GUARDED_BY(mu_);
-  bool cancel_pending_enqueues_ TF_GUARDED_BY(mu_);
+  bool closed_ GUARDED_BY(mu_);
+  bool queue_closed_ GUARDED_BY(mu_);
+  bool queue_cancelled_ GUARDED_BY(mu_);
+  bool cancel_pending_enqueues_ GUARDED_BY(mu_);
   const DataTypeVector value_component_types_;
   const std::vector<TensorShape>& value_component_shapes_;
   const string name_;
-  int64_t input_index_ TF_GUARDED_BY(mu_);
-  std::unordered_map<string, TensorTuple> incomplete_ TF_GUARDED_BY(mu_);
+  int64 input_index_ GUARDED_BY(mu_);
+  std::unordered_map<string, PersistentTuple> incomplete_ GUARDED_BY(mu_);
   PriorityQueue* ready_queue_;
 
   TF_DISALLOW_COPY_AND_ASSIGN(Barrier);
@@ -448,7 +452,7 @@ class BarrierOp : public ResourceOpKernel<Barrier> {
                 errors::InvalidArgument(
                     "All of the component shapes must be specified"));
 
-    int32_t value_capacity;
+    int32 value_capacity;
     OP_REQUIRES_OK(context, context->GetAttr("capacity", &value_capacity));
     OP_REQUIRES(context, value_capacity == -1,
                 errors::InvalidArgument(
@@ -459,7 +463,7 @@ class BarrierOp : public ResourceOpKernel<Barrier> {
 
  private:
   Status CreateResource(Barrier** barrier) override
-      TF_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+      EXCLUSIVE_LOCKS_REQUIRED(mu_) {
     *barrier = new Barrier(value_component_types_, value_component_shapes_,
                            cinfo_.name());
     if (*barrier == nullptr) {
@@ -469,7 +473,7 @@ class BarrierOp : public ResourceOpKernel<Barrier> {
   }
 
   Status VerifyResource(Barrier* barrier) override
-      TF_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+      EXCLUSIVE_LOCKS_REQUIRED(mu_) {
     if (barrier->component_types() != value_component_types_) {
       return errors::InvalidArgument(
           "Shared barrier '", cinfo_.name(), "' has component types ",
@@ -484,7 +488,7 @@ class BarrierOp : public ResourceOpKernel<Barrier> {
           " but requested component shapes were ",
           TensorShapeUtils::ShapeListString(value_component_shapes_));
     }
-    return OkStatus();
+    return Status::OK();
   }
 
   DataTypeVector value_component_types_;
@@ -582,7 +586,7 @@ class TakeManyOp : public BarrierOpKernel {
     OP_REQUIRES_ASYNC(ctx, TensorShapeUtils::IsScalar(Tnum_elements->shape()),
                       errors::InvalidArgument("num_elements must be a scalar."),
                       callback);
-    const int32_t num_elements = Tnum_elements->scalar<int32>()();
+    const int32 num_elements = Tnum_elements->scalar<int32>()();
 
     DataTypeVector expected_inputs = {DT_STRING_REF, DT_INT32};
     // The first output is the insertion index, the second output is the key.
@@ -617,7 +621,7 @@ class TakeManyOp : public BarrierOpKernel {
   }
 
  private:
-  int64_t timeout_;
+  int64 timeout_;
   bool allow_small_batch_;
   TF_DISALLOW_COPY_AND_ASSIGN(TakeManyOp);
 };

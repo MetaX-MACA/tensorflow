@@ -18,25 +18,19 @@ limitations under the License.
 #include <utility>
 
 #include "absl/algorithm/container.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_instruction.h"
 #include "tensorflow/compiler/xla/service/hlo_creation_utils.h"
+#include "tensorflow/compiler/xla/service/hlo_instruction.h"
 #include "tensorflow/compiler/xla/statusor.h"
 #include "tensorflow/compiler/xla/util.h"
 
 namespace xla {
 
-StatusOr<bool> OpExpanderPass::Run(
-    HloModule* module,
-    const absl::flat_hash_set<absl::string_view>& execution_threads) {
+StatusOr<bool> OpExpanderPass::Run(HloModule* module) {
   std::vector<HloInstruction*> matching_instructions;
-  for (HloComputation* computation :
-       module->MakeNonfusionComputations(execution_threads)) {
-    absl::c_copy_if(computation->MakeInstructionPostOrder(),
-                    std::back_inserter(matching_instructions),
-                    [&](HloInstruction* inst) {
-                      return InstructionMatchesPattern(inst) &&
-                             (!extra_filter_ || extra_filter_(inst));
-                    });
+  for (HloComputation* computation : module->MakeNonfusionComputations()) {
+    absl::c_copy_if(
+        computation->instructions(), std::back_inserter(matching_instructions),
+        [&](HloInstruction* inst) { return InstructionMatchesPattern(inst); });
   }
 
   for (HloInstruction* inst : matching_instructions) {

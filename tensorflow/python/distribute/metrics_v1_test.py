@@ -13,11 +13,15 @@
 # limitations under the License.
 # ==============================================================================
 """Tests for V1 metrics."""
+from __future__ import absolute_import
+from __future__ import division
+from __future__ import print_function
+
 from absl.testing import parameterized
 from tensorflow.python.data.ops import dataset_ops
 from tensorflow.python.distribute import combinations
 from tensorflow.python.distribute import strategy_combinations
-from tensorflow.python.distribute import strategy_test_lib
+from tensorflow.python.distribute import tpu_strategy
 from tensorflow.python.eager import test
 from tensorflow.python.framework import ops
 from tensorflow.python.ops import math_ops
@@ -95,7 +99,8 @@ class MetricsV1Test(test.TestCase, parameterized.TestCase):
   def _test_metric(self, distribution, dataset_fn, metric_fn, expected_fn):
     with ops.Graph().as_default(), distribution.scope():
       iterator = distribution.make_input_fn_iterator(lambda _: dataset_fn())
-      if strategy_test_lib.is_tpu_strategy(distribution):
+      if isinstance(distribution, (tpu_strategy.TPUStrategy,
+                                   tpu_strategy.TPUStrategyV1)):
         def step_fn(ctx, inputs):
           value, update = distribution.extended.call_for_each_replica(
               metric_fn, args=(inputs,))
@@ -119,7 +124,7 @@ class MetricsV1Test(test.TestCase, parameterized.TestCase):
         # replace "distribution.num_replicas_in_sync" with "1".
         batches_per_update = distribution.num_replicas_in_sync
 
-      self.evaluate(iterator.initializer)
+      self.evaluate(iterator.initialize())
       self.evaluate(variables.local_variables_initializer())
 
       batches_consumed = 0

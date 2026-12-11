@@ -1,6 +1,6 @@
 // 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 
-/*Copyright 2022 The TensorFlow Authors. All Rights Reserved.
+/* Copyright 2017 The TensorFlow Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -16,363 +16,246 @@ limitations under the License.
 ==============================================================================*/
 
 #include "tensorflow/compiler/xla/service/gpu/ir_emitter_unnested.h"
-#include "mlir/IR/BuiltinAttributes.h"
-#include "tensorflow/compiler/xla/translate/mhlo_to_hlo/type_to_shape.h"
-#include "tensorflow/compiler/xla/shape_util.h"
 
-#include <filesystem>
 #include <algorithm>
-#include <array>
-#include <cstdint>
 #include <cstring>
-#include <functional>
 #include <iterator>
-#include <limits>
-#include <map>
 #include <memory>
-#include <numeric>
-#include <optional>
 #include <string>
-#include <tuple>
-#include <utility>
 #include <vector>
 
+#include <set>
+
 #include "absl/algorithm/container.h"
-#include "absl/container/flat_hash_map.h"
-#include "absl/container/flat_hash_set.h"
-#include "absl/container/inlined_vector.h"
+#include "absl/memory/memory.h"
 #include "absl/strings/str_cat.h"
-#include "absl/strings/str_format.h"
-#include "absl/strings/str_join.h"
-#include "absl/strings/string_view.h"
+#include "absl/types/optional.h"
 #include "absl/types/span.h"
-#include "llvm/ADT/APInt.h"
-#include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
-#include "llvm/IR/Argument.h"
 #include "llvm/IR/BasicBlock.h"
-#include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
-#include "llvm/Linker/Linker.h"
-#include "llvm/Support/raw_ostream.h"
-#include "mlir/Dialect/Arith/IR/Arith.h"  // from @llvm-project
-#include "mlir/Dialect/Func/IR/FuncOps.h"  // from @llvm-project
-#include "mlir/Dialect/GPU/IR/GPUDialect.h"  // from @llvm-project
-#include "mlir/Dialect/LLVMIR/LLVMDialect.h"  // from @llvm-project
-#include "mlir/Dialect/MemRef/IR/MemRef.h"  // from @llvm-project
-#include "mlir/IR/Attributes.h"  // from @llvm-project
-#include "mlir/IR/Builders.h"  // from @llvm-project
-#include "mlir/IR/BuiltinAttributes.h"  // from @llvm-project
-#include "mlir/IR/BuiltinOps.h"  // from @llvm-project
-#include "mlir/IR/BuiltinTypes.h"  // from @llvm-project
-#include "mlir/IR/Operation.h"  // from @llvm-project
-#include "mlir/IR/Value.h"  // from @llvm-project
-#include "mlir/IR/ValueRange.h"  // from @llvm-project
-#include "mlir/Target/LLVMIR/Dialect/Builtin/BuiltinToLLVMIRTranslation.h"  // from @llvm-project
-#include "mlir/Target/LLVMIR/Dialect/LLVMIR/LLVMToLLVMIRTranslation.h"  // from @llvm-project
-#include "mlir/Target/LLVMIR/Dialect/NVVM/NVVMToLLVMIRTranslation.h"  // from @llvm-project
-#include "mlir/Target/LLVMIR/Dialect/ROCDL/ROCDLToLLVMIRTranslation.h"  // from @llvm-project
-#include "mlir/Target/LLVMIR/Export.h"  // from @llvm-project
-#include "tensorflow/compiler/xla/hlo/ir/hlo_casting_utils.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_computation.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_instruction.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_instructions.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_opcode.h"
+#include "tensorflow/core/platform/env.h"
 #include "tensorflow/compiler/xla/layout_util.h"
-#include "tensorflow/compiler/xla/mlir_hlo/lhlo/IR/lhlo_ops.h"
-#include "tensorflow/compiler/xla/mlir_hlo/lhlo_gpu/IR/lhlo_gpu_ops.h"
-#include "tensorflow/compiler/xla/mlir_hlo/mhlo/IR/hlo_ops.h"
-#include "tensorflow/compiler/xla/mlir_hlo/transforms/gpu_passes.h"
-#include "tensorflow/compiler/xla/permutation_util.h"
-#include "tensorflow/compiler/xla/primitive_util.h"
+#include "tensorflow/compiler/xla/literal.h"
 #include "tensorflow/compiler/xla/service/buffer_assignment.h"
-#include "tensorflow/compiler/xla/service/custom_call_target_registry.h"
+#include "tensorflow/compiler/xla/service/dfs_hlo_visitor.h"
 #include "tensorflow/compiler/xla/service/gpu/backend_configs.pb.h"
+#include "tensorflow/compiler/xla/service/gpu/buffer_allocations.h"
+#include "tensorflow/compiler/xla/service/gpu/collective_permute_thunk.h"
 #include "tensorflow/compiler/xla/service/gpu/conditional_thunk.h"
-#include "tensorflow/compiler/xla/service/gpu/convolution_thunk.h"
 #include "tensorflow/compiler/xla/service/gpu/copy_thunk.h"
-#include "tensorflow/compiler/xla/service/gpu/custom_call_thunk.h"
-#include "tensorflow/compiler/xla/service/gpu/fft_thunk.h"
+#include "tensorflow/compiler/xla/service/gpu/cudnn_batchnorm_thunk.h"
+#include "tensorflow/compiler/xla/service/gpu/cudnn_conv_runner.h"
 #include "tensorflow/compiler/xla/service/gpu/for_thunk.h"
-#include "tensorflow/compiler/xla/service/gpu/gemm_thunk.h"
-#include "tensorflow/compiler/xla/service/gpu/gpu_asm_opts_util.h"
 #include "tensorflow/compiler/xla/service/gpu/gpu_constants.h"
-#include "tensorflow/compiler/xla/service/gpu/gpu_conv_runner.h"
-#include "tensorflow/compiler/xla/service/gpu/gpu_executable.h"
-#include "tensorflow/compiler/xla/service/gpu/gpu_fusible.h"
 #include "tensorflow/compiler/xla/service/gpu/hlo_to_ir_bindings.h"
-#include "tensorflow/compiler/xla/service/gpu/infeed_thunk.h"
 #include "tensorflow/compiler/xla/service/gpu/ir_emission_utils.h"
 #include "tensorflow/compiler/xla/service/gpu/ir_emitter_context.h"
-#include "tensorflow/compiler/xla/service/gpu/kernel_mapping_scheme.h"
 #include "tensorflow/compiler/xla/service/gpu/kernel_thunk.h"
-#include "tensorflow/compiler/xla/service/gpu/launch_dimensions.h"
-#include "tensorflow/compiler/xla/service/gpu/matmul_utils.h"
-#include "tensorflow/compiler/xla/service/gpu/mctf_xla_gpu.h"
 #include "tensorflow/compiler/xla/service/gpu/memset_thunk.h"
-#include "tensorflow/compiler/xla/service/gpu/nccl_all_gather_thunk.h"
 #include "tensorflow/compiler/xla/service/gpu/nccl_all_reduce_thunk.h"
-#include "tensorflow/compiler/xla/service/gpu/nccl_all_to_all_thunk.h"
-#include "tensorflow/compiler/xla/service/gpu/nccl_collective_permute_thunk.h"
-#include "tensorflow/compiler/xla/service/gpu/nccl_collective_thunk.h"
-#include "tensorflow/compiler/xla/service/gpu/outfeed_thunk.h"
 #include "tensorflow/compiler/xla/service/gpu/parallel_loop_emitter.h"
+#include "tensorflow/compiler/xla/service/gpu/partition_assignment.h"
 #include "tensorflow/compiler/xla/service/gpu/replica_id_thunk.h"
 #include "tensorflow/compiler/xla/service/gpu/sequential_thunk.h"
 #include "tensorflow/compiler/xla/service/gpu/target_util.h"
 #include "tensorflow/compiler/xla/service/gpu/thunk.h"
+#include "tensorflow/compiler/xla/service/gpu/tuple_thunk.h"
 #include "tensorflow/compiler/xla/service/gpu/while_thunk.h"
+#include "tensorflow/compiler/xla/service/hlo_casting_utils.h"
+#include "tensorflow/compiler/xla/service/hlo_computation.h"
+#include "tensorflow/compiler/xla/service/hlo_instruction.h"
+#include "tensorflow/compiler/xla/service/hlo_instructions.h"
+#include "tensorflow/compiler/xla/service/hlo_opcode.h"
 #include "tensorflow/compiler/xla/service/llvm_ir/buffer_assignment_util.h"
 #include "tensorflow/compiler/xla/service/llvm_ir/dynamic_update_slice_util.h"
 #include "tensorflow/compiler/xla/service/llvm_ir/fused_ir_emitter.h"
-#include "tensorflow/compiler/xla/service/llvm_ir/ir_array.h"
-#include "tensorflow/compiler/xla/service/llvm_ir/kernel_support_library.h"
 #include "tensorflow/compiler/xla/service/llvm_ir/llvm_util.h"
 #include "tensorflow/compiler/xla/service/llvm_ir/sort_util.h"
+#include "tensorflow/compiler/xla/service/llvm_ir/tuple_ops.h"
 #include "tensorflow/compiler/xla/service/name_uniquer.h"
-#include "tensorflow/compiler/xla/shape.h"
+#include "tensorflow/compiler/xla/service/pattern_matcher.h"
+#include "tensorflow/compiler/xla/service/while_loop_analysis.h"
 #include "tensorflow/compiler/xla/shape_util.h"
 #include "tensorflow/compiler/xla/status_macros.h"
-#include "tensorflow/compiler/xla/translate/hlo_to_mhlo/hlo_utils.h"
-#include "tensorflow/compiler/xla/translate/mhlo_to_hlo/attribute_exporter.h"
-#include "tensorflow/compiler/xla/translate/mhlo_to_hlo/location_exporter.h"
-#include "tensorflow/compiler/xla/translate/mhlo_to_hlo/mlir_hlo_to_hlo.h"
-#include "tensorflow/compiler/xla/translate/mhlo_to_lhlo_with_xla/mhlo_to_lhlo_with_xla.h"
-#include "tensorflow/compiler/xla/union_find.h"
+#include "tensorflow/compiler/xla/types.h"
 #include "tensorflow/compiler/xla/util.h"
+#include "tensorflow/compiler/xla/window_util.h"
 #include "tensorflow/compiler/xla/xla_data.pb.h"
-#include "tensorflow/tsl/platform/errors.h"
-#include "tensorflow/tsl/platform/human_readable_json.h"
-#include "tensorflow/tsl/platform/status.h"
-#include "tensorflow/tsl/platform/statusor.h"
-#include "tensorflow/tsl/protobuf/dnn.pb.h"
-
-#if GOOGLE_CUDA
-#include "tensorflow/compiler/xla/service/gpu/cublas_lt_matmul_thunk.h"
-#include "tensorflow/compiler/xla/service/gpu/ir_emitter_triton.h"
-#endif  // GOOGLE_CUDA
-
-#if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
-#include "tensorflow/compiler/xla/service/gpu/cholesky_thunk.h"
-#include "tensorflow/compiler/xla/service/gpu/triangular_solve_thunk.h"
-#endif  // GOOGLE_CUDA || TENSORFLOW_USE_ROCM
+#include "tensorflow/core/lib/core/bits.h"
+#include "tensorflow/core/lib/core/status.h"
+#include "tensorflow/core/lib/io/path.h"
+#include "tensorflow/core/platform/logging.h"
 
 namespace xla {
 namespace gpu {
 
+using llvm_ir::KernelMappingScheme;
 namespace {
 
 using absl::InlinedVector;
+using absl::nullopt;
+using absl::optional;
 using absl::StrCat;
 using llvm_ir::IrArray;
 using llvm_ir::IrName;
-using std::optional;
 
-const auto kDimX = TilingScheme::DimX;
-const auto kDimY = TilingScheme::DimY;
-const auto kDimZ = TilingScheme::DimZ;
-const auto kDimTot = TilingScheme::DimTot;
+namespace m = match;
 
-const auto kLinearIndexingX = TilingScheme::LinearIndexingX;
-const auto kStridedIndexingX = TilingScheme::StridedIndexingX;
+// If a dimensions is smaller than this, untiled transposition may be more
+// efficient.
+const int64 kMinDimensionToTransposeTiled = 16;
 
-// Some HLO operations are not implemented as Thunks, and only available when
-// XLA:GPU compiled for XLA runtime. However we still depend on emitting thunk
-// sequence during compilation, and for unsupported operations we emit
-// unreachable thunk, which is not supposed to be executed, and exists only
-// during compilation as we transition from thunks to XLA runtime.
-//
-// Examples: Point-to-point communication operations (Send and Recv) are only
-// available as XLA runtime custom calls. API_VERSION_TYPED_FFI custom calls
-// are only implemented when executing with XLA runtime.
-class UnreachableThunk : public Thunk {
- public:
-  UnreachableThunk(mlir::Operation* op, std::string error_message)
-      : Thunk(Kind::kKernel, ThunkInfo(op)),
-        error_message_(std::move(error_message)) {}
-
-  UnreachableThunk(const UnreachableThunk&) = delete;
-  UnreachableThunk& operator=(const UnreachableThunk&) = delete;
-
-  Status Initialize(const GpuExecutable& executable,
-                    se::StreamExecutor* executor) final {
-    return tsl::errors::Internal(error_message_);
+// Returns true if all paths from `hlo` to `root` contain only tuples. The
+// result of such an HloInstruction does not need to be materialized, when the
+// computation can have a hybrid result.
+bool ReachRootViaOnlyTuples(const HloInstruction& hlo,
+                            const HloInstruction& root) {
+  if (hlo.opcode() != HloOpcode::kTuple) {
+    return false;
   }
 
-  Status ExecuteOnStream(const ExecuteParams& params) final {
-    return tsl::errors::Internal(error_message_);
+  if (&hlo == &root) {
+    return true;
   }
 
- private:
-  std::string error_message_;
-};
+  for (HloInstruction* user : hlo.users()) {
+    if (!ReachRootViaOnlyTuples(*user, root)) {
+      return false;
+    }
+  }
 
-void AnnotateWithInt32Value(std::string name, int64_t value,
-                            const std::string& kernel_name,
+  return true;
+}
+
+// Updates the launch dimensions in "thunk" and annotate the launch dimensions
+// of the corresponding IR kernel in "llvm_module".
+// Precondition: "thunk" must be a KernelThunk.
+void UpdateLaunchDimensions(const LaunchDimensions& launch_dims, Thunk* thunk,
                             llvm::Module* llvm_module) {
+  CHECK(Thunk::Kind::kKernel == thunk->kind());
+  KernelThunk* kernel_thunk = static_cast<KernelThunk*>(thunk);
+  kernel_thunk->SetLaunchDimensions(launch_dims);
+
+  // Add __launch_bounds__ to metadata. This limits registers per thread to
+  // avoid out-of-resources launching errors.
   llvm::NamedMDNode* nvvm_annotations_node =
       llvm_module->getOrInsertNamedMetadata("nvvm.annotations");
-  llvm::Function* ir_kernel = llvm_module->getFunction(kernel_name.c_str());
+  llvm::Function* ir_kernel =
+      llvm_module->getFunction(kernel_thunk->kernel_name().c_str());
   llvm::LLVMContext& llvm_context = llvm_module->getContext();
-
+  llvm::ConstantInt* threads_per_block_ir_value = llvm::ConstantInt::get(
+      llvm::IntegerType::get(llvm_context, /*NumBits=*/32),
+      launch_dims.threads_per_block());
+  // Our launch bounds are exact, so we can specify them as reqntidx rather than
+  // maxntidx.
   nvvm_annotations_node->addOperand(llvm::MDNode::get(
       llvm_context,
       {llvm::ConstantAsMetadata::get(ir_kernel),
-       llvm::MDString::get(llvm_context, name),
-       llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(
-           llvm::IntegerType::get(llvm_context, /*NumBits=*/32), value))}));
+       llvm::MDString::get(llvm_context, "reqntidx"),
+       llvm::ConstantAsMetadata::get(threads_per_block_ir_value)}));
 }
 
-// Annotates the launch dimensions of the corresponding IR kernel in
-// `llvm_module`.
-void AnnotateKernelLaunchDimensions(const LaunchDimensions& launch_dims,
-                                    const std::string& kernel_name,
-                                    llvm::Module* llvm_module) {
-  // Add __launch_bounds__ to metadata. This limits registers per thread to
-  // avoid out-of-resources launching errors.
+}  // namespace
 
-  // Our launch bounds are exact, so we can specify them as
-  // reqntid[xyz] rather than maxntid[xyz].
-  AnnotateWithInt32Value("reqntidx", launch_dims.thread_counts_per_block().x,
-                         kernel_name, llvm_module);
-  if (launch_dims.thread_counts_per_block().y > 1) {
-    AnnotateWithInt32Value("reqntidy", launch_dims.thread_counts_per_block().y,
-                           kernel_name, llvm_module);
-  }
-  if (launch_dims.thread_counts_per_block().z > 1) {
-    AnnotateWithInt32Value("reqntidz", launch_dims.thread_counts_per_block().z,
-                           kernel_name, llvm_module);
-  }
+IrEmitterUnnested::IrEmitterUnnested(const HloModuleConfig& hlo_module_config,
+                                     const HloComputation* hlo_computation,
+                                     IrEmitterContext* ir_emitter_context)
+    : IrEmitter(hlo_module_config, ir_emitter_context, /*is_nested=*/false),
+      hlo_computation_(hlo_computation), data_multiples_(1), data_special_(false) {
+  // Initialize thunk_sequence_ to an empty list of thunks.
+  thunk_sequence_.reset(new ThunkSequence());
 }
 
-bool IsSingleInstructionFusion(mlir::lmhlo::FusionOp fusion) {
-  int instruction_count = 0;
-  for (mlir::Operation& instr : fusion.getRegion().front()) {
-    if (mlir::isa<mlir::lmhlo::TerminatorOp, mlir::mhlo::ReturnOp,
-                  mlir::bufferization::ToTensorOp, mlir::memref::TensorStoreOp>(
-            &instr)) {
-      continue;
-    }
-    instruction_count++;
-  }
-  return instruction_count == 1;
+Status IrEmitterUnnested::Postprocess(HloInstruction* hlo) {
+  bindings_.UnbindAllLocalIrValues();
+  return DfsHloVisitor::Postprocess(hlo);
 }
 
-bool MayPreventVectorization(mlir::Operation* op) {
-  // An empirically chosen constant: unrolling concat with a large amount of
-  // arguments causes excessive register spilling.
-  static constexpr int kMaxConcatArgumentsForUnrolling = 10;
+llvm::Function* IrEmitterUnnested::BuildKernelPrototype(
+    const HloInstruction& inst,
+    absl::Span<const BufferAllocation* const> args) {
+  // Compute the kernel name. The opcode string may contain "-" which cannot be
+  // in a PTX function name, so sanitize the name before uniquifying it.
+  string kernel_name = ir_emitter_context_->name_uniquer()->GetUniqueName(
+      llvm_ir::SanitizeFunctionName(inst.name()));
 
-  auto fusion = mlir::cast<mlir::lmhlo::FusionOp>(op);
+  // Create the kernel and add it to the module.
+  llvm::Module* module = ir_emitter_context_->llvm_module();
+  llvm::LLVMContext& context = module->getContext();
+  llvm::FunctionType* kernel_type = llvm::FunctionType::get(
+      /*Result=*/llvm::Type::getVoidTy(context),
+      std::vector<llvm::Type*>(args.size(), b_.getInt8PtrTy(1)),
+      /*isVarArg=*/false);
+  llvm::Function* kernel =
+      llvm::Function::Create(kernel_type, llvm::GlobalValue::ExternalLinkage,
+                             kernel_name.c_str(), module);
 
-  for (mlir::Operation& instr : fusion.getRegion().front()) {
-    if (mlir::isa<mlir::lmhlo::TerminatorOp, mlir::mhlo::ReturnOp,
-                  mlir::bufferization::ToTensorOp, mlir::memref::TensorStoreOp>(
-            &instr)) {
-      continue;
-    }
+  // Add dereferenceable and alignment information to each of the kernel's
+  // parameters.
+  auto arg_it = kernel->arg_begin();
+  for (size_t arg_no = 0; arg_no < args.size(); ++arg_no) {
+    const BufferAllocation* alloc = args[arg_no];
+    llvm::Argument* fn_arg = &*arg_it;
+    ++arg_it;
 
-    CHECK(instr.getDialect() ==
-          instr.getContext()->getLoadedDialect<mlir::mhlo::MhloDialect>())
-        << llvm_ir::DumpToString(op);
-    switch (*MhloToHloOpcode(&instr)) {
-      case HloOpcode::kReduceWindow: {
-        auto shaped_type = instr.getOperand(0).getType().dyn_cast<mlir::ShapedType>();
-        if (!shaped_type || !shaped_type.hasRank() || shaped_type.getRank() == 0) {
-          return true;
-        }
-        int rank = shaped_type.getRank();
-        int last_dim = rank - 1;
-        auto window_dims = instr.getAttrOfType<mlir::DenseIntElementsAttr>("window_dimensions");
-        auto window_strides = instr.getAttrOfType<mlir::DenseIntElementsAttr>("window_strides");
-        if (window_dims && window_strides) {
-          auto dims_vals = window_dims.getValues<int64_t>();
-          auto strides_vals = window_strides.getValues<int64_t>();
-          if (dims_vals[last_dim] == 1 && 
-              strides_vals[last_dim] == 1 && 
-              shaped_type.getDimSize(last_dim) > 1) {
-              constexpr int64_t kVectorWidth = 4;
-              int64_t accum_size = 1;
-              bool safe_to_vectorize = true;
-              for (int d = last_dim; d >= 0; --d) {
-                  int64_t dim_size = shaped_type.getDimSize(d);
-                  int64_t stride = strides_vals[d];
-                  if (stride != 1) {
-                      if (accum_size % kVectorWidth != 0) {
-                          safe_to_vectorize = false;
-                      }
-                      break; 
-                  }
-                  accum_size *= dim_size;
-                  if (accum_size % kVectorWidth == 0) {
-                      safe_to_vectorize = true;
-                      break;
-                  }
-              }
-              if (safe_to_vectorize) {
-                  break; 
-              }
-          }
-        }
-        return true;
+    kernel->addDereferenceableAttr(arg_no + 1, alloc->size());
+
+    const int64 alignment = [&] {
+      if (alloc->is_entry_computation_parameter()) {
+        return kEntryParameterAlignBytes;
+      } else if (alloc->is_constant()) {
+        return kConstantBufferAlignBytes;
+      } else {
+        return kXlaAllocatedBufferAlignBytes;
       }
-      case HloOpcode::kSort:
-      case HloOpcode::kDot:
-      case HloOpcode::kSin:
-      case HloOpcode::kCos:
-      case HloOpcode::kTan:
-      case HloOpcode::kPower:
-      case HloOpcode::kAtan2:
-        return true;
-      case HloOpcode::kConcatenate:
-        if (instr.getOperands().size() > kMaxConcatArgumentsForUnrolling &&
-            xla::gpu::mctf_data_multiple == 1) {
-          return true;
-        }
-        break;
-      case HloOpcode::kReduce:
-        if (instr.getNumResults() > 1) {
-          return true;
-        }
-        break;
-      default:
-        break;
+    }();
+
+    kernel->addParamAttr(
+        arg_no,
+        llvm::Attribute::get(context, llvm::Attribute::Alignment, alignment));
+
+    if (alloc->IsPreallocatedTempBuffer()) {
+      fn_arg->setName("temp_buf");
+    } else {
+      fn_arg->setName(StrCat("alloc", alloc->index()));
     }
   }
-  return false;
+
+  AnnotateFunctionAsGpuKernel(module, kernel, &b_);
+
+  // TODO(b/65380986): Investigate if adding fast math flags for generated
+  // kernels makes sense.
+
+  // Update the insert point to the entry basic block.
+  llvm::BasicBlock* entry_bb =
+      llvm::BasicBlock::Create(context, /*Name=*/"entry", /*Parent=*/kernel);
+
+  // Emit a "return void" at entry_bb's end, and set the insert point before
+  // that return instruction.
+  b_.SetInsertPoint(llvm::ReturnInst::Create(context, entry_bb));
+
+  return kernel;
 }
 
-static int global_max_unroll_factor = []{
-  if (auto num = std::getenv("MCTF_MAX_UNROLL_FACTOR"); num && num[0]) {
-    auto factor = atoi(num);
-    LOG(WARNING) << "XLA:GPU Fusion unroll factor is set to " << factor;
-    return factor;
-  }
-  return 4; // default value
-}();
-
-static bool disable_unroll_strategy = []{
-  if (auto dis = std::getenv("MCTF_DISABLE_UNROLL_STRATEGY"); dis && dis[0]) {
-    return true;
-  }
-  return false;
-}();
-
+namespace {
 // Computes the maximum valid unroll factor for a given instruction.
-int ComputeMaxUnrollFactor(mlir::Type type,
-                           const HloModuleConfig& hlo_module_config,
-                           int max_unroll_factor) {
+int ComputeMaxUnrollFactor(const HloInstruction* hlo) {
+  int max_unroll_factor = hlo->GetModule()
+                              ->config()
+                              .debug_options()
+                              .xla_gpu_max_kernel_unroll_factor();
+
   // Find the largest possible power of two to unroll by.
   // TODO(kramerb): Make this smarter.
-
-  auto shaped_type = type.cast<mlir::ShapedType>();
-  int64_t num_elements = std::accumulate(
-      shaped_type.getShape().begin(), shaped_type.getShape().end(), int64_t{1},
-      std::multiplies<int64_t>());
+  const Shape& element_shape = hlo->IsMultiOutputFusion()
+                                   ? ShapeUtil::GetSubshape(hlo->shape(), {0})
+                                   : hlo->shape();
+  int64 num_elements = ShapeUtil::ElementsIn(element_shape);
   for (int i = max_unroll_factor; i > 1; i /= 2) {
     if (num_elements % i == 0) {
       return i;
@@ -383,374 +266,6 @@ int ComputeMaxUnrollFactor(mlir::Type type,
   return 1;
 }
 
-struct OperationCount {
-  int pad_count;
-  int transpose_count;
-  int reduce_count;
-  int bitcast_count;
-  int broadcast_to_count;
-  int concatenate_count;
-  int slice_count;
-  int exp_count;
-  int reduce_ratio;
-  int total;
-  bool root_pad;
-};
-
-int calcReduceRatio(mlir::Operation* op) {
-  int reduce_ratio = 0;
-
-  if (auto fusion = mlir::dyn_cast<mlir::lmhlo::FusionOp>(op)) {
-    mlir::Region& fusionRegion = fusion.getRegion();
-    mlir::Block& fusionBlock = fusionRegion.front();
-    for (mlir::Operation& op : fusionBlock.getOperations()) {
-      if (mlir::isa<mlir::mhlo::ReduceOp>(&op)) {
-        auto red = mlir::cast<mlir::mhlo::ReduceOp>(&op);
-        auto nout =
-            mlir::cast<mlir::RankedTensorType>(red.getResults().getType()[0])
-                .getNumElements();
-        auto nin =
-            mlir::cast<mlir::RankedTensorType>(red.getInputs().getType()[0])
-                .getNumElements();
-        if (nout != 0) {
-          reduce_ratio += nin / nout;
-        }
-      }
-    }
-  }
-
-  return reduce_ratio;
-}
-
-bool IsLargeRepeatedBroadcastMultiOutputFusion(mlir::lmhlo::FusionOp fusion) {
-  auto roots = fusion.getFusionRoots();
-  if (roots.size() != 2) {
-    return false;
-  }
-
-  auto root_type = mlir::dyn_cast<mlir::RankedTensorType>(
-      roots[0]->getResult(0).getType());
-  auto second_root_type = mlir::dyn_cast<mlir::RankedTensorType>(
-      roots[1]->getResult(0).getType());
-  if (!root_type || !second_root_type || root_type.getRank() != 2 ||
-      second_root_type.getRank() != 2 ||
-      root_type.getNumElements() < 8 * 1024 * 1024 ||
-      root_type.getShape() != second_root_type.getShape()) {
-    return false;
-  }
-
-  int rank3_broadcast_count = 0;
-  int rank3_multiply_count = 0;
-  int bitcast_count = 0;
-  for (mlir::Operation& operation : fusion.getRegion().front()) {
-    auto opcode = MhloToHloOpcode(&operation);
-    if (!opcode.ok()) {
-      continue;
-    }
-    if (*opcode == HloOpcode::kBroadcast) {
-      auto type = mlir::dyn_cast<mlir::RankedTensorType>(
-          operation.getResult(0).getType());
-      if (type && type.getRank() == 3) {
-        ++rank3_broadcast_count;
-      }
-    } else if (*opcode == HloOpcode::kMultiply) {
-      auto type = mlir::dyn_cast<mlir::RankedTensorType>(
-          operation.getResult(0).getType());
-      if (type && type.getRank() == 3) {
-        ++rank3_multiply_count;
-      }
-    } else if (*opcode == HloOpcode::kBitcast) {
-      ++bitcast_count;
-    }
-  }
-
-  return rank3_broadcast_count >= 3 && rank3_multiply_count >= 2 &&
-         bitcast_count >= 3;
-}
-
-// Computes the maximum valid unroll factor for a given instruction.
-int ComputeMaxUnrollFactor(mlir::Operation* op,
-                           const HloModuleConfig& hlo_module_config) {
-  mlir::Type element_shape = [&] {
-    if (auto fusion = mlir::dyn_cast<mlir::lmhlo::FusionOp>(op)) {
-      return fusion.getFusionRoots()[0]->getResult(0).getType();
-    }
-    return GetHloOutputs(op)[0].getType();
-  }();
-  int max_unroll_factor = global_max_unroll_factor;
-  if (auto fusion = mlir::dyn_cast<mlir::lmhlo::FusionOp>(op);
-      fusion && IsLargeRepeatedBroadcastMultiOutputFusion(fusion)) {
-    max_unroll_factor = 1;
-    VLOG(1) << "Disable unrolling for large repeated-broadcast multi-output "
-               "fusion";
-  }
-  if (!disable_unroll_strategy) {
-    if (calcReduceRatio(op) >= 20) {
-      max_unroll_factor = 1;
-    }
-  }
-  VLOG(1) << "MAX UNROLL FACTOR: " << max_unroll_factor;
-  return ComputeMaxUnrollFactor(element_shape, hlo_module_config, max_unroll_factor);
-}
-
-// Computes the data_multipes for fusion.
-int ComputeDataMultiples(const HloComputation* fused_computation,
-                         int unroll_factor) {
-  if (getenv("MCTF_DISABLE_DATA_MULTIPLES") || unroll_factor == 1) {
-    return 1;
-  }
-
-  int data_multiples = std::min(unroll_factor, 4);
-
-  absl::flat_hash_set<const HloInstruction*> broadcast_Insts;
-  // disable some op for some situation
-  for (const HloInstruction* inst : fused_computation->instructions()) {
-    // Fusion kernel parameter check: Each parameter param[i] must satisfy:
-    // param[i].size() % data_multiples == 0 or param[i].size() == 1.
-
-    if (inst->opcode() == HloOpcode::kDynamicUpdateSlice) {
-      LOG(ERROR) << "dynamic-update-slice does not meet the requirements to "
-                    "enable data_multiples, set data_multiples = 1";
-      return 1;
-    }
-
-    if (inst->opcode() == HloOpcode::kParameter) {
-      if (data_multiples != 1 &&
-          xla::ShapeUtil::ElementsIn(inst->shape()) % data_multiples != 0 &&
-          xla::ShapeUtil::ElementsIn(inst->shape()) != 1) {
-        VLOG(1) << "fusion kernel parameters do not meet the requirements to "
-                   "enable data_multiples, set data_multiples = 1";
-        return 1;
-      }
-    }
-
-    if (inst->opcode() == HloOpcode::kPad) {
-      const xla::HloPadInstruction* pad =
-          xla::DynCast<xla::HloPadInstruction>(inst);
-      CHECK(pad != nullptr);
-
-      const xla::Shape& padded_shape = pad->padded_operand()->shape();
-      auto last_dim =
-          padded_shape.dimensions(padded_shape.dimensions_size() - 1);
-      // config like:
-      // Dimension rank - 1:
-      // edge_padding_low: 280
-      // edge_padding_high: 336
-      // interior_padding: 0
-      const PaddingConfig& padding_config = pad->padding_config();
-      const PaddingConfig::PaddingConfigDimension& dim_config =
-          padding_config.dimensions(padding_config.dimensions_size() - 1);
-
-      // keep original last-dim divisibility check.
-      // if last dim or its edge padding is not divisible by current
-      // data_multiples, try downgrade 4 -> 2 first, otherwise fallback to 1.
-      if (data_multiples != 1 &&
-          (last_dim % data_multiples != 0 ||
-           dim_config.edge_padding_low() % data_multiples != 0 ||
-           dim_config.edge_padding_high() % data_multiples != 0)) {
-        if (data_multiples == 4 && last_dim % 2 == 0 &&
-            dim_config.edge_padding_low() % 2 == 0 &&
-            dim_config.edge_padding_high() % 2 == 0) {
-          data_multiples = 2;
-          VLOG(1) << "pad op set data_multiples = 2";
-        } else {
-          VLOG(1) << "padding attr edge_padding_low/high is not divisible by "
-                  << data_multiples << ".\n";
-          return 1;
-        }
-      }
-
-      // additional guard for interior_padding.
-      // the original logic only checks trailing dimension edge padding.
-      // if any dimension has non-zero interior_padding, treat it as unsafe
-      // for data_multiples > 1 and fallback to 1 conservatively.
-      if (data_multiples > 1) {
-        for (int64_t i = 0; i < padding_config.dimensions_size(); ++i) {
-          const auto& dim = padding_config.dimensions(i);
-          if (dim.interior_padding() != 0) {
-            VLOG(1) << "pad op fallback to 1 due to interior padding, "
-                    << "dim_index=" << i
-                    << " interior=" << dim.interior_padding()
-                    << " data_multiples=" << data_multiples;
-            return 1;
-          }
-        }
-      }
-    }
-
-    // For broadcast op, the size of the last non-singleton dimension of the
-    // broadcast op's output must be divisible by data_multiples.
-    if (inst->opcode() == HloOpcode::kBroadcast) {
-      auto output_shape = inst->shape();
-      int64_t rank = output_shape.rank();
-      for (int64_t i = rank - 1; i >= 0; i--) {
-        if (output_shape.dimensions(i) != 1) {
-          if (output_shape.dimensions(i) % data_multiples != 0) {
-            VLOG(1) << "broadcast op do not meet the requirements to enable "
-                       "data_multiples, set data_multiples = 1";
-            return 1;
-          }
-          break;
-        }
-      }
-
-      for (const xla::HloInstruction* broadcast : broadcast_Insts) {
-        if (broadcast->operand(0) == inst->operand(0) &&
-            broadcast->dimensions() != inst->dimensions()) {
-          VLOG(1) << "broadcast same value to different dimensions,"
-                     "so disable vectorize, set data_multiples = 1";
-          return 1;
-        }
-      }
-      broadcast_Insts.insert(inst);
-    }
-
-    // For slice op, the number of elements in the last dimension of the slice
-    // op's output must be divisible by data_multiples, and last dimension
-    // stride is 1.
-    if (inst->opcode() == HloOpcode::kSlice) {
-      auto sit = inst->slice_starts().end();
-      auto lit = inst->slice_limits().end();
-      auto stit = inst->slice_strides().end();
-      --sit;
-      --lit;
-      --stit;
-      int64_t last_dimension_element_nums = (*lit) - (*sit);
-      int64_t last_dimension_stride = *stit;
-      if (last_dimension_stride != 1) {
-        VLOG(1) << "slice op do not meet the requirements to enable "
-                   "data_multiples, set data_multiples = 1";
-        return 1;
-      }
-
-      if (last_dimension_element_nums % data_multiples != 0) {
-        if (data_multiples == 4 && last_dimension_element_nums % 2 == 0) {
-          VLOG(1) << "slice op set data_multiples = 2";
-          data_multiples = 2;
-        } else {
-          VLOG(1) << "slice op do not meet the requirements to enable "
-                     "data_multiples, set data_multiples = 1";
-          return 1;
-        }
-      }
-    }
-
-    if (inst->opcode() == HloOpcode::kIota) {
-      return 1;
-    }
-
-    if (inst->opcode() == HloOpcode::kConcatenate) {
-      auto concat_operands = inst->operands();
-      auto output_shape = inst->shape().dimensions();
-
-      int valid_data_multiples;
-      for (valid_data_multiples = data_multiples; valid_data_multiples > 1;
-           valid_data_multiples /= 2) {
-        bool is_data_multiples_valid = true;
-        for (auto concat_operand : concat_operands) {
-          int last_dim_val =
-              concat_operand->shape().dimensions(output_shape.size() - 1);
-          if (last_dim_val % valid_data_multiples != 0) {
-            is_data_multiples_valid = false;
-            break;
-          }
-        }
-        if (is_data_multiples_valid) {
-          break;
-        }
-      }
-      data_multiples = valid_data_multiples;
-    }
-
-    // For the transpose op, the last dimension size of input must be divisible
-    // by data_multiples, and the original last dimension must map to the new
-    // last dimension after transposing.
-    if (inst->opcode() == HloOpcode::kTranspose) {
-      auto operand = inst->operand(0);
-      auto perm = inst->dimensions();
-      auto input_shape = operand->shape();
-      int64_t rank = input_shape.rank();
-      int64_t last_dimension_element_nums = input_shape.dimensions(rank - 1);
-      auto it = perm.end();
-      --it;
-      int64_t last_perm = (*it);
-      if (last_dimension_element_nums % data_multiples != 0 ||
-          last_perm != rank - 1) {
-        VLOG(1) << "transpose op do not meet the requirements to enable "
-                   "data_multiples, set data_multiples = 1";
-        return 1;
-      }
-    }
-
-    // For the gather op, the number of elements in the last dimension of the
-    // slice_sizes parameter must be divisible by data_multiples and the input's
-    // logical last dimension should be mapped to the innermost layer of the
-    // physical memory.
-    if (inst->opcode() == HloOpcode::kGather) {
-      auto it = inst->gather_slice_sizes().end();
-      --it;
-      int64_t last_dimension_element_nums = (*it);
-      auto operand = inst->operand(0);
-      auto input_shape = operand->shape();
-      auto rank = input_shape.rank();
-      auto input_layout = input_shape.layout();
-      auto minor_to_major_order = input_layout.minor_to_major();
-      if (last_dimension_element_nums % data_multiples != 0 ||
-          minor_to_major_order[0] != rank - 1) {
-        VLOG(1) << "gather op do not meet the requirements to enable "
-                   "data_multiples, set data_multiples = 1";
-        return 1;
-      }
-    }
-
-    // For reverse op, if the last dimension is reversed, the number of elements
-    // in the last dimension of the reverse op's input must be divisible by
-    // data_multiples.
-    if (inst->opcode() == HloOpcode::kReverse) {
-      auto dims = inst->dimensions();
-      auto operand = inst->operand(0);
-      auto operand_shape = operand->shape();
-      int64_t rank = operand_shape.rank();
-      int64_t last_dimension_element_nums = operand_shape.dimensions(rank - 1);
-      for (auto dim : dims) {
-        if (dim == rank - 1 &&
-            last_dimension_element_nums % data_multiples != 0) {
-          VLOG(1) << "reverse op do not meet the requirements to enable "
-                     "data_multiples, set data_multiples = 1";
-          return 1;
-        }
-      }
-    }
-
-    // todo: Disable all situation for reduce op, to be fixed.
-    if (inst->opcode() == HloOpcode::kReduce) {
-      VLOG(1) << "reduce op do not meet the requirements to enable "
-                 "data_multiples, set data_multiples = 1";
-      return 1;
-    }
-  }
-
-  return data_multiples;
-}
-
-int ComputeShapeTypeCount(mlir::Operation* op) {
-  mlir::Type element_shape = [&] {
-    if (auto fusion = mlir::dyn_cast<mlir::lmhlo::FusionOp>(op)) {
-      return fusion.getFusionRoots()[0]->getResult(0).getType();
-    }
-    return GetHloOutputs(op)[0].getType();
-  }();
-
-  if (mlir::RankedTensorType rankedTensorType
-                  = mlir::dyn_cast<mlir::RankedTensorType>(element_shape)) {
-    mlir::Type elementType = rankedTensorType.getElementType();
-    if (elementType.isIntOrFloat()) {
-      return elementType.getIntOrFloatBitWidth();
-    }
-  }
-  return 128;
-}
-
 // Returns the llvm type for the indices used in the kernel that contains the
 // hlo instruction. Such indices include the index for the parallel loop and
 // the indices for the tensors accessed by the kernel. The return type is i32
@@ -759,9 +274,9 @@ int ComputeShapeTypeCount(mlir::Operation* op) {
 //  . The sizes of all the tensors accessed within the kernel are within the
 //    range of i32.
 // Otherwise, the return type is i64.
-llvm::Type* GetIndexTypeForKernel(const HloInstruction* hlo,
-                                  int64_t launch_size, llvm::IRBuilder<>* b) {
-  // Find the unnested hlo instruction for which the kernel is generated for.
+llvm::Type* GetIndexTypeForKernel(const HloInstruction* hlo, int64 launch_size,
+                                  llvm::IRBuilder<>* b) {
+  // Find the unnested hlo instructon for which the kernel is generated for.
   const HloInstruction* unnested_hlo = hlo;
   const HloComputation* computation = hlo->parent();
   if (computation->IsFusionComputation()) {
@@ -812,2063 +327,276 @@ llvm::Type* GetIndexTypeForKernel(const HloInstruction* hlo,
   return b->getInt32Ty();
 }
 
-// The same as GetIndexTypeForKernel, but works with MLIR ops.
-llvm::Type* GetIndexTypeForKernel(mlir::Operation* op, int64_t launch_size,
-                                  llvm::IRBuilder<>* b) {
-  auto shape_in_range = [&](const Shape& s) {
-    bool in_range = true;
-    ShapeUtil::ForEachSubshape(s, [&](const Shape& sub_shape,
-                                      const ShapeIndex& /*index*/) {
-      if (sub_shape.IsArray() && !IsInt32(ShapeUtil::ElementsIn(sub_shape))) {
-        in_range = false;
-      }
-    });
-
-    return in_range;
-  };
-
-  llvm::Type* i64_ty = b->getInt64Ty();
-  // Check launch dimension
-  if (!IsInt32(launch_size)) {
-    return i64_ty;
-  }
-
-  // Check the size of result tensors
-  for (auto result : GetHloOutputs(op)) {
-    if (!shape_in_range(GetShape(result))) {
-      return i64_ty;
-    }
-  }
-
-  auto hlo_shape_in_range = [&](mlir::Value operand) -> bool {
-    return shape_in_range(GetShape(operand));
-  };
-
-  // Check the size of input tensors
-  if (!absl::c_all_of(op->getOperands(), hlo_shape_in_range)) {
-    return i64_ty;
-  }
-
-  // Check the size of the internal result tensors
-  if (auto fusion = mlir::dyn_cast<mlir::lmhlo::FusionOp>(op)) {
-    auto result = fusion.getRegion().walk([&](mlir::Operation* op) {
-      for (mlir::Value result : op->getResults()) {
-        if (!hlo_shape_in_range(result)) {
-          return mlir::WalkResult::interrupt();
-        }
-      }
-      return mlir::WalkResult::advance();
-    });
-    if (result.wasInterrupted()) {
-      return i64_ty;
-    }
-  }
-
-  return b->getInt32Ty();
-}
-
-// Gets the input shape of the ROOT slices, which will be used as the kernel
-// launch dims. The slice input fusion requires the input shapes of the ROOT
-// slices to be the same although the (slice) output shapes can be different.
-//
-// Returns the input shape of the ROOT slices if all the input shapes of ROOT
-// slices are the same and the slices are non-strided. Otherwise, returns
-// FailedPrecondition.
-StatusOr<Shape> GetConsistentInputShapeForRootSlices(
-    const HloComputation* fused_computation) {
-  const HloInstruction& root = *fused_computation->root_instruction();
-  if (root.opcode() == HloOpcode::kSlice) {
-    return root.operands()[0]->shape();
-  }
-
-  CHECK_EQ(root.opcode(), HloOpcode::kTuple);
-  const Shape& first_slice_operand_shape =
-      root.operands()[0]->operands()[0]->shape();
-  for (size_t i = 1; i < root.operands().size(); ++i) {
-    const HloInstruction* slice = root.operands()[i];
-    const Shape& operand_shape = slice->operands()[0]->shape();
-    if (!ShapeUtil::EqualIgnoringElementType(first_slice_operand_shape,
-                                             operand_shape)) {
-      return FailedPrecondition(
-          "Fused slices do not have the same input shape, fused computation = "
-          "%s.",
-          root.parent()->name());
-    }
-  }
-
-  return first_slice_operand_shape;
-}
-
-// Returns a sanitized (doesn't need quoting) identifier name from a location.
-std::string GetIrNameFromLoc(mlir::Location loc) {
-  return llvm_ir::SanitizeConstantName(
-      mlir::mhlo::GetDebugNameFromLocation(loc));
-}
-
-// For a row reduction, returns the number of rows we can process in parallel
-// per warp.
-int RowReductionGetRowsPerWarp(int reduced_dimension_size) {
-  if (WarpSize() % reduced_dimension_size != 0 ||
-      reduced_dimension_size >= WarpSize()) {
-    return 1;
-  }
-  return WarpSize() / reduced_dimension_size;
-}
-
 }  // namespace
 
-IrEmitterUnnested::IrEmitterUnnested(const HloModuleConfig& hlo_module_config,
-                                     IrEmitterContext* ir_emitter_context)
-    : IrEmitter(hlo_module_config, ir_emitter_context, /*is_nested=*/false),
-      elemental_emitter_(hlo_module_config_, module_, &b_, GetNestedComputer()),
-      data_multiples(1),
-      data_special(false) {
+Status IrEmitterUnnested::DefaultAction(HloInstruction* hlo) {
+  return IrEmitter::DefaultAction(hlo);
 }
 
-StatusOr<std::unique_ptr<IrEmitterUnnested>> IrEmitterUnnested::Create(
-    const HloModuleConfig& hlo_module_config,
-    IrEmitterContext* ir_emitter_context) {
-  return std::unique_ptr<IrEmitterUnnested>(
-      new IrEmitterUnnested(hlo_module_config, ir_emitter_context));
-}
-
-IrEmitterUnnested::KernelAndIrArrays IrEmitterUnnested::BuildKernelPrototype(
-    absl::string_view suggested_name,
-    absl::Span<const KernelArgument> arguments,
-    const LaunchDimensions& launch_dimensions) {
-  // If some arguments have the same buffer, we will pass them only once.
-  llvm::SmallVector<int> to_llvm_arg_no(arguments.size());
-  llvm::SmallVector<int> to_arg_no;
-  to_arg_no.reserve(arguments.size());
-  for (const auto& [arg_no, argument] : llvm::enumerate(arguments)) {
-    if (argument.first_with_same_slice.has_value()) {
-      to_llvm_arg_no[arg_no] =
-          to_llvm_arg_no[argument.first_with_same_slice.value()];
-      continue;
-    }
-
-    to_llvm_arg_no[arg_no] = to_arg_no.size();
-    to_arg_no.push_back(arg_no);
-  }
-  const int kNumLlvmArgs = to_arg_no.size();
-
-  // Compute the kernel name. The opcode string may contain "-" which cannot be
-  // in a PTX function name, so sanitize the name before uniquifying it.
-  std::string kernel_name = ir_emitter_context_->name_uniquer()->GetUniqueName(
-      llvm_ir::SanitizeFunctionName(std::string(suggested_name)));
-
-  // Create the kernel and add it to the module.
-  llvm::LLVMContext& context = module_->getContext();
-  llvm::FunctionType* kernel_type = llvm::FunctionType::get(
-      /*Result=*/llvm::Type::getVoidTy(context),
-      std::vector<llvm::Type*>(kNumLlvmArgs,
-	      llvm::PointerType::get(b_.getInt8Ty(), 1)),
-      /*isVarArg=*/false);
-  llvm::Function* kernel = llvm::Function::Create(
-      kernel_type, llvm::GlobalValue::ExternalLinkage, kernel_name, module_);
-
-  AnnotateFunctionAsGpuKernel(module_, kernel, &b_);
-  AnnotateKernelLaunchDimensions(launch_dimensions, kernel_name, module_);
-  
-  kernel->addFnAttr("metaxgpu-max-block-size",
-      absl::StrCat(launch_dimensions.total_nb_threads()));
-  // TODO(b/65380986): Investigate if adding fast math flags for generated
-  // kernels makes sense.
-
-  // Update the insert point to the entry basic block.
-  llvm::BasicBlock* entry_bb =
-      llvm::BasicBlock::Create(context, /*Name=*/"entry", /*Parent=*/kernel);
-
-  // Emit a "return void" at entry_bb's end, and set the insert point before
-  // that return instruction.
-  b_.SetInsertPoint(llvm::ReturnInst::Create(context, entry_bb));
-
-  for (size_t llvm_arg_no = 0; llvm_arg_no < kernel->arg_size();
-       ++llvm_arg_no) {
-    const KernelArgument& kernel_argument = arguments[to_arg_no[llvm_arg_no]];
-    llvm::Argument& llvm_arg = *kernel->getArg(llvm_arg_no);
-
-    llvm_arg.setName(StrCat("arg", llvm_arg_no));
-
-    kernel->addDereferenceableParamAttr(llvm_arg_no,
-                                        kernel_argument.slice.size());
-
-    kernel->addParamAttr(
-        llvm_arg_no,
-        llvm::Attribute::get(llvm_arg.getContext(), llvm::Attribute::Alignment,
-                             kernel_argument.alignment));
-
-    if (!kernel_argument.aliased) {
-      kernel->addParamAttr(llvm_arg_no,
-                           llvm::Attribute::get(llvm_arg.getContext(),
-                                                llvm::Attribute::NoAlias));
-    }
-  }
-
-  std::vector<llvm_ir::IrArray> ir_arrays;
-  for (size_t arg_no = 0; arg_no < arguments.size(); ++arg_no) {
-    const KernelArgument& kernel_argument = arguments[arg_no];
-    llvm::Argument& llvm_arg = *kernel->getArg(to_llvm_arg_no[arg_no]);
-
-    llvm::Type* ir_type =
-        llvm_ir::ShapeToIrType(kernel_argument.shape, module_);
-    llvm_ir::IrArray ir_array(
-        CastToTypedValue(kernel_argument.shape, &llvm_arg, &b_), ir_type,
-        kernel_argument.shape);
-    ir_array.setMultiData(data_multiples);
-    ir_array.setSpecialData(data_special);
-    if (!kernel_argument.written) {
-      ir_array.MarkInvariantOverWholeProgram(&llvm_arg.getContext());
-    }
-
-    ir_arrays.push_back(ir_array);
-  }
-
-  return {kernel, std::move(ir_arrays)};
-}
-
-StatusOr<BufferAllocation::Slice> IrEmitterUnnested::GetAllocationSlice(
-    mlir::Value v, std::string* constant_name) {
-  return xla::gpu::GetAllocationSlice(v, ir_emitter_context_->allocations(),
-                                      constant_name);
-}
-
-Status IrEmitterUnnested::EmitUnreachable(mlir::Operation* op,
-                                          std::string error_message) {
-  AddThunkToThunkSequence(std::unique_ptr<Thunk>(
-      new UnreachableThunk(op, std::move(error_message))));
-  return OkStatus();
-}
-
-Status IrEmitterUnnested::EmitConstant(mlir::Operation* op) {
-  auto get_global = mlir::cast<mlir::memref::GetGlobalOp>(op);
-  auto module = get_global->getParentOfType<mlir::ModuleOp>();
-  auto global = mlir::cast<mlir::memref::GlobalOp>(
-      module.lookupSymbol(get_global.getName()));
-  auto literal = global.getInitialValue()->dyn_cast<mlir::DenseElementsAttr>();
-  TF_RET_CHECK(literal);
-  TF_ASSIGN_OR_RETURN(int element_bytes,
-                      GetElementTypeBytes(literal.getType().getElementType()));
-  std::vector<uint8_t> content;
-  TF_RETURN_IF_ERROR(CopyDenseElementsDataToXlaFormat(literal, &content));
-  ir_emitter_context_->emit_constant(
-      literal.getType().getNumElements(), element_bytes, global.getSymName(),
-      global->getAttrOfType<mlir::IntegerAttr>("lmhlo.alloc").getInt(), content,
-      &b_);
-  return OkStatus();
-}
-
-static ConditionalThunkConfig GetConditionalThunkConfig(
-    mlir::lmhlo::CaseOp op, std::vector<ThunkSequence> branch_thunk_sequences) {
-  ConditionalThunkConfig config;
-  config.branch_index_is_bool = op.getIndex()
-                                    .getType()
-                                    .cast<mlir::ShapedType>()
-                                    .getElementType()
-                                    .isInteger(
-                                        /*width=*/1);
-  config.branch_count = op.getBranches().size();
-  // Pass nullptr as the HloInstruction* to the branch_thunks
-  // constructors because these SequentialThunks are logically "part of"
-  // this ConditionalThunk, and shouldn't be profiled separately from it.
-  config.branch_thunks.reserve(branch_thunk_sequences.size());
-  for (auto& branch_thunk_sequence : branch_thunk_sequences) {
-    config.branch_thunks.emplace_back(new SequentialThunk(
-        Thunk::ThunkInfo(op), std::move(branch_thunk_sequence)));
-  }
-  return config;
-}
-
-Status IrEmitterUnnested::EmitConditional(mlir::Operation* op) {
-  auto conditional = mlir::cast<mlir::lmhlo::CaseOp>(op);
-
-  std::vector<ThunkSequence> branch_thunks;
-
-  int branch_count = conditional.getBranches().size();
-  branch_thunks.reserve(branch_count);
-
-  for (int j = 0; j < branch_count; ++j) {
-    mlir::Region* branch_computation = &conditional.getBranches()[j];
-    TF_ASSIGN_OR_RETURN(
-        auto ir_emitter,
-        IrEmitterUnnested::Create(hlo_module_config_, ir_emitter_context_));
-    TF_RETURN_IF_ERROR(ir_emitter->EmitLmhloRegion(branch_computation));
-    branch_thunks.push_back(std::move(*ir_emitter->ConsumeThunkSequence()));
-  }
-
-  ConditionalThunkConfig config =
-      GetConditionalThunkConfig(conditional, std::move(branch_thunks));
-
-  TF_ASSIGN_OR_RETURN(auto slice, GetAllocationSlice(conditional.getIndex()));
-  AddThunkToThunkSequence(std::unique_ptr<Thunk>(
-      new ConditionalThunk(GetThunkInfo(op), std::move(config), slice)));
-  return OkStatus();
-}
-
-llvm::Value* IrEmitterUnnested::CreateLoad(llvm::Value* address,
-                                           llvm::Type* data_type,
-                                           int alignment_bytes) {
-  int data_bytes = data_type->getPrimitiveSizeInBits() /
-                   primitive_util::BitWidth(PrimitiveType::U8);
-  if (alignment_bytes == 0) {
-    return b_.CreateLoad(data_type,
-                         b_.CreateBitCast(address, data_type->getPointerTo()));
-  }
-
-  int alignment_bitwidth =
-      alignment_bytes * primitive_util::BitWidth(PrimitiveType::U8);
-
-  llvm::Value* output = llvm::ConstantInt::get(data_type, 0);
-  for (int offset_bytes = 0; offset_bytes < data_bytes;
-       offset_bytes += alignment_bytes) {
-    llvm::Value* offset_address = b_.CreateConstInBoundsGEP1_32(
-        b_.getInt8Ty(), address, offset_bytes, "offset_address");
-    llvm::Value* partial_value = b_.CreateLoad(b_.getIntNTy(alignment_bitwidth),
-                                               offset_address, "partial_value");
-    llvm::Value* zextd =
-        b_.CreateZExt(partial_value, output->getType(), "partial_value_zextd");
-    llvm::Value* shifted = b_.CreateShl(
-        zextd, llvm::ConstantInt::get(b_.getInt32Ty(), offset_bytes),
-        "partial_input_shifted");
-    output = b_.CreateAdd(output, shifted, "output_updated");
-  }
-  return output;
-}
-
-void IrEmitterUnnested::CreateStore(llvm::Value* data, llvm::Value* address,
-                                    int alignment_bytes) {
-  int data_bytes = data->getType()->getPrimitiveSizeInBits() /
-                   primitive_util::BitWidth(PrimitiveType::U8);
-  CHECK_GE(data_bytes, alignment_bytes);
-  if (alignment_bytes == 0) {
-    b_.CreateStore(data,
-                   b_.CreateBitCast(address, data->getType()->getPointerTo()));
-    return;
-  }
-
-  int alignment_bitwidth =
-      alignment_bytes * primitive_util::BitWidth(PrimitiveType::U8);
-
-  for (int offset_bytes = 0; offset_bytes < data_bytes;
-       offset_bytes += alignment_bytes) {
-    llvm::Value* offset_address = b_.CreateConstInBoundsGEP1_32(
-        b_.getInt8Ty(), address, offset_bytes, "offset_address");
-    llvm::Value* shifted_partial = b_.CreateTrunc(
-        b_.CreateLShr(data,
-                      llvm::ConstantInt::get(b_.getInt32Ty(), offset_bytes)),
-        b_.getIntNTy(alignment_bitwidth), "truncated_value");
-    b_.CreateStore(
-        shifted_partial,
-        b_.CreateBitCast(offset_address,
-                         b_.getIntNTy(alignment_bitwidth)->getPointerTo()));
-  }
-}
-
-// Input = {dynamic array(with dynamic dimension meta data at the end)}
-// Output = {static array, dynamic_dim0, dynamic_dim1}
-Status IrEmitterUnnested::EmitPadToStatic(mlir::Operation* op) {
-  // TODO(jurahul): Create an op to represent PadToStatic.
-  auto pad_to_static = mlir::cast<mlir::lmhlo::CustomCallOp>(op);
-  int unroll_factor = 1;
-  std::string ir_name = GetIrNameFromLoc(pad_to_static.getLoc());
-
-  const Shape& input_shape = GetShape(pad_to_static.getArgs().front());
-  TF_ASSIGN_OR_RETURN(LaunchDimensions launch_dimensions,
-                      CalculateLaunchDimensions(
-                          input_shape, ir_emitter_context_->gpu_device_info(),
-                          {unroll_factor}));
-  TF_ASSIGN_OR_RETURN(
-      std::vector<llvm_ir::IrArray> ir_arrays,
-      BuildKernelThunkForNonFusionOp(pad_to_static, launch_dimensions));
-
-  const llvm_ir::IrArray source_array = ir_arrays[0];
-  const llvm_ir::IrArray output_array = ir_arrays[1];
-  auto output_dim_arrays =
-      absl::Span<const llvm_ir::IrArray>(ir_arrays).subspan(2);
-
-  llvm::Type* index_ty = GetIndexTypeForKernel(
-      pad_to_static, launch_dimensions.launch_bound(), &b_);
-
-  // pseudo code for PadToStatic on a 2d array
-  //   int* source_array = input[0];
-  //   int* dest_array = output[0];
-  llvm::Value* source_buffer = source_array.GetBasePointer();
-  llvm::Value* raw_buffer =
-      b_.CreateBitCast(source_buffer, b_.getInt8Ty()->getPointerTo());
-
-  // TODO(jurahul): input_shape here is the static shape of the input (which has
-  // a dynamic shape in XLA). Currently, we are mapping that to a static shaped
-  // memref. When we change that to a more appropriate representation in MLIR,
-  // fix this code to correctly deduce the static shape backing the dynamically
-  // shaped memref.
-  int64_t raw_data_size = ShapeUtil::ByteSizeOf(input_shape);
-
-  //   int* dyn_dim0_size = source_array + meta_data_offset;
-  //   int* dyn_dim1_size = source_array + meta_data_offset + sizeof(int);
-  std::vector<llvm::Value*> dynamic_dims;
-  int alignment = raw_data_size % sizeof(int32_t);
-  for (int64_t i = 1; i < pad_to_static.getOutput().size(); ++i) {
-    // Dynamic size of each dimension is attached at the end of the source
-    // array(operand(0)). We need to extract these value.
-    const Shape& dim_shape = GetShape(pad_to_static.getOutput()[i]);
-    TF_RET_CHECK(Shape::Equal()(dim_shape, ShapeUtil::MakeScalarShape(S32)));
-
-    const int64_t dim_index = i - 1;
-    llvm::Value* metadata = b_.CreateConstInBoundsGEP1_32(
-        b_.getInt8Ty(), raw_buffer,
-        raw_data_size + dim_index * sizeof(int32_t));
-    llvm::Value* dyn_dim_size =
-        CreateLoad(metadata, b_.getInt32Ty(), alignment);
-    dynamic_dims.push_back(dyn_dim_size);
-  }
-
-  // only one thread need to store the dynamic index
-  //   int thread_id = GetThreadId();
-  //   int block_id = GetBlockId();
-  //   if (thread_id == 0 && block_id == 0) {
-  //     *output[1] = *dyn_dim0_size;
-  //     *output[2] = *dyn_dim1_size;
-  //   }
-  KernelSupportLibrary{&b_}.If("is_thread_0", IsBlock0Thread0(&b_), [&] {
-    for (int64_t i = 1; i < pad_to_static.getOutput().size(); ++i) {
-      const int64_t dim_index = i - 1;
-      llvm::Value* dest_dim_size_address =
-          output_dim_arrays[dim_index].GetBasePointer();
-      // output[i] stores dynamic_dim_(i-1)
-      CreateStore(dynamic_dims[dim_index], dest_dim_size_address, alignment);
-    }
-  });
-
-  //     int dyn_element_total = 1;
-  //     dyn_element_total *= *dyn_dim0_size;
-  //     dyn_element_total *= *dyn_dim1_size;
-  llvm::Value* dyn_element_total = llvm::ConstantInt::get(index_ty, 1);
-  for (llvm::Value* dynamic_dim : dynamic_dims) {
-    dyn_element_total =
-        b_.CreateMul(dyn_element_total,
-                     b_.CreateIntCast(dynamic_dim, dyn_element_total->getType(),
-                                      /*isSigned=*/true),
-                     /*Name=*/"dyn_element_total_pad");
-  }
-
-  //   linear_index = block_id * threads_per_block + thread_id;
-  //   if (linear_index < max_num_element) {
-  //     Index static_index =
-  //         delinerized(linerized_index, static_dim0_size, static_dim1_size);
-  //     if (linerized_index < dyn_element_total) {
-  //       Index dyn_index =
-  //           delinerized(linerized_index, *dyn_dim0_size, *dyn_dim1_size);
-  //       dest_array[dyn_index.dim0][dyn_index.dim1] =
-  //           source_array[static_index.dim0][static_index.dim1];
-  //     }
-  //   }
-  llvm_ir::BodyEmitter body_generator =
-      [&](const llvm_ir::IrArray::Index& array_index) -> Status {
-    llvm::Value* linearIndex =
-        array_index.Linearize(input_shape.dimensions(), &b_);
-    auto if_in_dyn_bounds = llvm_ir::EmitIfThenElse(
-        b_.CreateICmpULT(linearIndex, dyn_element_total),
-        llvm_ir::IrName(ir_name, "in_dyn_bounds"), &b_, false);
-    // Set IR builder insertion point to the body of the if structure.
-    llvm_ir::SetToFirstInsertPoint(if_in_dyn_bounds.true_block, &b_);
-    llvm_ir::IrArray::Index dyn_index(linearIndex, input_shape,
-                                      absl::MakeSpan(dynamic_dims), &b_);
-    output_array.EmitWriteArrayElement(
-        dyn_index,
-        source_array.EmitReadArrayElement(array_index, &b_, /*name=*/""), &b_,
-        /*use_linear_index=*/false);
-    return OkStatus();
-  };
-
-  const Shape& data_shape = GetShape(pad_to_static.getOutput().front());
-  TF_RETURN_IF_ERROR(ParallelLoopEmitter(body_generator, data_shape,
-                                         launch_dimensions, &b_,
-                                         {unroll_factor})
-                         .EmitLoop(ir_name, index_ty));
-  return OkStatus();
-}
-
-// Input = {dynamic array(with dynamic dimension meta data at the end)}
-// Output = {static array, dynamic_dim0, dynamic_dim1}
-Status IrEmitterUnnested::EmitSliceToDynamic(mlir::Operation* op) {
-  // TODO(jurahul): Create an op to represent SliceToDynamic.
-  auto slice_to_dynamic = mlir::cast<mlir::lmhlo::CustomCallOp>(op);
-  int unroll_factor = 1;
-  std::string ir_name = GetIrNameFromLoc(slice_to_dynamic.getLoc());
-
-  const Shape& input_shape = GetShape(slice_to_dynamic.getArgs().front());
-  TF_ASSIGN_OR_RETURN(LaunchDimensions launch_dimensions,
-                      CalculateLaunchDimensions(
-                          input_shape, ir_emitter_context_->gpu_device_info(),
-                          {unroll_factor}));
-  llvm::Type* index_ty = GetIndexTypeForKernel(
-      slice_to_dynamic, launch_dimensions.launch_bound(), &b_);
-  TF_ASSIGN_OR_RETURN(
-      std::vector<llvm_ir::IrArray> ir_arrays,
-      BuildKernelThunkForNonFusionOp(slice_to_dynamic, launch_dimensions));
-
-  TF_RET_CHECK(slice_to_dynamic.getOutput().size() == 1);
-  const Shape& data_shape = GetShape(slice_to_dynamic.getOutput().front());
-
-  // TODO(jurahul): data_shape here is the static shape of the output (which has
-  // a dynamic shape in XLA). Currently, we are mapping that to a static shaped
-  // memref. When we change that to a more appropriate representation in MLIR,
-  // fix this code to correctly deduce the static shape backing the dynamically
-  // shaped memref.
-
-  // calculate the location where metadata needs to be inserted
-  //   int* dyn_dim0_size = dest_array + meta_data_offset;
-  //   int* dyn_dim1_size = dest_array + meta_data_offset + sizeof(int);
-  int32_t raw_data_size = ShapeUtil::ByteSizeOf(data_shape);
-
-  // pseudo code for sliceToDynamic on a 2d array
-  //   int* source_array = input[0];
-  //   int* dest_array = output[0];
-  const llvm_ir::IrArray data_array = ir_arrays.back();
-  llvm::Value* dest_buffer = data_array.GetBasePointer();
-  llvm::Value* raw_buffer =
-      b_.CreateBitCast(dest_buffer, b_.getInt8Ty()->getPointerTo());
-
-  // Load dynamic dimensions from memory.
-  std::vector<llvm::Value*> dynamic_dims;
-  int alignment = raw_data_size % sizeof(int32_t);
-  for (int64_t i = 1; i < slice_to_dynamic.getArgs().size(); ++i) {
-    // const int64_t dim_index = i - 1;
-    llvm::Value* source_buffer = ir_arrays[i].GetBasePointer();
-    llvm::Type* source_buffer_pointee_type = ir_arrays[i].GetBasePointeeType();
-    llvm::LoadInst* dyn_dim_size =
-        Load(source_buffer_pointee_type, source_buffer, "dyn_dim_size");
-    dynamic_dims.push_back(dyn_dim_size);
-  }
-
-  // only one thread need to store the dynamic index
-  //   int thread_id = GetThreadId();
-  //   int block_id = GetBlockId();
-  //   if (thread_id == 0 && block_id == 0) {
-  //     *dyn_dim0_size = *output[1];
-  //     *dyn_dim1_size = *output[2];
-  //   }
-  KernelSupportLibrary{&b_}.If("is_thread_0", IsBlock0Thread0(&b_), [&] {
-    for (int64_t i = 1; i < slice_to_dynamic.getArgs().size(); ++i) {
-      const int64_t dim_index = i - 1;
-      llvm::Value* metadata = b_.CreateConstInBoundsGEP1_32(
-          b_.getInt8Ty(), raw_buffer,
-          raw_data_size + dim_index * sizeof(int32_t));
-      // output[i] stores dynamic_dim_(i-1)
-      CreateStore(dynamic_dims[dim_index], metadata, alignment);
-    }
-  });
-
-  //     int dyn_element_total = 1;
-  //     dyn_element_total *= dyn_dim0_size;
-  //     dyn_element_total *= dyn_dim1_size;
-  llvm::Value* dyn_element_total = llvm::ConstantInt::get(index_ty, 1);
-  for (llvm::Value* dynamic_dim : dynamic_dims) {
-    dyn_element_total =
-        b_.CreateMul(dyn_element_total,
-                     b_.CreateIntCast(dynamic_dim, dyn_element_total->getType(),
-                                      /*isSigned=*/true),
-                     /*Name=*/"dyn_element_total_slice");
-  }
-
-  //   linear_index = block_id * threads_per_block + thread_id;
-  //   if (linear_index < max_num_element) {
-  //     Index static_index =
-  //         delinerized(linerized_index, static_dim0_size, static_dim1_size);
-  //     if (linerized_index < dyn_element_total) {
-  //       Index dyn_index =
-  //           delinerized(linerized_index, *dyn_dim0_size, *dyn_dim1_size);
-  //       dest_array[static_index.dim0][static_index.di] =
-  //           source_array[dyn_index.dim0][dyn_index.dim1];
-  //     }
-  //   }
-  llvm_ir::BodyEmitter body_generator =
-      [&](const llvm_ir::IrArray::Index& array_index) -> Status {
-    llvm::Value* linearIndex =
-        array_index.Linearize(input_shape.dimensions(), &b_);
-    auto if_in_dyn_bounds = llvm_ir::EmitIfThenElse(
-        b_.CreateICmpULT(linearIndex, dyn_element_total),
-        llvm_ir::IrName(ir_name, "in_dyn_bounds"), &b_, false);
-    // Set IR builder insertion point to the body of the if structure.
-    llvm_ir::SetToFirstInsertPoint(if_in_dyn_bounds.true_block, &b_);
-    llvm_ir::IrArray::Index dyn_index(linearIndex, input_shape,
-                                      absl::MakeSpan(dynamic_dims), &b_);
-
-    data_array.EmitWriteArrayElement(
-        array_index,
-        ir_arrays[0].EmitReadArrayElement(dyn_index, &b_, /*name=*/"",
-                                          /*use_linear_index=*/false),
-        &b_);
-    return OkStatus();
-  };
-
-  TF_RETURN_IF_ERROR(ParallelLoopEmitter(body_generator, data_shape,
-                                         launch_dimensions, &b_,
-                                         {unroll_factor})
-                         .EmitLoop(ir_name, index_ty));
-  return OkStatus();
-}
-
-Status IrEmitterUnnested::EmitConvolutionThunk(mlir::Operation* op) {
-  using mlir::dyn_cast;
-  using mlir::lmhlo_gpu::Activation;
-  using mlir::lmhlo_gpu::ConvBackwardFilterOp;
-  using mlir::lmhlo_gpu::ConvBackwardInputOp;
-  using mlir::lmhlo_gpu::ConvForwardFusedOp;
-  using mlir::lmhlo_gpu::ConvForwardFusedSideInputOp;
-  using mlir::lmhlo_gpu::ConvForwardOp;
-
-  // Last 2 operands of the convolution operation are the result and scratch.
-  std::vector<BufferAllocation::Slice> operand_slices;
-  int64_t num_operands = op->getNumOperands();
-  operand_slices.reserve(num_operands - 2);
-  for (mlir::Value operand : op->getOperands().drop_back(2)) {
-    TF_ASSIGN_OR_RETURN(auto slice, GetAllocationSlice(operand));
-    operand_slices.push_back(slice);
-  }
-
-  mlir::Value conv_result = op->getOperand(num_operands - 2);
-  mlir::Value scratch_result = op->getOperand(num_operands - 1);
-  TF_ASSIGN_OR_RETURN(auto conv_result_slice, GetAllocationSlice(conv_result));
-  TF_ASSIGN_OR_RETURN(auto scratch_slice, GetAllocationSlice(scratch_result));
-
-  auto apply_layout = [](const Shape& shape,
-                         mlir::ArrayRef<int64_t> minor_to_major) {
-    return ShapeUtil::MakeShapeWithDenseLayout(
-        shape.element_type(), shape.dimensions(), minor_to_major);
-  };
-
-  GpuConvDescriptor descriptor;
-
-  auto fill_conv_descriptor = [&](auto op) {
-    descriptor.operand0_shape =
-        apply_layout(GetShape(op->getOperand(0)),
-                     op.getBackendConfig().getOperand_0Layout());
-    descriptor.operand1_shape =
-        apply_layout(GetShape(op->getOperand(1)),
-                     op.getBackendConfig().getOperand_1Layout());
-    descriptor.result_shape = apply_layout(
-        GetShape(conv_result), op.getBackendConfig().getResultLayout());
-    descriptor.dnums = ConvertConvDimensionNumbers(op.getDimensionNumbers());
-    descriptor.scratch_size = scratch_slice.size();
-    mlir::DenseIntElementsAttr window_strides = op.getWindowStrides().value();
-    mlir::DenseIntElementsAttr padding = op.getPadding().value();
-    mlir::DenseIntElementsAttr lhs_dilation = op.getLhsDilation().value();
-    mlir::DenseIntElementsAttr rhs_dilation = op.getRhsDilation().value();
-    mlir::DenseElementsAttr window_reversal = op.getWindowReversal().value();
-    for (auto index : llvm::seq<int>(0, window_strides.getNumElements())) {
-      WindowDimension* dim = descriptor.window.add_dimensions();
-      // Window size for a convolution is the same as the kernel size.
-      // Kernel size of the convolution is operand1_shape. We need to look at
-      // the convolution dimension numbers kernel spatial dimensions to get
-      // the window size.
-      int kernel_dim = descriptor.dnums.kernel_spatial_dimensions(index);
-      dim->set_size(descriptor.operand0_shape.dimensions(kernel_dim));
-      dim->set_stride(window_strides.getValues<int64_t>()[index]);
-      dim->set_padding_low(padding.getValues<int64_t>()[index]);
-      dim->set_padding_high(padding.getValues<int64_t>()[index]);
-      dim->set_base_dilation(lhs_dilation.getValues<int64_t>()[index]);
-      dim->set_window_dilation(rhs_dilation.getValues<int64_t>()[index]);
-      dim->set_window_reversal(window_reversal.getValues<bool>()[index]);
-    }
-    descriptor.feature_group_count = op.getFeatureGroupCount();
-    {
-      auto* algorithm = descriptor.backend_config.mutable_algorithm();
-      algorithm->set_algo_id(op.getBackendConfig().getAlgorithm());
-      algorithm->set_math_type(op.getBackendConfig().getTensorOpsEnabled()
-                                   ? se::dnn::AlgorithmProto::TENSOR_OP_MATH
-                                   : se::dnn::AlgorithmProto::DEFAULT_MATH);
-      for (int i = 0; i < op.getBackendConfig().getKnobIds().size(); ++i) {
-        // N.B. tuning_knobs is a map rather than a repeated field, so this
-        // doesn't require reserving space up front.
-        (*algorithm
-              ->mutable_tuning_knobs())[op.getBackendConfig().getKnobIds()[i]] =
-            op.getBackendConfig().getKnobValues()[i];
-      }
-      algorithm->set_is_cudnn_frontend(
-          op.getBackendConfig().getIsCudnnFrontend());
-      auto workspace_size = op.getBackendConfig().getWorkspaceSize();
-      if (workspace_size >= 0) {
-        algorithm->mutable_workspace_size()->set_value(workspace_size);
-      }
-    }
-    descriptor.backend_config.set_conv_result_scale(
-        op.getResultScale().convertToDouble());
-    descriptor.backend_config.set_reordered_int8_nchw_vect(
-        op.getBackendConfig().getIsCudnnReorderedInt8());
-  };
-
-  auto set_activation_mode = [&](auto op) -> Status {
-    TF_ASSIGN_OR_RETURN(stream_executor::dnn::ActivationMode activation_mode,
-                        ConvertConvActivationMode(op.getActivationMode()));
-    descriptor.backend_config.set_activation_mode(
-        static_cast<int64_t>(activation_mode));
-    return OkStatus();
-  };
-
-  if (auto conv = dyn_cast<ConvForwardOp>(op)) {
-    descriptor.kind = CudnnConvKind::kForward;
-    fill_conv_descriptor(conv);
-  } else if (auto conv = dyn_cast<ConvBackwardInputOp>(op)) {
-    descriptor.kind = CudnnConvKind::kBackwardInput;
-    fill_conv_descriptor(conv);
-  } else if (auto conv = dyn_cast<ConvBackwardFilterOp>(op)) {
-    descriptor.kind = CudnnConvKind::kBackwardFilter;
-    fill_conv_descriptor(conv);
-  } else if (auto conv = dyn_cast<ConvForwardFusedOp>(op)) {
-    descriptor.kind = CudnnConvKind::kForwardActivation;
-    fill_conv_descriptor(conv);
-    TF_RETURN_IF_ERROR(set_activation_mode(conv));
-  } else if (auto conv = dyn_cast<ConvForwardFusedSideInputOp>(op)) {
-    descriptor.kind = CudnnConvKind::kForwardActivation;
-    fill_conv_descriptor(conv);
-    TF_RETURN_IF_ERROR(set_activation_mode(conv));
-    descriptor.backend_config.set_side_input_scale(
-        conv.getSideInputScale().convertToDouble());
-  } else {
-    return InternalError("Unexpected operation");
-  }
-  TF_ASSIGN_OR_RETURN(GpuConvConfig config, GetGpuConvConfig(descriptor, ""));
-  AddThunkToThunkSequence(std::make_unique<ConvolutionThunk>(
-      GetThunkInfo(op), std::move(config), std::move(operand_slices),
-      conv_result_slice, scratch_slice));
-  return OkStatus();
-}
-
-Status IrEmitterUnnested::EmitGemmThunk(mlir::Operation* op) {
-  auto gemm = mlir::dyn_cast<mlir::lmhlo_gpu::GEMMOp>(op);
-  TF_RET_CHECK(gemm != nullptr);
-
-  TF_ASSIGN_OR_RETURN(auto a, GetAllocationSlice(gemm.getA()));
-  TF_ASSIGN_OR_RETURN(auto b, GetAllocationSlice(gemm.getB()));
-  TF_ASSIGN_OR_RETURN(auto c, GetAllocationSlice(gemm.getC()));
-
-  TF_ASSIGN_OR_RETURN(GemmConfig config, GemmConfig::For(gemm));
-  auto thunk =
-      std::make_unique<GemmThunk>(GetThunkInfo(op), std::move(config), a, b, c);
-
-  AddThunkToThunkSequence(std::move(thunk));
-  return OkStatus();
-}
-
-#if GOOGLE_CUDA
-
-Status IrEmitterUnnested::EmitCublasLtMatmulThunk(mlir::Operation* op) {
-  auto matmul = mlir::dyn_cast<mlir::lmhlo_gpu::CublasLtMatmulOp>(op);
-  TF_RET_CHECK(matmul != nullptr);
-
-  TF_ASSIGN_OR_RETURN(auto a, GetAllocationSlice(matmul.getA()));
-  TF_ASSIGN_OR_RETURN(auto b, GetAllocationSlice(matmul.getB()));
-  TF_ASSIGN_OR_RETURN(auto c, GetAllocationSlice(matmul.getC()));
-  TF_ASSIGN_OR_RETURN(auto d, GetAllocationSlice(matmul.getD()));
-
-  BufferAllocation::Slice bias, a_scale, b_scale, c_scale, d_scale, d_amax;
-  if (matmul.getBias() != nullptr) {
-    TF_ASSIGN_OR_RETURN(bias, GetAllocationSlice(matmul.getBias()));
-  }
-
-  BufferAllocation::Slice aux;
-  if (matmul.getAux() != nullptr) {
-    TF_ASSIGN_OR_RETURN(aux, GetAllocationSlice(matmul.getAux()));
-  }
-
-  TF_ASSIGN_OR_RETURN(cublas_lt::MatmulPlan plan,
-                      cublas_lt::MatmulPlan::For(matmul));
-  auto thunk = std::make_unique<CublasLtMatmulThunk>(
-      GetThunkInfo(op), std::move(plan), matmul.getAlgorithm(), a, b, c, d,
-      bias, aux, a_scale, b_scale, c_scale, d_scale, d_amax);
-
-  AddThunkToThunkSequence(std::move(thunk));
-  return OkStatus();
-}
-
-Status IrEmitterUnnested::EmitCublasLtMatmulThunkF8(mlir::Operation* op) {
-  auto matmul = mlir::dyn_cast<mlir::lmhlo_gpu::CublasLtMatmulF8Op>(op);
-  TF_RET_CHECK(matmul != nullptr);
-
-  TF_ASSIGN_OR_RETURN(BufferAllocation::Slice a,
-                      GetAllocationSlice(matmul.getA()));
-  TF_ASSIGN_OR_RETURN(BufferAllocation::Slice b,
-                      GetAllocationSlice(matmul.getB()));
-  TF_ASSIGN_OR_RETURN(BufferAllocation::Slice c,
-                      GetAllocationSlice(matmul.getC()));
-  TF_ASSIGN_OR_RETURN(BufferAllocation::Slice d,
-                      GetAllocationSlice(matmul.getD()));
-  TF_ASSIGN_OR_RETURN(BufferAllocation::Slice a_scale,
-                      GetAllocationSlice(matmul.getAScale()));
-  TF_ASSIGN_OR_RETURN(BufferAllocation::Slice b_scale,
-                      GetAllocationSlice(matmul.getBScale()));
-  TF_ASSIGN_OR_RETURN(BufferAllocation::Slice c_scale,
-                      GetAllocationSlice(matmul.getCScale()));
-  TF_ASSIGN_OR_RETURN(BufferAllocation::Slice d_scale,
-                      GetAllocationSlice(matmul.getDScale()));
-  BufferAllocation::Slice d_amax, bias;
-  if (matmul.getDAmax() != nullptr) {
-    TF_ASSIGN_OR_RETURN(d_amax, GetAllocationSlice(matmul.getDAmax()));
-  }
-  if (matmul.getBias() != nullptr) {
-    TF_ASSIGN_OR_RETURN(bias, GetAllocationSlice(matmul.getBias()));
-  }
-
-  BufferAllocation::Slice aux;  // Not used.
-
-  TF_ASSIGN_OR_RETURN(cublas_lt::MatmulPlan plan,
-                      cublas_lt::MatmulPlan::For(matmul));
-
-  auto thunk = std::make_unique<CublasLtMatmulThunk>(
-      GetThunkInfo(op), std::move(plan), matmul.getAlgorithm(), a, b, c, d,
-      bias, aux, a_scale, b_scale, c_scale, d_scale, d_amax);
-
-  AddThunkToThunkSequence(std::move(thunk));
-  return OkStatus();
-}
-
-Status IrEmitterUnnested::EmitConvolutionReorderThunk(mlir::Operation* op) {
-  using mlir::dyn_cast;
-  using mlir::lmhlo_gpu::CudnnConvReorderFilterAndBiasOp;
-  using mlir::lmhlo_gpu::CudnnConvReorderFilterOp;
-
-  std::vector<BufferAllocation::Slice> operand_slices;
-  std::vector<BufferAllocation::Slice> result_slices;
-  std::vector<int64_t> filter_dims;
-
-  auto set_filter_data = [&](auto op) -> Status {
-    TF_ASSIGN_OR_RETURN(BufferAllocation::Slice filter_input,
-                        GetAllocationSlice(op.getFilterInput()));
-    operand_slices.push_back(filter_input);
-
-    TF_ASSIGN_OR_RETURN(BufferAllocation::Slice filter_output,
-                        GetAllocationSlice(op.getFilterOutput()));
-    result_slices.push_back(filter_output);
-
-    auto filter_dims_values = op.getFilterDims().template getValues<int64_t>();
-    filter_dims.assign(filter_dims_values.begin(), filter_dims_values.end());
-    return OkStatus();
-  };
-
-  if (auto reorder = dyn_cast<CudnnConvReorderFilterAndBiasOp>(op)) {
-    TF_RETURN_IF_ERROR(set_filter_data(reorder));
-
-    TF_ASSIGN_OR_RETURN(BufferAllocation::Slice bias_input,
-                        GetAllocationSlice(reorder.getBiasInput()));
-    operand_slices.push_back(bias_input);
-
-    TF_ASSIGN_OR_RETURN(BufferAllocation::Slice bias_output,
-                        GetAllocationSlice(reorder.getBiasOutput()));
-    result_slices.push_back(bias_output);
-  } else if (auto reorder = dyn_cast<CudnnConvReorderFilterOp>(op)) {
-    TF_RETURN_IF_ERROR(set_filter_data(reorder));
-  } else {
-    return InternalError("Unexpected operation");
-  }
-
-  auto thunk = std::make_unique<ConvolutionReorderThunk>(
-      GetThunkInfo(op), absl::MakeSpan(filter_dims), std::move(operand_slices),
-      std::move(result_slices));
-
-  AddThunkToThunkSequence(std::move(thunk));
-  return OkStatus();
-}
-
-#endif  // GOOGLE_CUDA
-
-namespace {
-// An MLIR value and its name as defined in the ODS spec.
-struct NamedValue {
-  mlir::Value value;
-  absl::string_view name;
-};
-
-// Determine if we enable the row optimized codegen.  When we have a
-// fusion with only point-wise operations, scalar broadcasting and row
-// broadcasting, we can trigger a kernel that vectorize the row loads.
-// This speed up the kernel, in particular on A100.
-// Returns a pair<bool, int>. The bool mean should we try to enable
-// row vectorization.  The int is the number of inputs with the higher
-// rank.
-std::pair<bool, int> RowVectorizationEnabled(mlir::lmhlo::FusionOp fusion) {
-  const auto is_row_major = [](mlir::Value value) {
-    // Only tested when the inputs are row-major. So only
-    // enable that case. Maybe it would works if only the
-    // inner dimensions is contiguous.
-    return LayoutUtil::IsMonotonicWithDim0Major(GetShape(value).layout());
-  };
-  bool row_vectorized =
-      fusion.getFusionResults().size() == 1 &&  // Not tested with MOF.
-      absl::c_all_of(GetHloOperands(fusion), is_row_major) &&
-      absl::c_all_of(GetHloOutputs(fusion), is_row_major);
-
-  // Check that the operations in the fusion are supported.  Each
-  // supported operation (or category) must be manually vetted as XLA
-  // only unrolls and relies on LLVM to vectorize. But this is brittle.
-  // Currently tested and supported operations:
-  // Elementwise, scalar and row broadcasting.
-  //
-  // We also detect at the same time if there is a row broadcasting
-  // operation.
-  bool some_row_broadcasting = false;
-  auto out_rank =
-      fusion.getFusionResults()[0].getType().cast<mlir::ShapedType>().getRank();
-  int num_big_inputs = 0;
-  for (mlir::Operation& op : fusion.getRegion().front()) {
-    if (auto load = mlir::dyn_cast<mlir::bufferization::ToTensorOp>(op)) {
-      auto rank = load.getResult().getType().cast<mlir::ShapedType>().getRank();
-      num_big_inputs += static_cast<int>(rank == out_rank);
-      continue;
-    } else if (mlir::isa<mlir::memref::TensorStoreOp, mlir::lmhlo::TerminatorOp,
-                         mlir::mhlo::ReturnOp, mlir::mhlo::ConstantOp,
-                         mlir::lmhlo::ConstantOp>(op)) {
-      continue;
-    }
-    HloOpcode opcode = *MhloToHloOpcode(&op);
-    if (HloInstruction::IsOpElementwise(opcode)) {
-      continue;
-    }
-
-    if (auto broadcast = mlir::dyn_cast<mlir::mhlo::BroadcastInDimOp>(op)) {
-      const auto& broadcast_dimensions_size =
-          broadcast.getBroadcastDimensions().size();
-      if (broadcast_dimensions_size == 0) {
-        continue;
-      }
-      llvm::SmallVector<int64_t> broadcast_dimensions;
-      broadcast_dimensions.reserve(broadcast_dimensions_size);
-      for (const llvm::APInt& int_value : broadcast.getBroadcastDimensions()) {
-        broadcast_dimensions.push_back(int_value.getSExtValue());
-      }
-
-      auto rank = GetShape(broadcast.getResult()).rank();
-      if (broadcast_dimensions.size() == 1 &&
-          broadcast_dimensions.back() == (rank - 1)) {
-        some_row_broadcasting = true;
-        continue;
-      }
-    }
-    VLOG(2) << "Row vectorization not enabled due to this op: "
-            << llvm_ir::DumpToString(&op);
-    return std::make_pair(false, 0);
-  }
-  // Trigger only when there is a row broadcasting.
-  return std::make_pair(row_vectorized && some_row_broadcasting,
-                        num_big_inputs);
-}
-}  // namespace
-
-#if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
-Status IrEmitterUnnested::EmitCholeskyThunk(mlir::Operation* op) {
-  auto cholesky_op = mlir::cast<mlir::lmhlo_gpu::CholeskyOp>(op);
-
-  const Shape shape = GetShape(cholesky_op.getInput());
-  int ndim = shape.dimensions_size();
-  CHECK_GE(ndim, 2);
-  int64_t n = shape.dimensions(ndim - 1);
-
-  const auto& dims = shape.dimensions();
-  int64_t batch_size =
-      std::accumulate(dims.begin(), dims.end() - 2, int64_t{1},
-                      [](int64_t a, int64_t b) { return a * b; });
-
-  TF_ASSIGN_OR_RETURN(auto operand_buffer,
-                      GetAllocationSlice(cholesky_op.getInput()));
-  TF_ASSIGN_OR_RETURN(auto a_buffer,
-                      GetAllocationSlice(cholesky_op.getOutput()));
-  TF_ASSIGN_OR_RETURN(auto workspace_buffer,
-                      GetAllocationSlice(cholesky_op.getScratch()));
-  TF_ASSIGN_OR_RETURN(auto info_buffer,
-                      GetAllocationSlice(cholesky_op.getInfo()));
-
-  ThunkSequence thunks;
-
-  if (operand_buffer != a_buffer) {
-    thunks.push_back(std::make_unique<DeviceToDeviceCopyThunk>(
-        GetThunkInfo(op),
-        /*source_buffer=*/operand_buffer,
-        /*destination_buffer=*/a_buffer,
-        /*mem_size=*/ShapeUtil::ByteSizeOf(shape),
-        /*source_value=*/cholesky_op.getInput(),
-        /*destination_value=*/cholesky_op.getOutput()));
-  }
-
-  CholeskyOptions options;
-  options.set_lower(cholesky_op.getIsLower());
-  thunks.push_back(std::make_unique<CholeskyThunk>(
-      GetThunkInfo(op), options,
-      PtxOptsFromDebugOptions(hlo_module_config_.debug_options()), a_buffer,
-      workspace_buffer, info_buffer, shape.element_type(), batch_size, n));
-
-  // Elide the sequential thunk if there's no copy.
-  if (thunks.size() == 1) {
-    AddThunkToThunkSequence(std::move(thunks[0]));
-  } else {
-    AddThunkToThunkSequence(
-        std::make_unique<SequentialThunk>(GetThunkInfo(op), std::move(thunks)));
-  }
-
-  return OkStatus();
-}
-#endif  // GOOGLE_CUDA || TENSORFLOW_USE_ROCM
-
-Status IrEmitterUnnested::EmitCustomCallThunk(mlir::Operation* op) {
-  auto custom_call = mlir::cast<mlir::lmhlo::CustomCallOp>(op);
-  const std::string call_target_name = custom_call.getCallTargetName().str();
-
-  void* call_target = CustomCallTargetRegistry::Global()->Lookup(
-      call_target_name, std::string(platform_name()));
-
-  // Typed custom calls only are supported by XLA runtime. It's ok to emit a
-  // thunk with an unresolved custom call target, as we'll never execute it.
-  bool is_typed_custom_call =
-      custom_call.getApiVersion() ==
-      mlir::mhlo::CustomCallApiVersion::API_VERSION_TYPED_FFI;
-
-  if (!call_target && !is_typed_custom_call) {
-    return Unimplemented(
-        "No registered implementation for custom call to \"%s\"",
-        call_target_name);
-  }
-
-  std::vector<CustomCallThunk::OptionalSlice> operands;
-  std::vector<CustomCallThunk::OptionalSlice> results;
-  if (custom_call.getTargetArgMapping()) {
-    auto values_to_slices_with_token_holes =
-        [&](mlir::ValueRange operands,
-            mlir::ArrayRef<int64_t> op_to_target_mapping, int64_t num_target)
-        -> StatusOr<std::vector<CustomCallThunk::OptionalSlice>> {
-      std::vector<CustomCallThunk::OptionalSlice> slices(num_target);
-      for (auto index_and_value_it :
-           llvm::zip(op_to_target_mapping, operands)) {
-        int64_t index = std::get<0>(index_and_value_it);
-        mlir::Value value = std::get<1>(index_and_value_it);
-        TF_ASSIGN_OR_RETURN(BufferAllocation::Slice slice,
-                            GetAllocationSlice(value));
-        slices[index] = slice;
-      }
-      return slices;
-    };
-
-    mlir::lmhlo::CustomCallTargetArgMappingAttr target_mapping =
-        *custom_call.getTargetArgMapping();
-    TF_ASSIGN_OR_RETURN(operands, values_to_slices_with_token_holes(
-                                      custom_call.getArgs(),
-                                      target_mapping.getArgsToTargetArgs(),
-                                      target_mapping.getNumArgs()));
-    TF_ASSIGN_OR_RETURN(results, values_to_slices_with_token_holes(
-                                     custom_call.getOutput(),
-                                     target_mapping.getResultsToTargetResults(),
-                                     target_mapping.getNumResults()));
-  } else {
-    auto values_to_slices = [&](mlir::ValueRange values)
-        -> StatusOr<std::vector<CustomCallThunk::OptionalSlice>> {
-      std::vector<CustomCallThunk::OptionalSlice> slices;
-      for (mlir::Value value : values) {
-        TF_ASSIGN_OR_RETURN(BufferAllocation::Slice slice,
-                            GetAllocationSlice(value));
-        slices.push_back(slice);
-      }
-      return slices;
-    };
-
-    TF_ASSIGN_OR_RETURN(operands, values_to_slices(custom_call.getArgs()));
-    TF_ASSIGN_OR_RETURN(results, values_to_slices(custom_call.getOutput()));
-  }
-
-  CustomCallThunk::CustomCallTarget custom_call_target;
-
-  // For information about this calling convention, see
-  // xla/g3doc/custom_call.md.
-  switch (custom_call.getApiVersion()) {
-    case mlir::mhlo::CustomCallApiVersion::API_VERSION_ORIGINAL:
-      using original_call_type =
-          void (*)(CustomCallThunk::Stream /*stream*/, void** /*buffers*/,
-                   const char* /*opaque*/, size_t /*opaque_len*/);
-      custom_call_target = [call_target](CustomCallThunk::Stream stream,
-                                         void** buffers, const char* opaque,
-                                         size_t opaque_len,
-                                         XlaCustomCallStatus*) {
-        auto typed_call_target =
-            reinterpret_cast<original_call_type>(call_target);
-        typed_call_target(stream, buffers, opaque, opaque_len);
-      };
-      break;
-    case mlir::mhlo::CustomCallApiVersion::API_VERSION_STATUS_RETURNING:
-    case mlir::mhlo::CustomCallApiVersion::API_VERSION_STATUS_RETURNING_UNIFIED:
-      using status_returning_call_type =
-          void (*)(CustomCallThunk::Stream /*stream*/, void** /*buffers*/,
-                   const char* /*opaque*/, size_t /*opaque_len*/,
-                   XlaCustomCallStatus* /*status*/);
-      custom_call_target =
-          reinterpret_cast<status_returning_call_type>(call_target);
-      break;
-    case mlir::mhlo::CustomCallApiVersion::API_VERSION_TYPED_FFI:
-      custom_call_target = [](CustomCallThunk::Stream, void**, const char*,
-                              size_t, XlaCustomCallStatus*) {
-        LOG(FATAL) << "Typed FFI custom call must be called by XLA runtime";
-      };
-      break;
-    default:
-      return InternalError("Unknown custom-call API version enum value: %d",
-                           custom_call.getApiVersion());
-  }
-
-  // Thunks support only user-encoded string backend config.
-  std::string backend_config;
-  if (auto str = custom_call.getBackendConfig()
-                     .value_or(mlir::Attribute())
-                     .dyn_cast_or_null<mlir::StringAttr>()) {
-    backend_config = str.str();
-  }
-
-  auto thunk = std::make_unique<CustomCallThunk>(
-      GetThunkInfo(op), std::move(custom_call_target), std::move(operands),
-      std::move(results), backend_config);
-  AddThunkToThunkSequence(std::move(thunk));
-  return OkStatus();
-}
-
-Status IrEmitterUnnested::EmitFftThunk(mlir::Operation* op) {
-  auto fft_op = mlir::cast<mlir::lmhlo::FftOp>(op);
-  const Shape operand_shape = GetShape(fft_op.getOperand());
-  const Shape output_shape = GetShape(fft_op.getOutput());
-  TF_RET_CHECK(LayoutUtil::IsMonotonicWithDim0Major(operand_shape.layout()));
-  TF_RET_CHECK(LayoutUtil::IsMonotonicWithDim0Major(output_shape.layout()));
-
-  TF_ASSIGN_OR_RETURN(BufferAllocation::Slice arg_slice,
-                      GetAllocationSlice(fft_op.getOperand()));
-  TF_ASSIGN_OR_RETURN(BufferAllocation::Slice dest_slice,
-                      GetAllocationSlice(fft_op.getOutput()));
-  TF_ASSIGN_OR_RETURN(
-      xla::FftType fft_type,
-      ConvertFftType(mlir::mhlo::stringifyFftType(fft_op.getFftType())));
-  auto fft_length_values = fft_op.getFftLength().getValues<int64_t>();
-  std::vector<int64_t> fft_length(fft_length_values.begin(),
-                                  fft_length_values.end());
-
+Status IrEmitterUnnested::HandleDot(HloInstruction* dot) {
   AddThunkToThunkSequence(
-      std::make_unique<FftThunk>(GetThunkInfo(op), fft_type, fft_length,
-                                 /*input_buffer=*/arg_slice,
-                                 /*output_buffer=*/dest_slice,
-                                 /*input_shape=*/operand_shape,
-                                 /*output_shape=*/output_shape));
-  return OkStatus();
+      BuildKernelThunk(dot, /*implements_whole_instruction=*/true));
+  return IrEmitter::HandleDot(dot);
 }
 
-#if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
-Status IrEmitterUnnested::EmitTriangularSolveCustomCall(mlir::Operation* op) {
-  auto custom_call = mlir::cast<mlir::lmhlo::CustomCallOp>(op);
-
-  auto operands = op->getOperands();
-  TF_RET_CHECK(operands.size() == 4);
-
-  // We expect Fortran layout for everything other than the temp buffer (the
-  // last operand).  Fortran layout is not XLA default layout with elements 0
-  // and 1 swapped.  For example instead of default layout {3,2,1,0} we'd have
-  // Fortran layout {2,3,1,0}.
-  TF_RET_CHECK(absl::c_all_of(operands.drop_back(1), [&](mlir::Value v) {
-    const Shape& shape = GetShape(v);
-    const Layout& layout = shape.layout();
-    int n = layout.minor_to_major_size();
-    if (n < 2) {
-      return false;
-    }
-    // Unfortunately the HLO -> LMHLO -> HLO conversion loses layout information
-    // if the shape has any dimensions of size 1: In that case, the new HLO
-    // (which we see here) will have an arbitrary value for the location of the
-    // size-1 dimension.  Just skip this assertion if the shape has any
-    // degenerate dimensions.
-    if (absl::c_any_of(shape.dimensions(),
-                       [](int64_t dim) { return dim == 1; })) {
-      return true;
-    }
-    return layout.minor_to_major(0) == n - 2 &&
-           layout.minor_to_major(1) == n - 1 &&
-           std::is_sorted(layout.minor_to_major().begin() + 2,
-                          layout.minor_to_major().end(),
-                          std::greater<int64_t>());
-  }));
-
-  TF_ASSIGN_OR_RETURN(BufferAllocation::Slice a_slice,
-                      GetAllocationSlice(operands[0]));
-  TF_ASSIGN_OR_RETURN(BufferAllocation::Slice b_slice,
-                      GetAllocationSlice(operands[1]));
-  TF_ASSIGN_OR_RETURN(BufferAllocation::Slice result_slice,
-                      GetAllocationSlice(operands[2]));
-  TF_ASSIGN_OR_RETURN(BufferAllocation::Slice temp_slice,
-                      GetAllocationSlice(operands[3]));
-
-  const Shape b_shape = GetShape(operands[1]);
-  const PrimitiveType elem_ty = b_shape.element_type();
-
-  TriangularSolveOptions backend_config;
-  if (auto str = custom_call.getBackendConfig()
-                     .value_or(mlir::Attribute())
-                     .dyn_cast_or_null<mlir::StringAttr>())
-    TF_RETURN_IF_ERROR(
-        tsl::HumanReadableJsonToProto(str.str(), &backend_config));
-
-  ThunkSequence thunks;
-
-  // Triangular solve is in-place on 'b', so copy 'b' to the output if they
-  // aren't the same buffer.
-  if (b_slice != result_slice) {
-    thunks.push_back(std::make_unique<DeviceToDeviceCopyThunk>(
-        Thunk::ThunkInfo(op),
-        /*source_buffer=*/b_slice,
-        /*destination_buffer=*/result_slice,
-        /*mem_size=*/ShapeUtil::ByteSizeOf(b_shape),
-        /*source_value=*/operands[1],
-        /*destination_value=*/operands[2]));
-  }
-
-  int64_t m = b_shape.dimensions(b_shape.rank() - 2);
-  int64_t n = b_shape.dimensions(b_shape.rank() - 1);
-  int64_t batch_size = std::accumulate(
-      b_shape.dimensions().begin(), b_shape.dimensions().end() - 2, int64_t{1},
-      [](int64_t a, int64_t b) { return a * b; });
-  int64_t elem_size = ShapeUtil::ByteSizeOfPrimitiveType(elem_ty);
-  int64_t a_batch_stride =
-      backend_config.left_side() ? m * m * elem_size : n * n * elem_size;
-  int64_t b_batch_stride = m * n * elem_size;
-  thunks.push_back(std::make_unique<TriangularSolveThunk>(
-      GetThunkInfo(op), backend_config,
-      PtxOptsFromDebugOptions(hlo_module_config_.debug_options()),
-      /*a_buffer=*/a_slice, /*b_buffer=*/result_slice, temp_slice, elem_ty,
-      batch_size, m, n, a_batch_stride, b_batch_stride));
-
-  // Elide the sequential thunk if there's no copy.
-  if (thunks.size() == 1) {
-    AddThunkToThunkSequence(std::move(thunks[0]));
-  } else {
-    AddThunkToThunkSequence(
-        std::make_unique<SequentialThunk>(GetThunkInfo(op), std::move(thunks)));
-  }
-  return OkStatus();
-}
-#endif  // GOOGLE_CUDA || TENSORFLOW_USE_ROCM
-
-// Convert the following form of fusion region:
-//   fusion() {
-//     %0 = tensor_load %external_memref0
-//     %1 = tensor_load %external_memref1
-//     ...
-//     tensor_store %ret, %external_memref2
-//   }
-// to
-//   fusion(%external_memref0, %external_memref1) (^bb(%0, %1) {
-//     ...
-//     mhlo.return %ret
-//   })
-//
-// So that it's suitable for MHLO -> XLA HLO conversion.
-// This function won't be needed once ElementalIrEmitter migrates to take MHLO
-// instead.
-static Status ProcessFusionForConversion(mlir::Region* region,
-                                         std::vector<Shape>* operand_shapes,
-                                         std::vector<Shape>* output_shapes) {
-  std::vector<mlir::bufferization::ToTensorOp> loads;
-  std::vector<mlir::memref::TensorStoreOp> stores;
-
-  region->walk([&](mlir::bufferization::ToTensorOp load) {
-    if (load.getMemref().getParentRegion() != region) {
-      loads.push_back(load);
-    }
-  });
-
-  region->walk([&](mlir::memref::TensorStoreOp store) {
-    if (store.getMemref().getParentRegion() != region) {
-      stores.push_back(store);
-    }
-  });
-
-  for (auto& load : loads) {
-    auto arg = region->addArgument(load.getType(), region->getLoc());
-    load.replaceAllUsesWith(arg);
-    Shape shape = GetShape(load.getResult());
-    operand_shapes->push_back(std::move(shape));
-    load.erase();
-  }
-
-  std::vector<mlir::Value> returned_values;
-  for (auto store : stores) {
-    Shape shape = GetShape(store.getMemref());
-    output_shapes->push_back(shape);
-
-    returned_values.push_back(store.getTensor());
-    store.erase();
-  }
-
-  region->back().back().erase();
-  auto b = mlir::OpBuilder::atBlockEnd(&region->back());
-  auto loc = returned_values[0].getLoc();
-  b.create<mlir::mhlo::ReturnOp>(loc, returned_values);
-  return OkStatus();
+Status IrEmitterUnnested::HandleConditional(HloInstruction* conditional) {
+  AddThunkToThunkSequence(BuildConditionalThunk(conditional));
+  return Status::OK();
 }
 
-Status IrEmitterUnnested::EmitLaunchFunc(mlir::Operation* op) {
-  auto launch_func = mlir::cast<mlir::gpu::LaunchFuncOp>(op);
-  auto kernel_func =
-      mlir::SymbolTable::lookupNearestSymbolFrom<mlir::LLVM::LLVMFuncOp>(
-          launch_func, launch_func.getKernel());
-  if (!kernel_func) {
-    return InternalError("kernel '%s' not found",
-                         launch_func.getKernelName().str());
-  }
-
-  // Lower kernel module to NVVM.
-  auto gpu_module = kernel_func->getParentOfType<mlir::gpu::GPUModuleOp>();
-  std::unique_ptr<llvm::Module> llvm_module = mlir::translateModuleToLLVMIR(
-      gpu_module, module_->getContext(), gpu_module.getName());
-  if (!llvm_module)
-    return InternalError("Failed to translate GPU module to LLVM");
-
-  // Add kernel to LLVM module.
-  llvm_module->setDataLayout(module_->getDataLayout());
-  llvm::Linker::linkModules(*module_, std::move(llvm_module));
-
-  // Retrieve launch dimensions from arith.constant ops.
-  auto get_dim3d = [](mlir::gpu::KernelDim3 dim3) {
-    auto get_const = [](mlir::Value value) -> int64_t {
-      auto const_op = value.getDefiningOp<mlir::arith::ConstantOp>();
-      if (!const_op) return -1;
-      auto attr = const_op.getValue().cast<mlir::IntegerAttr>();
-      if (!attr) return -1;
-      return attr.getValue().getSExtValue();
-    };
-    return LaunchDimensions::Dim3D{get_const(dim3.x), get_const(dim3.y),
-                                   get_const(dim3.z)};
-  };
-  LaunchDimensions launch_dimensions(
-      get_dim3d(launch_func.getGridSizeOperandValues()),
-      get_dim3d(launch_func.getBlockSizeOperandValues()));
-
-  // Create BufferSlice array from launch_func arguments, using the
-  // attribute depicting which arguments are written by the kernel.
-  std::vector<KernelArgument> kernel_arguments;
-  unsigned num_kernel_operands = launch_func.getNumKernelOperands();
-  kernel_arguments.reserve(num_kernel_operands);
-  mlir::ArrayRef<mlir::Attribute> written_operands =
-      mlir::getWrittenOperandsAttribute(launch_func).getValue();
-  for (const auto& [operand, written] :
-       llvm::zip_first(launch_func.getKernelOperands(),
-                       written_operands.take_back(num_kernel_operands))) {
-    TF_ASSIGN_OR_RETURN(
-        KernelArgument kernel_argument,
-        ValueToKernelArgument(
-            operand, /*is_written=*/written.cast<mlir::BoolAttr>().getValue()));
-    kernel_arguments.push_back(kernel_argument);
-  }
-  ProcessKernelArguments(absl::MakeSpan(kernel_arguments));
-
-  // Add kernel prototype to module_, kernel thunk to thunk_sequence_.
-  std::string kernel_name = GetIrNameFromLoc(launch_func.getLoc());
-  auto [kernel, ir_arrays] =
-      BuildKernelPrototype(kernel_name, kernel_arguments, launch_dimensions);
-  TF_RETURN_IF_ERROR(BuildKernelThunkImpl(kernel->getName().str(),
-                                          kernel_arguments, GetThunkInfo(op),
-                                          launch_dimensions)
-                         .status());
-
-  // Move function body into kernel prototype.
-  llvm::Function* prototype_func = b_.GetInsertBlock()->getParent();
-  llvm::Function* implementation_func =
-      module_->getFunction(kernel_func.getName());
-  prototype_func->splice(prototype_func->end(), implementation_func);
-  for (const auto& [arg, ir_array] :
-       llvm::zip_first(implementation_func->args(), ir_arrays)) {
-    arg.replaceAllUsesWith(ir_array.GetBasePointer());
-  }
-  implementation_func->eraseFromParent();
-
-  // Replace pre-existing return with unconditional branch to next block.
-  llvm::Instruction* terminator =
-      prototype_func->getEntryBlock().getTerminator();
-  llvm::BranchInst::Create(&*std::next(prototype_func->begin()), terminator);
-  terminator->eraseFromParent();
-
-  return OkStatus();
+Status IrEmitterUnnested::HandleConvolution(HloInstruction* convolution) {
+  AddThunkToThunkSequence(
+      BuildKernelThunk(convolution, /*implements_whole_instruction=*/true));
+  return IrEmitter::HandleConvolution(convolution);
 }
 
-#if GOOGLE_CUDA
-Status IrEmitterUnnested::EmitTritonFusion(
-    mlir::Operation* op, tensorflow::AutotuneResult::TritonGemmKey& config) {
-  // Note: In this method we can't use `BuildKernelThunk` as usual,
-  // because we only get the launch dimensions after code generation. So we
-  // implement kernel reuse using lower level APIs, such as
-  // `BuildKernelThunkImpl`.
-
-  VLOG(3) << llvm_ir::DumpToString(op);
-  auto fusion_op = mlir::cast<mlir::lmhlo::FusionOp>(op);
-
-  std::string suggested_kernel_name = GetIrNameFromLoc(fusion_op->getLoc());
-  TF_ASSIGN_OR_RETURN(std::vector<KernelArgument> kernel_arguments,
-                      GetKernelArgumentsForFusion(fusion_op));
-
-  TF_ASSIGN_OR_RETURN(
-      const HloComputation* hlo_computation,
-      GetOrCreateSubComputationFromRegion(&fusion_op->getRegion(0),
-                                          /*is_fusion=*/false));
-
-  std::string fingerprint = GetFingerprint(hlo_computation, kernel_arguments);
-  VLOG(4) << "Fingerprint: ";
-  XLA_VLOG_LINES(4, fingerprint);
-
-  if (auto cache_it = kernel_reuse_cache_.find(fingerprint);
-      cache_it != kernel_reuse_cache_.end()) {
-    KernelThunk* old_thunk = cache_it->second;
-
-    VLOG(3) << "Reuse: " << suggested_kernel_name << " -> "
-            << old_thunk->kernel_name();
-
-    TF_RETURN_IF_ERROR(BuildKernelThunkImpl(old_thunk->kernel_name(),
-                                            kernel_arguments,
-                                            GetThunkInfo(fusion_op),
-                                            old_thunk->launch_dimensions())
-                           .status());
-
-    return OkStatus();
-  }
-
-  VLOG(3) << "Generating: " << suggested_kernel_name;
-
-  // We still need `impl_fn` because we only get the launch dimension
-  // after Triton code generation and it is needed for creating the kernel and
-  // the thunk.
-  // TODO(tdanyluk): Consider removing `impl_fn` to simplify the emitted code.
-  const std::string impl_fn_name =
-      ir_emitter_context_->name_uniquer()->GetUniqueName(
-          llvm_ir::SanitizeFunctionName(
-              absl::StrCat(suggested_kernel_name, "_impl")));
-  TF_ASSIGN_OR_RETURN(
-      LaunchDimensions launch_dimensions,
-      TritonWrapper(impl_fn_name, hlo_computation,
-                    ir_emitter_context_->cuda_compute_capability(),
-                    ir_emitter_context_->gpu_device_info(), config, module_,
-                    &MatMul, *ir_emitter_context_->mlir_context()));
-  llvm::Function* impl_fn = module_->getFunction(impl_fn_name);
-  TF_RET_CHECK(impl_fn);
-
-  auto [kernel, ir_arrays] = BuildKernelPrototype(
-      suggested_kernel_name, kernel_arguments, launch_dimensions);
-
-  TF_ASSIGN_OR_RETURN(
-      KernelThunk * thunk,
-      BuildKernelThunkImpl(kernel->getName().str(), kernel_arguments,
-                           GetThunkInfo(fusion_op), launch_dimensions));
-  kernel_reuse_cache_[fingerprint] = thunk;
-
-  std::vector<llvm::Value*> args;
-  args.reserve(ir_arrays.size());
-  for (const llvm_ir::IrArray& a : ir_arrays) {
-    args.push_back(a.GetBasePointer());
-  }
-  llvm::Function* wrapper_fn = b_.GetInsertBlock()->getParent();
-  llvm::CallInst::Create(
-      impl_fn, args, /*NameStr=*/"",
-      /*InsertBefore=*/wrapper_fn->getEntryBlock().getTerminator());
-
-  LogAndVerify(module_);
-
-  return OkStatus();
-}
-#endif  // GOOGLE_CUDA
-
-
-
-// TODO(timshen): update the comment once the HandleFusion code path deleted.
-//
-// This is migrated from IrEmitter::HandleFusion() with IrEmitterUnnested as the
-// subclass. The logic is de-virtualized and less scattered.
-Status IrEmitterUnnested::EmitLoopFusion(mlir::Operation* op) {
-  auto fusion = mlir::cast<mlir::lmhlo::FusionOp>(op);
-
-  TF_ASSIGN_OR_RETURN(const HloComputation* fused_computation,
-                      GetOrCreateSubComputationFromRegion(&fusion.getRegion(),
-                                                          /*is_fusion=*/true));
-
-  const GpuDeviceInfo gpu_device_info = ir_emitter_context_->gpu_device_info();
-  
-  // Exclude vector optimization for complex64
-  bool is_complex_type = false;
-  for (const HloInstruction* inst : fused_computation->instructions()) {
-    const xla::Shape& shape = inst->shape();
-    if (xla::ShapeUtil::HasPrimitiveType(shape, xla::C64) ||
-        xla::ShapeUtil::HasPrimitiveType(shape, xla::C128)) {
-      is_complex_type = true;
-      break;
-    }
-  }
-
-  Shape element_shape = GetShape(fusion.getOutputBuffers()[0]);
-  int unroll_factor = 1;
-  {
-    // Unrolling is good to read large inputs with small elements
-    // due to vector loads, but increases the register pressure when one
-    // thread has to produce multiple output elements.
-    // Therefore for fusions with small outputs prefer to use one thread
-    // per output element = no unroll.
-    // Call 'small' fusions that use less threads than the GPU has.
-    int64_t num_elements = ShapeUtil::ElementsIn(element_shape);
-    int64_t n_threads_max =
-        gpu_device_info.threads_per_core_limit * gpu_device_info.core_count;
-
-    int max_unroll_factor = ComputeMaxUnrollFactor(fusion, hlo_module_config_);
-    // Will be used by MayPreventVectorization if needed
-    data_multiples = ComputeDataMultiples(fused_computation, max_unroll_factor);
-    xla::gpu::mctf_data_multiple = data_multiples;
-
-    if (num_elements >= n_threads_max && !MayPreventVectorization(fusion)) {
-      unroll_factor = max_unroll_factor; // ComputeMaxUnrollFactor has been caculated
-    } else {
-      data_multiples = 1; // unroll_factor = 1 not changed
-    }
-
-    // complex not support vec
-    if (is_complex_type) {
-      data_multiples = unroll_factor = 1;
-    }
-
-    // data_multiples maybe changed to 1
-    xla::gpu::mctf_data_multiple = data_multiples;
-  }
-
-  VLOG(1) << "Unroll factor: " << unroll_factor;
-  VLOG(1) << "Multiples Data: " << data_multiples;
-
-  if (is_complex_type) {
-    data_special = true;
-  }
-  auto paramsResults = fusion.getFusionParameters();
-  for(auto paramsResult : paramsResults) {
-    if (!data_special && paramsResult.getType().isa<mlir::TensorType>()) {
-      Shape shapVal = GetShape(paramsResult);
-      for (int i = 0; i < shapVal.dimensions_size(); i++) {
-        if (!data_special) {
-          data_special = shapVal.dimensions(i) % 4 != 0;
-        }
-      }
-    }
-  }
-
-  auto fusionResults = fusion.getFusionResults(); 
-  for(auto fusionResult : fusionResults) {
-    if (!data_special && fusionResult.getType().isa<mlir::TensorType>()) {
-      Shape shapVal = GetShape(fusionResult);
-      for (int i = 0; i < shapVal.dimensions_size(); i++) {
-        if (!data_special) {
-          data_special = shapVal.dimensions(i) % 4 != 0;
-        }
-      }
-    }
-  }
-
-  bool row_vectorized;
-  int num_big_inputs;
-  std::tie(row_vectorized, num_big_inputs) = RowVectorizationEnabled(fusion);
-  bool few_waves = [fusion, row_vectorized, num_big_inputs]() mutable {
-    for (mlir::Operation& op : fusion.getRegion().front()) {
-      if (mlir::isa<mlir::bufferization::ToTensorOp,
-                    mlir::memref::TensorStoreOp, mlir::lmhlo::TerminatorOp,
-                    mlir::mhlo::ReturnOp, mlir::mhlo::ConstantOp>(op)) {
-        continue;
-      }
-      HloOpcode opcode = *MhloToHloOpcode(&op);
-      if (HloInstruction::IsOpElementwise(opcode)) {
-        continue;
-      }
-      if (auto broadcast = mlir::dyn_cast<mlir::mhlo::BroadcastInDimOp>(op)) {
-        if (broadcast.getBroadcastDimensions().empty() ||
-            // More than 3 big inputs cause a speed regression.
-            (row_vectorized && num_big_inputs <= 3)) {
-          continue;
-        }
-      }
-      VLOG(2) << "few_waves not enabled due to: " << llvm_ir::DumpToString(&op);
-      return false;
-    }
-    return true;
-  }();
-
-  LaunchDimensionsConfig launch_config{unroll_factor, few_waves,
-                                       row_vectorized, data_multiples};
-  VLOG(1) << "LaunchDimensionsConfig " << launch_config.ToString();
-  // Check that the shapes is supported.
-  if (launch_config.row_vectorized &&
-      ThreadsPerBlockRowVectorized(element_shape, gpu_device_info,
-                                   launch_config) <= 0) {
-    VLOG(2) << "Cancelling row_vectorization as the shape isn't supported.";
-    launch_config.row_vectorized = false;
-    launch_config.few_waves = false;
-  }
-
-  TF_ASSIGN_OR_RETURN(
-      LaunchDimensions launch_dimensions,
-      CalculateLaunchDimensions(element_shape, gpu_device_info, launch_config));
-
-  VLOG(1) << "LaunchDimensions " << launch_dimensions.ToString();
-  HloInstruction* root_hlo = fused_computation->root_instruction();
-
-  TF_ASSIGN_OR_RETURN(
-      std::optional<std::vector<llvm_ir::IrArray>> opt_ir_arrays,
-      BuildKernelThunkForFusion(fusion, launch_dimensions));
-  if (!opt_ir_arrays.has_value()) {
-    // The kernel was reused, no need to emit code.
-    data_multiples = 1;
-    data_special = false;
-    return OkStatus();
-  }
-  std::vector<llvm_ir::IrArray>& ir_arrays = opt_ir_arrays.value();
-
-  absl::Span<llvm_ir::IrArray> operand_arrays =
-      absl::MakeSpan(ir_arrays).subspan(0, fusion.getInputBuffers().size());
-  absl::Span<llvm_ir::IrArray> output_element_arrays =
-      absl::MakeSpan(ir_arrays).subspan(fusion.getInputBuffers().size(),
-                                        fusion.getOutputBuffers().size());
-
-  FusedIrEmitter fused_emitter(elemental_emitter_);
-  fused_emitter.setMultiData(data_multiples);
-  for (int i = 0; i < fusion.getInputBuffers().size(); i++) {
-    auto* builder = &b_;
-    auto ir_array = operand_arrays[i];
-    auto* param_inst = fused_computation->parameter_instruction(i);
-
-    // isRepeatedRead is used to determine how each kernel input parameter is
-    // read when data_multiples != 1. Returning false means using vectorized
-    // memory access instructions to read data_multiples consecutive elements.
-    // Returning true means using scalar memory access instructions to read a
-    // single element, and then broadcasting that element to form a vector of
-    // data_multiples elements.
-    auto isRepeatedRead = [](HloInstruction* param_inst) {
-      if (!param_inst || param_inst->opcode() != xla::HloOpcode::kParameter) {
-        return false;
-      }
-      absl::flat_hash_set<const HloInstruction*> visited_instructions;
-      std::stack<HloInstruction*> work_stack;
-      work_stack.push(param_inst);
-      // DFS for param_inst's user chaining.
-      while (!work_stack.empty()) {
-        HloInstruction* current_instr = work_stack.top();
-        work_stack.pop();
-        if (visited_instructions.contains(current_instr)) {
-          continue;
-        }
-        visited_instructions.insert(current_instr);
-        // The following operation is designed for the scenario below:
-        // tmp_0 = f32[256,8]{1,0} parameter(0)
-        // tmp_1 = f32[256,8,4,1]{3,2,1,0} broadcast(tmp_0), dimensions={0,1}
-        // In this case, non_one_element_last_dim_index = 2, and
-        // non_one_element_last_dim_index is not in dimensions={0,1}, so return true.
-        // This is used to enable repeated reading of the same value
-        // during subsequent vectorized load of tmp_0, for example, reading
-        // tmp_0[0][0] four times, representing tmp_1[0][0][:][0].
-        if (current_instr->opcode() == HloOpcode::kBroadcast) {
-          int non_one_element_last_dim_index;
-          for (int i = current_instr->shape().dimensions_size() - 1; i >= 0;
-               i--) {
-            if (current_instr->shape().dimensions(i) != 1) {
-              non_one_element_last_dim_index = i;
-              break;
-            }
-          }
-          auto it = std::find(current_instr->dimensions().begin(),
-                              current_instr->dimensions().end(),
-                              non_one_element_last_dim_index);
-          if (it == current_instr->dimensions().end()) {
-            return true;
-          }
-        }
-
-        if (current_instr->opcode() == HloOpcode::kPad) {
-          if (ShapeUtil::IsScalar(*param_inst->mutable_shape())) {
-            return true;
-          }
-        }
-
-        for (HloInstruction* user : current_instr->users()) {
-          work_stack.push(user);
-        }
-      }
-      return false;
-    };
-
-    // isSingleRead is used to determine how each kernel input parameter is read
-    // when data_multiples != 1. Returning false means using vectorized memory
-    // access instructions to read data_multiples consecutive elements.
-    // Returning true means using data_multiples scalar memory access
-    // instructions to read data_multiples consecutive elements, and then
-    // composing them into a vector of data_multiples elements.
-    auto isSingleRead = [](HloInstruction* param_inst) {
-      if (!param_inst || param_inst->opcode() != xla::HloOpcode::kParameter) {
-        return false;
-      }
-      absl::flat_hash_set<const HloInstruction*> visited_instructions;
-      std::stack<HloInstruction*> work_stack;
-      work_stack.push(param_inst);
-      // DFS for param_inst's user chaining.
-      while (!work_stack.empty()) {
-        HloInstruction* current_instr = work_stack.top();
-        work_stack.pop();
-        if (visited_instructions.contains(current_instr)) {
-          continue;
-        }
-        visited_instructions.insert(current_instr);
-        // The following operation is designed for the scenario below:
-        // tmp_0 = f16[64,128]{1,0} parameter(0)
-        // tmp_1 = f16[64,16]{1,0} slice(tmp_1), slice={[0:64], [1:17]}
-        // In this case, non_one_element_last_dim_index = 2, and
-        // non_one_element_last_dim_index is not in dimensions={0,1}, so return
-        // true. This is used to enable repeated reading of the same value
-        // during subsequent vectorized load of tmp_0, for example, reading
-        // tmp_0[0][0] four times, representing tmp_1[0][0][:][0].
-        if (current_instr->opcode() == HloOpcode::kSlice &&
-            param_inst->shape().element_type() == PrimitiveType::F16) {
-          for (int64_t start : current_instr->slice_starts()) {
-            if (start % 2 != 0) {
-              return true;
-            }
-          }
-        }
-        for (HloInstruction* user : current_instr->users()) {
-          work_stack.push(user);
-        }
-      }
-      return false;
-    };
-
-    if ((isRepeatedRead(param_inst) && data_multiples != 1)) {
-      ir_array.setMultiData(1);
-      fused_emitter.BindGenerator(
-          *fused_computation->parameter_instruction(i),
-          [builder, ir_array, this](llvm_ir::IrArray::Index index) {
-            llvm::Value* val = ir_array.EmitReadArrayElement(index, builder);
-            return builder->CreateVectorSplat(this->data_multiples, val);
-          });
-    } else if (isSingleRead(param_inst) && data_multiples != 1) {
-      fused_emitter.BindGenerator(
-          *fused_computation->parameter_instruction(i),
-          [builder, ir_array](llvm_ir::IrArray::Index index) {
-            return ir_array.EmitReadArrayElement(index, builder, "", true,
-                                                 true);
-          });
-    } else {
-      fused_emitter.BindGenerator(
-        *fused_computation->parameter_instruction(i),
-        [builder, ir_array](llvm_ir::IrArray::Index index) {
-          return ir_array.EmitReadArrayElement(index, builder);
-        });
-    }
-  }
-
-  TF_ASSIGN_OR_RETURN(
-      auto element_generator,
-      fused_emitter.GetGenerator(*fused_computation->root_instruction()));
-
-  llvm::Type* index_type =
-      GetIndexTypeForKernel(fusion, launch_dimensions.launch_bound(), &b_);
-
-
-  TF_RETURN_IF_ERROR(
-      ParallelLoopEmitter(element_generator, output_element_arrays,
-                          launch_dimensions, &b_, launch_config)
-          .EmitLoop(GetIrNameFromLoc(fusion->getLoc()), index_type));
-
-  b_.SetInsertPoint(b_.GetInsertBlock()->getTerminator());
-
-  // clear Merge Processing.
-  data_multiples = 1;
-  data_special = false;
-
-  return OkStatus();
+Status IrEmitterUnnested::HandleCustomCall(HloInstruction* custom_call) {
+  return ThunkEmitter(this).HandleCustomCall(custom_call);
 }
 
-Status IrEmitterUnnested::EmitUnnestedTranspose(
-    mlir::lmhlo::FusionOp fusion, HloComputation* fused_computation) {
-  std::vector<HloInstruction*> hlo_roots = GetFusionRoots(fused_computation);
-
-  // TODO(cheshire): avoid duplication of FindTiledTranspose function, is it
-  // possible?
-  auto dims_and_order = FindAnyTiledTranspose(**absl::c_find_if(
-      hlo_roots,
-      [](HloInstruction* instr) { return FindAnyTiledTranspose(*instr); }));
-
-  // 1. Get the element size in bytes.
-  int64_t shm_budget =
-    ir_emitter_context_->gpu_device_info().shared_memory_per_block;
-  const Shape& input_shape = hlo_roots[0]->operand(0)->shape();
-  int element_bytes = ShapeUtil::ByteSizeOfPrimitiveType(input_shape.element_type());
-
-  // 2. Dynamically adjust tile size to prevent Shared Memory overflow.
-  // Metax GPU has a WarpSize of 64. For large data types (e.g., complex128),
-  // a 64x65 tile exceeds the 64KB shared memory limit per block. 
-  // Fallback to 32 if the required memory exceeds 65536 bytes.
-  int safe_tile_size = WarpSize(); 
-
-  if (safe_tile_size * (safe_tile_size + 1) * element_bytes > shm_budget) {
-      safe_tile_size = 32;
-  }
-
-  // TODO(cheshire): have a more robust way of checking this.
-  CHECK(dims_and_order.has_value());
-
-  int kNumRows = 16;
-  if (auto n = getenv("MCTF_TRANSPOSE_ROWNUM")) {
-    kNumRows = atoi(n);
-  }
-  // 3. Use safe_tile_size instead of WarpSize() for logical tiling.
-  CHECK_EQ(safe_tile_size % kNumRows, 0); 
-
-  // 3D view over the input shape.
-  Vector3 dims = dims_and_order->first;
-  Vector3 order = dims_and_order->second;
-  // We expect that the last dimension is swapped with a different dimension.
-  CHECK_NE(order[2], 2);
-  Vector3 permuted_dims = {dims[order[0]], dims[order[1]], dims[order[2]]};
-  Vector3 tile_sizes{1, 1, 1};
-  tile_sizes[order[2]] = safe_tile_size / kNumRows;
-  Vector3 num_threads{1, 1, safe_tile_size};
-  num_threads[order[2]] = kNumRows;
-
-  TilingScheme tiling_scheme(
-      /*permuted_dims*/ permuted_dims,
-      /*tile_sizes=*/tile_sizes,
-      /*num_threads=*/num_threads,
-      /*indexing_order=*/kLinearIndexingX,
-      /*vector_size=*/1,
-      /*scaling_factor=*/1,
-      /*tiling_dimensions=*/{order[2], 2});
-  LaunchDimensions launch_dimensions(
-      tiling_scheme.GetNumberOfBlocksPhysical(),
-      tiling_scheme.GetNumThreadsPerBlockPhysical());
-
-  TF_ASSIGN_OR_RETURN(
-      std::optional<std::vector<llvm_ir::IrArray>> opt_ir_arrays,
-      BuildKernelThunkForFusion(fusion, launch_dimensions));
-  if (!opt_ir_arrays.has_value()) {
-    // The kernel was reused, no need to emit code.
-    return OkStatus();
-  }
-  std::vector<llvm_ir::IrArray>& ir_arrays = opt_ir_arrays.value();
-
-  TF_RETURN_IF_ERROR(EmitTransposeTile(
-      fusion, fused_computation,
-      absl::MakeSpan(ir_arrays).subspan(0, fusion.getInputBuffers().size()),
-      absl::MakeSpan(ir_arrays).subspan(fusion.getInputBuffers().size()),
-      tiling_scheme, launch_dimensions));
-  return OkStatus();
+Status IrEmitterUnnested::HandleFft(HloInstruction* fft) {
+  return ThunkEmitter(this).HandleFft(fft);
 }
 
-Status IrEmitterUnnested::EmitFusion(mlir::Operation* op) {
-  auto fusion_op = mlir::cast<mlir::lmhlo::FusionOp>(op);
-  TF_ASSIGN_OR_RETURN(
-      HloComputation * fused_computation,
-      GetOrCreateSubComputationFromRegion(&fusion_op.getRegion(),
-                                          /*is_fusion=*/true));
+Status IrEmitterUnnested::HandleTriangularSolve(HloInstruction* hlo) {
+  return ThunkEmitter(this).HandleTriangularSolve(hlo);
+}
 
-  if (HasAnyUnnestedReductionRoot(fused_computation)) {
-    VLOG(1) << "XLA:GPU fusion: emitting reduction";
-    return EmitUnnestedReduction(fusion_op, fused_computation);
-  }
+Status IrEmitterUnnested::HandleFusion(HloInstruction* fusion) {
+  HloInstruction* root = fusion->fused_expression_root();
+  if (fusion->IsInputFusion()) {
+    switch (root->opcode()) {
+      case HloOpcode::kScatter: {
+        std::vector<std::unique_ptr<Thunk>> thunks;
+        // The initialization from 'operand' is using different loop bounds, so
+        // emit it in a separate kernel. Treat it like a loop fusion, writing to
+        // the output buffer.
+        {
+          int unroll_factor = ComputeMaxUnrollFactor(fusion);
+          thunks.push_back(BuildKernelThunk(
+              fusion, /*implements_whole_instruction=*/false, unroll_factor));
+          GpuElementalIrEmitter operand_elemental_emitter(
+              hlo_module_config_, ir_emitter_context_->llvm_module(), &b_,
+              GetNestedComputer());
+          FusedIrEmitter operand_fused_emitter(
+              GetGeneratorForOperandIrArrays(fusion),
+              &operand_elemental_emitter);
+          TF_RETURN_IF_ERROR(
+              root->mutable_operand(0)->Accept(&operand_fused_emitter));
 
-  if (HasAnyTiledTransposeRoot(fused_computation)) {
-    VLOG(1) << "XLA:GPU fusion: emitting transpose";
-    return EmitUnnestedTranspose(fusion_op, fused_computation);
-  }
+          TF_RETURN_IF_ERROR(EmitTargetElementLoopInThunk(
+              *fusion, operand_fused_emitter.GetGenerator(root->operand(0)),
+              static_cast<KernelThunk*>(thunks.back().get())));
+        }
 
-#if GOOGLE_CUDA
-  if (auto backend_config = fusion_op.getBackendConfig()
-                                .value_or(mlir::Attribute())
-                                .dyn_cast_or_null<mlir::StringAttr>()) {
-    tensorflow::AutotuneResult::TritonGemmKey triton_config;
-    if (backend_config == kTritonGemmBackendConfig) {
-      VLOG(1) << "XLA:GPU fusion: emitting triton (not supported)";
-      LOG(WARNING) << "Using fallback triton GEMM config";
-      triton_config.set_block_m(64);
-      triton_config.set_block_k(64);
-      triton_config.set_block_n(64);
-      triton_config.set_split_k(1);
-      triton_config.set_num_stages(1);
-      triton_config.set_num_warps(2);
-      return EmitTritonFusion(fusion_op, triton_config);
-    } else if (tsl::HumanReadableJsonToProto(backend_config.str(),
-                                             &triton_config)
-                   .ok()) {
-      VLOG(1) << "XLA:GPU fusion: emitting triton (not supported)";
-      return EmitTritonFusion(fusion_op, triton_config);
-    }
-  }
-#endif  // GOOGLE_CUDA
-
-  auto fusion_results = fusion_op.getFusionResults();
-  TF_RET_CHECK(!fusion_results.empty());
-  if (fusion_results.size() > 1) {
-    // In the case of root tuple, it can be either reduce or slice input
-    // fusion.
-    if (IsInputFusibleSlices(op, /*verify_no_strides=*/true)) {
-      // The emitter doesn't support all cases. If it's not supported, fallback
-      // to ElementalIrEmitter.
-      VLOG(1) << "XLA:GPU fusion: emitting no strided slices";
-      auto status = EmitInputFusibleNonStridedSlices(op);
-      if (status.code() == tsl::error::FAILED_PRECONDITION) {
-        VLOG(1) << "XLA:GPU fusion: emitting loop after failed";
-        return EmitLoopFusion(op);
+        // Now build the actual scatter, reading and writing to the freshly
+        // filled output buffer.
+        {
+          thunks.push_back(
+              BuildKernelThunk(fusion,
+                               /*implements_whole_instruction=*/false));
+          // Spin up a new fused emitter for the scatter kernel and emit it.
+          GpuElementalIrEmitter scatter_elemental_emitter(
+              hlo_module_config_, ir_emitter_context_->llvm_module(), &b_,
+              GetNestedComputer());
+          FusedIrEmitter scatter_fused_emitter(
+              GetGeneratorForOperandIrArrays(fusion),
+              &scatter_elemental_emitter);
+          TF_RETURN_IF_ERROR(root->Accept(&scatter_fused_emitter));
+          TF_RETURN_IF_ERROR(EmitScatter(
+              thunks.back().get(), root,
+              /*scatter_indices_gen=*/
+              scatter_fused_emitter.GetGenerator(root->operand(1)),
+              /*updates_gen=*/
+              scatter_fused_emitter.GetGenerator(root->operand(2))));
+        }
+        AddThunkToThunkSequence(
+            absl::make_unique<SequentialThunk>(std::move(thunks), fusion));
+        return Status::OK();
       }
-      return status;
-    }
-  }
-
-  mlir::Operation* fusion_root = fusion_results[0].getDefiningOp();
-  if (mlir::isa<mlir::mhlo::ScatterOp>(fusion_root)) {
-    VLOG(1) << "XLA:GPU fusion: emitting scatter";
-    return EmitScatter(fusion_op, fused_computation);
-  }
-
-  if (!IsSingleInstructionFusion(fusion_op) &&
-      CanEmitFusedDynamicUpdateSliceInPlaceForGpu(
-          fusion_op, ir_emitter_context_->allocations())) {
-    VLOG(1) << "XLA:GPU fusion: emitting dynamic update slice";
-    return EmitDynamicUpdateSlice(fusion_op, fused_computation);
-  }
-
-  if (auto copy = mlir::dyn_cast<mlir::mhlo::CopyOp>(fusion_root);
-      copy && IsSingleInstructionFusion(fusion_op)) {
-    auto operands = GetHloOperands(fusion_op);
-    auto outputs = GetHloOutputs(fusion_op);
-    TF_RET_CHECK(operands.size() == 1);
-    TF_RET_CHECK(outputs.size() == 1);
-    auto operand_shape = GetShape(operands[0]);
-    auto output_shape = GetShape(outputs[0]);
-
-    CHECK(ShapeUtil::Compatible(operand_shape, output_shape));
-    auto maybe_slice = GetAllocationSlice(operands[0]);
-    if (LayoutUtil::Equal(operand_shape.layout(), output_shape.layout()) &&
-        maybe_slice.ok()) {
-      // Copy the operand into the output if it's not the same buffer already.
-      auto operand_buffer = *maybe_slice;
-      auto destination_buffer = *GetAllocationSlice(outputs[0]);
-      if (operand_buffer != destination_buffer) {
-        VLOG(1) << "XLA:GPU fusion: emitting copy thunk";
-        AddThunkToThunkSequence(std::make_unique<DeviceToDeviceCopyThunk>(
-            GetThunkInfo(op),
-            /*source_buffer=*/operand_buffer,
-            /*destination_buffer=*/destination_buffer,
-            /*mem_size=*/ByteSizeOf(operand_shape),
-            /*source_value=*/operands[0],
-            /*destination_value=*/outputs[0]));
+      case HloOpcode::kTuple:
+      case HloOpcode::kReduce: {
+        // HandleFusion specializes reduction from a multi-dimensional array to
+        // a 1D array. The specialized version requires a initializer thunk that
+        // initializes the output array to the initial value of the reduce.
+        if (root->opcode() == HloOpcode::kReduce && root->shape().IsTuple()) {
+          // TODO(b/129089333): Support tiled vectorized variadic reduce.
+          return Unimplemented(
+              "Vectorized variadic reduce is not supported on GPU");
+        }
+        return EmitReductionFromOrToContiguousDimensions(fusion);
       }
-      return OkStatus();
+      default:
+        LOG(FATAL) << "Bad opcode for input fusion: "
+                   << fusion->fused_expression_root()->opcode();
     }
+  } else if (llvm_ir::CanEmitFusedDynamicUpdateSliceInPlace(
+                 fusion, ir_emitter_context_->buffer_assignment())) {
+    // Fusion node with dynamic-update-slice as the root where the op's input
+    // (i.e. array to update) shares the same slice as its output.  In this case
+    // we have a special algorithm that modifies the output in place without
+    // touching the un-updated elements.
+
+    // Set up kernel thunk and fused ir emitter.
+    std::unique_ptr<KernelThunk> fusion_thunk =
+        BuildKernelThunk(fusion, /*implements_whole_instruction=*/true);
+    GpuElementalIrEmitter elemental_emitter(hlo_module_config_,
+                                            ir_emitter_context_->llvm_module(),
+                                            &b_, GetNestedComputer());
+
+    // Shape of the dynamic-update-slice's "update" operand.
+    Shape update_shape = root->operand(1)->shape();
+
+    // Array to write into.  Because this is an in-place operation, this is the
+    // same as operand 0's array.
+    IrArray output_array = GetIrArray(*fusion, *fusion);
+
+    LaunchDimensions launch_dimensions = CalculateLaunchDimensions(
+        update_shape, ir_emitter_context_->device_description());
+    UpdateLaunchDimensions(launch_dimensions, fusion_thunk.get(),
+                           ir_emitter_context_->llvm_module());
+    AddThunkToThunkSequence(std::move(fusion_thunk));
+
+    return llvm_ir::EmitParallelFusedDynamicUpdateSliceInPlace(
+        fusion, GetGeneratorForOperandIrArrays(fusion), output_array,
+        &elemental_emitter, launch_dimensions, &b_);
   }
 
-  VLOG(1) << "XLA:GPU fusion: emitting loop";
-  return EmitLoopFusion(op);
+  CHECK_EQ(fusion->fusion_kind(), HloInstruction::FusionKind::kLoop)
+      << ": " << fusion->ToString();
+
+  if (CheckAndEmitHloWithTile021(fusion)) {
+    return Status::OK();
+  }
+
+  return IrEmitter::HandleFusion(fusion);
+}
+
+Status IrEmitterUnnested::HandleCopy(HloInstruction* copy) {
+  CHECK(ShapeUtil::Compatible(copy->operand(0)->shape(), copy->shape()));
+  const BufferAssignment& buffer_assignment =
+      ir_emitter_context_->buffer_assignment();
+  if (LayoutUtil::Equal(copy->operand(0)->shape().layout(),
+                        copy->shape().layout()) &&
+      buffer_assignment.GetUniqueTopLevelSlice(copy->operand(0)).ok()) {
+    AddThunkToThunkSequence(absl::make_unique<DeviceToDeviceCopyThunk>(
+        /*source_address=*/GetAllocationSlice(*copy->operand(0)),
+        /*destination_buffer=*/GetAllocationSlice(*copy),
+        /*mem_size=*/
+        ByteSizeOf(copy->operand(0)->shape()), copy));
+    return Status::OK();
+  }
+  if (CheckAndEmitHloWithTile021(copy)) {
+    return Status::OK();
+  }
+
+  return IrEmitter::HandleCopy(copy);
 }
 
 Status IrEmitterUnnested::EmitExtraOutputsForReduce(
-    const Shape& reduction_operand_shape,
-    const ReductionOutputMap& result_ir_arrays, const IrArray::Index& index,
-    const ReductionCodegenInfo& reduction_info,
-    const ExtraOutputGensMap& extra_output_gens,
-    const ReductionExtraOutputValueCache* value_cache) {
-  if (extra_output_gens.empty()) {
-    return OkStatus();
+    const HloInstruction* unnested_hlo, const IrArray::Index& index,
+    bool use_linear_index,
+    absl::Span<const std::pair<llvm_ir::ElementGenerator, ShapeIndex>>
+        extra_output_gens) {
+  for (int i = 0; i != extra_output_gens.size(); ++i) {
+    llvm::Value* extra_output_address =
+        GetIrArray(*unnested_hlo, *unnested_hlo, extra_output_gens[i].second)
+            .EmitArrayElementAddress(index, &b_, "extra_output_element_address",
+                                     use_linear_index);
+    TF_ASSIGN_OR_RETURN(llvm::Value* const extra_output_ir_value,
+                        extra_output_gens[i].first(index));
+    Store(extra_output_ir_value, extra_output_address);
   }
-
-  // Compute all extra output values before writing them. This avoids
-  // overwriting aliased input/output buffers before all reads occurred.
-  std::vector<std::pair<const HloInstruction*, llvm::Value*>>
-      extra_output_ir_values;
-  extra_output_ir_values.reserve(extra_output_gens.size());
-
-  auto get_index = [&](const HloInstruction* instr) {
-    const Shape& s = instr->shape();
-    return ShapeUtil::EqualIgnoringElementType(reduction_operand_shape, s)
-               ? index
-               : index.SourceIndexOfBitcast(reduction_operand_shape, s, &b_);
-  };
-
-  for (const auto& [instr, generator] : extra_output_gens) {
-    llvm::Value* extra_output_ir_value = nullptr;
-    if (value_cache != nullptr) {
-      for (const ReductionExtraOutputValueCacheEntry& entry : *value_cache) {
-        if (entry.extra_output == instr) {
-          extra_output_ir_value = entry.value;
-          break;
-        }
-      }
-    }
-    if (extra_output_ir_value == nullptr) {
-      TF_ASSIGN_OR_RETURN(extra_output_ir_value, generator(get_index(instr)));
-    }
-    extra_output_ir_values.emplace_back(instr, extra_output_ir_value);
-  }
-
-  for (const auto& [instr, generator] : extra_output_ir_values) {
-    absl::Span<llvm_ir::IrArray const> result_ir = result_ir_arrays.at(instr);
-    CHECK_EQ(result_ir.size(), 1);
-    result_ir[0].EmitWriteArrayElement(
-        get_index(instr), generator, &b_, /*use_linear_index=*/
-        reduction_info.GetNumPartialResults() == 1);
-  }
-  return OkStatus();
+  return Status::OK();
 }
 
-Status IrEmitterUnnested::AssertNonDeterminismIsOkay(
-    const std::string& op_name) {
-  if (hlo_module_config_.debug_options().xla_gpu_deterministic_ops()) {
+Status IrEmitterUnnested::HandleReduce(HloInstruction* reduce) {
+  if (IsReductionFromOrToContiguousDimensions(*reduce) &&
+      reduce->shape().IsArray()) {
+    return EmitReductionFromOrToContiguousDimensions(reduce);
+  }
+
+  return IrEmitter::HandleReduce(reduce);
+}
+
+Status IrEmitterUnnested::HandleTuple(HloInstruction* tuple) {
+  // For the root node of the entry computation we can elide writing the tuple
+  // buffer. We can always figure out the contents of the tuples from buffer
+  // assignment because we insert copies to ensure non-ambiguous output buffers.
+  // GpuExecutable never reads the tuple buffer.
+  if (tuple ==
+      tuple->parent()->parent()->entry_computation()->root_instruction()) {
+    return Status::OK();
+  }
+  bool all_tuple_elements_have_buffer =
+      absl::c_all_of(tuple->operands(), [&](HloInstruction* tuple_element) {
+        return ir_emitter_context_->buffer_assignment()
+            .GetUniqueTopLevelSlice(tuple_element)
+            .ok();
+      });
+  // TODO(b/111689850): This logic isn't quite correct.
+  //
+  // Tuples (especially tuples that are the final result of a computation) can
+  // be so huge that if we were to emit a kernel that took each tuple element as
+  // a parameter, we would exceed the max allowable number of parameters to a
+  // GPU kernel, b/31336476. As an optimization, if all tuple elements have a
+  // buffer, we collect their buffer addresses in a host array, and then copy
+  // that array to the tuple's buffer.
+  //
+  // Some tuple elements might not have an unambiguous buffer (like the result
+  // of a select-tuple). In that case, we fall back to emitting kernels which
+  // have access to their buffer addresses in code.
+  if (all_tuple_elements_have_buffer) {
+    std::vector<BufferAllocation::Slice> tuple_element_buffers;
+    for (const HloInstruction* tuple_element : tuple->operands()) {
+      tuple_element_buffers.push_back(GetAllocationSlice(*tuple_element));
+    }
+    AddThunkToThunkSequence(absl::make_unique<TupleThunk>(
+        tuple_element_buffers, GetAllocationSlice(*tuple), tuple));
+    return Status::OK();
+  }
+  AddThunkToThunkSequence(
+      BuildKernelThunk(tuple, /*implements_whole_instruction=*/true));
+  return IrEmitter::HandleTuple(tuple);
+}
+
+Status IrEmitterUnnested::HandleGetTupleElement(HloInstruction*) {
+  // GetTupleElement IR is emitted in the IR context of the user instruction,
+  // and so we do not build a kernel for GetTupleElement instructions.
+  return Status::OK();
+}
+
+Status IrEmitterUnnested::HandleSelectAndScatter(
+    HloInstruction* select_and_scatter) {
+  CHECK_EQ(select_and_scatter->operand_count(), 3);
+  const auto* operand = select_and_scatter->operand(0);
+  const auto* source = select_and_scatter->operand(1);
+  const Window& window = select_and_scatter->window();
+  PrimitiveType operand_element_type = operand->shape().element_type();
+  const int64 rank = operand->shape().rank();
+  CHECK_EQ(rank, source->shape().rank());
+  CHECK_EQ(rank, window.dimensions_size());
+
+  TF_ASSIGN_OR_RETURN(std::unique_ptr<Thunk> initializer_thunk,
+                      BuildInitializerThunk(select_and_scatter));
+  std::vector<std::unique_ptr<Thunk>> thunks;
+  thunks.push_back(std::move(initializer_thunk));
+  thunks.push_back(BuildKernelThunk(select_and_scatter,
+                                    /*implements_whole_instruction=*/false));
+  std::unique_ptr<SequentialThunk> select_and_scatter_thunk =
+      absl::make_unique<SequentialThunk>(std::move(thunks), select_and_scatter);
+
+  // TODO(b/31410564): Implement dilation rate for select-and-scatter.
+  if (window_util::HasDilation(window)) {
     return Unimplemented(
-        "HLO instruction %s does not have a deterministic implementation, "
-        "but run-to-run determinism is required by "
-        "--xla_gpu_deterministic_ops.",
-        op_name);
-  }
-  return OkStatus();
-}
-
-Status IrEmitterUnnested::EmitSelectAndScatter(mlir::Operation* op) {
-  auto select_and_scatter_op = mlir::cast<mlir::lmhlo::SelectAndScatterOp>(op);
-
-  const Shape source_shape = GetShape(select_and_scatter_op.getSource());
-  const Shape operand_shape = GetShape(select_and_scatter_op.getOperand());
-  const int64_t rank = operand_shape.rank();
-
-  CHECK_EQ(rank, source_shape.rank());
-  if (select_and_scatter_op.getWindowDimensions()) {
-    CHECK_EQ(rank, select_and_scatter_op.getWindowDimensions()->size());
+        "Dilation for SelectAndScatter not implemented on GPU.");
   }
 
-  TF_RETURN_IF_ERROR(AssertNonDeterminismIsOkay(
-      mlir::mhlo::GetDebugNameFromLocation(select_and_scatter_op.getLoc())));
-
-  std::string name = GetIrNameFromLoc(select_and_scatter_op.getLoc());
-
-  // IrEmitterUnnested implements kSelectAndScatter as a SequentialThunk
-  // consisting of two thunks, an initializer KernelThunk that initializes
-  // the output and another KernelThunk that accumulates the scattered
-  // elements.
-  TF_RETURN_IF_ERROR(BuildInitializerThunk(op,
-                                           select_and_scatter_op.getInitValue(),
-                                           select_and_scatter_op.getOut()));
-
-  TF_ASSIGN_OR_RETURN(
-      LaunchDimensions launch_dimensions,
-      CalculateLaunchDimensions(source_shape,
-                                ir_emitter_context_->gpu_device_info()));
-
-  // Init value is not needed in IR emission.
-  TF_ASSIGN_OR_RETURN(
-      std::vector<llvm_ir::IrArray> ir_arrays,
-      BuildKernelThunkForNonFusionOp(
-          select_and_scatter_op,
-          {select_and_scatter_op.getOperand(),
-           select_and_scatter_op.getSource(), select_and_scatter_op.getOut()},
-          launch_dimensions));
-
-  CHECK_EQ(ir_arrays.size(), 3);
-  const IrArray& operand_array = ir_arrays[0];
-  const IrArray& source_array = ir_arrays[1];
-  const IrArray& out_array = ir_arrays[2];
-
+  LaunchDimensions launch_dimensions = CalculateLaunchDimensions(
+      source->shape(), ir_emitter_context_->device_description());
   llvm::Type* index_type = GetIndexTypeForKernel(
-      select_and_scatter_op, launch_dimensions.launch_bound(), &b_);
-  auto index_typed_constant = [&](uint64_t c) -> llvm::Constant* {
+      select_and_scatter, launch_dimensions.launch_bound(), &b_);
+  auto index_typed_constant = [&](uint64 c) -> llvm::Constant* {
     return llvm::ConstantInt::get(index_type, c);
   };
 
@@ -2890,41 +618,33 @@ Status IrEmitterUnnested::EmitSelectAndScatter(mlir::Operation* op) {
   //         selected_value = operand(I)
   //         selected_index = I
   //         initialized_flag = true
-  //   if initialized_flag:
-  //     output(selected_index) = scatter(output(selected_index), source(S))
-  auto loop_body_emitter = [&](const IrArray::Index& source_index) -> Status {
+  //   output(selected_index) = scatter(output(selected_index), source(S))
+  auto loop_body_emitter = [=](const IrArray::Index& source_index) -> Status {
     // Allocate space to keep the currently selected value, its index, and a
     // boolean flag if the value is initialized. The initialized_flag is set
     // false.
     llvm::Value* selected_value_address = llvm_ir::EmitAllocaAtFunctionEntry(
-        llvm_ir::PrimitiveTypeToIrType(operand_shape.element_type(), module_),
+        llvm_ir::PrimitiveTypeToIrType(operand_element_type,
+                                       ir_emitter_context_->llvm_module()),
         "selected_value_address", &b_);
-
-    llvm::AllocaInst* selected_index_address =
+    llvm::Value* selected_index_address =
         llvm_ir::EmitAllocaAtFunctionEntryWithCount(
             index_type, index_typed_constant(rank), "selected_index_address",
             &b_);
-
-    llvm::AllocaInst* initialized_flag_address =
-        llvm_ir::EmitAllocaAtFunctionEntry(b_.getInt1Ty(),
-                                           "initialized_flag_address", &b_);
+    llvm::Value* initialized_flag_address = llvm_ir::EmitAllocaAtFunctionEntry(
+        b_.getInt1Ty(), "initialized_flag_address", &b_);
     Store(b_.getInt1(false), initialized_flag_address);
 
     // Create the inner loop to iterate over the window.
-    llvm_ir::ForLoopNest window_loops(absl::StrCat(name, "inner"), &b_,
+    llvm_ir::ForLoopNest window_loops(IrName(select_and_scatter, "inner"), &b_,
                                       index_type);
-
     DimensionVector window_size;
-    mlir::DenseIntElementsAttr window_dimensions =
-        select_and_scatter_op.getWindowDimensions().value();
-    for (const auto& dim : window_dimensions) {
-      window_size.push_back(dim.getSExtValue());
-      CHECK_GT(dim.getSExtValue(), 0);
+    for (const auto& dim : window.dimensions()) {
+      window_size.push_back(dim.size());
+      CHECK_GT(dim.size(), 0);
     }
-
     const IrArray::Index window_index = window_loops.AddLoopsForShape(
-        ShapeUtil::MakeShape(operand_shape.element_type(), window_size),
-        "window");
+        ShapeUtil::MakeShape(operand_element_type, window_size), "window");
     llvm_ir::SetToFirstInsertPoint(window_loops.GetInnerLoopBodyBasicBlock(),
                                    &b_);
 
@@ -2933,25 +653,18 @@ Status IrEmitterUnnested::EmitSelectAndScatter(mlir::Operation* op) {
     // checking whether the operand index >= 0.
     std::vector<llvm::Value*> operand_multi_index(source_index.size());
     llvm::Value* in_bounds_condition = b_.getInt1(true);
-
-    auto strides = *select_and_scatter_op.getWindowStrides();
-    auto paddings = *select_and_scatter_op.getPadding();
-
-    for (const auto& stride_and_padding :
-         llvm::enumerate(llvm::zip(strides, paddings))) {
-      const int i = stride_and_padding.index();
-      int64_t stride = std::get<0>(stride_and_padding.value()).getSExtValue();
-      int64_t padding = std::get<1>(stride_and_padding.value()).getSExtValue();
-
-      llvm::Value* strided_index =
-          NSWMul(source_index[i], index_typed_constant(stride));
-      operand_multi_index[i] = NSWSub(NSWAdd(strided_index, window_index[i]),
-                                      index_typed_constant(padding));
+    for (int64 i = 0; i < rank; ++i) {
+      llvm::Value* strided_index = NSWMul(
+          source_index[i], index_typed_constant(window.dimensions(i).stride()));
+      operand_multi_index[i] =
+          NSWSub(NSWAdd(strided_index, window_index[i]),
+                 index_typed_constant(window.dimensions(i).padding_low()));
       llvm::Value* index_condition = ICmpULT(
           operand_multi_index[i],
-          index_typed_constant(ShapeUtil::GetDimension(operand_shape, i)));
+          index_typed_constant(ShapeUtil::GetDimension(operand->shape(), i)));
       in_bounds_condition = And(in_bounds_condition, index_condition);
     }
+    CHECK(in_bounds_condition != nullptr);
 
     // Only need to do something if the operand index is within the bounds.
     // First check if the initialized_flag is set.
@@ -2959,22 +672,20 @@ Status IrEmitterUnnested::EmitSelectAndScatter(mlir::Operation* op) {
         llvm_ir::EmitIfThenElse(in_bounds_condition, "in-bounds", &b_);
     llvm_ir::SetToFirstInsertPoint(if_in_bounds.true_block, &b_);
     llvm_ir::LlvmIfData if_initialized = llvm_ir::EmitIfThenElse(
-        Load(initialized_flag_address->getAllocatedType(),
-             initialized_flag_address),
-        "initialized", &b_);
+        Load(initialized_flag_address), "initialized", &b_);
 
     // If the initialized_flag is false, initialize the selected value and index
     // with the currently visiting operand.
     llvm_ir::SetToFirstInsertPoint(if_initialized.false_block, &b_);
     const auto save_operand_index = [&](const IrArray::Index& operand_index) {
-      for (int64_t i = 0; i < rank; ++i) {
+      for (int64 i = 0; i < rank; ++i) {
         llvm::Value* selected_index_address_slot =
-            InBoundsGEP(selected_index_address->getAllocatedType(),
-                        selected_index_address, {b_.getInt32(i)});
+            InBoundsGEP(selected_index_address, {b_.getInt32(i)});
         Store(operand_index[i], selected_index_address_slot);
       }
     };
-    IrArray::Index operand_index(operand_multi_index, operand_shape,
+    IrArray operand_array = GetIrArray(*operand, *select_and_scatter);
+    IrArray::Index operand_index(operand_multi_index, operand->shape(),
                                  index_type);
     llvm::Value* operand_data =
         operand_array.EmitReadArrayElement(operand_index, &b_);
@@ -2988,256 +699,196 @@ Status IrEmitterUnnested::EmitSelectAndScatter(mlir::Operation* op) {
     llvm_ir::SetToFirstInsertPoint(if_initialized.true_block, &b_);
     llvm::Value* operand_address =
         operand_array.EmitArrayElementAddress(operand_index, &b_);
-    llvm::AllocaInst* select_return_buffer = llvm_ir::EmitAllocaAtFunctionEntry(
-        llvm_ir::PrimitiveTypeToIrType(PRED, module_), "select_return_buffer",
-        &b_);
-
-    TF_ASSIGN_OR_RETURN(
-        const HloComputation* select_computation,
-        GetOrCreateSubComputationFromRegion(&select_and_scatter_op.getSelect(),
-                                            /*is_fusion=*/false));
-
+    llvm::Value* select_return_buffer = llvm_ir::EmitAllocaAtFunctionEntry(
+        llvm_ir::PrimitiveTypeToIrType(PRED,
+                                       ir_emitter_context_->llvm_module()),
+        "select_return_buffer", &b_);
     TF_RETURN_IF_ERROR(EmitCallToNestedComputation(
-        *select_computation, {selected_value_address, operand_address},
-        select_return_buffer));
-    llvm::Value* result =
-        Load(select_return_buffer->getAllocatedType(), select_return_buffer);
+        *select_and_scatter->select(),
+        {selected_value_address, operand_address}, select_return_buffer));
+    llvm::Value* result = Load(select_return_buffer);
 
     // If the 'select' function returns false, update the selected value and the
     // index to the currently visiting operand.
-    llvm::Value* cond =
-        ICmpNE(result,
-               llvm::ConstantInt::get(
-                   llvm_ir::PrimitiveTypeToIrType(PRED, module_), 0),
-               "boolean_predicate");
+    llvm::Value* cond = ICmpNE(
+        result,
+        llvm::ConstantInt::get(llvm_ir::PrimitiveTypeToIrType(
+                                   PRED, ir_emitter_context_->llvm_module()),
+                               0),
+        "boolean_predicate");
     llvm_ir::LlvmIfData if_select_lhs =
         llvm_ir::EmitIfThenElse(cond, "if-select-lhs", &b_);
     llvm_ir::SetToFirstInsertPoint(if_select_lhs.false_block, &b_);
-    Store(Load(operand_array.GetElementLlvmType(), operand_address),
-          selected_value_address);
+    Store(Load(operand_address), selected_value_address);
     save_operand_index(operand_index);
-
-    // If the initialized_flag is true, write to the selected index of the
-    // output; otherwise the window is outside the source (in the padding) and
-    // should be ignored.
-    llvm_ir::SetToFirstInsertPoint(window_loops.GetOuterLoopExitBasicBlock(),
-                                   &b_);
-    llvm_ir::LlvmIfData if_should_store = llvm_ir::EmitIfThenElse(
-        Load(initialized_flag_address->getAllocatedType(),
-             initialized_flag_address),
-        "should-store", &b_, /*emit_else=*/false);
-    llvm_ir::SetToFirstInsertPoint(if_should_store.true_block, &b_);
 
     // After iterating over the window elements, scatter the source element to
     // the selected index of the output. The value we store at the output
     // location is computed by calling the `scatter` function with the source
     // value and the current output value.
+    llvm_ir::SetToFirstInsertPoint(window_loops.GetOuterLoopExitBasicBlock(),
+                                   &b_);
     std::vector<llvm::Value*> selected_multi_index;
-    for (int64_t i = 0; i < rank; ++i) {
+    for (int64 i = 0; i < rank; ++i) {
       llvm::Value* selected_index_address_slot =
-          InBoundsGEP(selected_index_address->getAllocatedType(),
-                      selected_index_address, {b_.getInt32(i)});
-      selected_multi_index.push_back(
-          Load(selected_index_address->getAllocatedType(),
-               selected_index_address_slot));
+          InBoundsGEP(selected_index_address, {b_.getInt32(i)});
+      selected_multi_index.push_back(Load(selected_index_address_slot));
     }
-    const Shape output_shape = GetShape(select_and_scatter_op.getOut());
     llvm::Value* source_value_address =
-        source_array.EmitArrayElementAddress(source_index, &b_);
-    IrArray::Index selected_index(selected_multi_index, output_shape,
+        GetIrArray(*source, *select_and_scatter)
+            .EmitArrayElementAddress(source_index, &b_);
+    IrArray::Index selected_index(selected_multi_index,
+                                  select_and_scatter->shape(),
                                   operand_index.GetType());
     llvm::Value* output_value_address =
-        out_array.EmitArrayElementAddress(selected_index, &b_);
-
-    TF_ASSIGN_OR_RETURN(
-        const HloComputation* scatter_computation,
-        GetOrCreateSubComputationFromRegion(&select_and_scatter_op.getScatter(),
-                                            /*is_fusion=*/false));
-
+        GetIrArray(*select_and_scatter, *select_and_scatter)
+            .EmitArrayElementAddress(selected_index, &b_);
     return EmitAtomicOperationForNestedComputation(
-        *scatter_computation, output_value_address, source_value_address,
-        source_array.GetElementLlvmType());
+        *select_and_scatter->scatter(), output_value_address,
+        source_value_address);
   };
 
-  return ParallelLoopEmitter(loop_body_emitter, source_shape, launch_dimensions,
-                             &b_)
-      .EmitLoop(name, index_type);
+  UpdateLaunchDimensions(
+      launch_dimensions,
+      // IrEmitterUnnested implements kSelectAndScatter as a SequentialThunk
+      // consisting of two thunks, an initializer KernelThunk that initializes
+      // the output and another KernelThunk that accumulates the scattered
+      // elements.
+      select_and_scatter_thunk->thunks().back().get(),
+      ir_emitter_context_->llvm_module());
+  AddThunkToThunkSequence(std::move(select_and_scatter_thunk));
+  return ParallelLoopEmitter(loop_body_emitter, source->shape(),
+                             launch_dimensions, &b_)
+      .EmitLoop(IrName(select_and_scatter), index_type);
 }
 
-Status IrEmitterUnnested::EmitWhile(mlir::Operation* op) {
-  auto while_op = mlir::cast<mlir::lmhlo::WhileOp>(op);
-
-  auto cond_result = GetHloOutputs(while_op);
-  TF_RET_CHECK(cond_result.size() == 1);
-  TF_RET_CHECK(cond_result[0]
-                   .getType()
-                   .cast<mlir::ShapedType>()
-                   .getElementType()
-                   .isInteger(/*width=*/1))
+Status IrEmitterUnnested::HandleWhile(HloInstruction* xla_while) {
+  HloComputation* condition = xla_while->while_condition();
+  TF_RET_CHECK(ShapeUtil::IsScalar(condition->root_instruction()->shape()) &&
+               condition->root_instruction()->shape().element_type() == PRED)
       << "While condition computation must return bool";
-
   // Build ForThunk for conformant while loops, otherwise build WhileThunk.
-  //
-  // If Xla runtime is enabled we always lower to `lmhlo.while` operation and
-  // rely on `lmhlo-to-gpu-runtime` to lower while loops with known trip counts
-  // to `scf.for` loops.
-  if (while_op.getTripCount() &&
-      !IsXlaRuntimeExecutableEnabled(hlo_module_config_)) {
-    TF_ASSIGN_OR_RETURN(auto thunk, BuildForThunk(while_op, GetThunkInfo(op),
-                                                  *while_op.getTripCount()));
-    AddThunkToThunkSequence(std::move(thunk));
+  auto config = xla_while->backend_config<WhileLoopBackendConfig>();
+  if (config.ok() && config.ValueOrDie().has_known_trip_count()) {
+    AddThunkToThunkSequence(
+        BuildForThunk(xla_while, config.ValueOrDie().known_trip_count().n()));
   } else {
-    TF_ASSIGN_OR_RETURN(auto thunk,
-                        BuildWhileThunk(while_op, GetThunkInfo(op)));
-    AddThunkToThunkSequence(std::move(thunk));
+    AddThunkToThunkSequence(BuildWhileThunk(xla_while));
   }
-  return OkStatus();
+  return Status::OK();
 }
 
-Status IrEmitterUnnested::EmitRngGetAndUpdateState(mlir::Operation* op) {
-  auto rng_op = mlir::dyn_cast<mlir::lmhlo::RngGetAndUpdateStateOp>(op);
+Status IrEmitterUnnested::HandleRng(HloInstruction* rng) {
+  return Unimplemented("Rng should be expanded for GPU.");
+}
 
+Status IrEmitterUnnested::HandleRngGetAndUpdateState(
+    HloInstruction* rng_state) {
   // Emit a kernel to increment the global state for Philox RNG algorithm.
-  TF_ASSIGN_OR_RETURN(std::vector<llvm_ir::IrArray> ir_arrays,
-                      BuildKernelThunkForNonFusionOp(
-                          rng_op /*, rng_op.getState(),*/, LaunchDimensions()));
+  AddThunkToThunkSequence(
+      BuildKernelThunk(rng_state, /*implements_whole_instruction=*/true));
 
-  llvm::Value* old_state =
-      llvm_ir::RngGetAndUpdateState(rng_op.getDelta(), module_, &b_);
+  llvm::Value* old_state = llvm_ir::RngGetAndUpdateState(
+      Cast<HloRngGetAndUpdateStateInstruction>(rng_state)->delta(), module_,
+      &b_);
 
-  const Shape shape = GetShape(rng_op.getState());
-
-  llvm::Value* output_address = ir_arrays[0].EmitArrayElementAddress(
-      llvm_ir::IrArray::Index(
-          /*linear=*/b_.getInt64(0), shape, &b_),
-      &b_, "rng_state_address");
+  llvm::Value* output_address =
+      GetIrArray(*rng_state, *rng_state)
+          .EmitArrayElementAddress(
+              llvm_ir::IrArray::Index(
+                  /*linear=*/b_.getInt64(0), rng_state->shape(), &b_),
+              &b_, "rng_state_address");
   output_address = BitCast(
       output_address, llvm::PointerType::get(
                           old_state->getType(),
                           output_address->getType()->getPointerAddressSpace()));
   Store(old_state, output_address);
 
-  return OkStatus();
+  return Status::OK();
 }
 
-Status IrEmitterUnnested::EmitScatter(mlir::Operation* op) {
-  auto scatter_op = mlir::cast<mlir::lmhlo::ScatterOp>(op);
+Status IrEmitterUnnested::HandleScatter(HloInstruction* scatter) {
+  const HloInstruction* operand = scatter->operand(0);
+  const HloInstruction* scatter_indices = scatter->operand(1);
+  const HloInstruction* updates = scatter->operand(2);
 
-  TF_ASSIGN_OR_RETURN(auto operand_buffer,
-                      GetAllocationSlice(scatter_op.getOperand()));
-  TF_ASSIGN_OR_RETURN(auto output_buffer,
-                      GetAllocationSlice(scatter_op.getOutput()));
+  std::vector<std::unique_ptr<Thunk>> thunks;
 
   // Copy the operand into the output if it's not the same buffer already.
-  if (operand_buffer != output_buffer) {
-    AddThunkToThunkSequence(std::make_unique<DeviceToDeviceCopyThunk>(
-        Thunk::ThunkInfo(op),
-        /*source_buffer=*/operand_buffer,
-        /*destination_buffer=*/output_buffer,
-        /*mem_size=*/ShapeUtil::ByteSizeOf(GetShape(scatter_op.getOutput())),
-        /*source_value=*/scatter_op.getOperand(),
-        /*destination_value=*/scatter_op.getOutput()));
+  auto operand_buffer = GetAllocationSlice(*operand);
+  auto destination_buffer = GetAllocationSlice(*scatter);
+  if (operand_buffer != destination_buffer) {
+    thunks.push_back(absl::make_unique<DeviceToDeviceCopyThunk>(
+        /*source_address=*/operand_buffer,
+        /*destination_buffer=*/destination_buffer,
+        /*mem_size=*/ShapeUtil::ByteSizeOf(operand->shape()),
+        /*hlo_instruction=*/nullptr));
   }
 
-  const Shape& data_shape = GetShape(scatter_op.getUpdates());
-  TF_ASSIGN_OR_RETURN(LaunchDimensions launch_dimensions,
-                      CalculateLaunchDimensions(
-                          data_shape, ir_emitter_context_->gpu_device_info()));
-
-  // Create kernel thunk for all operands except the first one (`operand`). The
-  // code generated for scatter below assumes that the input operand is already
-  // copied into the output, so does not use it in codegen.
-  TF_ASSIGN_OR_RETURN(std::vector<llvm_ir::IrArray> ir_arrays,
-                      BuildKernelThunkForNonFusionOp(
-                          scatter_op, scatter_op.getOperands().drop_front(),
-                          launch_dimensions));
-
-  CHECK_EQ(ir_arrays.size(), 3);
-  const IrArray& scatter_indices = ir_arrays[0];
-  const IrArray& updates = ir_arrays[1];
-  const IrArray& output = ir_arrays[2];
-
-  auto get_index_type = [&](int64_t launch_size) {
-    return GetIndexTypeForKernel(scatter_op, launch_size, &b_);
-  };
+  thunks.push_back(
+      BuildKernelThunk(scatter,
+                       /*implements_whole_instruction=*/thunks.empty()));
 
   TF_RETURN_IF_ERROR(EmitScatter(
-      scatter_op, launch_dimensions, output,
+      thunks.back().get(), scatter,
       /*scatter_indices_gen=*/
-      [&](const IrArray::Index& index) {
-        return scatter_indices.EmitReadArrayElement(index, &b_,
-                                                    "scatter_index");
+      [=](const IrArray::Index& index) {
+        return GetIrArray(*scatter_indices, *scatter)
+            .EmitReadArrayElement(index, &b_, "scatter_index");
       },
       /*updates_gen=*/
-      [&](const IrArray::Index& index) {
-        return updates.EmitReadArrayElement(index, &b_, "update");
-      },
-      /* get_index_type=*/
-      get_index_type));
+      [=](const IrArray::Index& index) {
+        return GetIrArray(*updates, *scatter)
+            .EmitReadArrayElement(index, &b_, "update");
+      }));
 
-  return OkStatus();
+  // Elide the sequential thunk if there's no copy.
+  if (thunks.size() == 1) {
+    AddThunkToThunkSequence(std::move(thunks[0]));
+  } else {
+    AddThunkToThunkSequence(
+        absl::make_unique<SequentialThunk>(std::move(thunks), scatter));
+  }
+
+  return Status::OK();
 }
 
 Status IrEmitterUnnested::EmitScatter(
-    mlir::lmhlo::ScatterOp scatter, const LaunchDimensions& launch_dimensions,
-    const llvm_ir::IrArray& output,
+    Thunk* thunk, HloInstruction* scatter,
     const llvm_ir::ElementGenerator& scatter_indices_gen,
-    const llvm_ir::ElementGenerator& updates_gen,
-    std::function<llvm::Type*(int64_t)> get_index_type) {
-  const Shape operand_shape = GetShape(scatter.getOperand());
-  CHECK(ShapeUtil::Equal(GetShape(scatter.getOutput()), operand_shape));
+    const llvm_ir::ElementGenerator& updates_gen) {
+  const HloInstruction* operand = scatter->operand(0);
+  const HloInstruction* scatter_indices = scatter->operand(1);
+  const HloInstruction* updates = scatter->operand(2);
+  const ScatterDimensionNumbers& dim_numbers =
+      scatter->scatter_dimension_numbers();
+  CHECK(ShapeUtil::Equal(scatter->shape(), operand->shape()));
 
-  TF_ASSIGN_OR_RETURN(
-      const HloComputation* update_computation,
-      GetOrCreateSubComputationFromRegion(&scatter.getUpdateComputation(),
-                                          /*is_fusion=*/false));
-
-  ScatterDescriptor desc;
-  desc.name = GetIrNameFromLoc(scatter.getLoc());
-  desc.operand_shape = operand_shape;
-  desc.scatter_indices_shape = GetShape(scatter.getScatterIndices());
-  desc.updates_shape = GetShape(scatter.getUpdates());
-  desc.dim_numbers = scatter.getScatterDimensionNumbers();
-  desc.unique_indices = scatter.getUniqueIndices();
-  desc.update_computation = update_computation;
-  desc.output = output;
-  desc.scatter_indices_gen = scatter_indices_gen;
-  desc.updates_gen = updates_gen;
-  desc.get_index_type = get_index_type;
-  return EmitScatter(desc, launch_dimensions);
-}
-
-Status IrEmitterUnnested::EmitScatter(
-    const ScatterDescriptor& desc, const LaunchDimensions& launch_dimensions) {
   auto loop_body_emitter = [&](const IrArray::Index& index) -> Status {
     std::vector<llvm::Value*> raw_window_multidim;
     std::vector<llvm::Value*> input_scatter_multidim;
-    std::vector<int64_t> raw_window_bounds;
+    std::vector<int64> raw_window_bounds;
 
     // Partition the index into window indices and scatter indices.
-    for (int64_t i = 0, e = index.size(); i != e; ++i) {
+    for (int64 i = 0, e = index.size(); i != e; ++i) {
       // For window indices also remember the window size, this comes in handy
       // later.
-      if (llvm::is_contained(desc.dim_numbers.getUpdateWindowDims(), i)) {
+      if (absl::c_binary_search(dim_numbers.update_window_dims(), i)) {
         raw_window_multidim.push_back(index[i]);
-        raw_window_bounds.push_back(desc.updates_shape.dimensions(i));
+        raw_window_bounds.push_back(updates->shape().dimensions(i));
       } else {
         input_scatter_multidim.push_back(index[i]);
       }
     }
     DCHECK_EQ(raw_window_multidim.size(),
-              desc.dim_numbers.getUpdateWindowDims().size());
+              dim_numbers.update_window_dims_size());
 
     // Apply inserted_window_dims to the window dimensions.
-    int64_t raw_window_multidim_idx = 0;
-    llvm::SmallVector<llvm::Value*> input_window_multidim;
-    llvm::SmallVector<int64_t> input_window_bounds;
-    const int64_t rank = desc.operand_shape.rank();
-    input_window_bounds.reserve(rank);
-    input_window_multidim.reserve(rank);
-
-    for (int64_t i = 0; i != rank; ++i) {
-      if (llvm::is_contained(desc.dim_numbers.getInsertedWindowDims(), i)) {
+    int64 raw_window_multidim_idx = 0;
+    std::vector<llvm::Value*> input_window_multidim;
+    std::vector<int64> input_window_bounds;
+    for (int64 i = 0, e = operand->shape().rank(); i != e; ++i) {
+      if (absl::c_binary_search(dim_numbers.inserted_window_dims(), i)) {
         input_window_bounds.push_back(1);  // Trivial dimension.
         input_window_multidim.push_back(index.GetConstantWithIndexType(0));
       } else {
@@ -3248,41 +899,38 @@ Status IrEmitterUnnested::EmitScatter(
         ++raw_window_multidim_idx;
       }
     }
-    DCHECK_EQ(input_window_multidim.size(), desc.operand_shape.rank());
+    DCHECK_EQ(input_window_multidim.size(), operand->shape().rank());
 
     // Insert a 1 dimension at the end if index_vector_dim requests one.
-    Shape scatter_indices_shape_fixed = desc.scatter_indices_shape;
-    if (desc.dim_numbers.getIndexVectorDim() ==
-        desc.scatter_indices_shape.rank()) {
-      scatter_indices_shape_fixed.add_dimensions(1);
-      scatter_indices_shape_fixed.mutable_layout()->add_minor_to_major(
-          desc.dim_numbers.getIndexVectorDim());
+    Shape scatter_indices_shape = scatter_indices->shape();
+    if (dim_numbers.index_vector_dim() == scatter_indices_shape.rank()) {
+      scatter_indices_shape.add_dimensions(1);
+      scatter_indices_shape.mutable_layout()->add_minor_to_major(
+          dim_numbers.index_vector_dim());
     }
 
     // Now load the indices corresponding to the current window from
     // scatter_indices.
     std::vector<llvm::Value*> raw_scatter_index_multidim =
         input_scatter_multidim;
-    raw_scatter_index_multidim.insert(raw_scatter_index_multidim.begin() +
-                                          desc.dim_numbers.getIndexVectorDim(),
-                                      nullptr);
+    raw_scatter_index_multidim.insert(
+        raw_scatter_index_multidim.begin() + dim_numbers.index_vector_dim(),
+        nullptr);
     llvm::Value* is_in_bounds = b_.getTrue();
-    for (int64_t i = 0,
-                 e = desc.dim_numbers.getScatterDimsToOperandDims().size();
+    for (int64 i = 0, e = dim_numbers.scatter_dims_to_operand_dims_size();
          i != e; ++i) {
       // Our index is stored along index_vector_dim, insert that into the lookup
       // index into scatter_indices.
-      raw_scatter_index_multidim[desc.dim_numbers.getIndexVectorDim()] =
+      raw_scatter_index_multidim[dim_numbers.index_vector_dim()] =
           index.GetConstantWithIndexType(i);
       llvm_ir::IrArray::Index raw_scatter_index_index(
-          raw_scatter_index_multidim, scatter_indices_shape_fixed,
-          index.GetType());
+          raw_scatter_index_multidim, scatter_indices_shape, index.GetType());
 
-      int64_t operand_dim = desc.dim_numbers.getScatterDimsToOperandDims()[i];
+      int64 operand_dim = dim_numbers.scatter_dims_to_operand_dims(i);
       TF_ASSIGN_OR_RETURN(
           llvm::Value* const loaded_scatter_index,
-          desc.scatter_indices_gen(raw_scatter_index_index.SourceIndexOfReshape(
-              scatter_indices_shape_fixed, desc.scatter_indices_shape, &b_)));
+          scatter_indices_gen(raw_scatter_index_index.SourceIndexOfReshape(
+              scatter_indices_shape, scatter_indices->shape(), &b_)));
       // And add the index to our window index. This yields the output index.
       llvm::Value* casted_scatter_index =
           IntCast(loaded_scatter_index, index.GetType(),
@@ -3292,8 +940,8 @@ Status IrEmitterUnnested::EmitScatter(
       input_window_multidim[operand_dim] = dim_offset;
 
       // Also do the bounds check now.
-      int64_t max_index = desc.operand_shape.dimensions(operand_dim) -
-                          input_window_bounds[operand_dim] + 1;
+      int64 max_index = operand->shape().dimensions(operand_dim) -
+                        input_window_bounds[operand_dim] + 1;
       // is_in_bounds = index >= 0 && index < dim_size-window_size+1
       //   --> index u< dim_size-window_size+1
       is_in_bounds =
@@ -3306,493 +954,82 @@ Status IrEmitterUnnested::EmitScatter(
     llvm_ir::SetToFirstInsertPoint(if_window_in_bounds_data.true_block, &b_);
     // All done, now just read from the calculated input from the window, and do
     // an atomic store to the calculated location in the output.
+    HloInstruction* output_hlo =
+        scatter->IsFused() ? scatter->parent()->FusionInstruction() : scatter;
     llvm_ir::IrArray::Index input_window_index(
-        input_window_multidim, desc.output.GetShape(), index.GetType());
+        input_window_multidim, output_hlo->shape(), index.GetType());
     llvm::Value* output_address =
-        desc.output.EmitArrayElementAddress(input_window_index, &b_);
-    llvm::Value* input_address = llvm_ir::EmitAllocaAtFunctionEntry(
-        llvm_ir::PrimitiveTypeToIrType(desc.updates_shape.element_type(),
-                                       module_),
-        "input_address", &b_);
-    TF_ASSIGN_OR_RETURN(llvm::Value* const input_ir_value,
-                        desc.updates_gen(index));
+        GetIrArray(*output_hlo, *output_hlo)
+            .EmitArrayElementAddress(input_window_index, &b_);
+    llvm::Value* input_address = Alloca(llvm_ir::PrimitiveTypeToIrType(
+        updates->shape().element_type(), module_));
+    TF_ASSIGN_OR_RETURN(llvm::Value* const input_ir_value, updates_gen(index));
     Store(input_ir_value, input_address);
-
-    if (!desc.unique_indices) {
-      return EmitAtomicOperationForNestedComputation(
-          *desc.update_computation, output_address, input_address,
-          desc.output.GetElementLlvmType());
-    } else {
-      return EmitCallToNestedComputation(*desc.update_computation,
-                                         {output_address, input_address},
-                                         output_address);
-    }
+    return EmitAtomicOperationForNestedComputation(
+        *scatter->to_apply(), output_address, input_address);
   };
 
   // Launch a kernel that reads every element in the updates tensor. We could
   // also do one kernel per window instead if bounds checks turn out to be a
   // bottleneck.
-  return ParallelLoopEmitter(loop_body_emitter, desc.updates_shape,
+  LaunchDimensions launch_dimensions = CalculateLaunchDimensions(
+      updates->shape(), ir_emitter_context_->device_description());
+  UpdateLaunchDimensions(launch_dimensions, thunk,
+                         ir_emitter_context_->llvm_module());
+
+  return ParallelLoopEmitter(loop_body_emitter, updates->shape(),
                              launch_dimensions, &b_)
-      .EmitLoop(desc.name,
-                desc.get_index_type(launch_dimensions.launch_bound()));
-}
-// This transformation should be migrated off. See b/171334474.
-StatusOr<HloComputation*>
-IrEmitterUnnested::GetOrCreateSubComputationFromRegion(mlir::Region* region,
-                                                       bool is_fusion) {
-  std::unique_ptr<HloModule>& module = scratch_nested_computations_[region];
-  if (module == nullptr) {
-    std::vector<Shape> operand_shapes, output_shapes;
-    if (is_fusion) {
-      mlir::Operation* clone = region->getParentOp()->clone();
-      region = &mlir::cast<mlir::lmhlo::FusionOp>(clone).getRegion();
-      TF_RETURN_IF_ERROR(
-          ProcessFusionForConversion(region, &operand_shapes, &output_shapes));
-    }
-
-    xla::XlaComputation xla_computation;
-    mlir::MlirToHloConversionOptions options;
-    options.propagate_layouts = true;
-    options.propagate_bitcast_layouts_to_backend_config = true;
-    TF_RETURN_IF_ERROR(
-        ConvertRegionToComputation(region, &xla_computation, options));
-
-    if (is_fusion) {
-      region->getParentOp()->erase();
-    }
-
-    TF_ASSIGN_OR_RETURN(auto program_shape, xla_computation.GetProgramShape());
-    TF_ASSIGN_OR_RETURN(
-        module, HloModule::CreateFromProto(xla_computation.proto(),
-                                           HloModuleConfig(program_shape)));
-
-    if (is_fusion) {
-      HloComputation* fused_computation = module->entry_computation();
-
-      CHECK_EQ(operand_shapes.size(), fused_computation->num_parameters());
-      for (int i = 0; i < fused_computation->num_parameters(); i++) {
-        *fused_computation->parameter_instruction(i)
-             ->mutable_shape()
-             ->mutable_layout() = operand_shapes[i].layout();
-      }
-      HloInstruction* root = fused_computation->root_instruction();
-      // Manually fold Tuple(GTE(a, 0), GTE(a, 1), GTE(a, 2), ...) to a.
-      // FusedIrEmitter doesn't take GTE ops because we aim to elimiate tuples
-      // as much as possible.
-      if (root->opcode() == HloOpcode::kTuple) {
-        [&] {
-          HloInstruction* real_root = nullptr;
-          int expected_tuple_index = 0;
-          for (HloInstruction* operand : root->operands()) {
-            if (operand->opcode() != HloOpcode::kGetTupleElement) {
-              return;
-            }
-            if (real_root == nullptr) {
-              real_root = operand->mutable_operand(0);
-            } else if (real_root != operand->operand(0)) {
-              return;
-            }
-            if (expected_tuple_index != operand->tuple_index()) {
-              return;
-            }
-            expected_tuple_index++;
-          }
-          fused_computation->set_root_instruction(real_root);
-          std::vector<HloInstruction*> to_be_removed;
-          to_be_removed.push_back(root);
-          for (HloInstruction* operand : root->operands()) {
-            to_be_removed.push_back(operand);
-          }
-          for (auto instr : to_be_removed) {
-            TF_CHECK_OK(fused_computation->RemoveInstruction(instr));
-          }
-
-          root = real_root;
-        }();
-      }
-
-      if (output_shapes.size() > 1) {
-        CHECK(root->shape().IsTuple());
-        CHECK_EQ(root->shape().tuple_shapes_size(), output_shapes.size());
-
-        for (int i = 0; i < output_shapes.size(); i++) {
-          *root->mutable_shape()->mutable_tuple_shapes(i) = output_shapes.at(i);
-        }
-      } else {
-        CHECK_EQ(1, output_shapes.size());
-        *root->mutable_shape() = output_shapes[0];
-      }
-    }
-    // Post-process the generated computation:
-    // * Sanitize constant names, so that they can be used as LLVM global
-    // symbols.
-    // * Propagate layouts for tuple types.
-    for (HloComputation* computation : module->computations()) {
-      for (HloInstruction* instr : computation->MakeInstructionPostOrder()) {
-        if (instr->opcode() == HloOpcode::kConstant) {
-          // Notice that IR emitters use the name of constants as LLVM symbol
-          // names, therefore it's important to not let these constants in the
-          // new module collide with constants in the original module by names.
-          // Unique them by prepending the module name.
-          //
-          // TODO(timshen): A better solution would be to plumb the exact
-          // constant names through original HLO -> LHLO -> MHLO -> HLO. This is
-          // hard because XLA builder doesn't support setting names. Revisit
-          // this once we get rid of this function, or don't rely on the op name
-          // (which shouldn't be the identity) to generate LLVM symbols.
-          instr->SetAndSanitizeName(llvm_ir::SanitizeConstantName(
-              absl::StrCat(module->name(), "_", instr->name())));
-        }
-      }
-    }
-  }
-  return module->entry_computation();
+      .EmitLoop(IrName(scatter),
+                GetIndexTypeForKernel(scatter, launch_dimensions.launch_bound(),
+                                      &b_));
 }
 
-std::string TypeToHloString(mlir::Type type) {
-    std::string result;
-
-    if (auto tensor_type = type.dyn_cast<mlir::RankedTensorType>()) {
-        xla::PrimitiveType primitive_type = xla::TypeToShape(tensor_type).element_type();
-        
-        switch (primitive_type) {
-            case xla::PRED: result += "pred"; break;
-            case xla::S4: result += "s4"; break;
-            case xla::S8: result += "s8"; break;
-            case xla::S16: result += "s16"; break;
-            case xla::S32: result += "s32"; break;
-            case xla::S64: result += "s64"; break;
-            case xla::U4: result += "u4"; break;
-            case xla::U8: result += "u8"; break;
-            case xla::U16: result += "u16"; break;
-            case xla::U32: result += "u32"; break;
-            case xla::U64: result += "u64"; break;
-            case xla::F16: result += "f16"; break;
-            case xla::F32: result += "f32"; break;
-            case xla::F64: result += "f64"; break;
-            case xla::BF16: result += "bf16"; break;
-            default: result += xla::PrimitiveType_Name(primitive_type); break;
-        }
-
-        result += "[";
-        for (auto dim : tensor_type.getShape()) {
-            result += std::to_string(dim) + ",";
-        }
-        if (!tensor_type.getShape().empty()) result.pop_back();
-        result += "]";
-
-        if (tensor_type.getRank() > 0) {
-            std::string layout_str = "{";
-            for (int i = 0; i < tensor_type.getRank(); i++) {
-                layout_str += std::to_string(i);
-                if (i < tensor_type.getRank() - 1) layout_str += ",";
-            }
-            layout_str += "}";
-            result += layout_str;
-        }
-        return result;
-    }
-
-    if (auto memref_type = type.dyn_cast<mlir::MemRefType>()) {
-        xla::PrimitiveType primitive_type = xla::TypeToShape(memref_type).element_type();
-
-        switch (primitive_type) {
-            case xla::PRED: result += "pred"; break;
-            case xla::S4: result += "s4"; break;
-            case xla::S8: result += "s8"; break;
-            case xla::S16: result += "s16"; break;
-            case xla::S32: result += "s32"; break;
-            case xla::S64: result += "s64"; break;
-            case xla::U4: result += "u4"; break;
-            case xla::U8: result += "u8"; break;
-            case xla::U16: result += "u16"; break;
-            case xla::U32: result += "u32"; break;
-            case xla::U64: result += "u64"; break;
-            case xla::F16: result += "f16"; break;
-            case xla::F32: result += "f32"; break;
-            case xla::F64: result += "f64"; break;
-            case xla::BF16: result += "bf16"; break;
-            default: result += xla::PrimitiveType_Name(primitive_type); break;
-        }
-
-        result += "[";
-        for (auto dim : memref_type.getShape()) {
-            result += std::to_string(dim) + ",";
-        }
-        if (!memref_type.getShape().empty()) result.pop_back();
-        result += "]";
-
-        if (memref_type.getRank() > 0) {
-            std::string layout_str = "{";
-            for (int i = 0; i < memref_type.getRank(); i++) {
-                layout_str += std::to_string(i);
-                if (i < memref_type.getRank() - 1) layout_str += ",";
-            }
-            layout_str += "}";
-            result += layout_str;
-        }
-        return result;
-    }
-    if (auto tuple_type = type.dyn_cast<mlir::TupleType>()) {
-        std::string result = "tuple<";
-        for (auto subtype : tuple_type.getTypes()) {
-            result += TypeToHloString(subtype) + ",";
-        }
-        if (!tuple_type.getTypes().empty()) result.pop_back();
-        result += ">";
-        return result;
-    }
-    std::cerr << "DEBUG: TypeToHloString received unknown type: ";
-    type.print(llvm::errs());
-    std::cerr << "\n";
-    std::cerr.flush(); 
-    return "unknown";
+Status IrEmitterUnnested::HandleSelect(HloInstruction* select) {
+  return IrEmitter::HandleSelect(select);
 }
 
-static std::string 
-GetValueName(mlir::Value value, const llvm::SmallDenseMap<mlir::Value, std::string>& value_map) {
-    auto it = value_map.find(value);
-    if (it != value_map.end()) {
-        return it->second;
-    }
-    return "%unknown_value";
-}
-
-std::string IrEmitterUnnested::ConvertRegionToHloString(
-    mlir::Region& region,
-    int& next_arg_id,
-    const std::vector<KernelArgument>& kernel_arguments) {
-    std::string fingerprint;
-    absl::StrAppend(&fingerprint, "  region {\n");
-    
-    llvm::SmallDenseMap<mlir::Value, std::string> value_map;
-    
-    for (auto& block : region.getBlocks()) {
-        for (auto arg : block.getArguments()) {
-            std::string arg_name = absl::StrCat("%arg", next_arg_id);
-            value_map[arg] = arg_name;
-            std::string shape_str = TypeToHloString(arg.getType());
-            absl::StrAppend(&fingerprint, "    ", arg_name, " = ", shape_str,
-                            " parameter(", next_arg_id, ")\n");
-            next_arg_id++;
-        }
-        
-        int temp_id = 0;
-        mlir::Value root_operand;
-        
-        for (auto& inner_op : block.getOperations()) {
-            if (inner_op.hasTrait<mlir::OpTrait::IsTerminator>()) {
-                if (inner_op.getNumOperands() > 0) {
-                    root_operand = inner_op.getOperand(0);
-                }
-                continue;
-            }
-            
-            std::string result_name = absl::StrCat("%t", temp_id++);
-            
-            std::string result_shape_str = "unknown";
-            if (inner_op.getNumResults() > 0) {
-                result_shape_str = TypeToHloString(inner_op.getResult(0).getType());
-            }
-            
-            std::string op_name = inner_op.getName().getStringRef().str();
-            if (op_name.find("mhlo.") == 0) op_name = op_name.substr(5);
-            else if (op_name.find("lmhlo.") == 0) op_name = op_name.substr(6);
-            
-            std::string operands_str;
-            for (auto operand : inner_op.getOperands()) {
-                if (!operands_str.empty()) operands_str += ", ";
-                std::string operand_name = GetValueName(operand, value_map);
-                operands_str += operand_name;
-            }
-            
-            absl::StrAppend(&fingerprint, "    ", result_name, " = ", result_shape_str, " ",
-                            op_name, "(", operands_str, ")\n");
-            
-            if (inner_op.getNumResults() > 0) {
-                value_map[inner_op.getResult(0)] = result_name;
-            }
-        }
-        
-        if (root_operand) {
-            std::string root_name = GetValueName(root_operand, value_map);
-            std::string root_shape_str = TypeToHloString(root_operand.getType());
-            absl::StrAppend(&fingerprint, "    ROOT %result = ", root_shape_str, " ", root_name, "\n");
-        } else {
-            absl::StrAppend(&fingerprint, "    ROOT %result = unknown\n");
-        }
-    }
-    
-    absl::StrAppend(&fingerprint, "  }\n");
-    return fingerprint;
-}
-
-std::string IrEmitterUnnested::ConvertOpToHloString(
-    mlir::Operation* op,
-    llvm::ArrayRef<mlir::Value> params,
-    int& next_arg_id,
-    bool print_root,
-    const std::vector<KernelArgument>& kernel_arguments) {
-
-    std::string fingerprint;
-    
-    int local_arg_idx = 0;
-    for (auto param : params) {
-        std::string shape_str = TypeToHloString(param.getType());
-        absl::StrAppend(&fingerprint, "  %arg", next_arg_id, " = ", shape_str,
-                        " parameter(", next_arg_id, ")\n");
-        next_arg_id++;
-        local_arg_idx++;
-        
-    }
-    
-    if (print_root) {
-        std::vector<std::string> result_shape_strs;
-        
-        if (!op->getResults().empty()) {
-            for (auto result : op->getResults()) {
-                result_shape_strs.push_back(TypeToHloString(result.getType()));
-            }
-        } else {
-            for (const auto& arg : kernel_arguments) {
-                if (arg.written) {
-                    result_shape_strs.push_back(
-                        xla::ShapeUtil::HumanStringWithLayout(arg.shape));
-                }
-            }
-        }
-        
-        if (result_shape_strs.empty()) {
-            absl::StrAppend(&fingerprint, "  ROOT %result = unknown ");
-        } else if (result_shape_strs.size() == 1) {
-            absl::StrAppend(&fingerprint, "  ROOT %result = ", result_shape_strs[0], " ");
-        } else {
-            absl::StrAppend(&fingerprint, "  ROOT %result = (");
-            for (size_t i = 0; i < result_shape_strs.size(); i++) {
-                absl::StrAppend(&fingerprint, result_shape_strs[i]);
-                if (i < result_shape_strs.size() - 1) absl::StrAppend(&fingerprint, ", ");
-            }
-            absl::StrAppend(&fingerprint, ") ");
-        }
-    }
-    
-    std::string op_name = op->getName().getStringRef().str();
-    if (op_name.find("mhlo.") == 0) op_name = op_name.substr(5);
-    else if (op_name.find("lmhlo.") == 0) op_name = op_name.substr(6);
-    
-    absl::StrAppend(&fingerprint, "  ", op_name, "(");
-    for (int i = 0; i < local_arg_idx; i++) {
-        absl::StrAppend(&fingerprint, "%arg", i);
-        if (i < local_arg_idx - 1) absl::StrAppend(&fingerprint, ", ");
-    }
-    absl::StrAppend(&fingerprint, ")");
-    
-    bool first_attr = true;
-    for (auto& attr : op->getAttrs()) {
-        std::string attr_str;
-        llvm::raw_string_ostream os(attr_str);
-        attr.getValue().print(os);
-
-        attr_str = absl::StrReplaceAll(attr_str, {{"dense<", "{"}, {">", "}"}});
-        
-        size_t colon_pos = attr_str.find(':');
-        if (colon_pos != std::string::npos) {
-            attr_str = attr_str.substr(0, colon_pos);
-        }
-        if (attr_str.find("array<") == 0 && attr_str.back() != '>') {
-            attr_str += ">";
-        }
-        if (first_attr) {
-            absl::StrAppend(&fingerprint, ", ");
-            first_attr = false;
-        } else {
-            absl::StrAppend(&fingerprint, ", ");
-        }
-        absl::StrAppend(&fingerprint, attr.getName().str(), "=", attr_str);
-    }
-    absl::StrAppend(&fingerprint, "\n");
-
-    for (auto& region : op->getRegions()) {
-        if (!region.empty()) {
-            absl::StrAppend(&fingerprint, ConvertRegionToHloString(region, next_arg_id, kernel_arguments));
-        }
-    }
-
-    
-    return fingerprint;
-}
-
-std::string IrEmitterUnnested::BuildFingerprintForNonFusionOp(
-    mlir::Operation* op,
-    const std::vector<KernelArgument>& kernel_arguments,
-    absl::string_view discriminator) {
-    
-    std::string fingerprint;
-    
-    absl::StrAppend(&fingerprint, discriminator, "(",
-                    GetArgumentFingerprint(absl::MakeSpan(kernel_arguments)), ")");
-  
-    absl::StrAppend(&fingerprint, "non_fusion_computation {\n");
-    
-    int next_arg_id = 0;
-    std::vector<mlir::Value> operands_vec(op->getOperands().begin(), op->getOperands().end());
-    std::string inner_str = ConvertOpToHloString(op, operands_vec, next_arg_id, true, kernel_arguments);
-    absl::StrAppend(&fingerprint, inner_str);
-    
-    absl::StrAppend(&fingerprint, "}");
-    return fingerprint;
-}
-
-Status IrEmitterUnnested::EmitSort(mlir::Operation* op) {
-  auto sort_op = mlir::cast<mlir::lmhlo::SortOp>(op);
-
-  std::string op_name = GetIrNameFromLoc(sort_op.getLoc());
-  llvm::SmallVector<mlir::Value> operands = GetHloOperands(sort_op);
-  const Shape& keys_shape = GetShape(operands[0]);
-  int64_t dimension_to_sort = sort_op.getDimension();
-  for (int64_t i = 0; i < operands.size(); ++i) {
+Status IrEmitterUnnested::HandleSort(HloInstruction* sort) {
+  std::vector<std::unique_ptr<Thunk>> thunks;
+  Shape keys_shape = sort->operand(0)->shape();
+  int64 dimension_to_sort = sort->dimensions(0);
+  for (int64 i = 0; i < sort->operand_count(); ++i) {
+    ShapeIndex shape_index =
+        sort->operand_count() > 1 ? ShapeIndex({i}) : ShapeIndex({});
     // We assume that the layout of all involved operands and outputs is the
     // same.
-    TF_RET_CHECK(
-        LayoutUtil::LayoutsInShapesEqual(keys_shape, GetShape(operands[i])));
+    TF_RET_CHECK(LayoutUtil::LayoutsInShapesEqual(keys_shape,
+                                                  sort->operand(i)->shape()));
     TF_RET_CHECK(LayoutUtil::LayoutsInShapesEqual(
-        keys_shape, GetShape(GetHloOutputs(sort_op)[i])));
+        keys_shape, ShapeUtil::GetSubshape(sort->shape(), shape_index)));
 
     // If possible, we share buffers. If that is not possible, we need to copy
     // the values, because the emitter does the sorting in-place.
-    TF_ASSIGN_OR_RETURN(auto destination_buffer,
-                        GetAllocationSlice(sort_op.getOutput()[i]));
-    TF_ASSIGN_OR_RETURN(auto source_address,
-                        GetAllocationSlice(sort_op.getOperands()[i]));
+    auto destination_buffer = GetAllocationSlice(*sort, shape_index);
+    auto source_address = GetAllocationSlice(*sort->operand(i));
     if (destination_buffer != source_address) {
       // TODO(b/26783907): Figure out why we never seem to share buffers for
       // key/value sort.
-      VLOG(2) << op_name << " requires initial D2D copy for operand " << i;
-      AddThunkToThunkSequence(std::make_unique<DeviceToDeviceCopyThunk>(
-          Thunk::ThunkInfo(op),
-          /*source_buffer=*/source_address,
+      thunks.push_back(absl::make_unique<DeviceToDeviceCopyThunk>(
+          /*source_address=*/source_address,
           /*destination_buffer=*/destination_buffer,
-          /*mem_size=*/ShapeUtil::ByteSizeOf(GetShape(operands[i])),
-          /*source_value=*/sort_op.getOperands()[i],
-          /*destination_value=*/sort_op.getOutput()[i]));
+          /*mem_size=*/ShapeUtil::ByteSizeOf(sort->operand(i)->shape()),
+          nullptr));
     }
   }
 
-  uint64_t dimension_to_sort_bound = keys_shape.dimensions(dimension_to_sort);
-  int64_t num_stages = Log2Ceiling(dimension_to_sort_bound);
-  VLOG(2) << op_name << " requires " << num_stages << " stages.";
+  uint64 dimension_to_sort_bound = keys_shape.dimensions(dimension_to_sort);
+  int64 num_stages = tensorflow::Log2Ceiling(dimension_to_sort_bound);
   CHECK_GE(1ULL << num_stages, dimension_to_sort_bound);
   CHECK_LT(1ULL << (num_stages - 1), dimension_to_sort_bound);
 
   // Naive C++ code for the outer loops:
   //
-  // for (int64_t stage = 0; stage < Log2Ceiling(dimension_to_sort_bound);
+  // for (int64 stage = 0; stage < Log2Ceiling(dimension_to_sort_bound);
   //     ++stage) {
-  //   int64_t first_xor_mask = (1LL << (stage + 1)) - 1;
+  //   int64 first_xor_mask = (1LL << (stage + 1)) - 1;
   //   SortInPlace(first_xor_mask);
-  //   for (int64_t mask = stage - 1; mask >= 0; --mask) {
-  //     int64_t later_xor_mask = 1LL << mask;
+  //   for (int64 mask = stage - 1; mask >= 0; --mask) {
+  //     int64 later_xor_mask = 1LL << mask;
   //     SortInPlace(later_xor_mask);
   //   }
   // }
@@ -3809,7 +1046,7 @@ Status IrEmitterUnnested::EmitSort(mlir::Operation* op) {
   // smaller than our chosen power of 2 tile size, and pass them to SortInPlace.
   // Each thread then processes one tile of data.
 
-  const uint64_t kTileSize = std::min(2048ULL, 1ULL << num_stages);
+  const uint64 kTileSize = std::min(2048ULL, 1ULL << num_stages);
 
   // If we cannot combine several xor masks together, we don't use tiling, so we
   // calculate the standard launch dimensions for the shape. However we only
@@ -3817,92 +1054,79 @@ Status IrEmitterUnnested::EmitSort(mlir::Operation* op) {
   // next highest power of 2), because each iteration compares one pair of
   // elements.
   Shape standard_iteration_shape = keys_shape;
-  uint64_t standard_num_iterations_in_sort_dim = 1ULL << (num_stages - 1);
+  uint64 standard_num_iterations_in_sort_dim = 1ULL << (num_stages - 1);
   standard_iteration_shape.set_dimensions(dimension_to_sort,
                                           standard_num_iterations_in_sort_dim);
-  TF_ASSIGN_OR_RETURN(
-      LaunchDimensions standard_launch_dimensions,
-      CalculateLaunchDimensions(standard_iteration_shape,
-                                ir_emitter_context_->gpu_device_info()));
+  LaunchDimensions standard_launch_dimensions = CalculateLaunchDimensions(
+      standard_iteration_shape, ir_emitter_context_->device_description());
 
   // Calculate the launch dimensions for the case where we use tiling. We split
   // the dimension that should be sorted into tiles of size 'kTileSize'. This
   // means we first need to round 'dimension_to_sort_bound' up to be a multiple
   // of the tile size.
-  int64_t rounded_bound = RoundUpTo(dimension_to_sort_bound, kTileSize);
+  int64 rounded_bound = RoundUpToNearest(dimension_to_sort_bound, kTileSize);
   Shape iteration_shape = keys_shape;
 
   // We iterate through the element pairs that should be compared.
-  uint64_t num_iterations_in_sort_dim = rounded_bound / 2;
+  uint64 num_iterations_in_sort_dim = rounded_bound / 2;
   iteration_shape.set_dimensions(dimension_to_sort, num_iterations_in_sort_dim);
-  uint64_t num_iterations = ShapeUtil::ElementsIn(iteration_shape);
+  uint64 num_iterations = ShapeUtil::ElementsIn(iteration_shape);
 
   // For correctness reasons we need exactly 'kTileSize' / 2 many threads per
   // block. Each thread is responsible for copying exactly two adjacent elements
   // into shared memory, and then does a comparison of two possibly different
   // elements taken from shared memory.
-  const uint64_t kThreadsPerBlock = kTileSize / 2;
+  const uint64 kThreadsPerBlock = kTileSize / 2;
 
   // Check whether we should use any tiling. We might not be able to use it if
-  // we have not enough threads, or not enough shared memory.
-  int64_t total_shared_memory_needed = 0;
-  for (int64_t i = 0; i < operands.size(); ++i) {
+  // we have not enough threads, or not enough shared memory. Also it does not
+  // give a speedup if the tile size is < 128.
+  int64 total_shared_memory_needed = 0;
+  for (int64 i = 0; i < sort->operand_count(); ++i) {
     total_shared_memory_needed +=
         kTileSize * ShapeUtil::ByteSizeOfPrimitiveType(
-                        GetShape(operands[i]).element_type());
+                        sort->operand(i)->shape().element_type());
   }
   bool no_tiling =
+      kTileSize < 128 ||
       kThreadsPerBlock >
-          ir_emitter_context_->gpu_device_info().threads_per_block_limit ||
+          ir_emitter_context_->device_description().threads_per_block_limit() ||
       total_shared_memory_needed >
-          ir_emitter_context_->gpu_device_info().shared_memory_per_block;
-  VLOG(2) << absl::StreamFormat(
-      "%s %s use tiling. No tiling if any of the following is true: "
-      "kThreadsPerBlock=%d > threads_per_block_limit=%d, "
-      "total_shared_memory_needed=%d > shared_memory_per_block=%d",
-      op_name, (no_tiling ? "won't" : "will"), kThreadsPerBlock,
-      ir_emitter_context_->gpu_device_info().threads_per_block_limit,
-      total_shared_memory_needed,
-      ir_emitter_context_->gpu_device_info().shared_memory_per_block);
+          ir_emitter_context_->device_description().shared_memory_per_block();
 
-  uint64_t num_blocks = CeilOfRatio(num_iterations, kThreadsPerBlock);
+  uint64 num_blocks = CeilOfRatio(num_iterations, kThreadsPerBlock);
   LaunchDimensions tiled_launch_dimensions(num_blocks, kThreadsPerBlock);
-  VLOG(2) << absl::StreamFormat("%s launch dims: %d blocks, %d threads/block",
-                                op_name, num_blocks, kThreadsPerBlock);
-  auto emit_kernel = [&](absl::Span<const int64_t> xor_masks) {
-    VLOG(2) << absl::StreamFormat(
-        "%s uses kernel for xor masks [%s]", op_name,
-        absl::StrJoin(xor_masks, ", ", [](std::string* out, int64_t xor_mask) {
-          absl::StrAppendFormat(out, "0x%x", xor_mask);
-        }));
+
+  auto emit_kernel = [&](absl::Span<const int64> xor_masks) {
+    thunks.push_back(
+        BuildKernelThunk(sort, /*implements_whole_instruction=*/false));
     LaunchDimensions launch_dimensions = xor_masks.size() > 1
                                              ? tiled_launch_dimensions
                                              : standard_launch_dimensions;
-    TF_ASSIGN_OR_RETURN(std::vector<llvm_ir::IrArray> ir_arrays,
-                        BuildKernelThunkForNonFusionOp(
-                            sort_op, sort_op.getOutput(), launch_dimensions));
+    UpdateLaunchDimensions(launch_dimensions, thunks.back().get(),
+                           ir_emitter_context_->llvm_module());
     std::vector<IrArray> values_arrays;
-    values_arrays.reserve(operands.size());
-    for (int64_t i = 0; i < operands.size(); ++i) {
-      values_arrays.push_back(ir_arrays[i]);
+    values_arrays.reserve(sort->operand_count());
+    for (int64 i = 0; i < sort->operand_count(); ++i) {
+      ShapeIndex shape_index =
+          sort->operand_count() > 1 ? ShapeIndex({i}) : ShapeIndex({});
+      values_arrays.push_back(GetIrArray(*sort, *sort, shape_index));
     }
-    TF_ASSIGN_OR_RETURN(const HloComputation* comparator,
-                        GetOrCreateSubComputationFromRegion(
-                            &sort_op.getComparator(), /*is_fusion=*/false));
     return llvm_ir::EmitSortInPlace(
-        dimension_to_sort, values_arrays, IrName(op_name), xor_masks, &b_,
+        dimension_to_sort, values_arrays, IrName(sort), xor_masks, &b_,
         launch_dimensions,
         xor_masks.size() > 1 ? num_iterations_in_sort_dim
                              : standard_num_iterations_in_sort_dim,
         kTileSize,
         [&](absl::Span<llvm::Value* const> operands, llvm::Value* output) {
-          return EmitCallToNestedComputation(*comparator, operands, output);
+          return EmitCallToNestedComputation(*sort->to_apply(), operands,
+                                             output);
         });
   };
-  std::vector<int64_t> xor_masks;
-  for (int64_t stage = 0; stage < num_stages; ++stage) {
-    for (int64_t mask = stage; mask >= 0; --mask) {
-      int64_t xor_mask;
+  std::vector<int64> xor_masks;
+  for (int64 stage = 0; stage < num_stages; ++stage) {
+    for (int64 mask = stage; mask >= 0; --mask) {
+      int64 xor_mask;
       if (mask == stage) {
         xor_mask = (1LL << (stage + 1)) - 1;
       } else {
@@ -3922,2010 +1146,2026 @@ Status IrEmitterUnnested::EmitSort(mlir::Operation* op) {
   if (!xor_masks.empty()) {
     TF_RETURN_IF_ERROR(emit_kernel(xor_masks));
   }
-  return OkStatus();
+
+  AddThunkToThunkSequence(
+      absl::make_unique<SequentialThunk>(std::move(thunks), sort));
+  return Status::OK();
 }
 
-template <typename ThunkType, typename OpT>
-Status IrEmitterUnnested::EmitReplicaOrPartitionId(mlir::Operation* op) {
-  auto casted = mlir::cast<OpT>(op);
-  TF_ASSIGN_OR_RETURN(BufferAllocation::Slice result_slice,
-                      GetAllocationSlice(casted.getOperand()));
-  auto thunk = std::make_unique<ThunkType>(GetThunkInfo(op), result_slice);
-  AddThunkToThunkSequence(std::move(thunk));
-  return OkStatus();
+Status IrEmitterUnnested::HandleTupleSelect(HloInstruction* tuple_select) {
+  AddThunkToThunkSequence(
+      BuildKernelThunk(tuple_select, /*implements_whole_instruction=*/true));
+  return IrEmitter::HandleTupleSelect(tuple_select);
 }
 
-template <typename NcclThunkType, typename OpT>
-Status IrEmitterUnnested::EmitCollectivePermute(mlir::Operation* op) {
-  auto collective_permute_op = mlir::cast<OpT>(op);
-
-  TF_ASSIGN_OR_RETURN(BufferAllocation::Slice source_slice,
-                      GetAllocationSlice(collective_permute_op.getOperand()));
-  TF_ASSIGN_OR_RETURN(BufferAllocation::Slice result_slice,
-                      GetAllocationSlice(collective_permute_op.getOutput()));
-
-  const Shape shape = GetShape(collective_permute_op.getOperand());
-  const int64_t replica_count = hlo_module_config_.replica_count();
-  const int64_t partition_count = hlo_module_config_.num_partitions();
-
-  NcclCollectiveThunk::AsyncExecutor* async_executor = nullptr;
-  if (NcclThunkType::IsDegenerate(collective_permute_op, replica_count,
-                                  partition_count)) {
-    // For a degenerate collective permute, just generate a copy thunk.
-    AddThunkToThunkSequence(std::make_unique<DeviceToDeviceCopyThunk>(
-        GetThunkInfo(op),
-        /*source_buffer=*/source_slice,
-        /*destination_buffer=*/result_slice,
-        /*mem_size=*/ShapeUtil::ByteSizeOf(shape),
-        /*source_value=*/collective_permute_op.getOperand(),
-        /*destination_value=*/collective_permute_op.getOutput()));
-  } else {
-    const NcclCollectiveThunk::Buffer buffer = {
-        /*element_count=*/ShapeUtil::ElementsIn(shape),
-        /*source_buffer=*/source_slice,
-        /*destination_buffer=*/result_slice};
-    auto thunk =
-        std::make_unique<NcclThunkType>(GetThunkInfo(op), collective_permute_op,
-                                        replica_count, partition_count, buffer);
-    if constexpr (NcclThunkType::IsAsync()) {
-      async_executor = &thunk->async_executor();
-    }
-    AddThunkToThunkSequence(std::move(thunk));
-  }
-
-  // Signal that start thunk not created with nullptr.
-  if constexpr (NcclThunkType::IsAsync()) {
-    async_executors_.insert({op, async_executor});
-  }
-  return OkStatus();
+Status IrEmitterUnnested::HandleReplicaId(HloInstruction* hlo) {
+  AddThunkToThunkSequence(
+      absl::make_unique<ReplicaIdThunk>(GetAllocationSlice(*hlo), hlo));
+  return Status::OK();
 }
 
-template <typename NcclThunkType, typename OpT>
-Status IrEmitterUnnested::EmitNcclThunk(mlir::Operation* untyped_op) {
-  OpT op = mlir::cast<OpT>(untyped_op);
-  int64_t replica_count = hlo_module_config_.replica_count();
-  int64_t partition_count = hlo_module_config_.num_partitions();
-  VLOG(2) << NcclThunkType::GetHloOpName()
-          << "; replica count: " << replica_count
-          << "; partition count: " << partition_count
-          << "; operand count: " << op.getOperands().size()
-          << "; NCCL is enabled: " << NcclThunkType::NcclIsEnabled();
+Status IrEmitterUnnested::HandleCollectivePermute(HloInstruction* hlo) {
+  AddThunkToThunkSequence(absl::make_unique<CollectivePermuteThunk>(
+      GetAllocationSlice(*hlo->operand(0)), GetAllocationSlice(*hlo), hlo));
+  return Status::OK();
+}
 
-  // A given collective op can be degenerate if across all groups formed
-  // by it are singleton. In such a case, we don't need to do any communication
-  // and we can just copy the input to the output.
-  bool is_degenerate =
-      NcclThunkType::IsDegenerate(op, replica_count, partition_count);
-  Status implementable_status =
-      NcclThunkType::CheckImplementable(op, replica_count, partition_count);
-  bool should_use_nccl_thunk = !is_degenerate && implementable_status.ok();
+namespace {
 
-  // Stash relevant information in NcclCollectiveThunk::Buffer even if we may
-  // not generate an NcclCollectiveThunk.
-  std::vector<NcclCollectiveThunk::Buffer> buffers;
-  buffers.reserve(op.getInputs().size());
-  for (auto it : llvm::zip(op.getInputs(), op.getOutputs())) {
-    mlir::Value operand = std::get<0>(it);
-    mlir::Value result = std::get<1>(it);
-    const Shape shape = GetShape(operand);
-    TF_ASSIGN_OR_RETURN(auto source_slice, GetAllocationSlice(operand));
-    TF_ASSIGN_OR_RETURN(auto dest_slice, GetAllocationSlice(result));
-    buffers.push_back(NcclCollectiveThunk::Buffer{
-        /*element_count=*/ShapeUtil::ElementsIn(shape),
-        /*source_buffer=*/source_slice,
-        /*destination_buffer=*/dest_slice,
-        /*source_value=*/operand,
-        /*destination_value=*/result});
-  }
+bool IsScalarAddComputation(HloComputation* computation) {
+  return Match(computation->root_instruction(),
+               m::AddAnyOrder(m::Parameter(0), m::Parameter(1))
+                   .WithShape(m::Shape().IsEffectiveScalar()));
+}
+
+}  // namespace
+
+Status IrEmitterUnnested::HandleAllReduce(HloInstruction* crs) {
+  VLOG(2) << "AllReduce; replica count: " << hlo_module_config_.replica_count()
+          << "; operand count: " << crs->operand_count()
+          << "; NCCL is enabled: " << NcclAllReduceThunk::NcclIsEnabled();
+
+  // Note the replica_count == 1 case is handled via device-to-device copy
+  // below.
+  bool should_use_nccl_thunk =
+      hlo_module_config_.replica_count() > 1 &&
+      crs->IsCrossReplicaAllReduce() &&
+      crs->operand_count() == 1 &&  // One array to reduce.
+      crs->operand(0)->shape().element_type() == F32 &&
+      // Check the computation is a summation.
+      IsScalarAddComputation(crs->to_apply());
 
   if (should_use_nccl_thunk) {
-    auto thunk =
-        std::make_unique<NcclThunkType>(GetThunkInfo(op), op,
-                                        /*buffers=*/std::move(buffers));
+    CHECK(crs->operand(0)->shape().IsArray())
+        << "Operands to all-reduce must be arrays: " << crs->ToString();
+    AddThunkToThunkSequence(absl::make_unique<NcclAllReduceThunk>(
+        /*replica_count=*/hlo_module_config_.replica_count(),
+        /*elements=*/ShapeUtil::ElementsIn(crs->operand(0)->shape()),
+        /*source_address=*/GetAllocationSlice(*crs->operand(0)),
+        /*destination_buffer=*/GetAllocationSlice(*crs), crs));
+    return Status::OK();
+  }
 
-    if constexpr (NcclThunkType::IsAsync()) {
-      async_executors_.insert({untyped_op, &thunk->async_executor()});
+  if (hlo_module_config_.replica_count() != 1) {
+    // TODO(b/33011107): Support more AllReduce configurations on GPU.
+    string message = absl::StrFormat(
+        "Requested AllReduce not implemented on GPU; replica_count: %d; "
+        "operand_count: %d; IsCrossReplicaAllReduce: %d; NCCL support: %d",
+        hlo_module_config_.replica_count(), crs->operand_count(),
+        crs->IsCrossReplicaAllReduce(), NcclAllReduceThunk::NcclIsEnabled());
+    if (crs->operand_count() > 0) {
+      absl::StrAppendFormat(
+          &message, "; first operand array element-type: %s",
+          PrimitiveType_Name(crs->operand(0)->shape().element_type()));
+    }
+    return Unimplemented("%s", message);
+  }
+
+  // CRS with one operand and one replica is simply the identity function.
+  // Buffer assignment expects a copy, so that's what we do.
+  //
+  // TODO(b/80100934): We would like to eliminate one-replica CRS nodes entirely
+  // in algebraic-simplifier, but currently on some platforms
+  // HloModuleConfig::num_replicas changes between when the module is compiled
+  // and when it's run.
+  if (crs->operand_count() == 1) {
+    CHECK(crs->operand(0)->shape().IsArray())
+        << "Operands to all-reduce must be arrays: " << crs->ToString();
+    AddThunkToThunkSequence(absl::make_unique<DeviceToDeviceCopyThunk>(
+        /*source_address=*/GetAllocationSlice(*crs->operand(0)),
+        /*destination_buffer=*/GetAllocationSlice(*crs),
+        /*mem_size=*/ShapeUtil::ByteSizeOf(crs->shape()), crs));
+    return Status::OK();
+  }
+
+  // One-replica CRS with multiple operands produces a tuple of the inputs.
+  // Again, buffer assignment expects us to copy each.
+  std::vector<std::unique_ptr<Thunk>> thunks;
+  std::vector<BufferAllocation::Slice> tuple_element_buffers;
+  for (int64 i = 0; i < crs->operand_count(); ++i) {
+    tuple_element_buffers.push_back(ir_emitter_context_->buffer_assignment()
+                                        .GetUniqueSlice(crs, {i})
+                                        .ValueOrDie());
+    thunks.push_back(absl::make_unique<DeviceToDeviceCopyThunk>(
+        /*source_address=*/GetAllocationSlice(*crs->operand(i)),
+        /*destination_buffer=*/tuple_element_buffers.back(),
+        /*mem_size=*/ShapeUtil::ByteSizeOf(crs->operand(i)->shape()), nullptr));
+  }
+
+  // Output a tuple of the buffers above.
+  thunks.push_back(absl::make_unique<TupleThunk>(
+      tuple_element_buffers, GetAllocationSlice(*crs), nullptr));
+  AddThunkToThunkSequence(
+      absl::make_unique<SequentialThunk>(std::move(thunks), crs));
+  return Status::OK();
+}
+
+Status IrEmitterUnnested::HandleInfeed(HloInstruction* xla_infeed) {
+  return ThunkEmitter(this).HandleInfeed(xla_infeed);
+}
+
+Status IrEmitterUnnested::HandleOutfeed(HloInstruction* outfeed) {
+  return ThunkEmitter(this).HandleOutfeed(outfeed);
+}
+
+Status IrEmitterUnnested::HandleAfterAll(HloInstruction* after_all) {
+  return Status::OK();
+}
+
+// Figures out how to access the buffers for all subshapes of hlo's operands and
+// for hlo itself (i.e. all the buffers produced by HLO).
+//
+// Returns a map keyed on the pair {HloInstruction, ShapeIndex}.  The value for
+// this key is a pair {Slice, ShapeIndex}, where the slice tells you the root
+// buffer to look in, and the ShapeIndex describes how to dereference starting
+// at that buffer to get to the buffer in question.
+//
+// For example, if {hlo, {1}} is mapped to {slice, {3, 4}}, then the buffer for
+// hlo at ShapeIndex {1} (i.e. the buffer for the second tuple element of hlo)
+// is found at slice[3][4].  That is, slice is a void***, which we dereference
+// twice -- first at index 3, and then at index 4 -- to get the address of our
+// buffer.
+//
+// This function conservatively assumes that we'll touch all sub-buffers of
+// every operand and of the output.
+static std::map<std::pair<const HloInstruction*, ShapeIndex>,
+                std::pair<BufferAllocation::Slice, ShapeIndex>>
+GetHloBufferSlices(const HloInstruction* hlo,
+                   const BufferAssignment& buffer_assn) {
+  std::map<std::pair<const HloInstruction*, ShapeIndex>,
+           std::pair<BufferAllocation::Slice, ShapeIndex>>
+      slices;
+
+  // Tries to find a slice plus an array of indices i1, ..., iN such that the
+  // sub-buffer for instr at index can be found at slice[i1]...[iN].
+  auto find_slice_for = [&](const HloInstruction* instr,
+                            const ShapeIndex& index)
+      -> optional<std::pair<BufferAllocation::Slice, ShapeIndex>> {
+    // Simple, common case: Is the buffer for instr known at runtime?  If so,
+    // we're done.
+    auto slice = buffer_assn.GetUniqueSlice(instr, index);
+    if (slice.ok()) {
+      return {{slice.ValueOrDie(), ShapeIndex()}};
     }
 
-    AddThunkToThunkSequence(std::move(thunk));
-    return OkStatus();
+    // If that didn't work, walk up any bitcasts that we might see.  These must
+    // appear before any GTE instructions, because it's illegal to bitcast to a
+    // tuple type.
+    const HloInstruction* parent = instr;
+    while (parent->opcode() == HloOpcode::kBitcast) {
+      parent = parent->operand(0);
+
+      auto slice = buffer_assn.GetUniqueSlice(parent, {});
+      if (slice.ok()) {
+        return {{slice.ValueOrDie(), ShapeIndex()}};
+      }
+    }
+
+    // Check whether instr is a GTE instruction.  If it is, see if we can get a
+    // buffer for its parent, and continue walking up parents until we find a
+    // defined buffer or we hit something that's not a GTE.
+    ShapeIndex gte_indices;
+    while (parent->opcode() == HloOpcode::kGetTupleElement) {
+      gte_indices.push_front(parent->tuple_index());
+      parent = parent->operand(0);
+
+      auto slice = buffer_assn.GetUniqueSlice(parent, {});
+      if (slice.ok()) {
+        return {{slice.ValueOrDie(), gte_indices}};
+      }
+    }
+
+    // Finally, if we don't know the buffer for instr at index, see if we know
+    // the buffer for instr at index without its last element.  If so, we can
+    // dynamically find the buffer for instr by dereferencing a pointer in that
+    // buffer.  Continue looking this way until we run out of elements in
+    // 'index'.
+    //
+    // We can almost always get a buffer without resorting to this.  The only
+    // exception is for cases where the relevant sub-buffer is truly unknowable,
+    // for example the sub-buffer of a tuple-shaped select.
+    ShapeIndex new_index = index;
+    while (!new_index.empty()) {
+      gte_indices.push_front(new_index.back());
+      new_index.pop_back();
+      auto slice = buffer_assn.GetUniqueSlice(instr, new_index);
+      if (slice.ok()) {
+        return {{slice.ValueOrDie(), gte_indices}};
+      }
+    }
+
+    return nullopt;
+  };
+
+  // Adds entries for all subshapes of instr to `slices`.
+  auto add_slices_for = [&](const HloInstruction* instr) {
+    ShapeUtil::ForEachSubshape(
+        instr->shape(), [&](const Shape& /*shape*/, const ShapeIndex& index) {
+          if (slices.count({instr, index})) {
+            // HLOs can have duplicate operands; don't bother redoing work.
+            return;
+          }
+          auto maybe_slice = find_slice_for(instr, index);
+          if (maybe_slice.has_value()) {
+            slices[{instr, index}] = *maybe_slice;
+          } else {
+            VLOG(1) << "Couldn't find buffer for " << instr->ToString()
+                    << " at index " << index.ToString();
+          }
+        });
+  };
+
+  add_slices_for(hlo);
+  for (const HloInstruction* operand : hlo->operands()) {
+    // Conservatively assume we'll need the buffers for all subshapes of the
+    // operand.
+    add_slices_for(operand);
   }
 
-  if (!is_degenerate) {
-    return implementable_status;
-  }
-
-  // Signal that start thunk not created with nullptr.
-  if constexpr (NcclThunkType::IsAsync()) {
-    async_executors_.insert({untyped_op, nullptr});
-  }
-
-  VLOG(1) << "Collective call is degenerate, not doing NCCL call";
-
-  // Degenerate collectives are simply identity function. Buffer
-  // assignment expects a copy, so that's what we do.
-  ThunkSequence thunks;
-  for (int64_t i = 0; i < buffers.size(); i++) {
-    const Shape shape = GetShape(op.getOperands()[i]);
-    thunks.push_back(std::make_unique<DeviceToDeviceCopyThunk>(
-        buffers.size() == 1 ? GetThunkInfo(op) : Thunk::ThunkInfo(op),
-        /*source_buffer=*/buffers[i].source_buffer,
-        /*destination_buffer=*/buffers[i].destination_buffer,
-        /*mem_size=*/ShapeUtil::ByteSizeOf(shape),
-        /*source_value=*/buffers[i].source_value,
-        /*destination_value=*/buffers[i].destination_value));
-  }
-  if (thunks.size() == 1) {
-    AddThunkToThunkSequence(std::move(thunks[0]));
-  } else {
-    AddThunkToThunkSequence(
-        std::make_unique<SequentialThunk>(GetThunkInfo(op), std::move(thunks)));
-  }
-  return OkStatus();
-}
-
-template <typename NcclThunkType, typename OpT>
-Status IrEmitterUnnested::EmitNcclAsyncDone(mlir::Operation* op) {
-  auto start_op = mlir::cast<OpT>(op).getToken().getDefiningOp();
-  auto async_executor = async_executors_.extract(start_op);
-  TF_RET_CHECK(async_executor) << "couldn't find async executor for start op";
-
-  // Can be null if no start thunk was created (e.g. if the start op is
-  // degenerate), in which case there's nothing to do here.
-  if (async_executor.mapped() != nullptr) {
-    AddThunkToThunkSequence(std::make_unique<NcclThunkType>(
-        GetThunkInfo(op), *async_executor.mapped()));
-  }
-  return OkStatus();
-}
-
-StatusOr<std::vector<ShapedSlice>> IrEmitterUnnested::GetShapedSlices(
-    mlir::Operation::operand_range operands) {
-  std::vector<ShapedSlice> shaped_slices;
-  shaped_slices.reserve(operands.size());
-  for (mlir::Value opnd : operands) {
-    TF_ASSIGN_OR_RETURN(auto slice, GetAllocationSlice(opnd));
-    shaped_slices.push_back(ShapedSlice{slice, GetShape(opnd)});
-  }
-  return shaped_slices;
-}
-
-StatusOr<std::vector<BufferAllocation::Slice>> IrEmitterUnnested::GetSlices(
-    mlir::Operation::operand_range operands) {
-  std::vector<BufferAllocation::Slice> slices;
-  slices.reserve(operands.size());
-  for (mlir::Value opnd : operands) {
-    TF_ASSIGN_OR_RETURN(auto slice, GetAllocationSlice(opnd));
-    slices.push_back(slice);
-  }
   return slices;
 }
 
-Status IrEmitterUnnested::EmitInfeed(mlir::Operation* op) {
-  mlir::Operation::operand_range operands =
-      mlir::cast<mlir::lmhlo::InfeedOp>(op).getOutputs();
-  TF_ASSIGN_OR_RETURN(auto shaped_slices, GetShapedSlices(operands));
-  auto thunk =
-      std::make_unique<InfeedThunk>(GetThunkInfo(op), std::move(shaped_slices));
-  AddThunkToThunkSequence(std::move(thunk));
-
-  return OkStatus();
-}
-
-Status IrEmitterUnnested::EmitOutfeed(mlir::Operation* op) {
-  mlir::Operation::operand_range operands =
-      mlir::cast<mlir::lmhlo::OutfeedOp>(op).getInputs();
-  TF_ASSIGN_OR_RETURN(auto shaped_slices, GetShapedSlices(operands));
-  auto thunk = std::make_unique<OutfeedThunk>(GetThunkInfo(op),
-                                              std::move(shaped_slices));
-  AddThunkToThunkSequence(std::move(thunk));
-
-  return OkStatus();
-}
-
-StatusOr<IrEmitterUnnested::KernelArgument>
-IrEmitterUnnested::ValueToKernelArgument(mlir::Value operand, bool is_written) {
-  KernelArgument kernel_argument;
-  kernel_argument.value = operand;
-  kernel_argument.shape = GetShape(operand);
-  TF_ASSIGN_OR_RETURN(kernel_argument.slice,
-                      GetAllocationSlice(operand, nullptr));
-  // Note: We may change this later in ProcessKernelArguments.
-  kernel_argument.written = is_written;
-  return kernel_argument;
-}
-
-StatusOr<std::vector<IrEmitterUnnested::KernelArgument>>
-IrEmitterUnnested::GetKernelArgumentsForFusion(
-    mlir::lmhlo::FusionOp fusion_op) {
-  std::vector<KernelArgument> kernel_arguments;
-
-  llvm::SmallVector<mlir::Value> operands = GetHloOperands(fusion_op);
-  llvm::SmallVector<mlir::Value> outputs = GetHloOutputs(fusion_op);
-  kernel_arguments.reserve(operands.size() + outputs.size());
-
-  int i = 0;
-  for (mlir::Value value : llvm::concat<mlir::Value>(operands, outputs)) {
-    TF_ASSIGN_OR_RETURN(
-        KernelArgument kernel_argument,
-        ValueToKernelArgument(value, /*is_written=*/i >= operands.size()));
-    kernel_arguments.push_back(kernel_argument);
-    i += 1;
-  }
-
-  ProcessKernelArguments(absl::MakeSpan(kernel_arguments));
-
-  return kernel_arguments;
-}
-
-StatusOr<std::vector<IrEmitterUnnested::KernelArgument>>
-IrEmitterUnnested::GetKernelArgumentsForNonFusionOp(
-    mlir::Operation* op, mlir::ValueRange needed_operands) {
-  std::vector<KernelArgument> kernel_arguments;
-  kernel_arguments.reserve(needed_operands.size());
-
-  for (const auto& [i, value] : llvm::enumerate(needed_operands)) {
-    TF_ASSIGN_OR_RETURN(KernelArgument kernel_argument,
-                        ValueToKernelArgument(
-                            value, /*is_written=*/WritesMlirBuffer(op, value)));
-    kernel_arguments.push_back(kernel_argument);
-  }
-
-  ProcessKernelArguments(absl::MakeSpan(kernel_arguments));
-
-  return kernel_arguments;
-}
-
-void IrEmitterUnnested::ProcessKernelArguments(
-    absl::Span<KernelArgument> kernel_arguments) {
-  absl::flat_hash_set<BufferAllocation::Slice> buffers_written;
-  for (const KernelArgument& kernel_argument : kernel_arguments) {
-    if (kernel_argument.written) {
-      buffers_written.insert(kernel_argument.slice);
-    }
-  }
-
-  for (int i = 0; i < static_cast<int>(kernel_arguments.size()); ++i) {
-    KernelArgument& kernel_argument = kernel_arguments[i];
-
-    kernel_argument.first_with_same_slice = [&]() -> std::optional<int> {
-      for (int j = 0; j < i; ++j) {
-        const KernelArgument& other_kernel_argument = kernel_arguments[j];
-        if (kernel_argument.slice == other_kernel_argument.slice) {
-          return j;
-        }
-      }
-      return std::nullopt;
-    }();
-
-    if (kernel_argument.first_with_same_slice.has_value()) {
-      const KernelArgument& same =
-          kernel_arguments[kernel_argument.first_with_same_slice.value()];
-      kernel_argument.alignment = same.alignment;
-      kernel_argument.aliased = same.aliased;
-      kernel_argument.written = same.written;
-      continue;
-    }
-
-    kernel_argument.alignment = [&] {
-      const BufferAllocation* alloc = kernel_argument.slice.allocation();
-      if (alloc->is_entry_computation_parameter()) {
-        return kEntryParameterAlignBytes;
-      } else if (alloc->is_constant()) {
-        return kConstantBufferAlignBytes;
-      } else {
-        return kXlaAllocatedBufferAlignBytes;
-      }
-    }();
-
-    // Note: This code here doesn't check if any partially overlapping buffers
-    // are written. Our investigation shows that HloDataflowAnalysis only
-    // aliases input and output buffers if they are exactly the same size and
-    // location and it aliases one output with at most one input. If that
-    // changes then we will have to modify this to something like:
-    //
-    // kernel_argument.written =
-    //   OverlapsAny(buffers_written, kernel_argument.slice);
-    kernel_argument.written = buffers_written.contains(kernel_argument.slice);
-
-    kernel_argument.aliased = kernel_argument.written && [&] {
-      for (size_t j = 0; j < kernel_arguments.size(); ++j) {
-        const KernelArgument& other_kernel_argument = kernel_arguments[j];
-        if (i != j && kernel_argument.slice != other_kernel_argument.slice &&
-            kernel_argument.slice.OverlapsWith(other_kernel_argument.slice)) {
-          return true;
-        }
-      }
-      return false;
-    }();
-  }
-}
-
-std::string IrEmitterUnnested::GetArgumentFingerprint(
-    absl::Span<const KernelArgument> kernel_arguments) {
-  return absl::StrJoin(
-      kernel_arguments, ",", [](std::string* s, const KernelArgument& arg) {
-        if (arg.first_with_same_slice.has_value()) {
-          absl::StrAppend(s, "=", arg.first_with_same_slice.value());
-          return;
-        }
-        absl::StrAppend(s, arg.alignment);
-        if (arg.aliased) {
-          absl::StrAppend(s, "a");
-        }
-        if (arg.written) {
-          absl::StrAppend(s, "w");
-        }
-      });
-}
-
 std::string IrEmitterUnnested::GetFingerprint(
-    const HloComputation* fused_computation,
-    absl::Span<const KernelArgument> kernel_arguments,
-    absl::string_view discriminator) {
+    const HloComputation* fused_computation) {
   // We have to print constants, because otherwise we would accidentally reuse
   // kernels which have different builtin constants.
   //
   // It is not a problem to recursively print subcomputations, because we don't
   // have them at this point.
   auto print_options = HloPrintOptions::Fingerprint()
-                           .set_print_only_essential_constants(false)
-                           .set_print_operand_shape(false);
+                          //  .set_print_only_essential_constants(false)
+                           .set_print_operand_shape(false)
+                           .set_compact_operands(false);
 
-  return absl::StrCat(discriminator, "(",
-                      GetArgumentFingerprint(kernel_arguments), ")",
+  return absl::StrCat("(", ")",
                       fused_computation->ToString(print_options));
 }
 
-StatusOr<mlir::Value> IrEmitterUnnested::RemoveTransformingOperations(
-    mlir::Value value) {
-  mlir::Operation* defining_op = value.getDefiningOp();
-  // Don't remove GetGlobalOp's and ViewOp's:
-  // Allow passing constants and views to kernels.
-  if (defining_op == nullptr ||
-      llvm::dyn_cast<mlir::memref::GetGlobalOp>(defining_op) ||
-      llvm::dyn_cast<mlir::memref::ViewOp>(defining_op)) {
-    return value;
-  }
-  if (auto cast_op =
-          llvm::dyn_cast<mlir::memref::ReinterpretCastOp>(defining_op)) {
-    return cast_op.getOperand(0);
-  }
-  if (auto collapse_shape_op =
-          llvm::dyn_cast<mlir::memref::CollapseShapeOp>(defining_op)) {
-    return collapse_shape_op.getSrc();
-  }
-  return Unimplemented("Defining op for argument to GPU kernel not handled: %s",
-                       defining_op->getName().getStringRef().str());
-}
+std::unique_ptr<KernelThunk> IrEmitterUnnested::BuildKernelThunk(
+    const HloInstruction* inst, bool implements_whole_instruction,
+    int unroll_factor) {
+  const BufferAssignment& buffer_assn =
+      ir_emitter_context_->buffer_assignment();
 
-StatusOr<KernelThunk*> IrEmitterUnnested::BuildKernelThunkImpl(
-    absl::string_view kernel_name,
-    absl::Span<const KernelArgument> kernel_arguments,
-    Thunk::ThunkInfo thunk_info, const LaunchDimensions& launch_dimensions) {
-  std::vector<BufferAllocation::Slice> arg_slices;
-  arg_slices.reserve(kernel_arguments.size());
-  for (const auto& kernel_argument : kernel_arguments) {
-    if (!kernel_argument.first_with_same_slice.has_value()) {
-      arg_slices.push_back(kernel_argument.slice);
+  std::map<std::pair<const HloInstruction*, ShapeIndex>,
+           std::pair<BufferAllocation::Slice, ShapeIndex>>
+      hlo_slices = GetHloBufferSlices(inst, buffer_assn);
+
+  // Figure out which buffer allocations need to be passed as arguments to our
+  // kernel.  This is simply all of the allocations referenced in hlo_slices,
+  // plus the XLA temp buffer (if we have it).  We always include the temp
+  // buffer because even if the kernel itself doesn't use it, a nested
+  // subcomputation within the kernel (e.g. a kMap's computation) might.
+  std::unordered_set<const BufferAllocation*> buffers_needed;
+  for (const auto& kv : hlo_slices) {
+    buffers_needed.insert(kv.second.first.allocation());
+  }
+  absl::optional<const BufferAllocation*> temp_buffer;
+  for (const BufferAllocation& alloc : buffer_assn.Allocations()) {
+    if (alloc.IsPreallocatedTempBuffer()) {
+      if (!temp_buffer.has_value()) {
+        temp_buffer = &alloc;
+      } else {
+        LOG(FATAL) << "Multiple temp buffers found, but only one is allowed!";
+      }
+    }
+  }
+  if (temp_buffer.has_value()) {
+    buffers_needed.insert(*temp_buffer);
+  }
+
+  // We'll pass a pointer to each of the elements of `buffers` to our kernel, in
+  // this order.
+  std::vector<const BufferAllocation*> non_constant_buffers;
+  absl::c_copy_if(buffers_needed, std::back_inserter(non_constant_buffers),
+                  [](const BufferAllocation* allocation) {
+                    return !allocation->is_constant();
+                  });
+
+  absl::c_sort(non_constant_buffers,
+               [](const BufferAllocation* a, const BufferAllocation* b) {
+                 return a->index() < b->index();
+               });
+
+  llvm::Function* kernel = BuildKernelPrototype(*inst, non_constant_buffers);
+
+  // Build a map from a BufferAllocation to the corresponding argument in our
+  // kernel.
+  std::unordered_map<const BufferAllocation*, llvm::Value*> kernel_args;
+  {
+    auto arg_it = kernel->arg_begin();
+    auto buffers_it = non_constant_buffers.begin();
+    for (; arg_it != kernel->arg_end(); ++arg_it, ++buffers_it) {
+      kernel_args[*buffers_it] = arg_it;
     }
   }
 
-  std::vector<mlir::Value> values;
-  values.reserve(kernel_arguments.size());
-  for (const auto& kernel_argument : kernel_arguments) {
-    if (!kernel_argument.first_with_same_slice.has_value()) {
-      TF_ASSIGN_OR_RETURN(mlir::Value value,
-                          RemoveTransformingOperations(kernel_argument.value));
-      values.push_back(value);
-    }
-  }
+  // For each buffer our kernel might want to touch, bind it to a value derived
+  // from our kernel args.
+  for (const auto& kv : hlo_slices) {
+    const HloInstruction* instr = kv.first.first;
+    const ShapeIndex& index = kv.first.second;
+    const BufferAllocation::Slice& slice = kv.second.first;
+    const ShapeIndex& gte_index = kv.second.second;
 
-  auto thunk_ptr = std::make_unique<KernelThunk>(
-      std::move(thunk_info), std::move(arg_slices), std::string(kernel_name),
-      launch_dimensions, std::move(values));
-  KernelThunk* raw_thunk_ptr = thunk_ptr.get();
-  AddThunkToThunkSequence(std::move(thunk_ptr));
+    VLOG(3) << "Buffer for " << instr->ToString() << " at " << index.ToString()
+            << " is found in slice " << slice.ToString() << " at GTE index "
+            << gte_index.ToString();
 
-  return raw_thunk_ptr;
-}
-
-StatusOr<std::optional<std::vector<llvm_ir::IrArray>>>
-IrEmitterUnnested::BuildKernelThunkForFusion(
-    mlir::lmhlo::FusionOp fusion_op, const LaunchDimensions& launch_dimensions,
-    absl::string_view discriminator) {
-  std::string suggested_kernel_name = GetIrNameFromLoc(fusion_op->getLoc());
-
-  TF_ASSIGN_OR_RETURN(std::vector<KernelArgument> kernel_arguments,
-                      GetKernelArgumentsForFusion(fusion_op));
-
-  TF_ASSIGN_OR_RETURN(
-      const HloComputation* fused_computation,
-      GetOrCreateSubComputationFromRegion(&fusion_op.getRegion(),
-                                          /*is_fusion=*/true));
-  std::string fingerprint =
-      GetFingerprint(fused_computation, kernel_arguments, discriminator);
-  VLOG(1) << "Fingerprint: ";
-  XLA_VLOG_LINES(1, fingerprint);
-
-  if (auto xla_kernel_path = std::getenv("TF_XLA_DUMP_KERNEL_TO")) {
-    auto now = std::chrono::system_clock::now();
-
-    // 1. Extract the time in seconds
-    //    (for the hour, minute, and second components of local time).
-    auto sec_since_epoch = std::chrono::duration_cast<std::chrono::seconds>(
-        now.time_since_epoch());
-    std::time_t now_c = sec_since_epoch.count();
-    std::tm local_tm = *std::localtime(&now_c);
-
-    // 2. Extract the nanosecond offset within the current second (0 to 999,999,999).
-    auto total_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                        now.time_since_epoch())
-                        .count();
-    long long nano_offset = total_ns % 1'000'000'000LL;
-
-    // 3. Extract milliseconds, microseconds,
-    //    and nanoseconds from the nanosecond offset (each occupying 3 digits).
-    int milliseconds = nano_offset / 1'000'000;        // 0~999
-    int microseconds = (nano_offset / 1'000) % 1'000;  // 0~999
-    int nanoseconds = nano_offset % 1'000;
-
-    std::stringstream ss;
-    ss << std::put_time(&local_tm, "_%H_%M_%S") << '_' << std::setw(3)
-       << std::setfill('0') << milliseconds << '_'                  // Pad milliseconds to 3 digits
-       << std::setw(3) << std::setfill('0') << microseconds << '_'  // Pad microseconds to 3 digits
-       << std::setw(3) << std::setfill('0') << nanoseconds;         // Pad nanoseconds to 3 digits
-
-    auto file_path = std::string(xla_kernel_path) + "/" +
-                     suggested_kernel_name + ss.str() + ".hlo";
-
-    std::filesystem::path path_obj(file_path);
-    std::filesystem::path parent_dir = path_obj.parent_path();
-    if (!parent_dir.empty() && !std::filesystem::exists(parent_dir)) {
-        std::error_code ec;
-        if (!std::filesystem::create_directories(parent_dir, ec)) {
-            std::cerr << "Error: Failed to create directory " << parent_dir
-                      << ": " << ec.message() << std::endl;
-        }
-    }
-    std::ofstream outfile(file_path);
-
-    if (!outfile.is_open()) {
-      std::cerr << "Error: Could not open the file for writing: " << file_path
-                << std::endl;
-    }
-    outfile << fingerprint;
-    if (!outfile.good()) {
-      std::cerr << "Error: An error occurred while writing to the file."
-                << std::endl;
-    }
-
-    outfile.close();
-  }
-
-  auto cache_it = kernel_reuse_cache_.find(fingerprint);
-  if (cache_it != kernel_reuse_cache_.end()) {
-    KernelThunk* old_thunk = cache_it->second;
-
-    VLOG(1) << "Reuse: " << suggested_kernel_name << " -> "
-            << old_thunk->kernel_name();
-
-    // The calculated launch dimensions must be the same for kernels which are
-    // deduplicated.
-    // TODO(tdanyluk): Consider avoiding the recalculation of launch dimensions
-    // when reusing kernels.
-    TF_RET_CHECK(old_thunk->launch_dimensions() == launch_dimensions);
-
-    // We are not reusing the ThunkInfo of the old thunk, because the current
-    // thunk info must reference the current HLO operation.
-    TF_RETURN_IF_ERROR(
-        BuildKernelThunkImpl(old_thunk->kernel_name(), kernel_arguments,
-                             GetThunkInfo(fusion_op), launch_dimensions)
-            .status());
-
-    return {std::nullopt};
-  }
-
-  VLOG(1) << "Generating: " << suggested_kernel_name;
-
-  auto [kernel, ir_arrays] = BuildKernelPrototype(
-      suggested_kernel_name, kernel_arguments, launch_dimensions);
-
-  TF_ASSIGN_OR_RETURN(
-      KernelThunk * thunk,
-      BuildKernelThunkImpl(kernel->getName().str(), kernel_arguments,
-                           GetThunkInfo(fusion_op), launch_dimensions));
-  kernel_reuse_cache_[fingerprint] = thunk;
-
-
-  return {ir_arrays};
-}
-
-StatusOr<std::vector<llvm_ir::IrArray>>
-IrEmitterUnnested::BuildKernelThunkForNonFusionOp(
-    mlir::Operation* op, mlir::ValueRange needed_operands,
-    const LaunchDimensions& launch_dimensions) {
-
-  TF_RET_CHECK(!mlir::isa<mlir::lmhlo::FusionOp>(op))
-      << "Please use BuildKernelThunkForFusion!";
-  std::string suggested_kernel_name = GetIrNameFromLoc(op->getLoc());
-
-  TF_ASSIGN_OR_RETURN(std::vector<KernelArgument> kernel_arguments,
-                      GetKernelArgumentsForNonFusionOp(op, needed_operands));
-  std::string fingerprint;
-  fingerprint = BuildFingerprintForNonFusionOp(op, kernel_arguments, "");
-  VLOG(1) << "Fingerprint: ";
-  XLA_VLOG_LINES(1, fingerprint);
-
-  if (auto xla_kernel_path = std::getenv("TF_XLA_DUMP_NONFUSION_KERNEL_TO")) {
-    auto now = std::chrono::system_clock::now();
-
-    // 1. 提取秒级时间（用于本地时间的 时/分/秒）
-    auto sec_since_epoch = std::chrono::duration_cast<std::chrono::seconds>(
-        now.time_since_epoch());
-    std::time_t now_c = sec_since_epoch.count();
-    std::tm local_tm = *std::localtime(&now_c);
-
-    // 2. 提取当前秒内的纳秒偏移量（0 ~ 999,999,999）
-    auto total_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                        now.time_since_epoch())
-                        .count();
-    long long nano_offset = total_ns % 1'000'000'000LL;
-
-    // 3. 从纳秒偏移量中拆解出 毫秒、微秒、纳秒（各占 3 位）
-    int milliseconds = nano_offset / 1'000'000;        // 0~999
-    int microseconds = (nano_offset / 1'000) % 1'000;  // 0~999
-    int nanoseconds = nano_offset % 1'000;
-
-    std::stringstream ss;
-    ss << std::put_time(&local_tm, "_%H_%M_%S") << '_' << std::setw(3)
-       << std::setfill('0') << milliseconds << '_'                  // 毫秒补 3 位
-       << std::setw(3) << std::setfill('0') << microseconds << '_'  // 微秒补 3 位
-       << std::setw(3) << std::setfill('0') << nanoseconds;         // 纳秒补 3 位
-
-    auto file_path = std::string(xla_kernel_path) + "/" +
-                     suggested_kernel_name + ss.str() + ".hlo";
-
-    std::filesystem::path path_obj(file_path);
-    std::filesystem::path parent_dir = path_obj.parent_path();
-    if (!parent_dir.empty() && !std::filesystem::exists(parent_dir)) {
-        std::error_code ec;
-        if (!std::filesystem::create_directories(parent_dir, ec)) {
-            std::cerr << "Error: Failed to create directory " << parent_dir
-                      << ": " << ec.message() << std::endl;
-        }
-    }
-    std::ofstream outfile(file_path);
-
-    if (!outfile.is_open()) {
-      std::cerr << "Error: Could not open the file for writing: " << file_path
-                << std::endl;
-    }
-    outfile << fingerprint;
-    if (!outfile.good()) {
-      std::cerr << "Error: An error occurred while writing to the file."
-                << std::endl;
-    }
-
-    outfile.close();
-  }
-
-  VLOG(3) << "Generating(without cache reuse check): " << suggested_kernel_name;
-
-  auto [kernel, ir_arrays] = BuildKernelPrototype(
-      suggested_kernel_name, kernel_arguments, launch_dimensions);
-
-  TF_RETURN_IF_ERROR(BuildKernelThunkImpl(kernel->getName().str(),
-                                          kernel_arguments, GetThunkInfo(op),
-                                          launch_dimensions)
-                         .status());
-
-  return {ir_arrays};
-}
-
-StatusOr<std::vector<llvm_ir::IrArray>>
-IrEmitterUnnested::BuildKernelThunkForNonFusionOp(
-    mlir::Operation* op, const LaunchDimensions& launch_dimensions) {
-  return BuildKernelThunkForNonFusionOp(op, op->getOperands(),
-                                        launch_dimensions);
-}
-
-std::unique_ptr<Thunk> IrEmitterUnnested::BuildConstantInitializerThunk(
-    mlir::Operation* op, absl::Span<const uint8_t> init_value, mlir::Value dest,
-    const BufferAllocation::Slice& dest_slice, const Shape& output_shape) {
-  int64_t num_bytes = init_value.size();
-  if (absl::c_all_of(init_value, [](uint8_t byte) { return byte == 0; })) {
-    return std::make_unique<MemzeroThunk>(Thunk::ThunkInfo(op), dest_slice,
-                                          dest);
-  }
-
-  // If the literal is 8 or 16 bits wide, we can emit a 32-bit memset by
-  // repeating the literal 4 or 2 times, so long as the destination buffer is
-  // an even multiple of 32 bits long.
-  if ((num_bytes == 1 || num_bytes == 2) &&
-      ShapeUtil::ByteSizeOf(output_shape) % 4 == 0) {
-    uint16_t pattern16;
-    if (num_bytes == 1) {
-      uint8_t b = init_value.front();
-      pattern16 = uint16_t{b} | (uint16_t{b} << 8);
+    llvm::Value* loc;
+    if (slice.allocation()->is_constant()) {
+      loc = ir_emitter_context_->llvm_module()->getGlobalVariable(
+          llvm_ir::ConstantBufferAllocationToGlobalName(*slice.allocation()));
+      CHECK_NE(loc, nullptr);
     } else {
-      memcpy(&pattern16, init_value.data(), sizeof(pattern16));
+      loc = InBoundsGEP(kernel_args.at(slice.allocation()),
+                        {b_.getInt64(slice.offset())});
     }
-    uint32_t pattern32 = uint32_t{pattern16} | (uint32_t{pattern16} << 16);
-    return std::make_unique<Memset32BitValueThunk>(Thunk::ThunkInfo(op),
-                                                   pattern32, dest_slice, dest);
-  }
 
-  // If the literal is 8 bits wide, and the destination buffer is not
-  // an even multiple of 32 bits long, we emit a 8-bit memset.
-  if (num_bytes == 1 && ShapeUtil::ByteSizeOf(output_shape) == 1){
-    return std::make_unique<Memset8BitValueThunk>(Thunk::ThunkInfo(op),
-                                                   init_value.front(), dest_slice, dest);
-  }
-
-  // If the literal is an even multiple of 32 bits wide, we can emit a 32-bit
-  // memset so long as all 32-bit words of the scalar are equal to each other.
-  if (num_bytes >= 4 && num_bytes % 4 == 0 &&
-      memcmp(init_value.data(), init_value.data() + 4, init_value.size() - 4) ==
-          0) {
-    uint32_t word;
-    memcpy(&word, init_value.data(), sizeof(word));
-    return std::make_unique<Memset32BitValueThunk>(Thunk::ThunkInfo(op), word,
-                                                   dest_slice, dest);
-  }
-
-  return nullptr;
-}
-
-StatusOr<std::unique_ptr<Thunk>>
-IrEmitterUnnested::TryBuildConstantInitializerThunk(mlir::Operation* op,
-                                                    mlir::Value init_value,
-                                                    mlir::Value dest) {
-  mlir::DenseElementsAttr const_init;
-  if (auto get_global_memref =
-          mlir::dyn_cast_or_null<mlir::memref::GetGlobalOp>(
-              init_value.getDefiningOp())) {
-    auto global_memref =
-        mlir::SymbolTable::lookupNearestSymbolFrom<mlir::memref::GlobalOp>(
-            get_global_memref, get_global_memref.getNameAttr());
-    if (global_memref.getConstant() && global_memref.getInitialValue()) {
-      // If the initial value happens to be a constant, generate a specialized
-      // thunk.
-      const_init = global_memref.getInitialValue()
-                       .value()
-                       .cast<mlir::DenseElementsAttr>();
+    // If gte_index is nonempty, we have to dereference `loc` to get to the
+    // value we're ultimately interested in.
+    llvm::Type* int8_double_pointer =
+        llvm::PointerType::get(b_.getInt8PtrTy(), /*AddressSpace=*/0);
+    for (int64 idx : gte_index) {
+      loc = BitCast(loc, int8_double_pointer);
+      loc = Load(InBoundsGEP(loc, {b_.getInt64(idx)}));
     }
-  } else if (auto constant = mlir::dyn_cast_or_null<mlir::mhlo::ConstantOp>(
-                 init_value.getDefiningOp())) {
-    const_init = constant.getValue().dyn_cast<mlir::DenseElementsAttr>();
+
+    bindings_.BindHloToIrValue(*instr, loc, index);
   }
 
-  if (const_init) {
-    std::vector<uint8_t> literal_bytes;
-    TF_RETURN_IF_ERROR(
-        CopyDenseElementsDataToXlaFormat(const_init, &literal_bytes));
-
-    TF_ASSIGN_OR_RETURN(auto dest_slice, GetAllocationSlice(dest));
-
-    const Shape dest_shape = GetShape(dest);
-    auto thunk = BuildConstantInitializerThunk(op, literal_bytes, dest,
-                                               dest_slice, dest_shape);
-    if (thunk) {
-      return {std::move(thunk)};
-    }
-  }
-  return std::unique_ptr<Thunk>();
-}
-
-Status IrEmitterUnnested::BuildInitializerThunk(mlir::Operation* op,
-                                                mlir::Value init_value,
-                                                mlir::Value dest) {
-  // initial value must be a scalar memref.
-  auto init_type = init_value.getType().dyn_cast<mlir::MemRefType>();
-  TF_RET_CHECK(init_type.getRank() == 0);
-
-  TF_ASSIGN_OR_RETURN(std::unique_ptr<Thunk> constant_init_thunk,
-                      TryBuildConstantInitializerThunk(op, init_value, dest));
-  if (constant_init_thunk) {
-    AddThunkToThunkSequence(std::move(constant_init_thunk));
-    return OkStatus();
-  }
-
-  // Otherwise fall back to our slow initializer code. The thunk in this case
-  // will just need the IR arrays for the initial value and the destination.
-  const Shape dest_shape = GetShape(dest);
-  TF_ASSIGN_OR_RETURN(LaunchDimensions launch_dimensions,
-                      CalculateLaunchDimensions(
-                          dest_shape, ir_emitter_context_->gpu_device_info()));
-  TF_ASSIGN_OR_RETURN(std::vector<llvm_ir::IrArray> ir_arrays,
-                      BuildKernelThunkForNonFusionOp(op, {init_value, dest},
-                                                     launch_dimensions));
-
-  const llvm_ir::IrArray init_array = ir_arrays[0];
-  const llvm_ir::IrArray dest_array = ir_arrays[1];
-
-  std::string name = GetIrNameFromLoc(op->getLoc());
-  TF_RETURN_IF_ERROR(ParallelLoopEmitter(
-                         [=](const IrArray::Index& index) {
-                           return init_array.EmitReadArrayElement(index, &b_);
-                         },
-                         {dest_array}, launch_dimensions, &b_)
-                         .EmitLoop(GetIrNameFromLoc(op->getLoc())));
-  return OkStatus();
-}
-
-Status IrEmitterUnnested::BuildFusedInitializerThunk(
-    mlir::lmhlo::FusionOp fusion, int output_index) {
-  auto reduce = mlir::dyn_cast_or_null<mlir::mhlo::ReduceOp>(
-      fusion.getFusionRoots()[output_index]);
-
-  TF_RET_CHECK(reduce);
-  TF_RET_CHECK(reduce.getNumResults() == 1);
-
-  mlir::Value init_value = reduce.getInitValues()[0];
-  mlir::Value dest = fusion.getOutputBuffers()[output_index];
-  TF_ASSIGN_OR_RETURN(
-      std::unique_ptr<Thunk> constant_init_thunk,
-      TryBuildConstantInitializerThunk(fusion, init_value, dest));
-  if (constant_init_thunk) {
-    AddThunkToThunkSequence(std::move(constant_init_thunk));
-    return OkStatus();
-  }
-
-  auto input_buffers = fusion.getInputBuffers();
-
-  const Shape dest_shape = GetShape(dest);
-  TF_ASSIGN_OR_RETURN(LaunchDimensions launch_dimensions,
-                      CalculateLaunchDimensions(
-                          dest_shape, ir_emitter_context_->gpu_device_info()));
-  TF_ASSIGN_OR_RETURN(
-      std::optional<std::vector<llvm_ir::IrArray>> opt_ir_arrays,
-      BuildKernelThunkForFusion(
-          fusion, launch_dimensions,
-          /*discriminator=*/absl::StrCat("init_", output_index)));
-  if (!opt_ir_arrays.has_value()) {
-    // The kernel was reused, no need to emit code.
-    return OkStatus();
-  }
-  std::vector<llvm_ir::IrArray>& ir_arrays = opt_ir_arrays.value();
-
-  const llvm_ir::IrArray dest_array =
-      ir_arrays[input_buffers.size() + output_index];
-
-  const HloComputation* fused_computation =
-      *GetOrCreateSubComputationFromRegion(&fusion.getRegion(),
-                                           /*is_fusion=*/true);
-
-  FusedIrEmitter fused_emitter(elemental_emitter_);
-  for (int i = 0; i < fused_computation->num_parameters(); i++) {
-    fused_emitter.BindGenerator(
-        *fused_computation->parameter_instruction(i),
-        [this, &ir_arrays, i](llvm_ir::IrArray::Index index) {
-          return ir_arrays[i].EmitReadArrayElement(index, &b_);
-        });
-  }
-  HloInstruction* instr = fused_computation->root_instruction();
-  if (instr->opcode() != HloOpcode::kTuple) {
-    CHECK_EQ(0, output_index);
+  // Bind the temp buffer so that nested subcomputations can find it if they
+  // need.
+  if (temp_buffer.has_value()) {
+    bindings_.SetTempBufferBase(kernel_args.at(*temp_buffer));
   } else {
-    instr = instr->mutable_operand(output_index);
+    bindings_.SetTempBufferBase(
+        llvm::ConstantPointerNull::get(b_.getInt8PtrTy()));
   }
-  TF_RET_CHECK(instr->shape().IsArray());
-  TF_ASSIGN_OR_RETURN(auto generator,
-                      fused_emitter.GetGenerator(*instr->operand(1)));
-  TF_RETURN_IF_ERROR(
-      ParallelLoopEmitter(generator, {dest_array}, launch_dimensions, &b_)
-          .EmitLoop(GetIrNameFromLoc(fusion.getLoc())));
-  return OkStatus();
+
+  if (inst->opcode() == HloOpcode::kFusion) {
+    std::string fingerprint =
+        GetFingerprint(inst->fused_instructions_computation());
+    VLOG(1) << "Fingerprint: ";
+    XLA_VLOG_LINES(1, fingerprint);
+
+    if(auto xla_kernel_path = std::getenv("TF_XLA_DUMP_KERNEL_TO")){
+      size_t hlo_hash = absl::Hash<std::string>{}(fingerprint);
+
+      if (GetHloHashSet().find(hlo_hash)==GetHloHashSet().end()){
+        GetHloHashSet().insert(hlo_hash);
+        std::stringstream ss;
+        ss << "_" << hlo_hash;
+
+        std::string filename = kernel->getName().str() + ss.str() + ".hlo";
+        std::string file_path = tensorflow::io::JoinPath(std::string(xla_kernel_path), filename);
+        tensorflow::Env* env = tensorflow::Env::Default();
+        tensorflow::Status status = env->RecursivelyCreateDir(
+            std::string(tensorflow::io::Dirname(file_path)));
+        
+        if (status.ok()) {
+          status = tensorflow::WriteStringToFile(env, file_path, fingerprint);
+          if (!status.ok()){
+            std::cerr << "Error: Could not open the file for writing: " << file_path << std::endl;
+          }
+        }else{
+          std::cerr << "Error: Could not create the directory for saving: " << file_path << std::endl;
+        }
+      }
+    }
+  }
+
+  return absl::make_unique<KernelThunk>(
+      non_constant_buffers, kernel->getName(),
+      implements_whole_instruction ? inst : nullptr, unroll_factor);
 }
 
-StatusOr<std::unique_ptr<Thunk>> IrEmitterUnnested::BuildWhileThunk(
-    mlir::lmhlo::WhileOp while_op, const Thunk::ThunkInfo& thunk_info) {
-  // Generate thunk sequence for while 'condition'.
-  mlir::Region* condition = &while_op.getCond();
-  TF_ASSIGN_OR_RETURN(
-      auto ir_emitter_condition,
-      IrEmitterUnnested::Create(hlo_module_config_, ir_emitter_context_));
+StatusOr<std::unique_ptr<Thunk>> IrEmitterUnnested::BuildInitializerThunk(
+    HloInstruction* hlo, const ShapeIndex& index) {
+  bool fused = HloOpcode::kFusion == hlo->opcode();
+  HloInstruction* inst = fused ? hlo->fused_expression_root() : hlo;
+  HloInstruction* init_value_operand = [&] {
+    switch (inst->opcode()) {
+      case HloOpcode::kSelectAndScatter:
+        return inst->mutable_operand(2);
+      case HloOpcode::kReduce:
+        return inst->mutable_operand(1);
+      case HloOpcode::kTuple:
+        CHECK(hlo->IsMultiOutputFusion())
+            << ": " << hlo->ToString() << " is not a multi-output fusion.";
+        CHECK(inst->operand(index.back())->opcode() == HloOpcode::kReduce)
+            << ": Found '" << inst->operand(index.back())->opcode() << "' in "
+            << inst->ToString() << " but expected 'reduce'.";
+        // For multi-output fusion look through the tuple.
+        return inst->mutable_operand(index.back())->mutable_operand(1);
+      default:
+        LOG(FATAL) << "Opcode " << inst->opcode()
+                   << " should not need an initializer.";
+    }
+  }();
 
-  TF_RETURN_IF_ERROR(ir_emitter_condition->EmitLmhloRegion(condition));
+  const HloInstruction* init_value = init_value_operand;
+  if (fused && init_value->opcode() == HloOpcode::kParameter) {
+    init_value = hlo->operand(init_value->parameter_number());
+  }
+
+  // Initializer thunks don't implement a whole instruction, and we want to
+  // profile the whole instruction instead of the individual thunks it consists
+  // of. Therefore we pass nullptr as the HloInstruction* to the thunks we
+  // generate below.
+  //
+  // In the common case, the initializer is a constant.  In this case, emit a
+  // device-memset call if we can.  Currently StreamExecutor only supports
+  // zeroing and 32-bit memsets.
+  if (init_value->IsConstant()) {
+    CHECK(ShapeUtil::IsScalar(init_value->shape()));
+    int64 num_bytes = ShapeUtil::ByteSizeOfElements(init_value->shape());
+    const auto& literal = init_value->literal();
+
+    // Are all the bytes of this scalar equal to 0?  If so, we can create a
+    // MemzeroThunk.
+    absl::Span<const uint8> literal_bytes(
+        reinterpret_cast<const uint8*>(literal.untyped_data()), num_bytes);
+    if (absl::c_all_of(literal_bytes, [](uint8 byte) { return byte == 0; })) {
+      return {absl::make_unique<MemzeroThunk>(GetAllocationSlice(*hlo, index),
+                                              nullptr)};
+    }
+
+    // If the literal is 8 or 16 bits wide, we can emit a 32-bit memset by
+    // repeating the literal 4 or 2 times, so long as the destination buffer is
+    // an even multiple of 32 bits long.
+    const Shape& output_shape = ShapeUtil::GetSubshape(hlo->shape(), index);
+    if ((num_bytes == 1 || num_bytes == 2) &&
+        ShapeUtil::ByteSizeOf(output_shape) % 4 == 0) {
+      uint16 pattern16;
+      if (num_bytes == 1) {
+        uint8 b = literal_bytes.front();
+        pattern16 = uint16{b} | (uint16{b} << 8);
+      } else {
+        memcpy(&pattern16, literal_bytes.data(), sizeof(pattern16));
+      }
+      uint32 pattern32 = uint32{pattern16} | (uint32{pattern16} << 16);
+      return {absl::make_unique<Memset32BitValueThunk>(
+          pattern32, GetAllocationSlice(*hlo, index), nullptr)};
+    }
+
+    // If the literal is an even multiple of 32 bits wide, we can emit a 32-bit
+    // memset so long as all 32-bit words of the scalar are equal to each other.
+    if (num_bytes >= 4 && num_bytes % 4 == 0 &&
+        memcmp(literal_bytes.data(), literal_bytes.data() + 4,
+               literal_bytes.size() - 4) == 0) {
+      uint32 word;
+      memcpy(&word, literal_bytes.data(), sizeof(word));
+      return {absl::make_unique<Memset32BitValueThunk>(
+          word, GetAllocationSlice(*hlo, index), nullptr)};
+    }
+  }
+
+  // Otherwise fall back to our slow initializer code.
+  std::unique_ptr<KernelThunk> kernel_thunk =
+      BuildKernelThunk(hlo, /*implements_whole_instruction=*/false);
+  LaunchDimensions launch_dimensions =
+      CalculateLaunchDimensions(ShapeUtil::GetSubshape(hlo->shape(), index),
+                                ir_emitter_context_->device_description());
+  UpdateLaunchDimensions(launch_dimensions, kernel_thunk.get(),
+                         ir_emitter_context_->llvm_module());
+
+  if (fused) {
+    // If init_value was fused into this reduce we have to generate it first.
+    GpuElementalIrEmitter elemental_emitter(hlo_module_config_,
+                                            ir_emitter_context_->llvm_module(),
+                                            &b_, GetNestedComputer());
+
+    FusedIrEmitter fused_emitter(GetGeneratorForOperandIrArrays(hlo),
+                                 &elemental_emitter);
+    TF_RETURN_IF_ERROR(init_value_operand->Accept(&fused_emitter));
+    TF_RETURN_IF_ERROR(
+        ParallelLoopEmitter(fused_emitter.GetGenerator(init_value_operand),
+                            GetIrArray(*hlo, *hlo, index), launch_dimensions,
+                            &b_)
+            .EmitLoop(IrName(hlo)));
+  } else {
+    // In the unfused case the element is already there, just read from it.
+    TF_RETURN_IF_ERROR(ParallelLoopEmitter(
+                           [=](const IrArray::Index& index) {
+                             return GetIrArray(*init_value, *hlo)
+                                 .EmitReadArrayElement(index, &b_);
+                           },
+                           GetIrArray(*hlo, *hlo, index), launch_dimensions,
+                           &b_)
+                           .EmitLoop(IrName(hlo)));
+  }
+
+  // Clean up state left behind by emitting the loop above.  (This is normally
+  // done in IrEmitterUnnested::Postprocess().)
+  bindings_.UnbindAllLocalIrValues();
+
+  // Convert unique_ptr<KernelThunk> to StatusOr<unique_ptr<Thunk>>.
+  return {std::move(kernel_thunk)};
+}
+
+namespace {
+
+// Checks that the buffers corresponding to the given two HLOs share the same
+// allocation.
+Status CheckHloBuffersShareAllocation(
+    const HloInstruction* a, const HloInstruction* b, const ShapeIndex& index,
+    const BufferAssignment& buffer_assignment) {
+  const BufferAllocation::Slice slice_a =
+      buffer_assignment.GetUniqueSlice(a, index).ConsumeValueOrDie();
+  const BufferAllocation::Slice slice_b =
+      buffer_assignment.GetUniqueSlice(b, index).ConsumeValueOrDie();
+  if (slice_a != slice_b) {
+    return InternalError(
+        "instruction %s %s does not share allocation with instruction %s %s",
+        a->ToString(), slice_a.ToString(), b->ToString(), slice_b.ToString());
+  }
+  return Status::OK();
+}
+
+// Checks that all buffers used during while loop iteration share the same
+// buffer allocation. This includes buffers for while result, while init
+// operand, condition parameter, body parameter and body result.
+// Returns OK on success, error status otherwise.
+Status CheckWhileBuffersShareAllocation(
+    const HloInstruction* xla_while,
+    const BufferAssignment& buffer_assignment) {
+  return ShapeUtil::ForEachSubshapeWithStatus(
+      xla_while->shape(),
+      [&](const Shape& /*subshape*/, const ShapeIndex& index) -> Status {
+        const HloInstruction* condition_parameter =
+            xla_while->while_condition()->parameter_instruction(0);
+        const HloComputation* body = xla_while->while_body();
+        const HloInstruction* body_parameter = body->parameter_instruction(0);
+        const HloInstruction* body_result = body->root_instruction();
+        TF_RETURN_IF_ERROR(CheckHloBuffersShareAllocation(
+            xla_while, xla_while->operand(0), index, buffer_assignment));
+        TF_RETURN_IF_ERROR(CheckHloBuffersShareAllocation(
+            xla_while, condition_parameter, index, buffer_assignment));
+        TF_RETURN_IF_ERROR(CheckHloBuffersShareAllocation(
+            xla_while, body_parameter, index, buffer_assignment));
+        TF_RETURN_IF_ERROR(CheckHloBuffersShareAllocation(
+            xla_while, body_result, index, buffer_assignment));
+        return Status::OK();
+      });
+}
+
+// Checks that the buffers used in a conditional instruction are shared with the
+// operands and result as follows:
+//   * The result buffer of the conditional should share the allocation with the
+//     result buffers of each branch computation.
+//   * The buffer of operand b+1 should share the allocation with the buffer of
+//     the parameter 0 instruction of the b'th computation.
+Status CheckConditionalBuffersShareAllocation(
+    const HloInstruction* conditional,
+    const BufferAssignment& buffer_assignment) {
+  TF_RETURN_IF_ERROR(ShapeUtil::ForEachSubshapeWithStatus(
+      conditional->shape(),
+      [&](const Shape& /*subshape*/, const ShapeIndex& index) -> Status {
+        for (auto branch_computation : conditional->branch_computations()) {
+          TF_RETURN_IF_ERROR(CheckHloBuffersShareAllocation(
+              conditional, branch_computation->root_instruction(), index,
+              buffer_assignment));
+        }
+        return Status::OK();
+      }));
+  for (int j = 0; j < conditional->branch_count(); ++j) {
+    TF_RETURN_IF_ERROR(ShapeUtil::ForEachSubshapeWithStatus(
+        conditional->operand(j + 1)->shape(),
+        [&](const Shape& /*subshape*/, const ShapeIndex& index) -> Status {
+          return CheckHloBuffersShareAllocation(
+              conditional->operand(j + 1),
+              conditional->branch_computation(j)->parameter_instruction(0),
+              index, buffer_assignment);
+        }));
+  }
+  return Status::OK();
+}
+
+}  // namespace
+
+std::unique_ptr<Thunk> IrEmitterUnnested::BuildWhileThunk(
+    const HloInstruction* hlo) {
+  // Check that all while-related buffers share an allocation.
+  TF_CHECK_OK(CheckWhileBuffersShareAllocation(
+      hlo, ir_emitter_context_->buffer_assignment()));
+
+  // Generate thunk sequence for while 'condition'.
+  HloComputation* condition = hlo->while_condition();
+  IrEmitterUnnested ir_emitter_condition(hlo_module_config_, condition,
+                                         ir_emitter_context_);
+  TF_CHECK_OK(condition->Accept(&ir_emitter_condition));
 
   // Generate thunk sequence for while 'body'.
-  mlir::Region* body = &while_op.getBody();
-  TF_ASSIGN_OR_RETURN(
-      auto ir_emitter_body,
-      IrEmitterUnnested::Create(hlo_module_config_, ir_emitter_context_));
+  HloComputation* body = hlo->while_body();
+  IrEmitterUnnested ir_emitter_body(hlo_module_config_, body,
+                                    ir_emitter_context_);
+  TF_CHECK_OK(body->Accept(&ir_emitter_body));
 
-  TF_RETURN_IF_ERROR(ir_emitter_body->EmitLmhloRegion(body));
-
-  // Extract the condition value from the last op (exlucidng the terminator op)
-  // in the condition region.
-  auto cond_result = GetHloOutputs(while_op);
-  TF_RET_CHECK(cond_result.size() == 1);
-  TF_ASSIGN_OR_RETURN(auto cond_result_slice,
-                      GetAllocationSlice(cond_result[0]));
-
-  return std::unique_ptr<Thunk>(
-      new WhileThunk(thunk_info, cond_result_slice,
-                     ir_emitter_condition->ConsumeThunkSequence(),
-                     ir_emitter_body->ConsumeThunkSequence()));
+  return absl::make_unique<WhileThunk>(
+      GetAllocationSlice(*condition->root_instruction()),  // cond result
+      ir_emitter_condition.ConsumeThunkSequence(),
+      ir_emitter_body.ConsumeThunkSequence(), hlo);
 }
 
-StatusOr<std::unique_ptr<Thunk>> IrEmitterUnnested::BuildForThunk(
-    mlir::lmhlo::WhileOp while_op, const Thunk::ThunkInfo& thunk_info,
-    const int64_t loop_limit) {
+std::unique_ptr<Thunk> IrEmitterUnnested::BuildForThunk(
+    const HloInstruction* hlo, const int64 loop_limit) {
+  // Check that all while-related buffers share an allocation.
+  TF_CHECK_OK(CheckWhileBuffersShareAllocation(
+      hlo, ir_emitter_context_->buffer_assignment()));
+
   // Generate thunk sequence for while 'body' (will be used a For loop body).
-  TF_ASSIGN_OR_RETURN(
-      auto ir_emitter_body,
-      IrEmitterUnnested::Create(hlo_module_config_, ir_emitter_context_));
-  TF_RETURN_IF_ERROR(ir_emitter_body->EmitLmhloRegion(&while_op.getBody()));
+  HloComputation* body = hlo->while_body();
+  IrEmitterUnnested ir_emitter_body(hlo_module_config_, body,
+                                    ir_emitter_context_);
+  TF_CHECK_OK(body->Accept(&ir_emitter_body));
 
-  return std::unique_ptr<Thunk>(new ForThunk(
-      thunk_info, loop_limit, ir_emitter_body->ConsumeThunkSequence()));
+  return absl::make_unique<ForThunk>(
+      loop_limit, ir_emitter_body.ConsumeThunkSequence(), hlo);
 }
+
+std::unique_ptr<Thunk> IrEmitterUnnested::BuildConditionalThunk(
+    const HloInstruction* hlo) {
+  // Check that the buffers used in conditional are shared with the operands and
+  // result appropriately.
+  TF_CHECK_OK(CheckConditionalBuffersShareAllocation(
+      hlo, ir_emitter_context_->buffer_assignment()));
+
+  std::vector<BufferAllocation::Slice> branch_operands;
+  std::vector<ThunkSequence> branch_thunks;
+  for (int j = 0; j < hlo->branch_count(); ++j) {
+    branch_operands.emplace_back(GetAllocationSlice(*hlo->operand(j + 1)));
+    HloComputation* branch_computation = hlo->branch_computation(j);
+    IrEmitterUnnested ir_emitter(hlo_module_config_, branch_computation,
+                                 ir_emitter_context_);
+    TF_CHECK_OK(branch_computation->Accept(&ir_emitter));
+    branch_thunks.push_back(std::move(*ir_emitter.ConsumeThunkSequence()));
+  }
+
+  return absl::make_unique<ConditionalThunk>(
+      GetAllocationSlice(*hlo->operand(0)), branch_operands,
+      std::move(branch_thunks), hlo);
+}
+
+Status IrEmitterUnnested::EmitTargetElementLoopInThunk(
+    const HloInstruction& hlo,
+    const llvm_ir::ElementGenerator& element_generator, KernelThunk* thunk) {
+  int unroll_factor = thunk->unroll_factor();
+  VLOG(3) << bindings_.ToString();
+
+  bool multi_output = hlo.shape().IsTuple();
+
+  const Shape& element_shape =
+      multi_output ? ShapeUtil::GetSubshape(hlo.shape(), {0}) : hlo.shape();
+  VLOG(3) << "EmitTargetElementLoopInThunk "
+          << ShapeUtil::HumanStringWithLayout(hlo.shape())
+          << " for unroll_factor " << unroll_factor;
+  LaunchDimensions launch_dimensions = CalculateLaunchDimensions(
+      element_shape, ir_emitter_context_->device_description(), unroll_factor);
+  UpdateLaunchDimensions(launch_dimensions, thunk,
+                         ir_emitter_context_->llvm_module());
+  if (!multi_output) {
+    IrArray output_array = GetIrArray(hlo, hlo);
+    output_array.setMultiData(data_multiples_);
+    output_array.setSpecialData(data_special_);
+    return ParallelLoopEmitter(element_generator, output_array,
+                               launch_dimensions, &b_, unroll_factor, data_multiples_)
+        .EmitLoop(
+            IrName(&hlo),
+            GetIndexTypeForKernel(&hlo, launch_dimensions.launch_bound(), &b_));
+  }
+
+  // Emit the tuple pointers in one thread.  We could do this at any point in
+  // the kernel, but we do it at the beginning in the hopes of reducing register
+  // pressure, since we touch threadIdx.x and blockIdx.x at the beginning of the
+  // kernel *anyway*.
+  std::vector<IrArray> output_arrays = ConstructIrArrayForOutputs(hlo);
+  for (auto& output_array:output_arrays){
+    output_array.setMultiData(data_multiples_);
+    output_array.setSpecialData(data_special_);
+  }
+  KernelSupportLibrary{&b_}.If("emit_mof_tuple", IsBlock0Thread0(&b_), [&] {
+    llvm_ir::EmitTuple(GetIrArray(hlo, hlo), output_arrays, &b_);
+  });
+
+  // For multioutput fusion, we need to emit each operand and the root.
+  TF_RETURN_IF_ERROR(
+      ParallelLoopEmitter(element_generator, output_arrays, launch_dimensions,
+                          &b_, unroll_factor, data_multiples_)
+          .EmitLoop(IrName(&hlo),
+                    GetIndexTypeForKernel(
+                        &hlo, launch_dimensions.launch_bound(), &b_)));
+
+  b_.SetInsertPoint(b_.GetInsertBlock()->getTerminator());
+  return Status::OK();
+}
+
+namespace {
+
+// Returns true if the fusion contains any instruction that is likely
+// translated to complex LLVM IR, such as loops, and prevent vectorization.
+bool MayPreventVectorization(const HloInstruction& fusion_hlo) {
+  CHECK_EQ(fusion_hlo.opcode(), HloOpcode::kFusion);
+  return absl::c_any_of(
+      fusion_hlo.fused_instructions_computation()->instructions(),
+      [&](const HloInstruction* instr) {
+        switch (instr->opcode()) {
+          case HloOpcode::kReduce:
+          case HloOpcode::kReduceWindow:
+          case HloOpcode::kSort:
+          case HloOpcode::kDot:
+            return true;
+          default:
+            return false;
+        }
+      });
+}
+
+}  // namespace
 
 Status IrEmitterUnnested::EmitTargetElementLoop(
-    const HloInstruction& hlo, const llvm_ir::ElementGenerator& body_emitter) {
-  return InternalError("This should be unreachable");
-}
+    const HloInstruction& hlo,
+    const llvm_ir::ElementGenerator& element_generator) {
+  int unroll_factor = 1;
+  // Unfused elementwise operations are usually memory bound, unroll them.
+  if (hlo.IsElementwise() ||
+      (hlo.opcode() == HloOpcode::kFusion && !MayPreventVectorization(hlo))) {
+    unroll_factor = ComputeMaxUnrollFactor(&hlo);
+  }
 
-// Gets the output offset as calculated from thread_id.x (to be applied to the
-// offset calculated from block_id and thread_id.y).
-static llvm::Value* GetStartOffsetX(const TilingScheme& tiling_scheme,
-                                    llvm::Value* thread_id_x,
-                                    llvm::Type* index_ty,
-                                    llvm::IRBuilder<>* b) {
-  int64_t multiplier = tiling_scheme.GetIndexingOrder() == kStridedIndexingX
-                           ? tiling_scheme.GetVectorSize()
-                           : tiling_scheme.GetTileSizeFor(kDimX);
-  return b->CreateMul(thread_id_x,
-                      llvm::ConstantInt::get(index_ty, multiplier));
-}
+  if (hlo.opcode() == HloOpcode::kFusion) {
+    data_multiples_ = unroll_factor;
 
-// Emits loop through the minor (X) dimension of a tile, starting at a given
-// offset.
-//
-// Rough pseudocode:
-//
-// Given: offset, callback
-//
-// for (int x = 0; x < x_tile_size / vector_size; ++x) {
-//   for (int i = 0; i < vector_size; ++i) {
-//      callback(offset + x * stride * vector_size + i);
-//   }
-// }
-static void EmitXTileLoop(
-    const IrEmitterUnnested::ThreadIdInfo& thread_id_info,
-    const IrArray::Index& tile_origin_index, const TilingScheme& tiling_scheme,
-    bool check_x_tile_bounds, llvm::Value* y_loc,
-    IrEmitterUnnested::ValueVector2 tile_dimensions, llvm::IRBuilder<>* b,
-    int64_t elements_per_callback,
-    const IrEmitterUnnested::EmitElementFunction* emit_elem_function) {
-  llvm::Type* index_ty = tile_dimensions[1]->getType();
-  KernelSupportLibrary ksl(b, llvm_ir::UnrollMode::kDefaultUnroll);
-  auto constant = [&](int64_t val) {
-    return llvm::ConstantInt::get(index_ty, val);
-  };
-  llvm::Value* start_offset_x =
-      GetStartOffsetX(tiling_scheme, thread_id_info.thread_id_x, index_ty, b);
+    auto paramsResults = hlo.fused_parameters();
+    for(auto paramsResult : paramsResults){
+      if (!data_special_) {
+        Shape shapVal = paramsResult->shape();
+        for(int i=0; i<shapVal.dimensions_size(); i++){
+          data_special_ = shapVal.dimensions(i) % 4 ?  true : false;
+        }
+      }
+    }
 
-  int64_t vector_size = tiling_scheme.GetVectorSize();
-  CHECK_GT(elements_per_callback, 0);
-  CHECK_EQ(vector_size % elements_per_callback, 0);
-  int64_t stride_x = tiling_scheme.GetIndexingOrder() == kLinearIndexingX
-                         ? 1
-                         : tiling_scheme.GetNumThreadsFor(kDimX);
-  KernelSupportLibrary unrolled_ksl(b, llvm_ir::UnrollMode::kFullyUnroll);
-  unrolled_ksl.For(
-      "tile_loop",
-      /*start=*/constant(0),
-      /*end=*/constant(tiling_scheme.GetTileSizeFor(kDimX) / vector_size),
-      /*step=*/1, [&](llvm::Value* x) {
-        for (int64_t i = 0; i < vector_size; i += elements_per_callback) {
-          llvm::Value* x_offset = b->CreateAdd(
-              b->CreateMul(x, constant(stride_x * vector_size)), constant(i));
-          llvm::Value* x_loc = b->CreateAdd(x_offset, start_offset_x, "x_loc");
-          IrArray::Index source_idx_x =
-              tile_origin_index
-                  .AddOffsetToDim(y_loc, tiling_scheme.GetTilingDimension(0), b)
-                  .AddOffsetToDim(x_loc, tiling_scheme.GetTilingDimension(1),
-                                  b);
-          auto emit_element = [&] {
-            return (*emit_elem_function)(thread_id_info, source_idx_x, y_loc,
-                                         x_loc);
-          };
-          if (check_x_tile_bounds) {
-            ksl.If("x_in_tile",
-                   b->CreateICmpULE(
-                       b->CreateAdd(x_loc, constant(elements_per_callback)),
-                       tile_dimensions[1]),
-                   emit_element);
-          } else {
-            emit_element();
+    auto fusionResults = hlo.fused_expression_root();
+    if(fusionResults->opcode() == HloOpcode::kTuple){
+      for (int i = 0; i < fusionResults->shape().tuple_shapes_size(); ++i) {
+        if (!data_special_) {
+          Shape shapVal = fusionResults->shape().tuple_shapes(i);
+          for(int j = 0; j < shapVal.dimensions_size(); j++){
+            data_special_ = shapVal.dimensions(j) % 4 ?  true : false;
           }
         }
-      });
-}
-
-void IrEmitterUnnested::EmitTile(
-    const TilingScheme& tiling_scheme, const IrArray::Index& tile_origin_index,
-    const ThreadIdInfo& thread_id_info, ValueVector2 tile_dimensions,
-    const IrEmitterUnnested::EmitElementFunction& emit_elem_function,
-    int64_t elements_per_callback) {
-  llvm::Type* index_ty = tile_dimensions[0]->getType();
-  auto constant = [&](int64_t val) {
-    return llvm::ConstantInt::get(index_ty, val);
-  };
-  llvm::Value* num_threads_y = constant(
-      tiling_scheme.GetNumThreadsFor(tiling_scheme.GetTilingDimension(0)));
-
-  KernelSupportLibrary ksl(&b_, llvm_ir::UnrollMode::kDefaultUnroll);
-
-  ksl.For(
-      "y_in_tile",
-      /*start=*/thread_id_info.thread_id_y,
-      /*end=*/
-      tile_dimensions[0],
-      /*step=*/num_threads_y, [&](llvm::Value* y_loc) {
-        auto unroll_inner_tile_loop = [&](bool check_x_tile_bounds) {
-          return EmitXTileLoop(thread_id_info, tile_origin_index, tiling_scheme,
-                               check_x_tile_bounds, y_loc, tile_dimensions, &b_,
-                               elements_per_callback, &emit_elem_function);
-        };
-
-        // Only take this path when we unroll in a way vectorizable by
-        // LLVM. Special case when the tile doesn't fit completely for even
-        // row size. For odd row size every other row isn't aligned to the
-        // vectorized size, so it can't be vectorized by LLVM.
-        if (tiling_scheme.GetIndexingOrder() == kStridedIndexingX) {
-          ksl.If(
-              "is_full_tile",
-              b_.CreateICmpEQ(
-                  constant(tiling_scheme.GetBlockTileSizeFor(kDimX)),
-                  tile_dimensions[1]),
-              [&] { unroll_inner_tile_loop(/*check_x_tile_bounds=*/false); },
-              [&] { unroll_inner_tile_loop(/*check_x_tile_bounds=*/true); });
-        } else {
-          unroll_inner_tile_loop(/*check_x_tile_bounds=*/true);
+      }
+    }else{
+      if (!data_special_) {
+        Shape shapVal = fusionResults->shape();
+        for(int i=0; i<shapVal.dimensions_size(); i++){
+          data_special_ = shapVal.dimensions(i) % 4 ?  true : false;
         }
+      }
+    }
+
+    for (const auto& inst:hlo.fused_instructions_computation()->instructions()) {
+      if (inst->opcode() == HloOpcode::kBroadcast){
+        data_multiples_ = 1;
+        break;
+      }
+      if (inst->opcode() == HloOpcode::kConcatenate){
+        data_multiples_ = 1;
+        break;
+      }
+      if (inst->opcode() == HloOpcode::kSelect){
+        data_multiples_ = 1;
+        break;
+      }
+      if (inst->opcode() == HloOpcode::kGather){
+        data_multiples_ = 1;
+        break;
+      }
+      if (inst->opcode() == HloOpcode::kCopy){
+        auto source_shape = inst->shape();
+        auto target_shape = inst->operand(0)->shape();
+        if (ShapeUtil::Compatible(source_shape, target_shape) && source_shape.layout() != target_shape.layout()){
+          for (HloInstruction* user : inst->users()){
+            if (user->opcode() == HloOpcode::kBitcast){
+              data_multiples_ = 1;
+              break;
+            }
+          }
+        }
+      }
+    }
+
+    if(IrEmitter::getFusedIrEmitter()){
+      IrEmitter::getFusedIrEmitter()->setMultiData(data_multiples_);
+      IrEmitter::getFusedIrEmitter()->setSpecialData(data_special_);
+    }
+  }
+
+  std::unique_ptr<KernelThunk> kernel_thunk = BuildKernelThunk(
+      &hlo, /*implements_whole_instruction=*/true, unroll_factor);
+  Status emit_status =
+      EmitTargetElementLoopInThunk(hlo, element_generator, kernel_thunk.get());
+  thunk_sequence_->emplace_back(std::move(kernel_thunk));
+
+  if (hlo.opcode() == HloOpcode::kFusion) {
+    // clear Merge Processing.
+    data_multiples_ = 1;
+    data_special_ = false;
+  }
+  return emit_status;
+}
+
+namespace {
+
+std::tuple<llvm::Value*, int64> GetStartOffsetAndStepForX(
+    int64 tile_size_x, int64 num_threads_x,
+    const KernelMappingScheme* mapping_scheme, llvm::IRBuilder<>* builder,
+    llvm::Value* x, llvm::Type* index_ty) {
+  llvm::Value* start_offset_x;
+  int64 step_x;
+  if (mapping_scheme->DilatedX()) {
+    start_offset_x = x;
+    step_x = num_threads_x;
+  } else {
+    start_offset_x = builder->CreateMul(
+        x, llvm::ConstantInt::get(index_ty, tile_size_x / num_threads_x));
+    step_x = 1;
+  }
+  return std::make_tuple(start_offset_x, step_x);
+}
+
+void EmitFullElementalTile(
+    const KernelMappingScheme* mapping_scheme,
+    const IrArray::Index& tile_origin_index, const string& loop_name,
+    KernelSupportLibrary* ksl, llvm::IRBuilder<>* builder, llvm::Value* y,
+    llvm::Value* x, llvm::Type* index_ty,
+    const IrEmitterUnnested::EmitElementFunction& emit_elem_function) {
+  int64 num_threads_x = mapping_scheme->GetNumberOfThreadsForDimensionX();
+  int64 num_threads_y = mapping_scheme->GetNumberOfThreadsForDimensionY();
+  int64 tile_size_x = mapping_scheme->GetTileSizeForDimensionX();
+  int64 tile_size_y = mapping_scheme->GetTileSizeForDimensionY();
+
+  llvm::Value* start_offset_x;
+  int64 step_x;
+  std::tie(start_offset_x, step_x) = GetStartOffsetAndStepForX(
+      tile_size_x, num_threads_x, mapping_scheme, builder, x, index_ty);
+  IrArray::Index source_idx =
+      tile_origin_index.AddOffsetToDim(y, KernelMappingScheme::DimY, builder)
+          .AddOffsetToDim(start_offset_x, KernelMappingScheme::DimX, builder);
+  ksl->For(loop_name + "_y", /*start=*/llvm::ConstantInt::get(index_ty, 0),
+           /*end=*/llvm::ConstantInt::get(index_ty, tile_size_y),
+           /*step=*/llvm::ConstantInt::get(index_ty, num_threads_y),
+           [&](llvm::Value* y_indvar) {
+             IrArray::Index source_idx_y = source_idx.AddOffsetToDim(
+                 y_indvar, KernelMappingScheme::DimY, builder);
+             llvm::Value* y_loc = builder->CreateAdd(y_indvar, y);
+
+             for (int64 j = 0; j < tile_size_x / num_threads_x; j++) {
+               IrArray::Index source_idx_y_x = source_idx_y.AddOffsetToDim(
+                   llvm::ConstantInt::get(index_ty, j * step_x),
+                   KernelMappingScheme::DimX, builder);
+               llvm::Value* x_loc = builder->CreateAdd(
+                   llvm::ConstantInt::get(index_ty, j * step_x),
+                   start_offset_x);
+               emit_elem_function(source_idx_y_x, y_loc, x_loc, j);
+             }
+           });
+}
+
+void EmitPartialElementalTile(
+    const KernelMappingScheme* mapping_scheme,
+    const IrArray::Index& tile_origin_index, const string& loop_name,
+    KernelSupportLibrary* ksl, llvm::IRBuilder<>* builder, llvm::Value* y,
+    llvm::Value* x, llvm::Value* tile_height, llvm::Value* tile_width,
+    llvm::Type* index_ty,
+    const IrEmitterUnnested::EmitElementFunction& emit_elem_function) {
+  int64 num_threads_x = mapping_scheme->GetNumberOfThreadsForDimensionX();
+  int64 num_threads_y = mapping_scheme->GetNumberOfThreadsForDimensionY();
+  int64 tile_size_x = mapping_scheme->GetTileSizeForDimensionX();
+
+  llvm::Value* start_offset_x;
+  int64 step_x;
+  std::tie(start_offset_x, step_x) = GetStartOffsetAndStepForX(
+      tile_size_x, num_threads_x, mapping_scheme, builder, x, index_ty);
+  IrArray::Index source_idx =
+      tile_origin_index.AddOffsetToDim(y, KernelMappingScheme::DimY, builder)
+          .AddOffsetToDim(start_offset_x, KernelMappingScheme::DimX, builder);
+  for (int64 j = 0; j < tile_size_x / num_threads_x; j++) {
+    IrArray::Index source_idx_x =
+        source_idx.AddOffsetToDim(llvm::ConstantInt::get(index_ty, j * step_x),
+                                  KernelMappingScheme::DimX, builder);
+    llvm::Value* x_loc = builder->CreateAdd(
+        llvm::ConstantInt::get(index_ty, j * step_x), start_offset_x);
+
+    ksl->If(
+        loop_name + "_x_in_tile", builder->CreateICmpULT(x_loc, tile_width),
+        [&] {
+          // tile_height_bound =
+          //   ceil(tile_height / num_threads_y) * num_threads_y
+          llvm::Value* ceiling_of_ratio = builder->CreateUDiv(
+              builder->CreateAdd(tile_height, llvm::ConstantInt::get(
+                                                  index_ty, num_threads_y - 1)),
+              llvm::ConstantInt::get(index_ty, num_threads_y));
+          llvm::Value* tile_height_bound = builder->CreateMul(
+              ceiling_of_ratio,
+              llvm::ConstantInt::get(index_ty, num_threads_y));
+          ksl->For(
+              loop_name, /*start=*/llvm::ConstantInt::get(index_ty, 0),
+              /*end=*/tile_height_bound,
+              /*step=*/llvm::ConstantInt::get(index_ty, num_threads_y),
+              [&](llvm::Value* y_indvar) {
+                llvm::Value* y_loc = builder->CreateAdd(y_indvar, y);
+                ksl->If(loop_name + "_y_in_tile",
+                        builder->CreateICmpULT(y_loc, tile_height), [&] {
+                          emit_elem_function(
+                              source_idx_x.AddOffsetToDim(
+                                  y_indvar, KernelMappingScheme::DimY, builder),
+                              y_loc, x_loc, j);
+                        });
+              });
+        });
+  }
+}
+
+// Emits code to process up to
+// (tile_size_x/num_threads_x * tile_size_y/num_threads_y) elements in a tile,
+// given `emit_elem_function` is the function to emit code to process one
+// element, `y` and `x` are the intra-tile coordinates for the first element
+// to process, and `index` is the index for the origin of the tile. Information
+// about tile_size_x/y and num_threads_x/y are stored in `mapping_scheme`. Emits
+// bounds check to ensure that each processed element is within the boundary
+// defined by `tile_width` and `tile_height`.
+void EmitTiledElementalCodeWithBoundsCheck(
+    const KernelMappingScheme* mapping_scheme,
+    const IrArray::Index& tile_origin_index, const string& loop_name,
+    KernelSupportLibrary* ksl, llvm::IRBuilder<>* builder, llvm::Value* y,
+    llvm::Value* x, llvm::Value* tile_height, llvm::Value* tile_width,
+    const IrEmitterUnnested::EmitElementFunction& emit_elem_function) {
+  int64 tile_size_x = mapping_scheme->GetTileSizeForDimensionX();
+  int64 tile_size_y = mapping_scheme->GetTileSizeForDimensionY();
+  llvm::Type* index_ty = tile_width->getType();
+
+  ksl->If(
+      loop_name + "_full_tile",
+      builder->CreateAnd(
+          builder->CreateICmpEQ(llvm::ConstantInt::get(index_ty, tile_size_x),
+                                tile_width),
+          builder->CreateICmpEQ(llvm::ConstantInt::get(index_ty, tile_size_y),
+                                tile_height)),
+      [&] {
+        EmitFullElementalTile(mapping_scheme, tile_origin_index, loop_name, ksl,
+                              builder, y, x, index_ty, emit_elem_function);
+      },
+      [&] {
+        EmitPartialElementalTile(mapping_scheme, tile_origin_index, loop_name,
+                                 ksl, builder, y, x, tile_height, tile_width,
+                                 index_ty, emit_elem_function);
       });
 }
+}  // namespace
 
-static IrArray::Index GetUnnormalizedIndex(
-    const IrArray::Index& normalized_shape_index,
-    const Shape& unnormalized_shape, llvm::IRBuilder<>* b_,
-    absl::Span<const int64_t> dims_in_elems) {
-  CHECK_EQ(normalized_shape_index.size(), 3);
-  // If the normalization only add a new dimensions of size 1,
-  // generate simpler indexing. LLVM doesn't always simplify the more
-  // complicated indexing and this prevents it from vectorizing some
-  // cases. We do this only for major_to_minor memory layout.
-  if (unnormalized_shape.rank() == 2 && unnormalized_shape.has_layout() &&
-      unnormalized_shape.dimensions()[0] == normalized_shape_index.dims()[1] &&
-      unnormalized_shape.dimensions()[1] == normalized_shape_index.dims()[2] &&
-      unnormalized_shape.layout().minor_to_major(1) == 0) {
-    CHECK_EQ(normalized_shape_index.dims()[0], 1);
-    auto multidim = normalized_shape_index.multidim();
-    return IrArray::Index({multidim[1], multidim[2]}, unnormalized_shape,
-                          normalized_shape_index.GetType());
+// Emits code to process a tensor element in a tile for the given kCopy HLO that
+// performs a 0-2-1 transpose.
+//
+// index: The index for the first output element in the normalized tensor. The
+//   normalized tensor is the resulting tensor after collapsing contiguous
+//   dimensions that play the same role in the transpose.
+// y_loc: The y coordinate within a tile.
+// x_loc: The x coordinate within a tile.
+// kernel_info: Other information to support the kernel code generation.
+void IrEmitterUnnested::EmitTileElementForCopy(
+    HloInstruction* hlo, const llvm_ir::IrArray::Index& index,
+    const KernelCodegenInfo* kernel_info, llvm::Value* y_loc,
+    llvm::Value* x_loc, int64 /*x_iter_num*/,
+    absl::Span<llvm::Value* const> param_shmem_buffers) {
+  // TODO(jlebar): Add AA metadata to this load.
+  llvm::Instruction* load_from_shmem_buffer =
+      Load(GEP(param_shmem_buffers[0], {b_.getInt64(0), x_loc, y_loc}),
+           "output_element");
+  llvm_ir::IrArray output_array = GetIrArray(*hlo, *hlo);
+  Shape output_reduced_shape = ShapeUtil::MakeShapeWithDescendingLayout(
+      hlo->shape().element_type(),
+      kernel_info->GetKernelMappingScheme()->GetDimensionsInElements());
+  // When the output_reduced_shape is a 0-2-1 transpose of the input shape,
+  // the 0-2-1 transpose is achieved through EmitWriteArrayElement.
+  output_array.CastToShape(output_reduced_shape, &b_)
+      .EmitWriteArrayElement(index, load_from_shmem_buffer, &b_);
+}
+
+// Emits code to process a tensor element in a tile for the given kLoop fusion
+// HLO containing parameters that are 0-2-1 transpose of its outputs.
+//
+// index: The index for the first output element in the normalized tensor, that
+//   is the resulting tensor after collapsing contiguous dimensions that play
+//   the same role in the transpose.
+// kernel_info: Other information to support the kernel code generation.
+// y_loc: The y coordinate within a tile.
+// x_loc: The x coordinate within a tile.
+void IrEmitterUnnested::EmitTileElementForFusion(
+    HloInstruction* hlo, const llvm_ir::IrArray::Index& index,
+    const KernelCodegenInfo* kernel_info, llvm::Value* y_loc,
+    llvm::Value* x_loc, int64 /*x_iter_num*/,
+    absl::Span<llvm::Value* const> param_shmem_buffers) {
+  std::vector<IrArray> output_arrays = ConstructIrArrayForOutputs(*hlo);
+  GpuElementalIrEmitter elem_emitter(hlo_module_config_, module_, &b_,
+                                     GetNestedComputer());
+  FusedIrEmitter fused_emitter(GetGeneratorForOperandIrArrays(hlo),
+                               &elem_emitter, x_loc, y_loc,
+                               param_shmem_buffers);
+
+  TF_CHECK_OK(hlo->fused_expression_root()->Accept(&fused_emitter));
+  IrArray::Index untiled_index =
+      kernel_info->GetKernelMappingScheme()->GetUnnormalizedIndex(
+          index, output_arrays[0].GetShape());
+  const llvm_ir::ElementGenerator& output_generator =
+      fused_emitter.GetRootGenerator();
+  llvm::Value* output_value = output_generator(untiled_index).ValueOrDie();
+  if (hlo->IsMultiOutputFusion()) {
+    DCHECK(output_value->getType()->isStructTy());
+    DCHECK_EQ(output_value->getType()->getStructNumElements(),
+              output_arrays.size());
+    for (int64 i = 0; i < output_arrays.size(); ++i) {
+      output_arrays[i].EmitWriteArrayElement(
+          untiled_index, ExtractValue(output_value, i), &b_);
+    }
+  } else {
+    output_arrays[0].EmitWriteArrayElement(untiled_index, output_value, &b_);
   }
-  if (unnormalized_shape.rank() == 2 && unnormalized_shape.has_layout() &&
-      unnormalized_shape.dimensions()[0] == normalized_shape_index.dims()[2] &&
-      unnormalized_shape.dimensions()[1] == normalized_shape_index.dims()[1] &&
-      unnormalized_shape.layout().minor_to_major(1) == 1) {
-    CHECK_EQ(normalized_shape_index.dims()[0], 1);
-    auto multidim = normalized_shape_index.multidim();
-    return IrArray::Index({multidim[2], multidim[1]}, unnormalized_shape,
-                          normalized_shape_index.GetType());
+}
+
+// Information to support the code generation for a tiled reduction kernel.
+using AddressVector = InlinedVector<llvm::AllocaInst*, 1>;
+class ReductionCodegenInfo : public IrEmitterUnnested::KernelCodegenInfo {
+ public:
+  explicit ReductionCodegenInfo(llvm_ir::KernelMappingScheme* mapping_scheme,
+                                bool is_row_reduction)
+      : KernelCodegenInfo(mapping_scheme),
+        current_output_linear_index_address_(nullptr),
+        current_output_inbound_address_(nullptr),
+        is_row_reduction_(is_row_reduction) {}
+
+  void SetCurrentOutputLinearIndexAddress(llvm::AllocaInst* a) {
+    current_output_linear_index_address_ = a;
   }
-  llvm::Value* linear = normalized_shape_index.Linearize(dims_in_elems, b_);
-  return IrArray::Index(linear, unnormalized_shape, b_);
-}
-
-static int GetNumOutputs(const Shape& shape) {
-  if (shape.IsTuple()) {
-    return shape.tuple_shapes_size();
+  // Returns the address of the memory that stores the linear index of the
+  // current output. Since we are processing reduction to contiguous physical
+  // dimensions, this linear index is the linear index of the 1D output array.
+  llvm::AllocaInst* GetCurrentOutputLinearIndexAddress() const {
+    return current_output_linear_index_address_;
   }
-  return 1;
+
+  void SetCurrentOutputInboundAddress(llvm::AllocaInst* a) {
+    current_output_inbound_address_ = a;
+  }
+
+  llvm::AllocaInst* GetCurrentOutputInboundAddress() const {
+    return current_output_inbound_address_;
+  }
+
+  AddressVector* GetMutablePartialResultAddresses() {
+    return &partial_result_addresses_;
+  }
+  absl::Span<llvm::AllocaInst* const> GetPartialResultAddresses() const {
+    return partial_result_addresses_;
+  }
+
+  AddressVector* GetMutableReductionInputAddresses() {
+    return &reduction_input_addresses_;
+  }
+  absl::Span<llvm::AllocaInst* const> GetReductionInputAddresses() const {
+    return reduction_input_addresses_;
+  }
+
+  InlinedVector<HloComputation*, 1>* GetMutableReducers() { return &reducers_; }
+  const InlinedVector<HloComputation*, 1>& GetReducers() const {
+    return reducers_;
+  }
+  int GetNumberOfReduces() const { return reducers_.size(); }
+
+  InlinedVector<ShapeIndex, 1>* GetMutableReductionOutputShapeIndices() {
+    return &reduction_output_shape_indices_;
+  }
+  absl::Span<const ShapeIndex> GetReductionOutputShapeIndices() const {
+    return reduction_output_shape_indices_;
+  }
+
+  bool IsRowReduction() const { return is_row_reduction_; }
+
+  // Return the dimension that is being reduced between DimX and DimY.
+  int GetReducedDimensionEnum() const {
+    return IsRowReduction() ? llvm_ir::KernelMappingScheme::DimX
+                            : llvm_ir::KernelMappingScheme::DimY;
+  }
+
+  // Given the IrArray index of a reduction input, return the linear address of
+  // the reduction output as if the reduction were going the keep the input
+  // shape with the dimensions being reduced moved.
+  llvm::Value* GetUntransposedOutputLinearAddress(
+      llvm::IRBuilder<>* b, const llvm_ir::IrArray::Index& index) const {
+    if (IsRowReduction()) {
+      return index[llvm_ir::KernelMappingScheme::DimY];
+    }
+    absl::Span<const int64> dims_in_elem =
+        GetKernelMappingScheme()->GetDimensionsInElements();
+    llvm::Value* x_dim_size = index.GetConstantWithIndexType(
+        dims_in_elem[llvm_ir::KernelMappingScheme::DimX]);
+    llvm::Value* x_block_offset =
+        b->CreateMul(index[llvm_ir::KernelMappingScheme::DimZ], x_dim_size);
+    return b->CreateAdd(x_block_offset,
+                        index[llvm_ir::KernelMappingScheme::DimX]);
+  }
+
+  int GetNumberOfPartialResults() const {
+    if (IsRowReduction()) {
+      return 1;
+    }
+    int64 num_thread = mapping_scheme_->GetNumberOfThreadsForDimensionX();
+    int64 tile_size = mapping_scheme_->GetTileSizeForDimensionX();
+    CHECK_EQ(tile_size % num_thread, 0);
+    return tile_size / num_thread;
+  }
+
+  int GetPartialResultIndex(int64 x_iter_num) const {
+    if (IsRowReduction()) {
+      return 0;
+    }
+    return x_iter_num;
+  }
+
+ private:
+  AddressVector partial_result_addresses_;
+  AddressVector reduction_input_addresses_;
+  InlinedVector<HloComputation*, 1> reducers_;
+  InlinedVector<ShapeIndex, 1> reduction_output_shape_indices_;
+  // The address of the memory that stores the linear index of the current
+  // output, assuming that the output doesn't change the layout of the kept
+  // elements in the reduction input.
+  llvm::AllocaInst* current_output_linear_index_address_;
+  llvm::AllocaInst* current_output_inbound_address_;
+  bool is_row_reduction_;
+};
+
+void IrEmitterUnnested::EmitPrologueForOneReduction(
+    HloInstruction* unnested_hlo, HloInstruction* reduce_inst, int reduce_idx,
+    KernelCodegenInfo* kernel_info, GpuElementalIrEmitter* elemental_emitter,
+    ShapeIndex output_shape_index) {
+  auto reduction_info = static_cast<ReductionCodegenInfo*>(kernel_info);
+
+  InlinedVector<HloComputation*, 1>* reducers =
+      reduction_info->GetMutableReducers();
+  CHECK(IsReductionFromOrToContiguousDimensions(*reduce_inst));
+  reducers->push_back(reduce_inst->to_apply());
+
+  InlinedVector<ShapeIndex, 1>* reduction_output_shape_indices =
+      reduction_info->GetMutableReductionOutputShapeIndices();
+  reduction_output_shape_indices->push_back(std::move(output_shape_index));
+
+  AddressVector* reduction_input_addresses =
+      reduction_info->GetMutableReductionInputAddresses();
+  llvm::Type* element_type = llvm_ir::PrimitiveTypeToIrType(
+      reduce_inst->shape().element_type(), ir_emitter_context_->llvm_module());
+  llvm::AllocaInst* reduction_input_address = Alloca(element_type);
+  reduction_input_addresses->push_back(reduction_input_address);
+
+  int num_partial_results = reduction_info->GetNumberOfPartialResults();
+  AddressVector* partial_result_addresses =
+      reduction_info->GetMutablePartialResultAddresses();
+  llvm::AllocaInst* partial_result_address =
+      Alloca(element_type, /*ArraySize=*/b_.getInt32(num_partial_results),
+             "partial_reduction_result." + llvm::Twine(reduce_idx));
+  partial_result_addresses->push_back(partial_result_address);
+
+  // Initialize the partial result with the initial value of the reduction.
+  llvm::Value* init_ir_value;
+  if (unnested_hlo->opcode() == HloOpcode::kFusion) {
+    HloInstruction* init_value_operand = reduce_inst->mutable_operand(1);
+    FusedIrEmitter fused_emitter(GetGeneratorForOperandIrArrays(unnested_hlo),
+                                 elemental_emitter);
+
+    TF_CHECK_OK(init_value_operand->Accept(&fused_emitter));
+    init_ir_value =
+        fused_emitter
+            .GetGenerator(init_value_operand)(IrArray::Index(b_.getInt32Ty()))
+            .ValueOrDie();
+  } else {
+    const HloInstruction* init_value = unnested_hlo->operand(1);
+    init_ir_value =
+        GetIrArray(*init_value, *unnested_hlo)
+            .EmitReadArrayElement(IrArray::Index(b_.getInt32Ty()), &b_);
+  }
+
+  for (int i = 0; i < num_partial_results; ++i) {
+    Store(init_ir_value, InBoundsGEP(partial_result_address, {b_.getInt32(i)}));
+  }
 }
 
-static bool IsSmallXColumnReductionTiling(const TilingScheme& tiling_scheme) {
-  int64_t num_threads_x = tiling_scheme.GetNumThreadsFor(kDimX);
-  int64_t num_threads_y = tiling_scheme.GetNumThreadsFor(kDimY);
-  return tiling_scheme.GetTileSizeFor(kDimX) == 1 &&
-         ((num_threads_x == 16 && num_threads_y == 64) ||
-          (num_threads_x == 8 && num_threads_y == 128) ||
-          (num_threads_x == 4 && num_threads_y == 256));
+void IrEmitterUnnested::EmitPrologueForReduction(
+    HloInstruction* unnested_hlo, KernelCodegenInfo* kernel_info,
+    absl::Span<HloInstruction* const> output_instructions) {
+  VLOG(10) << "Emit prologue for reduction " << unnested_hlo->ToString();
+  // Find the unnested kReduce or the tuple that contains a list of kReduce.
+  HloInstruction* reduce_or_tuple = unnested_hlo->opcode() == HloOpcode::kFusion
+                                        ? unnested_hlo->fused_expression_root()
+                                        : unnested_hlo;
+  auto reduction_info = static_cast<ReductionCodegenInfo*>(kernel_info);
+  GpuElementalIrEmitter elemental_emitter(hlo_module_config_,
+                                          ir_emitter_context_->llvm_module(),
+                                          &b_, GetNestedComputer());
+  const HloInstruction* first_reduce = nullptr;
+  for (int i = 0, e = output_instructions.size(); i != e; ++i) {
+    if (!IsReductionFromOrToContiguousDimensions(*output_instructions[i])) {
+      continue;
+    }
+    HloInstruction* reduce_inst = output_instructions[i];
+    if (first_reduce == nullptr) {
+      first_reduce = reduce_inst;
+    } else {
+      CHECK(first_reduce->dimensions() == reduce_inst->dimensions());
+    }
+    ShapeIndex output_shape_index;
+    if (reduce_or_tuple->opcode() == HloOpcode::kTuple) {
+      output_shape_index = {i};
+    }
+
+    EmitPrologueForOneReduction(unnested_hlo, reduce_inst, i, kernel_info,
+                                &elemental_emitter,
+                                std::move(output_shape_index));
+  }
+
+  int num_partial_results = reduction_info->GetNumberOfPartialResults();
+
+  // Allocate stack storage to store the linear indices for the current output,
+  // and record the address of the storage.
+  reduction_info->SetCurrentOutputLinearIndexAddress(
+      Alloca(reduction_info->GetIndexType(),
+             /*ArraySize=*/b_.getInt32(num_partial_results),
+             "current_output_linear_index_address"));
+
+  if (!reduction_info->IsRowReduction()) {
+    llvm::Type* bool_ty = b_.getInt1Ty();
+    llvm::AllocaInst* output_inbound_addr = Alloca(bool_ty);
+    Store(llvm::ConstantInt::get(bool_ty, 0), output_inbound_addr);
+    reduction_info->SetCurrentOutputInboundAddress(output_inbound_addr);
+  }
 }
 
-static bool IsSequentialSmallRowReductionTiling(
-    const TilingScheme& tiling_scheme) {
-  int64_t reduced_dim = tiling_scheme.GetDimsInElems()[kDimX];
-  return (reduced_dim == 4 || reduced_dim == 8) &&
-         tiling_scheme.GetDimsInElems()[kDimY] >= 1024 &&
-         tiling_scheme.GetTileSizeFor(kDimX) == reduced_dim &&
-         tiling_scheme.GetTileSizeFor(kDimY) == 1 &&
-         tiling_scheme.GetNumThreadsFor(kDimX) == 1 &&
-         tiling_scheme.GetNumThreadsFor(kDimY) == 1;
-}
-
-ReductionCodegenState IrEmitterUnnested::GenerateReductionCodegenState(
-    mlir::lmhlo::FusionOp fusion, const ReductionCodegenInfo& reduction_info,
-    absl::Span<const HloReduceInstruction* const> reduce_instr_index_group,
-    FusedIrEmitter& fused_emitter) {
-  ReductionCodegenState reduction_codegen_state(reduction_info);
-  VLOG(10) << "Emit prologue for reduction: " << llvm_ir::DumpToString(fusion);
-
-  for (const HloReduceInstruction* reduce_hlo : reduce_instr_index_group) {
-    int num_partial_results = reduction_codegen_state.GetNumPartialResults();
-    for (int op_result_idx = 0;
-         op_result_idx < GetNumOutputs(reduce_hlo->shape()); op_result_idx++) {
-      Shape result_shape = reduce_hlo->shape().IsTuple()
-                               ? reduce_hlo->shape().tuple_shapes(op_result_idx)
-                               : reduce_hlo->shape();
-
+void IrEmitterUnnested::EmitFullWarpShuffleDownLoopForAllReduces(
+    absl::Span<HloComputation* const> reducers,
+    absl::Span<llvm::AllocaInst* const> partial_result_addresses) {
+  for (int distance = 16; distance >= 1; distance /= 2) {
+    for (int i = 0; i != reducers.size(); ++i) {
       llvm::Type* element_type =
-          llvm_ir::PrimitiveTypeToIrType(result_shape.element_type(), module_);
-      llvm::AllocaInst* reduction_input_address =
-          llvm_ir::EmitAllocaAtFunctionEntry(element_type,
-                                             "reduction_input_address", &b_);
-
-      llvm::AllocaInst* partial_result_address =
-          llvm_ir::EmitAllocaAtFunctionEntryWithCount(
-              element_type, /*element_count=*/b_.getInt32(num_partial_results),
-              "partial_reduction_result", &b_);
-
-      const HloInstruction* init_value =
-          reduce_hlo->init_values()[op_result_idx];
-
-      // Initialize the partial result with the initial value of the reduction.
-      llvm::Value* init_ir_value = (*fused_emitter.GetGenerator(*init_value))(
-                                       IrArray::Index(b_.getInt32Ty()))
-                                       .value();
-      if (init_ir_value->getType()->isVectorTy()) {
-        init_ir_value = b_.CreateExtractElement(init_ir_value, b_.getInt32(0));
-      }
-
-      for (int i = 0; i < num_partial_results; ++i) {
-        b_.CreateStore(init_ir_value,
-                       InBoundsGEP(partial_result_address->getAllocatedType(),
-                                   partial_result_address, {b_.getInt32(i)}));
-      }
-
-      const TilingScheme& tiling_scheme =
-          reduction_codegen_state.GetTilingScheme();
-      int64_t num_threads_x = tiling_scheme.GetNumThreadsFor(kDimX);
-      llvm::GlobalVariable* shared_cache = [&]() -> llvm::GlobalVariable* {
-        if (reduction_codegen_state.IsRowReduction()) {
-          // Multi-row reductions do not use shared memory.
-          if (RowReductionGetRowsPerWarp(tiling_scheme.GetDimsInElems()[2]) >
-              1) {
-            return nullptr;
-          }
-          // Allocate __shared__
-          // cache[num_partial_results][num_warps][scaling_factor].
-          CHECK_EQ(tiling_scheme.GetNumThreadsPerBlock() % WarpSize(), 0);
-          int num_warps = tiling_scheme.GetNumThreadsPerBlock() / WarpSize();
-          return AllocateShared(tiling_scheme, element_type,
-                                {num_partial_results, num_warps},
-                                "shared_cache");
-        } else {
-          if (IsSmallXColumnReductionTiling(tiling_scheme)) {
-            return AllocateShared(tiling_scheme, element_type,
-                                  {num_partial_results,
-                                   tiling_scheme.GetNumThreadsFor(kDimY),
-                                   num_threads_x + 1},
-                                  "shared_cache");
-          }
-          // Allocate __shared__
-          // cache[num_partial_results][num_threads][num_threads + 1], where
-          // num_threads == num_threads_x == num_threads_y.  The "+1" is used to
-          // avoid bank conflicts.
-          CHECK_EQ(num_threads_x, tiling_scheme.GetNumThreadsFor(kDimY));
-          return AllocateShared(
-              tiling_scheme, element_type,
-              {num_partial_results, num_threads_x, num_threads_x + 1},
-              "shared_cache");
-        }
-      }();
-
-      llvm_ir::ElementGenerator input_gen =
-          *fused_emitter.GetGenerator(*reduce_hlo->inputs()[op_result_idx]);
-      reduction_codegen_state.SetCalculationStateFor(
-          {shared_cache, init_ir_value, partial_result_address,
-           reduction_input_address, input_gen},
-          reduce_hlo, op_result_idx);
-    }
-  }
-
-  return reduction_codegen_state;
-}
-
-
-
-void IrEmitterUnnested::EmitFullWarpShuffleDownLoopForReduce(
-    const HloComputation* reducer,
-    absl::Span<TypedPointer const> partial_result_addresses,
-    int threads_per_block, int num_results_per_warp) {
-  // This only works when the block size is a multiple of 32 threads.
-
-  // We check this here as a mistake in the number of threads per
-  // block is very hard to detect.
-  CHECK_EQ(threads_per_block % 32, 0);
-  CHECK_EQ(WarpSize() % num_results_per_warp, 0);
-
-  for (int distance = 32 / num_results_per_warp; distance >= 1; distance /= 2) {
-    absl::InlinedVector<llvm::Value*, 2> reduction_params;
-
-    for (auto acc : partial_result_addresses) {
-      reduction_params.push_back(acc.first);
-    }
-
-    for (auto [partial_result_address, element_type] :
-         partial_result_addresses) {
+          partial_result_addresses[i]->getType()->getElementType();
       int bit_width = llvm_ir::GetSizeInBits(element_type);
-      llvm::Value* result_from_other_lane = llvm_ir::EmitAllocaAtFunctionEntry(
-          element_type, "result_from_other_lane", &b_);
-
-      reduction_params.push_back(result_from_other_lane);
-
+      llvm::Value* result_from_other_lane = Alloca(
+          element_type, nullptr, "result_from_other_lane" + llvm::Twine(i));
       // Bitcast cannot be applied to aggregate types (even packed ones), so
       // we bitcast addresses of load/store to intN* of the same bit-width.
       llvm::Type* shuffled_value_type =
           element_type->isStructTy() ? b_.getIntNTy(bit_width) : element_type;
       auto convert_pointer_for_shuffle = [&](llvm::Value* ptr) {
-        return b_.CreatePointerBitCastOrAddrSpaceCast(
-            ptr, shuffled_value_type->getPointerTo());
+        return BitCast(ptr, shuffled_value_type->getPointerTo());
       };
-
       llvm::Value* partial_result =
-          b_.CreateLoad(shuffled_value_type,
-                        convert_pointer_for_shuffle(partial_result_address),
-                        "partial_reduction_result");
-      b_.CreateStore(
-          EmitFullWarpShuffleDown(partial_result, b_.getInt32(distance), &b_),
-          convert_pointer_for_shuffle(result_from_other_lane));
-    }
-
-    StatusOr<std::vector<llvm::Value*>> returned_scalars =
-        ComputeNestedElementFromAddrs(*reducer, reduction_params);
-    TF_CHECK_OK(returned_scalars.status());
-
-    for (int i = 0; i < returned_scalars->size(); i++) {
-      b_.CreateStore(/*Val=*/returned_scalars->at(i),
-                     /*Ptr=*/partial_result_addresses[i].first);
+          Load(convert_pointer_for_shuffle(partial_result_addresses[i]),
+               "partial_reduction_result");
+      Store(EmitFullWarpShuffleDown(partial_result, b_.getInt32(distance), &b_),
+            convert_pointer_for_shuffle(result_from_other_lane));
+      TF_CHECK_OK(EmitCallToNestedComputation(
+          *reducers[i], {partial_result_addresses[i], result_from_other_lane},
+          partial_result_addresses[i]));
     }
   }
 }
 
-llvm::Value* IrEmitterUnnested::GetOutputAddressForReduction(
-    int partial_result_idx, llvm::Type* index_ty,
-    const ReductionCodegenState& reduction_codegen_state,
-    const TilingKernelInfo& tiling_kernel_info,
-    const IrEmitterUnnested::ReductionOutputMap& output_arrays,
-    const HloReduceInstruction* reduction, int output_idx) {
-  auto constant = [&](uint64_t c) -> llvm::Constant* {
-    return llvm::ConstantInt::get(index_ty, c);
-  };
+void IrEmitterUnnested::EmitEpilogueForReduction(
+    HloInstruction* unnested_hlo, KernelCodegenInfo* kernel_info,
+    absl::Span<const HloInstruction* const> reduce_instructions) {
+  auto reduction_info = static_cast<ReductionCodegenInfo*>(kernel_info);
+  int num_reduces = reduction_info->GetNumberOfReduces();
+  absl::Span<llvm::AllocaInst* const> partial_result_addresses =
+      reduction_info->GetPartialResultAddresses();
+  const InlinedVector<HloComputation*, 1>& reducers =
+      reduction_info->GetReducers();
+  absl::Span<const ShapeIndex> reduction_output_shape_indices =
+      reduction_info->GetReductionOutputShapeIndices();
 
-  const TilingScheme& tiling_scheme = reduction_codegen_state.GetTilingScheme();
-  const ThreadIdInfo& thread_id_info = tiling_kernel_info.thread_id_info;
-
-  IrArray::Index start_offset = [&] {
-    llvm::Value* x_loc = thread_id_info.thread_id_x;
-    llvm::Value* y_loc = thread_id_info.thread_id_y;
-    if (!reduction_codegen_state.IsRowReduction()) {
-      std::swap(x_loc, y_loc);
-    }
-    llvm::Value* start_offset_x =
-        GetStartOffsetX(tiling_scheme, x_loc, index_ty, &b_);
-    return tiling_kernel_info.tile_origin.AddOffsetToDim(y_loc, kDimY, &b_)
-        .AddOffsetToDim(start_offset_x, kDimX, &b_);
-  }();
-
-  const IrArray& output_array = output_arrays.at(reduction)[output_idx];
-  const Shape& operand_shape = reduction->inputs()[output_idx]->shape();
-  Shape reduction_kept_element_shape =
-      ShapeUtil::DeleteDimensions(reduction->dimensions(), operand_shape);
-
-  // Given the IrArray index of a reduction input, returns the linear address of
-  // the reduction output as if the reduction were going to keep the input shape
-  // with the dimensions being reduced moved.
-  llvm::Value* untransposed_output_linear_address = [&] {
-    const llvm_ir::IrArray::Index index =
-        start_offset.AddOffsetToDim(constant(partial_result_idx), kDimX, &b_);
-    if (reduction_codegen_state.IsRowReduction()) {
-      // For row-reduction, y-coordinate determines which row we write into.
-      return index[kDimY];
-    }
-    // For column reduction, we get the transposed address.
-    absl::Span<const int64_t> dims_in_elem = tiling_scheme.GetDimsInElems();
-    llvm::Value* x_dim_size =
-        index.GetConstantWithIndexType(dims_in_elem[kDimX]);
-    llvm::Value* x_block_offset = b_.CreateMul(index[kDimZ], x_dim_size);
-    return b_.CreateAdd(x_block_offset, index[kDimX]);
-  }();
-
-  // A reduction is allowed to transpose its output.  For example, suppose
-  // we are reducing the second dimension of f32[10,20,30]{3,2,1}.  We are
-  // allowed to produce as output either f32[10,30]{1,0} (no transpose) or
-  // f32[10,30]{0,1} (transposing the two output dims).
-  //
-  // At this point in the function we have a "partial sum" of input elements
-  // (stored in partial_result_addresses), and we need to accumulate it into
-  // the correct output element.
-  IrArray::Index element_index(
-      /*linear=*/untransposed_output_linear_address,
-      reduction_kept_element_shape, &b_);
-  IrArray::Index output_index(element_index.multidim(), output_array.GetShape(),
-                              element_index.GetType());
-
-  return output_array.EmitArrayElementAddress(output_index, &b_,
-                                              "output_element_address");
-}
-
-llvm::Value* IrEmitterUnnested::EmitBlockId(int32_t num_blocks,
-                                            llvm::Type* index_ty) {
-  llvm::Value* block_id = gpu::EmitCallToTargetIntrinsic(
-      gpu::TargetIntrinsicID::kBlockIdx, {}, {}, &b_);
-  if (num_blocks != 0) {
-    llvm_ir::AddRangeMetadata(0, num_blocks,
-                              llvm::cast<llvm::Instruction>(block_id));
+  if (reduction_info->IsRowReduction()) {
+    EmitFullWarpShuffleDownLoopForAllReduces(reducers,
+                                             partial_result_addresses);
+    llvm::Value* lane_id = reduction_info->GetLaneId();
+    llvm_ir::LlvmIfData if_lane_id_is_zero_data = llvm_ir::EmitIfThenElse(
+        ICmpEQ(lane_id, llvm::ConstantInt::get(lane_id->getType(), 0)),
+        "lane_id_is_zero", &b_);
+    llvm_ir::SetToFirstInsertPoint(if_lane_id_is_zero_data.true_block, &b_);
+  } else {
+    llvm::Value* output_inbound_addr =
+        reduction_info->GetCurrentOutputInboundAddress();
+    llvm::Value* output_inbound = Load(output_inbound_addr);
+    llvm_ir::LlvmIfData if_output_inbound_data = llvm_ir::EmitIfThenElse(
+        ICmpEQ(output_inbound,
+               llvm::ConstantInt::get(output_inbound->getType(), 1)),
+        "output_inbound", &b_);
+    llvm_ir::SetToFirstInsertPoint(if_output_inbound_data.true_block, &b_);
   }
-  llvm::Value* linear_block_id =
-      b_.CreateIntCast(block_id, index_ty, /*isSigned=*/true, "block.id.x");
-  return linear_block_id;
-}
 
-void IrEmitterUnnested::EmitPrintfWithThreadId(
-    absl::string_view fmt, absl::Span<llvm::Value* const> arguments,
-    std::optional<int64_t> thread_id_filter,
-    std::optional<int64_t> block_id_filter) {
-  llvm::Value* thread_id = EmitThreadId(
-      /*threads_per_block=*/1024, b_.getInt32Ty());
-  llvm::Value* block_id = EmitBlockId(0, b_.getInt32Ty());
-  std::vector<llvm::Value*> updated_arguments = {thread_id, block_id};
-  updated_arguments.insert(updated_arguments.end(), arguments.begin(),
-                           arguments.end());
-  llvm::Value* constraint = b_.getTrue();
-  if (thread_id_filter) {
-    constraint = b_.CreateAnd(
-        constraint, b_.CreateICmpEQ(thread_id, b_.getInt32(*thread_id_filter)));
-  }
-  if (block_id_filter) {
-    constraint = b_.CreateAnd(
-        constraint, b_.CreateICmpEQ(block_id, b_.getInt32(*block_id_filter)));
-  }
-  KernelSupportLibrary ksl(&b_, llvm_ir::UnrollMode::kDefaultUnroll);
-  ksl.If(constraint, [&] {
-    xla::gpu::EmitPrintf(absl::StrCat("[TID=%d,BID=%d] ", fmt, "\n"),
-                         updated_arguments, &b_);
-  });
-}
+  int num_partial_results = reduction_info->GetNumberOfPartialResults();
 
-void IrEmitterUnnested::EmitPrintfForIndex(
-    absl::string_view fmt, const llvm_ir::IrArray::Index& index,
-    std::optional<int64_t> thread_id_filter,
-    std::optional<int64_t> block_id_filter) {
-  EmitPrintfWithThreadId(
-      absl::StrCat(fmt, " : ",
-                   absl::StrJoin(index.multidim(), ", ",
-                                 [&](std::string* out, llvm::Value* v) {
-                                   absl::StrAppend(out, "%d");
-                                 })),
-      index.multidim(), thread_id_filter, block_id_filter);
-}
-
-llvm::Value* IrEmitterUnnested::CastSharedToGlobal(llvm::Value* input,
-                                                   llvm::Type* element_type,
-                                                   llvm::Twine name) {
-  return b_.CreateAddrSpaceCast(input,
-                                llvm::PointerType::get(element_type,
-                                                       /*AddressSpace=*/0),
-                                name);
-}
-
-void IrEmitterUnnested::WriteReductionOutput(
-    llvm::Type* index_ty, const ReductionCodegenState& reduction_codegen_state,
-    const TilingKernelInfo& tiling_kernel_info,
-    const ReductionOutputMap& output_arrays,
-    const HloReduceInstruction* reduction, int partial_result_idx,
-    const absl::Span<TypedPointer const> values) {
-  const HloComputation* reducer = reduction->to_apply();
-  for (const auto& [oidx, typed_ptr] : llvm::enumerate(values)) {
-    auto [output_ptr, type] = typed_ptr;
-    llvm::Value* output_address = GetOutputAddressForReduction(
-        partial_result_idx, index_ty, reduction_codegen_state,
-        tiling_kernel_info, output_arrays, reduction, oidx);
-    if (reduction_codegen_state.IsRaceFree()) {
-      b_.CreateStore(b_.CreateLoad(type, output_ptr, "output"), output_address);
-    } else {
-      CHECK_EQ(values.size(), 1);
-      TF_CHECK_OK(EmitAtomicOperationForNestedComputation(
-          *reducer, output_address, output_ptr, type));
+  // Emit an atomic operation that accumulates the partial reduction to the
+  // output element. For row reduction, this is only for lane 0 due to the
+  // if-statement emitted above.
+  for (int i = 0; i != num_reduces; ++i) {
+    const HloInstruction* reduce_hlo = reduce_instructions[i];
+    Shape reduction_kept_element_shape = ShapeUtil::FilterDimensions(
+        [&](int64 dim) {
+          return !absl::c_linear_search(reduce_hlo->dimensions(), dim);
+        },
+        reduce_hlo->operand(0)->shape());
+    for (int j = 0; j < num_partial_results; ++j) {
+      // A reduction is allowed to transpose its output.  For example, suppose
+      // we are reducing the second dimension of f32[10,20,30]{3,2,1}.  We are
+      // allowed to produce as output either f32[10,30]{1,0} (no transpose) or
+      // f32[10,30]{0,1} (transposing the two output dims).
+      //
+      // At this point in the function we have a "partial sum" of input elements
+      // (stored in partial_result_addresses), and we need to accumulate it into
+      // the correct output element.
+      //
+      // *reduction_info->GetCurrentOutputLinearIndexAddress() stores the linear
+      // index in the output into which we would need to accumulate *if the
+      // output layout matched the input layout*. This is why we use
+      // `reduction_kept_element_shape` rather than `unnested_hlo->shape()` when
+      // computing `element_index` below.
+      auto output_array = GetIrArray(*unnested_hlo, *unnested_hlo,
+                                     reduction_output_shape_indices[i]);
+      IrArray::Index element_index(
+          /*linear=*/Load(
+              InBoundsGEP(reduction_info->GetCurrentOutputLinearIndexAddress(),
+                          {b_.getInt32(j)}),
+              "untransposed_output_linear_addr"),
+          reduction_kept_element_shape, &b_);
+      IrArray::Index output_index(element_index.multidim(),
+                                  output_array.GetShape(),
+                                  element_index.GetType());
+      llvm::Value* output_address = output_array.EmitArrayElementAddress(
+          output_index, &b_, "output_element_address");
+      // Do not emit atomic operations if each element in the reduction result
+      // is computed by one block, that is the dimension being reduced has only
+      // one block.
+      const llvm_ir::KernelMappingScheme* mapping_scheme =
+          reduction_info->GetKernelMappingScheme();
+      if (mapping_scheme->GetTileBlockSizeForDimension(
+              llvm_ir::KernelMappingScheme::DimZ) == 1 &&
+          mapping_scheme->GetTileBlockSizeForDimension(
+              reduction_info->GetReducedDimensionEnum()) == 1) {
+        TF_CHECK_OK(EmitCallToNestedComputation(
+            *reducers[i],
+            {output_address,
+             InBoundsGEP(partial_result_addresses[i], {b_.getInt32(j)})},
+            output_address));
+      } else {
+        TF_CHECK_OK(EmitAtomicOperationForNestedComputation(
+            *reducers[i], output_address,
+            InBoundsGEP(partial_result_addresses[i], {b_.getInt32(j)})));
+      }
     }
   }
 }
 
-void IrEmitterUnnested::EmitReductionOutputForRowReduction(
-    const TilingKernelInfo& tiling_kernel_info,
-    const ReductionCodegenState& reduction_codegen_state, llvm::Type* index_ty,
-    const ReductionOutputMap& output_arrays,
-    const HloReduceInstruction* reduction, int partial_result_idx) {
-  const HloComputation* reducer = reduction->to_apply();
-  const auto& thread_id_info = tiling_kernel_info.thread_id_info;
-  auto constant = [&](uint64_t c) -> llvm::Constant* {
-    return llvm::ConstantInt::get(index_ty, c);
-  };
-  auto is_zero = [&](llvm::Value* value) {
-    return b_.CreateICmpEQ(value, constant(0));
-  };
+void IrEmitterUnnested::EmitTileElementForReduction(
+    HloInstruction* unnested_hlo, const Shape& reduction_operand_shape,
+    absl::Span<HloInstruction* const> output_instructions,
+    const llvm_ir::IrArray::Index& index, const KernelCodegenInfo* kernel_info,
+    int64 x_iter_num) {
+  VLOG(10) << "Emit tile element for reduce " << unnested_hlo->ToString();
+  HloInstruction* reduce_or_tuple = unnested_hlo->opcode() == HloOpcode::kFusion
+                                        ? unnested_hlo->fused_expression_root()
+                                        : unnested_hlo;
+  // Record the untransposed output linear address for the reduction.
+  auto reduction_info = dynamic_cast<const ReductionCodegenInfo*>(kernel_info);
+  int partial_result_index = reduction_info->IsRowReduction() ? 0 : x_iter_num;
+  Store(reduction_info->GetUntransposedOutputLinearAddress(&b_, index),
+        InBoundsGEP(reduction_info->GetCurrentOutputLinearIndexAddress(),
+                    {b_.getInt32(partial_result_index)}));
 
-  int num_outputs = reducer->num_parameters() / 2;
-  const TilingScheme& tiling_scheme = reduction_codegen_state.GetTilingScheme();
-  absl::InlinedVector<TypedPointer, 2> current_outputs;
-  for (int output_idx = 0; output_idx < num_outputs; output_idx++) {
-    const ReductionCodegenState::ReductionCalculationState& state =
-        reduction_codegen_state.GetCalculationStateFor(reduction, output_idx);
-    current_outputs.push_back(
-        {InBoundsGEP(state.partial_result_address->getAllocatedType(),
-                     state.partial_result_address,
-                     {constant(partial_result_idx)}, "current_output"),
-         state.partial_result_address->getAllocatedType()});
+  if (!reduction_info->IsRowReduction()) {
+    llvm::Type* bool_ty = b_.getInt1Ty();
+    llvm::AllocaInst* output_inbound_addr =
+        reduction_info->GetCurrentOutputInboundAddress();
+    Store(llvm::ConstantInt::get(bool_ty, 1), output_inbound_addr);
   }
 
-  if (IsSequentialSmallRowReductionTiling(tiling_scheme)) {
-    WriteReductionOutput(index_ty, reduction_codegen_state, tiling_kernel_info,
-                         output_arrays, reduction, partial_result_idx,
-                         current_outputs);
-    return;
-  }
+  InlinedVector<llvm_ir::ElementGenerator, 1> input_gens;
+  std::vector<std::pair<llvm_ir::ElementGenerator, ShapeIndex>>
+      extra_output_gens;
+  GpuElementalIrEmitter elem_emitter(hlo_module_config_, module_, &b_,
+                                     GetNestedComputer());
+  FusedIrEmitter fused_emitter(GetGeneratorForOperandIrArrays(unnested_hlo),
+                               &elem_emitter);
+  // Construct the ElementGenerator for each reduction and extra output in the
+  // the group of output instructions.
+  if (unnested_hlo->opcode() == HloOpcode::kFusion) {
+    TF_CHECK_OK(unnested_hlo->fused_expression_root()->Accept(&fused_emitter));
 
-
-  int reduced_dimension_size = tiling_scheme.GetDimsInElems()[2];
-  int num_rows_per_warp = RowReductionGetRowsPerWarp(reduced_dimension_size);
-  EmitFullWarpShuffleDownLoopForReduce(
-      reducer, absl::MakeSpan(current_outputs),
-      tiling_scheme.GetNumThreadsPerBlockPhysical(), num_rows_per_warp);
-
-  KernelSupportLibrary ksl(&b_);
-  llvm::Value* warp_id =
-      b_.CreateUDiv(thread_id_info.thread_id_x, constant(WarpSize()));
-
-  auto emit_write_output = [&](llvm::Value* write_condition,
-                               const absl::Span<TypedPointer const> values) {
-    ksl.If("reduction_write_output", write_condition, [&] {
-      WriteReductionOutput(index_ty, reduction_codegen_state,
-                           tiling_kernel_info, output_arrays, reduction,
-                           partial_result_idx, values);
+    for (int i = 0, e = output_instructions.size(); i != e; ++i) {
+      const HloInstruction* inst = output_instructions[i];
+      ShapeIndex output_shape_index;
+      if (reduce_or_tuple->opcode() == HloOpcode::kTuple) {
+        output_shape_index = {i};
+      }
+      if (IsReductionFromOrToContiguousDimensions(*inst)) {
+        input_gens.push_back(fused_emitter.GetGenerator(inst->operand(0)));
+      } else {
+        extra_output_gens.emplace_back(fused_emitter.GetGenerator(inst),
+                                       std::move(output_shape_index));
+      }
+    }
+  } else {
+    input_gens.push_back([&](const IrArray::Index& index) {
+      return GetIrArray(*unnested_hlo->operand(0), *unnested_hlo)
+          .EmitReadArrayElement(index, &b_);
     });
-  };
-
-  if (num_rows_per_warp > 1) {
-    llvm::Value* is_writing_thread = is_zero(b_.CreateAnd(
-        thread_id_info.thread_id_x, constant(reduced_dimension_size - 1)));
-    emit_write_output(is_writing_thread, current_outputs);
-    return;
   }
 
-  ksl.If("intra_warp_reduce_write", is_zero(thread_id_info.lane_id), [&] {
-    for (int oidx = 0; oidx < num_outputs; oidx++) {
-      const ReductionCodegenState::ReductionCalculationState& state =
-          reduction_codegen_state.GetCalculationStateFor(reduction, oidx);
-      llvm::Value* shmem_output_addr = thread_id_info.GEPIntoSharedMemory(
-          &b_, state.shared_cache, {constant(partial_result_idx), warp_id});
-      Store(Load(current_outputs[oidx].second, current_outputs[oidx].first),
-            shmem_output_addr);
-    }
-  });
+  IrArray::Index input_index =
+      reduction_info->GetKernelMappingScheme()->GetUnnormalizedIndex(
+          index, reduction_operand_shape);
+  // Clear the linear index field of the IrArray::Index to enable the use of
+  // GetElementPointer with array types. This enables the vectorization of
+  // the computation for different partial results. Use this index if
+  // 'num_partial_results > 1'.
+  int num_partial_results = reduction_info->GetNumberOfPartialResults();
+  auto index_without_linear = IrArray::Index(
+      input_index.multidim(), reduction_operand_shape, input_index.GetType());
+  absl::Span<llvm::AllocaInst* const> partial_reduction_result_addresses =
+      reduction_info->GetPartialResultAddresses();
+  absl::Span<llvm::AllocaInst* const> reduction_input_addresses =
+      reduction_info->GetReductionInputAddresses();
+  const InlinedVector<HloComputation*, 1>& reducers =
+      reduction_info->GetReducers();
 
-  // TODO(cheshire): Don't we want to sync it once for everything in the
-  // output? Not once per each?
-  EmitSyncThreads();
-  ksl.If("inter_warp_reduce", is_zero(warp_id), [&] {
-    absl::InlinedVector<TypedPointer, 2> selected_values;
-    for (int oidx = 0; oidx < num_outputs; oidx++) {
-      const ReductionCodegenState::ReductionCalculationState& state =
-          reduction_codegen_state.GetCalculationStateFor(reduction, oidx);
-      llvm::Value* block_accum_addr = thread_id_info.GEPIntoSharedMemory(
-          &b_, state.shared_cache,
-          {constant(partial_result_idx), thread_id_info.lane_id});
+  // Emit code to generate the input and perform the reduction computation for
+  // each reduction instruction.
+  for (int i = 0; i != reducers.size(); ++i) {
+    llvm::Value* const input_ir_value =
+        input_gens[i](num_partial_results > 1 ? index_without_linear
+                                              : input_index)
+            .ValueOrDie();
+    Store(input_ir_value, reduction_input_addresses[i]);
+    llvm::Value* partial_result_address =
+        InBoundsGEP(partial_reduction_result_addresses[i],
+                    {b_.getInt32(partial_result_index)});
+    TF_CHECK_OK(EmitCallToNestedComputation(
+        *reducers[i], {partial_result_address, reduction_input_addresses[i]},
+        partial_result_address));
+  }
 
-      llvm::Type* element_type =
-          state.partial_result_address->getAllocatedType();
-
-      /* Insure initial value address is in generic, not scratch. */
-      llvm::Value* initial_value_addr =
-          CastSharedToGlobal(llvm_ir::EmitAllocaAtFunctionEntry(
-                                 element_type, "initial_value_addr", &b_),
-                             element_type);
-      b_.CreateStore(state.initial_value, initial_value_addr);
-
-      llvm::Value* warp_exists = b_.CreateICmpULT(
-          thread_id_info.thread_id_x,
-          constant(tiling_scheme.GetNumThreadsFor(kDimX) / WarpSize()));
-
-      llvm::Value* selected_value =
-          b_.CreateSelect(warp_exists, block_accum_addr, initial_value_addr);
-
-      selected_values.push_back({selected_value, element_type});
-    }
-
-    // If only one warp is present in the block, then we don't need inter-warp
-    // reduction.
-    // TODO(b/241414088) If only warp is present, then inter-warp communication
-    // using shared memory and synchronization using barrier is also unnecessary
-    // and should be removed.
-    if (tiling_scheme.GetNumThreadsPerBlock() > WarpSize()) {
-      EmitFullWarpShuffleDownLoopForReduce(
-          reducer, absl::MakeSpan(selected_values),
-          tiling_scheme.GetNumThreadsPerBlock());
-    }
-
-    emit_write_output(is_zero(thread_id_info.thread_id_x), selected_values);
-  });
+  // Emit code to generate the output for the non-reduction instructions in the
+  // fusion, if any.
+  TF_CHECK_OK(EmitExtraOutputsForReduce(
+      unnested_hlo, input_index,
+      /*use_linear_index=*/num_partial_results == 1, extra_output_gens));
 }
 
-void IrEmitterUnnested::EmitReductionOutputForSmallXColumnReduction(
-    const TilingKernelInfo& tiling_kernel_info,
-    const ReductionCodegenState& reduction_codegen_state, llvm::Type* index_ty,
-    const ReductionOutputMap& output_arrays,
-    const HloReduceInstruction* reduction, int partial_result_idx) {
-  KernelSupportLibrary ksl(&b_);
-  const HloComputation* reducer = reduction->to_apply();
-  const auto& thread_id_info = tiling_kernel_info.thread_id_info;
-
-  auto constant = [&](uint64_t c) -> llvm::Constant* {
+// Emits a kernel for the hlo instruction using the given tiling scheme.
+void IrEmitterUnnested::EmitBlock(KernelCodegenInfo* kernel_info,
+                                  KernelSupportLibrary* ksl,
+                                  llvm::Type* index_ty,
+                                  TileGenerator emit_one_tile) {
+  KernelMappingScheme* mapping_scheme = kernel_info->GetKernelMappingScheme();
+  absl::Span<const int64> dims_in_tile = mapping_scheme->GetDimensionsInTiles();
+  absl::Span<const int64> dims_in_block =
+      mapping_scheme->GetDimensionsInBlocks();
+  absl::Span<const int64> block_sizes = mapping_scheme->GetBlockSizes();
+  auto index_typed_constant = [&](uint64 c) -> llvm::Constant* {
     return llvm::ConstantInt::get(index_ty, c);
   };
-  auto is_zero = [&](llvm::Value* value) {
-    return b_.CreateICmpEQ(value, constant(0));
-  };
-  const TilingScheme& tiling_scheme = reduction_codegen_state.GetTilingScheme();
-  CHECK(IsSmallXColumnReductionTiling(tiling_scheme));
-  int num_outputs = reducer->num_parameters() / 2;
 
-  auto shmem_addr =
-      [&](const ReductionCodegenState::ReductionCalculationState& state,
-          llvm::Value* y, llvm::Value* x) {
-        return thread_id_info.GEPIntoSharedMemory(
-            &b_, state.shared_cache, {constant(partial_result_idx), y, x});
+  // Emit all the tiles for a given dimension in a tile block.
+  auto emit_tiles_for_block_dim =
+      [&](const string& loop_name, const IrArray::Index& starting_tile,
+          int dim_id,
+          const std::function<void(const IrArray::Index& tile_index)>
+              emit_next_block_dim) {
+        if (block_sizes[dim_id] == 1) {
+          emit_next_block_dim(starting_tile);
+        } else {
+          llvm::Value* starting_tile_index_for_dim = starting_tile[dim_id];
+          llvm::Value* block_size_for_dim =
+              index_typed_constant(block_sizes[dim_id]);
+          llvm::Value* block_id_for_dim =
+              b_.CreateUDiv(starting_tile_index_for_dim, block_size_for_dim);
+          llvm::Value* last_block_for_dim =
+              index_typed_constant(dims_in_block[dim_id] - 1);
+          llvm::Value* last_block_size_for_dim = index_typed_constant(
+              dims_in_tile[dim_id] -
+              (dims_in_block[dim_id] - 1) * block_sizes[dim_id]);
+          llvm::Value* num_tiles_in_block =
+              Select(ICmpEQ(last_block_for_dim, block_id_for_dim),
+                     last_block_size_for_dim, block_size_for_dim);
+          ksl->For(loop_name,
+                   /*start=*/index_typed_constant(0),
+                   /*end=*/num_tiles_in_block,
+                   /*step=*/1, [&](llvm::Value* block_dim_induction_var) {
+                     IrArray::Index tile_index = starting_tile.AddOffsetToDim(
+                         block_dim_induction_var, dim_id, &b_);
+                     emit_next_block_dim(tile_index);
+                   });
+        }
       };
 
-  for (int output_idx = 0; output_idx < num_outputs; output_idx++) {
-    const ReductionCodegenState::ReductionCalculationState& state =
-        reduction_codegen_state.GetCalculationStateFor(reduction, output_idx);
-    llvm::Type* element_type =
-        state.partial_result_address->getAllocatedType();
-    llvm::Value* current_output =
-        InBoundsGEP(element_type, state.partial_result_address,
-                    {constant(partial_result_idx)}, "current_output");
-    Store(Load(element_type, current_output),
-          shmem_addr(state, thread_id_info.thread_id_y,
-                     thread_id_info.thread_id_x));
-  }
+  absl::Span<const int64> reduced_dims =
+      mapping_scheme->GetDimensionsInElements();
 
-  EmitSyncThreads();
-
-  for (int64_t stride = tiling_scheme.GetNumThreadsFor(kDimY) / 2; stride >= 1;
-       stride /= 2) {
-    ksl.If(absl::StrCat("small_x_column_reduce_", stride),
-           b_.CreateICmpULT(thread_id_info.thread_id_y, constant(stride)),
-           [&] {
-             absl::InlinedVector<TypedPointer, 2> lhs_addrs;
-             absl::InlinedVector<TypedPointer, 2> rhs_addrs;
-             llvm::Value* rhs_y =
-                 b_.CreateAdd(thread_id_info.thread_id_y, constant(stride));
-             for (int output_idx = 0; output_idx < num_outputs; output_idx++) {
-               const ReductionCodegenState::ReductionCalculationState& state =
-                   reduction_codegen_state.GetCalculationStateFor(reduction,
-                                                                  output_idx);
-               llvm::Type* element_type =
-                   state.partial_result_address->getAllocatedType();
-               lhs_addrs.push_back(
-                   {shmem_addr(state, thread_id_info.thread_id_y,
-                               thread_id_info.thread_id_x),
-                    element_type});
-               rhs_addrs.push_back(
-                   {shmem_addr(state, rhs_y, thread_id_info.thread_id_x),
-                    element_type});
-             }
-
-             absl::InlinedVector<llvm::Value*, 4> reduction_params;
-             for (const auto& addr : lhs_addrs) {
-               reduction_params.push_back(addr.first);
-             }
-             for (const auto& addr : rhs_addrs) {
-               reduction_params.push_back(addr.first);
-             }
-
-             StatusOr<std::vector<llvm::Value*>> returned_scalars =
-                 ComputeNestedElementFromAddrs(*reducer, reduction_params);
-             TF_CHECK_OK(returned_scalars.status());
-             for (int i = 0; i < returned_scalars->size(); i++) {
-               Store(returned_scalars->at(i), lhs_addrs[i].first);
-             }
-           });
-    if (stride > 1) {
-      EmitSyncThreads();
+  // Emit the tile with a given tile_index, by calculating the tight bounds for
+  // each dimension of the tile and then calling emit_one_tile.
+  auto emit_one_tile_for_tile_index = [&](const IrArray::Index& tile_index) {
+    std::vector<llvm::Value*> output_tile_bounds(3);
+    for (int i = KernelMappingScheme::DimY; i < KernelMappingScheme::DimTot;
+         ++i) {
+      int64 tile_size_for_dim = mapping_scheme->GetTileSizeForDimension(i);
+      // Only last row or column may not have full size.
+      llvm::Value* is_last_row =
+          ICmpEQ(tile_index[i], index_typed_constant(dims_in_tile[i] - 1));
+      int64 partial_row_size =
+          reduced_dims[i] - (dims_in_tile[i] - 1) * tile_size_for_dim;
+      output_tile_bounds[i] =
+          Select(is_last_row, index_typed_constant(partial_row_size),
+                 index_typed_constant(tile_size_for_dim), "tile_bound");
     }
-  }
 
-  // The final stride writes the block result without a following loop
-  // iteration. Synchronize before other lanes read the completed result.
-  EmitSyncThreads();
-
-  absl::InlinedVector<TypedPointer, 2> output_addrs;
-  for (int output_idx = 0; output_idx < num_outputs; output_idx++) {
-    const ReductionCodegenState::ReductionCalculationState& state =
-        reduction_codegen_state.GetCalculationStateFor(reduction, output_idx);
-    llvm::Type* element_type = state.partial_result_address->getAllocatedType();
-    output_addrs.push_back(
-        {shmem_addr(state, constant(0), thread_id_info.thread_id_y),
-         element_type});
-  }
-
-  llvm::Value* has_output = b_.CreateAnd(
-      is_zero(thread_id_info.thread_id_x),
-      b_.CreateICmpULT(GetStartOffsetX(tiling_scheme,
-                                       thread_id_info.thread_id_y, index_ty,
-                                       &b_),
-                       tiling_kernel_info.output_tile_bounds[1]));
-  ksl.If("small_x_column_reduction_write_output", has_output, [&] {
-    WriteReductionOutput(index_ty, reduction_codegen_state, tiling_kernel_info,
-                         output_arrays, reduction, partial_result_idx,
-                         output_addrs);
-  });
-}
-
-void IrEmitterUnnested::EmitReductionOutputForColumnReduction(
-    const TilingKernelInfo& tiling_kernel_info,
-    const ReductionCodegenState& reduction_codegen_state, llvm::Type* index_ty,
-    const ReductionOutputMap& output_arrays,
-    const HloReduceInstruction* reduction, int partial_result_idx) {
-  KernelSupportLibrary ksl(&b_);
-  const HloComputation* reducer = reduction->to_apply();
-  const auto& thread_id_info = tiling_kernel_info.thread_id_info;
-
-  auto constant = [&](uint64_t c) -> llvm::Constant* {
-    return llvm::ConstantInt::get(index_ty, c);
-  };
-  auto is_zero = [&](llvm::Value* value) {
-    return b_.CreateICmpEQ(value, constant(0));
-  };
-  const TilingScheme& tiling_scheme = reduction_codegen_state.GetTilingScheme();
-  if (IsSmallXColumnReductionTiling(tiling_scheme)) {
-    EmitReductionOutputForSmallXColumnReduction(
-        tiling_kernel_info, reduction_codegen_state, index_ty, output_arrays,
-        reduction, partial_result_idx);
-    return;
-  }
-  int num_outputs = reducer->num_parameters() / 2;
-
-  // Store the transpose in shared memory.
-  for (int output_idx = 0; output_idx < num_outputs; output_idx++) {
-    const ReductionCodegenState::ReductionCalculationState& state =
-        reduction_codegen_state.GetCalculationStateFor(reduction, output_idx);
-    llvm::GlobalVariable* shared_cache = state.shared_cache;
-    llvm::AddrSpaceCastInst* shmem_output_addr =
-        llvm::cast<llvm::AddrSpaceCastInst>(thread_id_info.GEPIntoSharedMemory(
-            &b_, shared_cache,
-            {constant(partial_result_idx), thread_id_info.thread_id_x,
-             thread_id_info.thread_id_y},
-            "shmem_output_address"));
-    llvm::Value* current_output =
-        InBoundsGEP(state.partial_result_address->getAllocatedType(),
-                    state.partial_result_address,
-                    {constant(partial_result_idx)}, "current_output");
-
-    llvm::Value* current_output_value =
-        Load(state.partial_result_address->getAllocatedType(), current_output);
-    b_.CreateStore(current_output_value, shmem_output_addr);
-  }
-
-  EmitSyncThreads();
-
-  // Get transposed element from shared memory.
-  absl::InlinedVector<TypedPointer, 2> shmem_transposed_addrs;
-  for (int output_idx = 0; output_idx < num_outputs; output_idx++) {
-    const ReductionCodegenState::ReductionCalculationState& state =
-        reduction_codegen_state.GetCalculationStateFor(reduction, output_idx);
-    llvm::AddrSpaceCastInst* shmem_transposed_addr =
-        llvm::cast<llvm::AddrSpaceCastInst>(thread_id_info.GEPIntoSharedMemory(
-            &b_, state.shared_cache,
-            {constant(partial_result_idx), thread_id_info.thread_id_y,
-             thread_id_info.thread_id_x},
-            "shmem_transposed_addr"));
-    shmem_transposed_addrs.push_back(
-        {shmem_transposed_addr, llvm::cast<llvm::GetElementPtrInst>(
-                                    shmem_transposed_addr->getPointerOperand())
-                                    ->getResultElementType()});
-  }
-
-  // NOTE(twice): here num_results_per_warp must be 2 since
-  // we use WarpSize() / 2 in column reduction.
-  EmitFullWarpShuffleDownLoopForReduce(reducer,
-                                       absl::MakeSpan(shmem_transposed_addrs),
-                                       tiling_scheme.GetNumThreadsPerBlock(),
-                                       2);
-
-  // Some warps in the block are completely outside of the bound of the
-  // tensor, so they should not write any output at all.
-  llvm::Value* has_output =
-      b_.CreateAnd(b_.CreateICmpULT(GetStartOffsetX(tiling_scheme,
-                                                    thread_id_info.thread_id_y,
-                                                    index_ty, &b_),
-                                    tiling_kernel_info.output_tile_bounds[1]),
-                   b_.CreateICmpULT(thread_id_info.thread_id_x,
-                                    tiling_kernel_info.output_tile_bounds[0]));
-
-  // NOTE(twice): we use laneid % 32 instead of laneid here due to WarpSize() / 2
-  auto laneid32 = b_.CreateURem(thread_id_info.lane_id, b_.getInt32(32));
-  ksl.If("reduction_write_output",
-         b_.CreateAnd(has_output, is_zero(laneid32)), [&] {
-           WriteReductionOutput(index_ty, reduction_codegen_state,
-                                tiling_kernel_info, output_arrays, reduction,
-                                partial_result_idx, shmem_transposed_addrs);
-         });
-}
-
-llvm::Value* IrEmitterUnnested::EmitThreadId(int64_t threads_per_block,
-                                             llvm::Type* index_ty) {
-  // Calculate (y, x) coordinates respectively in the 2D view of thread block,
-  // defined by (num_thread_y, num_thread_x) from thread_id.
-  llvm::CallInst* thread_id_raw = gpu::EmitCallToTargetIntrinsic(
-      gpu::TargetIntrinsicID::kThreadIdx, {}, {}, &b_);
-  llvm_ir::AddRangeMetadata(0, threads_per_block, thread_id_raw);
-  return b_.CreateIntCast(thread_id_raw, index_ty,
-                          /*isSigned=*/true, "thread.id.x");
-}
-
-StatusOr<IrEmitterUnnested::ThreadIdInfo> IrEmitterUnnested::EmitThreadIdInfo(
-    const TilingScheme& tiling_scheme, llvm::Type* index_ty) {
-  auto constant = [&](uint64_t c) -> llvm::Constant* {
-    return llvm::ConstantInt::get(index_ty, c);
-  };
-  llvm::Value* thread_id_physical =
-      EmitThreadId(tiling_scheme.GetNumThreadsPerBlockPhysical(), index_ty);
-  int64_t num_blocks = tiling_scheme.GetNumberOfBlocksPhysical();
-  if (num_blocks > (int64_t)std::numeric_limits<uint32_t>::max()) {
-    return FailedPrecondition(
-        "Number of physical blocks (%d) does not fit in an i32 in tiling "
-        "scheme: %s",
-        num_blocks, tiling_scheme.ToString());
-  }
-  llvm::Value* block_id_physical = EmitBlockId(num_blocks, index_ty);
-
-  // Wait this will break coalescing.
-  llvm::Value* thread_id_logical = b_.CreateURem(
-      thread_id_physical, constant(tiling_scheme.GetNumThreadsPerBlock()));
-  llvm::Value* scaling = b_.CreateUDiv(
-      thread_id_physical, constant(tiling_scheme.GetNumThreadsPerBlock()));
-  llvm::Value* block_id_logical = b_.CreateAdd(
-      b_.CreateMul(block_id_physical,
-                   constant(tiling_scheme.GetThreadIdScalingFactor())),
-      scaling);
-
-  llvm::Value* num_threads_x_v =
-      constant(tiling_scheme.GetNumThreadsFor(kDimX));
-
-  llvm::Value* block_exists = b_.CreateICmpULT(
-      block_id_logical, constant(tiling_scheme.GetNumberOfBlocks()));
-  llvm_ir::EmitEarlyReturn(block_exists, &b_);
-  return {{thread_id_logical,
-           /*thread_id_x=*/
-           b_.CreateURem(thread_id_logical, num_threads_x_v, "thread_id.x"),
-           /*thread_id_y=*/
-           b_.CreateUDiv(thread_id_logical, num_threads_x_v, "thread_id.y"),
-           /*lane_id=*/
-           b_.CreateURem(thread_id_logical, constant(WarpSize()), "lane_id"),
-           /*block_id=*/block_id_logical,
-           /*scaling=*/scaling}};
-}
-
-StatusOr<IrEmitterUnnested::TilingKernelInfo>
-IrEmitterUnnested::EmitTilingKernel(
-    const TilingScheme& tiling_scheme, llvm::Type* index_ty,
-    const TileElementGenerator& tile_element_generator) {
-  absl::Span<const int64_t> dims_in_elems = tiling_scheme.GetDimsInElems();
-  Vector3 dims_in_blocks = tiling_scheme.GetDimsInBlocks();
-  auto constant = [&](uint64_t c) -> llvm::Constant* {
-    return llvm::ConstantInt::get(index_ty, c);
+    IrArray::Index tile_origin =
+        mapping_scheme->GetElementIndexForTileOrigin(tile_index);
+    emit_one_tile(tile_origin, output_tile_bounds);
   };
 
-  TF_ASSIGN_OR_RETURN(ThreadIdInfo thread_id_info,
-                      EmitThreadIdInfo(tiling_scheme, index_ty));
+  const IrArray::Index starting_block =
+      mapping_scheme->EmitBlockIndex(index_ty);
+  const IrArray::Index starting_tile_for_dim_z =
+      mapping_scheme->GetTileIndexForBlockOrigin(starting_block);
 
+  // Emit the three dimensional block of tiles.
+  emit_tiles_for_block_dim(
+      "block_dim_z", starting_tile_for_dim_z, KernelMappingScheme::DimZ,
+      [&](const IrArray::Index& starting_tile_for_dim_y) {
+        emit_tiles_for_block_dim(
+            "block_dim_y", starting_tile_for_dim_y, KernelMappingScheme::DimY,
+            [&](const IrArray::Index& starting_tile_for_dim_x) {
+              emit_tiles_for_block_dim("block_dim_x", starting_tile_for_dim_x,
+                                       KernelMappingScheme::DimX,
+                                       emit_one_tile_for_tile_index);
+            });
+      });
+}
+
+// Emits a kernel for the hlo instruction using the given kernel mapping scheme.
+//
+// The emitted code is written into the member variable b_, which corresponds to
+// the kernel thunk currently being constructed (previous call to
+// BuildKernelThunk).
+//
+// unnested_hlo: The unnested hlo instruction for which the kernel is generated.
+//   Currently, these hlo instructions are supported: kLoop fusion, kCopy.
+// tiled_param_ids: The IDs for the parameters that are 0-2-1 transpose of
+//   other tensors with the same dimensions and are safe to be tranposed via
+//   the shared memory transpose implementation.
+// mapping_scheme: The tiling scheme to use.
+// kernel_generator: Contains function objects for code generation, such as
+//   element generator, block prologue and epilogue generators.
+// kernel_info: Represent other information to support the code generation
+//   of the tiled kernel for the hlo.
+LaunchDimensions IrEmitterUnnested::EmitKernel(
+    HloInstruction* unnested_hlo, absl::Span<const int64> tiled_param_ids,
+    const KernelCodeGenerator& kernel_generator,
+    KernelCodegenInfo* kernel_info) {
+  KernelMappingScheme* mapping_scheme = kernel_info->GetKernelMappingScheme();
+  LaunchDimensions launch_dimensions(mapping_scheme->GetNumberOfBlocks(),
+                                     mapping_scheme->GetThreadsPerBlock());
+
+  // TODO(b/110211620): Enable int32 index type for column reduction.
+  auto reduction_info = dynamic_cast<const ReductionCodegenInfo*>(kernel_info);
+  llvm::Type* index_ty =
+      (reduction_info && !reduction_info->IsRowReduction())
+          ? b_.getInt64Ty()
+          : GetIndexTypeForKernel(unnested_hlo,
+                                  launch_dimensions.launch_bound(), &b_);
+
+  // For multioutput fusion, one thread needs to output a tuple with pointers to
+  // all the individual outputs.  We could do this at any point in the kernel,
+  // but we do it at the beginning in the hopes of reducing register pressure,
+  // since we touch threadIdx.x and blockIdx.x at the beginning of the kernel
+  // *anyway*.
+  if (!reduction_info && unnested_hlo->IsMultiOutputFusion()) {
+    KernelSupportLibrary{&b_}.If("emit_mof_tuple", IsBlock0Thread0(&b_), [&] {
+      llvm_ir::EmitTuple(GetIrArray(*unnested_hlo, *unnested_hlo),
+                         ConstructIrArrayForOutputs(*unnested_hlo), &b_);
+    });
+  }
+
+  // Calculate the starting element coordinate within a tile for the current
+  // thread, (y, x) from thread_id.
+  llvm::Value* x;
+  llvm::Value* y;
+  std::tie(y, x) = mapping_scheme->EmitThreadYXCoordinate(index_ty);
+
+  kernel_info->SetLaneId(
+      mapping_scheme->GetNumberOfThreadsForDimensionX() == kWarpSize ? x
+                                                                     : nullptr);
+  kernel_info->SetIndexType(index_ty);
   KernelSupportLibrary ksl(&b_, llvm_ir::UnrollMode::kDefaultUnroll);
 
-  int64_t non_tiling_dimension =
-      tiling_scheme.GetTilingDimension(0) == 1 ? kDimZ : kDimY;
-  const IrArray::Index block_coords(
-      thread_id_info.block_id,
-      ShapeUtil::MakeShapeWithDenseLayout(
-          PRED /*arbitrary*/, dims_in_blocks,
-          // This layout determines the iteration order. We want the
-          // non-tiling dimension to be the slowest varying dimension.
-          {2, 1 - non_tiling_dimension, non_tiling_dimension}),
-      &b_);
-
-  ValueVector2 tile_dimensions;
-  // Coordinate access is shifted: 0 corresponds to the first non-tiling
-  // dimension and 1 corresponds to DimX.
-  std::array<int64_t, 2> tiling_coords{1 - non_tiling_dimension, kDimX};
-  for (int i = 0; i < 2; ++i) {
-    int64_t tile_size_for_dim =
-        tiling_scheme.GetBlockTileSizeFor(tiling_coords[i]);
-    // Only last row or column may not have full size.
-    llvm::Value* is_last =
-        b_.CreateICmpEQ(block_coords[tiling_coords[i]],
-                        constant(dims_in_blocks[tiling_coords[i]] - 1));
-    int64_t partial_row =
-        dims_in_elems[tiling_coords[i]] -
-        (dims_in_blocks[tiling_coords[i]] - 1) * tile_size_for_dim;
-    tile_dimensions[i] =
-        b_.CreateSelect(is_last, constant(partial_row),
-                        constant(tile_size_for_dim), "tile_bound");
-  }
-
-  IrArray::Index tile_origin = [&] {
-    std::vector<llvm::Value*> elem_multi_index = block_coords.multidim();
-    llvm::Type* index_ty = block_coords.GetType();
-    for (int i = 0; i < kDimTot; ++i) {
-      elem_multi_index[i] =
-          b_.CreateMul(block_coords[i],
-                       llvm::ConstantInt::get(
-                           index_ty, tiling_scheme.GetBlockTileSizeFor(i)),
-                       "tile_origin." + std::to_string(i));
-    }
-    return IrArray::Index(elem_multi_index, tiling_scheme.GetDimsInElems(),
-                          index_ty);
-  }();
-
-  auto emit_tile = [&](const IrArray::Index& tile) {
-    tile_element_generator(thread_id_info, tile, tile_dimensions);
-  };
-
-  if (tiling_scheme.GetBlockTileSizeFor(non_tiling_dimension) == 1) {
-    emit_tile(tile_origin);
-  } else {
-    llvm::Value* starting_tile_index_for_dim =
-        tile_origin[non_tiling_dimension];
-    llvm::Value* block_size_for_dim =
-        constant(tiling_scheme.GetBlockTileSizeFor(non_tiling_dimension));
-    llvm::Value* block_id_for_dim =
-        b_.CreateUDiv(starting_tile_index_for_dim, block_size_for_dim);
-    llvm::Value* last_block_for_dim =
-        constant(dims_in_blocks[non_tiling_dimension] - 1);
-    llvm::Value* last_block_size_for_dim =
-        constant(dims_in_elems[non_tiling_dimension] -
-                 (dims_in_blocks[non_tiling_dimension] - 1) *
-                     tiling_scheme.GetBlockTileSizeFor(non_tiling_dimension));
-
-    llvm::Value* num_tiles_in_block =
-        b_.CreateSelect(b_.CreateICmpEQ(last_block_for_dim, block_id_for_dim),
-                        last_block_size_for_dim, block_size_for_dim);
-    ksl.For("loop_z",
-            /*start=*/constant(0),
-            /*end=*/num_tiles_in_block,
-            /*step=*/1, [&](llvm::Value* block_dim_induction_var) {
-              IrArray::Index tile_index = tile_origin.AddOffsetToDim(
-                  block_dim_induction_var, non_tiling_dimension, &b_);
-              emit_tile(tile_index);
+  kernel_generator.GetBlockPrologueGenerator()(unnested_hlo, kernel_info);
+  EmitBlock(kernel_info, &ksl, index_ty,
+            [&](const IrArray::Index& output_tile_origin,
+                absl::Span<llvm::Value* const> output_tile_bounds) {
+              std::vector<llvm::Value*> param_shmem_buffers(
+                  unnested_hlo->operand_count(), nullptr);
+              kernel_generator.GetTileElementGenerator()(
+                  y, x, output_tile_origin, "output", output_tile_bounds[1],
+                  output_tile_bounds[2], &ksl);
             });
-  }
-
-  return {{tile_dimensions, tile_origin, thread_id_info}};
+  kernel_generator.GetBlockEpilogueGenerator()(unnested_hlo, kernel_info);
+  return launch_dimensions;
 }
 
-llvm::CallInst* IrEmitterUnnested::EmitSyncThreads() {
-  MaybeEmitFenceForAMDGPU(llvm::AtomicOrdering::SequentiallyConsistent,
-                          "workgroup");
-  return EmitCallToTargetIntrinsic(TargetIntrinsicID::kBarrierId, {}, {}, &b_);
-}
+// Emits a kernel for the given hlo instruction using a tiled 0-2-1 transpose
+// algorithm to improve the memory access patterns for the input parameters
+// with a shape that is a 0-2-1 transpose of the output tensor shape. The caller
+// is responsible for making sure that it is safe to apply the shared memory
+// transpose on the input parameters.
+//
+//
+// For the purpose of tiling, the output tensors have a logical shape of three
+// components 0-2-1 while the relevant input parameters have a logical shape
+// of three components 0-1-2 in the order major to minor. The x- and y-
+// dimensions of the tensors are tiled in square tiles with an edge length
+// `kTileSize`. Each thread block of `kTileSize` x `kNumRows` threads
+// transposes one tile: each thread copies kTileSize/kNumRows elements from
+// the input to a shared memory tile, then the otherwise "regular HLO kernel"
+// reads from the shared memory instead of the original input.
+//
+// This is similar to the following CUDA algorithm in TensorFlow:
+// https://goo.gl/MStRV6.
+//
+// `kTileSize` should usually be same as warp size. We currently choose 32 for
+// `kTileSize` and 4 for `kNumRows`. The CUDA algorithm uses 8 for `kNumRows`.
+//
+// TODO(b/33320379): Here each block transposes 1 tile. It may be more
+// efficient to launch fewer blocks so each transposes many tiles.
+LaunchDimensions IrEmitterUnnested::EmitHlo021Tile(
+    HloInstruction* hlo, absl::Span<const int64> reduced_output_dims,
+    absl::Span<const int64> tiled_param_ids) {
+  constexpr int kNumRows = 4;
+  KernelMappingScheme mapping_scheme(
+      reduced_output_dims, /*tile_size_y=*/kWarpSize,
+      /*tile_size_x=*/kWarpSize, /*req_block_sizes=*/{1, 1, 1},
+      /*num_threads_y=*/kNumRows,
+      /*num_threads_x=*/kWarpSize, &b_);
+  KernelCodegenInfo kernel_info(&mapping_scheme);
 
-static IrArray::Index PermuteIndex(const IrArray::Index& index,
-                                   absl::Span<const int64_t> permutation) {
-  return IrArray::Index{Permute(index.multidim(), permutation),
-                        Permute(index.dims(), permutation), index.GetType()};
-}
+  std::vector<IrArray> param_arrays;
 
-Status IrEmitterUnnested::EmitTransposeTile(
-    mlir::lmhlo::FusionOp fusion, HloComputation* fusion_hlo,
-    absl::Span<const llvm_ir::IrArray> operand_arrays,
-    absl::Span<const llvm_ir::IrArray> output_arrays,
-    const TilingScheme& tiling_scheme,
-    const LaunchDimensions& launch_dimensions) {
-  std::vector<HloInstruction*> hlo_roots = GetFusionRoots(fusion_hlo);
-  const HloInstruction* first_transpose = &FindNonTrivialHero(
-      **absl::c_find_if(hlo_roots, [](HloInstruction* instr) {
-        return FindAnyTiledTranspose(FindNonTrivialHero(*instr));
-      }));
+  // For each tiled parameter, cast its input IrArray to the corresponding
+  // reduced shape and keep the reduced shape live during IR emission.
+  std::vector<IrArray> param_in_reduced_shape_arrays;
+  std::vector<llvm::Value*> param_shmem_buffers(hlo->operand_count(), nullptr);
 
-  const Shape& transpose_in_shape = first_transpose->operand(0)->shape();
-  auto first_tiled_transpose = FindAnyTiledTranspose(*first_transpose);
+  for (int64 id = 0; id < hlo->operand_count(); id++) {
+    const HloInstruction* param = hlo->operand(id);
+    param_arrays.push_back(GetIrArray(*param, *hlo));
 
-  // We need the following invariant:
-  // For every tuple element:
-  //  -> EITHER it's a kCopy: S{L} -> S{L'}
-  //  -> OR it's an elementwise op of shape S{L}
-  for (HloInstruction* root : hlo_roots) {
-    auto tiled_transpose = FindAnyTiledTranspose(*root);
-    if (tiled_transpose) {
-      CHECK(*tiled_transpose == *first_tiled_transpose);
+    if (absl::c_linear_search(tiled_param_ids, id)) {
+      param_shmem_buffers[id] =
+          mapping_scheme.GetSharedMemoryBufferForElementType(
+              llvm_ir::PrimitiveTypeToIrType(param->shape().element_type(),
+                                             module_),
+              IrName(hlo, StrCat("tile", id)));
+      VLOG(3) << "Added shmem buffer for parameter " << id << ": "
+              << llvm_ir::DumpToString(*param_shmem_buffers[id]);
+      Shape reduced_shape = ShapeUtil::MakeShapeWithDescendingLayout(
+          param->shape().element_type(),
+          Permute({0, 2, 1}, reduced_output_dims));
+      param_in_reduced_shape_arrays.push_back(
+          param_arrays[id].CastToShape(reduced_shape, &b_));
     } else {
-      CHECK(ShapeUtil::IsReshapeOrTransposeBitcast(
-          root->shape(), transpose_in_shape,
-          /*ignore_element_type=*/true));
+      param_in_reduced_shape_arrays.push_back(IrArray());
     }
   }
 
-  FusedIrEmitter fused_emitter(elemental_emitter_);
-  for (int i = 0; i < fusion_hlo->num_parameters(); i++) {
-    llvm_ir::IrArray ir_array = operand_arrays[i];
-    HloInstruction* fused_operand = fusion_hlo->parameter_instruction(i);
-    fused_emitter.BindGenerator(
-        *fused_operand,
-        [this, ir_array, fused_operand](const llvm_ir::IrArray::Index& index) {
-          return ir_array.EmitReadArrayElement(index, &b_,
-                                               fused_operand->name());
-        });
-  }
+  EmitElementFunction element_generator =
+      [&](const llvm_ir::IrArray::Index& index, llvm::Value* y_loc,
+          llvm::Value* x_loc, int64 x_iter_num) {
+        if (hlo->opcode() == HloOpcode::kCopy) {
+          EmitTileElementForCopy(hlo, index, &kernel_info, y_loc, x_loc,
+                                 x_iter_num, param_shmem_buffers);
+        } else {
+          CHECK_EQ(hlo->opcode(), HloOpcode::kFusion);
+          EmitTileElementForFusion(hlo, index, &kernel_info, y_loc, x_loc,
+                                   x_iter_num, param_shmem_buffers);
+        }
+      };
 
-  absl::flat_hash_map<const HloInstruction*, llvm::GlobalVariable*> tiles;
-  Vector3 permutation;
-  for (const auto& [tile_idx, root] : llvm::enumerate(hlo_roots)) {
-    if (auto tr = FindAnyTiledTranspose(*root)) {
-      permutation = tr->second;
-      const HloInstruction& hero = FindNonTrivialHero(*root);
-      tiles[&hero] =
-          AllocateShared(tiling_scheme,
-                         llvm_ir::PrimitiveTypeToIrType(
-                             hero.operand(0)->shape().element_type(), module_),
-                         {tiling_scheme.GetBlockTileSizeFor(permutation[kDimX]),
-                          tiling_scheme.GetBlockTileSizeFor(kDimX) + 1},
-                         absl::StrCat("tr_tile_", tile_idx));
-    }
-  }
+  KernelCodeGenerator kernel_generator(
+      [&](llvm::Value* y, llvm::Value* x, const IrArray::Index& index,
+          const string& loop_name, llvm::Value* tile_height,
+          llvm::Value* tile_width, KernelSupportLibrary* ksl) {
+        // If shared memory transpose is needed, wait for all threads to reach
+        // this point, lest we copy a value from tile to output before the other
+        // thread copies it from input to tile. This is `__syncthreads` in CUDA.
+        if (!tiled_param_ids.empty()) {
+          // Calculate the input tile origin from the output tile origin.
+          const IrArray::Index input_tile_origin(
+              Permute({0, 2, 1}, index.multidim()),
+              Permute({0, 2, 1}, index.dims()), index.GetType());
 
-  TileElementGenerator tile_generator = [&](const ThreadIdInfo& thread_id_info,
-                                            const IrArray::Index& index,
-                                            ValueVector2 tile_dimensions) {
-    // Copy input parameter values to shared memory buffers:
-    // tile[thread_id_y, thread_id_x] = input[index]
-    // Note that tile_width and tile_height are flipped here because we
-    // are reading a transposed tile.
-    EmitTile(
-        tiling_scheme, index, thread_id_info, tile_dimensions,
-        [&](const ThreadIdInfo& thread_id_info, const IrArray::Index& index,
-            llvm::Value* y_loc, llvm::Value* x_loc) {
-          // Compute all extra output values before writing them. This avoids
-          // overwriting aliased input/output values before all reads occurred.
-          std::vector<std::tuple<IrArray, IrArray::Index, llvm::Value*>>
-              scheduled_writes;
+          // Copy input parameter values to shared memory buffers:
+          // tile[y, x] = input[index]
+          // Note that tile_width and tile_height are flipped here because we
+          // are reading a transposed tile.
+          EmitTiledElementalCodeWithBoundsCheck(
+              &mapping_scheme, input_tile_origin, "input", ksl, &b_, y, x,
+              tile_width, tile_height,
+              [&](const IrArray::Index& index, llvm::Value* y_loc,
+                  llvm::Value* x_loc, int64 /*x_iter_num*/) {
+                for (int64 id : tiled_param_ids) {
+                  IrArray& input_in_logical_shape =
+                      param_in_reduced_shape_arrays[id];
 
-          for (const auto& [output_idx, root] : llvm::enumerate(hlo_roots)) {
-            IrArray::Index input_index = GetUnnormalizedIndex(
-                index, transpose_in_shape, &b_, tiling_scheme.GetDimsInElems());
-            if (FindAnyTiledTranspose(*root)) {
-              const HloInstruction& hero = FindNonTrivialHero(*root);
-              llvm_ir::ElementGenerator input_gen =
-                  *fused_emitter.GetGenerator(*hero.operand(0));
-              IrArray::Index used_index = input_index;
-              if (!ShapeUtil::EqualIgnoringElementType(hero.operand(0)->shape(),
-                                                       transpose_in_shape)) {
-                used_index = used_index.SourceIndexOfBitcast(
-                    transpose_in_shape, hero.operand(0)->shape(), &b_);
-              }
-              llvm::Value* value = *input_gen(used_index);
-              llvm::Value* addr = thread_id_info.GEPIntoSharedMemory(
-                  &b_, tiles[&hero], {y_loc, x_loc});
+                  llvm::Value* shmem_buffer = param_shmem_buffers[id];
+                  llvm::Value* zero =
+                      llvm::ConstantInt::get(kernel_info.GetIndexType(), 0);
+                  // TODO(jlebar): Add AA metadata to this store.  Tile buffers
+                  // are global variables, so LLVM can't infer much about it.
+                  Store(input_in_logical_shape.EmitReadArrayElement(
+                            index, &b_, "input_element"),
+                        GEP(shmem_buffer, {zero, y_loc, x_loc}));
+                }
+              });
 
-              b_.CreateStore(value, addr);
-            } else {
-              IrArray::Index used_index = input_index;
-              if (!ShapeUtil::EqualIgnoringElementType(root->shape(),
-                                                       transpose_in_shape)) {
-                used_index = used_index.SourceIndexOfBitcast(
-                    transpose_in_shape, root->shape(), &b_);
-              }
-              llvm_ir::ElementGenerator output_gen =
-                  *fused_emitter.GetGenerator(*root);
-              llvm::Value* output_value = *output_gen(used_index);
-              scheduled_writes.emplace_back(output_arrays[output_idx],
-                                            used_index, output_value);
-            }
-          }
+          // Wait for all threads to reach this point using `__syncthreads` in
+          // CUDA.
+          EmitCallToTargetIntrinsic(TargetIntrinsicID::kBarrierId, {}, {}, &b_);
+        }
 
-          for (const auto& [output, idx, value] : scheduled_writes) {
-            output.EmitWriteArrayElement(idx, value, &b_);
-          }
-        });
+        EmitTiledElementalCodeWithBoundsCheck(&mapping_scheme, index, loop_name,
+                                              ksl, &b_, y, x, tile_height,
+                                              tile_width, element_generator);
+        bool block_contains_multi_tiles =
+            mapping_scheme.GetNumberOfTilesInOneBlock() > 1;
 
-    EmitSyncThreads();
-
-    IrArray::Index output_tile_index = PermuteIndex(index, permutation);
-    ValueVector2 transposed_tile_dimensions = {tile_dimensions[1],
-                                               tile_dimensions[0]};
-
-    EmitTile(
-        tiling_scheme, output_tile_index, thread_id_info,
-        transposed_tile_dimensions,
-        /*emit_elem_function=*/
-        [&](const ThreadIdInfo& thread_id_info,
-            const llvm_ir::IrArray::Index& index, llvm::Value* y_loc,
-            llvm::Value* x_loc) {
-          for (const auto& [output_idx, root] : llvm::enumerate(hlo_roots)) {
-            if (FindAnyTiledTranspose(*root)) {
-              const HloInstruction& hero = FindNonTrivialHero(*root);
-
-              IrArray::Index untiled_index = GetUnnormalizedIndex(
-                  index, hero.shape(), &b_,
-                  Permute(tiling_scheme.GetDimsInElems(), permutation));
-              std::vector<llvm::Value*> idx = {x_loc, y_loc};
-              llvm::Value* gep =
-                  thread_id_info.GEPIntoSharedMemory(&b_, tiles[&hero], idx);
-              llvm::Type* type =
-                  thread_id_info.GEPIntoSharedMemoryType(tiles[&hero], idx);
-              llvm::Value* loaded = b_.CreateLoad(type, gep, "tiled_buffer");
-
-              FusedIrEmitter fused_emitter(elemental_emitter_);
-              fused_emitter.BindGenerator(
-                  hero, [&](const IrArray::Index& index) { return loaded; });
-
-              // Apply codegeneration for the code after the real hero.
-              TF_ASSIGN_OR_RETURN(llvm_ir::ElementGenerator gen,
-                                  fused_emitter.GetGenerator(*root));
-
-              // Both for emission and writing it should be index-as-transformed
-              // by the computation.
-              IrArray::Index output_index = untiled_index;
-              if (root->shape() != hero.shape()) {
-                output_index = output_index.SourceIndexOfBitcast(
-                    hero.shape(), root->shape(), &b_);
-              }
-              TF_ASSIGN_OR_RETURN(llvm::Value * generated, gen(output_index));
-              output_arrays[output_idx].EmitWriteArrayElement(output_index,
-                                                              generated, &b_);
-            }
-          }
-          return OkStatus();
-        });
-  };
-
-  llvm::Type* index_type = GetIndexTypeForKernel(
-      fusion.getOperation(), launch_dimensions.launch_bound(), &b_);
-  return EmitTilingKernel(tiling_scheme, index_type, tile_generator).status();
+        // If a tile block contains multiple tiles and shared memory buffers are
+        // used, we need to wait for all threads to finish using the shared
+        // memory buffer for the current tile before we move on to process the
+        // next tile and overwrite the shared memory buffers.
+        if (block_contains_multi_tiles && !tiled_param_ids.empty()) {
+          EmitCallToTargetIntrinsic(TargetIntrinsicID::kBarrierId, {}, {}, &b_);
+        }
+      });
+  return EmitKernel(hlo, tiled_param_ids, kernel_generator, &kernel_info);
 }
 
 namespace {
+// A recursive function to inspect the users of a parameter to determine
+// whether it's safe for a parameter to participate in a shared-memory
+// transpose.
+//
+// Consider a fusion parameter P for which we might want to use a shmem
+// transpose.  If we do, we use a GPU thread block to preload a tile of P with
+// indices [z, y..y+31, x..x+31] to compute an output tile with the same indices
+// cooperatively, where z, y, x are the indices for the normalized input/output
+// tensor (see the document for FindTranspose021 for the definition of
+// normalized tensor for 0-2-1 transpose). This shmem transpose implementation
+// requires that the computation of the output tile only read elements within
+// the preload tile. If this is not true, we can't use a shmem transpose for P.
+//
+// If the computation of output element [z, y, x] only requires the element of
+// P with the same indices, the shmem transpose implementation can be applied
+// to P safely. This is a sufficient but not necessary condition. We check all
+// the transitive users of P to see if we can find a user that may cause an
+// exception to the situation. If such a user is not found, we conclude that P
+// is safe for shmem transpose.
+//
+// This is trivially true for elementwise operations and some "data-movement"
+// ops like kTuple. However, it's not true for operations that can change the
+// dimensions of the inputs (e.g. pad, slice) and bitcast operation.
+// For example:
+//
+// fused_computation {
+//   param_0 = f32[64,64]{1,0} parameter(0)
+//   ROOT bitcast = f32[64,64]{0,1} bitcast(param_0)
+// }
+// The output element at logical address [0, 63] depends on the input element
+// at logical address [63, 0], which would not be within the shared-memory
+// block.
+//
+// TODO(bixia): In order to extend this for kInput fusion, that is reduction
+// with transpose, we only need to end the use-chain checking with the input of
+// a reduce operations. In this case, the above description on "output" apply
+// to the result of such a use-chain, which provides the input to the reduce
+// operation.
+bool IsInstructionSafeForShmemTranspose(const HloInstruction* hlo) {
+  if (hlo->IsElementwise()) {
+    return absl::c_all_of(hlo->users(), [&](const HloInstruction* user) {
+      return IsInstructionSafeForShmemTranspose(user);
+    });
+  }
+
+  switch (hlo->opcode()) {
+    // Non-elementwise instructions that don't cause the shmem transpose
+    // to be unsafe, including the instructions that don't currently fuse.
+    case HloOpcode::kGetDimensionSize:
+      // The result of the operation doesn't rely on the content of the
+      // tensor. As such, there is no need to further inspect its users.
+      return true;
+    case HloOpcode::kGetTupleElement:
+    case HloOpcode::kMap:
+    case HloOpcode::kParameter:
+    case HloOpcode::kTuple:
+    case HloOpcode::kTupleSelect:
+      return absl::c_all_of(hlo->users(), [&](const HloInstruction* user) {
+        return IsInstructionSafeForShmemTranspose(user);
+      });
+
+    default:
+      return false;
+  }
+}
+
+// Given a group of input parameters that are 0-2-1 transpose of the outputs of
+// a fusion kernel, returns the input parameters that are safe for the shared
+// memory transpose implementation.
+//
+// When a tile based shared memory transpose is used to implement an input with
+// 0-2-1 transpose, we preload a tile of the input elements
+// [z, y..y+31, x..x+31] to compute the output tile elements of the same
+// indices. Preloading the input tile this way is only safe when the computation
+// of the output tile elements do not need any input element outside the
+// preloaded tile. We inspect all the transitive users of the input parameter
+// up to the fusion root instruction to see if we can find any instruction
+// that can make preloading the input tile unsafe.
+std::vector<int64> FilterInputsForShmemTranspose(const HloInstruction* fusion,
+                                                 std::vector<int64> input_ids) {
+  std::vector<int64> filtered_input_ids;
+  for (int64 i = 0; i < input_ids.size(); ++i) {
+    const HloInstruction* input = fusion->fused_parameter(input_ids[i]);
+    if (IsInstructionSafeForShmemTranspose(input)) {
+      filtered_input_ids.push_back(input_ids[i]);
+    } else {
+      VLOG(10) << "Input not safe for shmem transpose " << input->ToString();
+    }
+  }
+  return filtered_input_ids;
+}
+
+}  // namespace
+
+bool IrEmitterUnnested::CheckAndEmitHloWithTile021(HloInstruction* hlo) {
+  HloOpcode opcode = hlo->opcode();
+
+  CHECK(hlo->IsLoopFusion() || opcode == HloOpcode::kCopy);
+
+  const Shape& output_shape = hlo->IsMultiOutputFusion()
+                                  ? ShapeUtil::GetSubshape(hlo->shape(), {0})
+                                  : hlo->shape();
+
+  // If the output_shape is reduced to 021 shape, find all the parameters of
+  // the HLO that are in the corresponding 012 shape.
+  std::vector<int64> params_012;
+  optional<std::vector<int64>> reduced_dims_021;
+  for (int64 operand_idx = 0; operand_idx < hlo->operand_count();
+       ++operand_idx) {
+    HloInstruction* operand = hlo->mutable_operand(operand_idx);
+    auto find_transpose_result =
+        llvm_ir::FindTranspose021(operand->shape(), output_shape);
+    if (!find_transpose_result.has_value()) {
+      continue;
+    }
+    const std::vector<int64>& curr_reduced_dims_021 = *find_transpose_result;
+    if (!reduced_dims_021.has_value()) {
+      reduced_dims_021 = curr_reduced_dims_021;
+    }
+    if (!absl::c_equal(*reduced_dims_021, curr_reduced_dims_021)) {
+      // There is more than one possible transpose. Instead of picking one
+      // transpose, we simply give up here.
+      return false;
+    }
+    params_012.push_back(operand_idx);
+  }
+
+  if (!reduced_dims_021.has_value()) {
+    return false;
+  }
+
+  if ((*reduced_dims_021)[1] < kMinDimensionToTransposeTiled ||
+      (*reduced_dims_021)[2] < kMinDimensionToTransposeTiled) {
+    return false;
+  }
+
+  if (opcode == HloOpcode::kFusion) {
+    params_012 = FilterInputsForShmemTranspose(hlo, params_012);
+    if (params_012.empty()) {
+      return false;
+    }
+  }
+
+  // Each of our shared memory tiles has 32*33 elements (so ~4kb, if the
+  // elements are of size 4 bytes), and CUDA has an architectural limit of
+  // 48kb shared memory per SM.  (This is increased to 96kb in Volta, but we
+  // don't use this, in part because it eats into our L1 cache space.)
+  //
+  // For correctness we need to ensure that we don't make more than 48kb worth
+  // of shmem tiles per block.  And for performance, we'd probably like to use
+  // significantly less, so that we can fit more than one block at a time on a
+  // gpu core.
+  //
+  // We say without benchmarks that we want at least 3 threads/block,
+  // corresponding to 3 shmem tiles if the elements are 32 bits wide.  We
+  // choose which params get the shmem transpose treatment arbitrarily; it's
+  // not clear if there's a Right Choice.
+  //
+  // This is only sound if tiled transposes are the only place where we use
+  // shared memory in fusions.  If in the future other fusible ops use shared
+  // memory, we'll have to adjust this heuristic.
+  constexpr int kMinBlocksPerCore = 3;
+  constexpr int64 kShmemPerCore = 48 * 1024;
+  int64 shmem_used = 0;
+  for (int64 i = 0; i < params_012.size(); ++i) {
+    const HloInstruction* operand = hlo->operand(params_012[i]);
+    shmem_used +=
+        32 * 33 *
+        ShapeUtil::ByteSizeOfPrimitiveType(operand->shape().element_type());
+
+    if (kMinBlocksPerCore * shmem_used > kShmemPerCore) {
+      // Erase this element and everything after it from params_012.
+      params_012.resize(i);
+      break;
+    }
+  }
+
+  if (params_012.empty()) {
+    return false;
+  }
+
+  VLOG(3) << "EmitHlo021Tile Emitting hlo tile 0-2-1" << hlo->ToString();
+  std::unique_ptr<KernelThunk> kernel_thunk =
+      BuildKernelThunk(hlo, /*implements_whole_instruction=*/true);
+  const LaunchDimensions launch_dimensions =
+      EmitHlo021Tile(hlo, *reduced_dims_021, params_012);
+  UpdateLaunchDimensions(launch_dimensions, kernel_thunk.get(),
+                         ir_emitter_context_->llvm_module());
+  AddThunkToThunkSequence(std::move(kernel_thunk));
+
+  return true;
+}
+
+namespace {
+// Checks that the outputs of a fusion with reduction are consistent.
+Status AreFusedReductionOutputsConsistent(
+    absl::Span<HloInstruction* const> output_instructions,
+    const HloInstruction* first_reduce) {
+  for (const HloInstruction* inst : output_instructions) {
+    if (IsReductionFromOrToContiguousDimensions(*inst)) {
+      // Shapes, layouts and dimensions must be the same for all reduces
+      // inside of this fusion.
+      TF_RET_CHECK(ShapeUtil::Equal(first_reduce->shape(), inst->shape()));
+      TF_RET_CHECK(ShapeUtil::Equal(first_reduce->operand(0)->shape(),
+                                    inst->operand(0)->shape()));
+      TF_RET_CHECK(ShapeUtil::Equal(first_reduce->operand(1)->shape(),
+                                    inst->operand(1)->shape()));
+      TF_RET_CHECK(first_reduce->dimensions() == inst->dimensions());
+    } else {
+      // For extra outputs we can relax shape equality to allow different
+      // types (with the same number of elements). Layouts still have to
+      // match.
+      TF_RET_CHECK(ShapeUtil::CompatibleIgnoringElementType(
+          first_reduce->operand(0)->shape(), inst->shape()));
+      TF_RET_CHECK(LayoutUtil::Equal(first_reduce->operand(0)->shape().layout(),
+                                     inst->shape().layout()));
+    }
+  }
+  return Status::OK();
+}
 
 // Returns true if all the transitive users of hlo before hitting users in
 // use_chain_endings are elementwise operations.
-bool AreUsersElementwise(
-    mlir::Value value,
-    const absl::flat_hash_set<mlir::Operation*>& use_chain_endings) {
-  return absl::c_all_of(value.getUsers(), [&](mlir::OpOperand use) {
-    mlir::Operation* user = use.getOwner();
+bool AreUsersElementwise(const HloInstruction* hlo,
+                         const ConstHloInstructionSet& use_chain_endings) {
+  return absl::c_all_of(hlo->users(), [&](const HloInstruction* user) {
     return use_chain_endings.count(user) ||
-           (HloInstruction::IsOpElementwise(*MhloToHloOpcode(user)) &&
-            absl::c_all_of(user->getResults(),
-                           [&](const mlir::OpResult result) {
-                             return AreUsersElementwise(result,
-                                                        use_chain_endings);
-                           })
-
-           );
+           (user->IsElementwise() &&
+            AreUsersElementwise(user, use_chain_endings));
   });
 }
 
 // Returns the number of fusion inputs that have the same dimension as the
 // given shape, and involve in only elementwise operations.
-int64_t NumInputsInvolveInOnlyElementwiseOps(
-    mlir::lmhlo::FusionOp fusion, const Shape& op_shape,
-    const absl::flat_hash_set<mlir::Operation*>& use_chain_endings) {
+int64 NumInputsInvolveInOnlyElementwiseOps(
+    const HloInstruction* unnested_hlo, const Shape& op_shape,
+    const ConstHloInstructionSet& use_chain_endings) {
   return absl::c_count_if(
-      fusion.getFusionParameters(), [&](mlir::Value parameter) {
-        Shape parameter_shape = GetShape(parameter);
+      unnested_hlo->fused_parameters(), [&](const HloInstruction* parameter) {
+        const Shape& parameter_shape = parameter->shape();
         return ShapeUtil::SameDimensions(op_shape, parameter_shape) &&
                AreUsersElementwise(parameter, use_chain_endings);
       });
@@ -5933,13 +3173,12 @@ int64_t NumInputsInvolveInOnlyElementwiseOps(
 
 // Returns the number of fusion inputs that have more elements than the given
 // shape.
-int64_t NumInputsWithMoreElementsThan(mlir::lmhlo::FusionOp fusion,
-                                      const Shape& shape) {
-  int64_t num_elements = ShapeUtil::ElementsIn(shape);
+int64 NumInputsWithMoreElementsThan(const HloInstruction* unnested_hlo,
+                                    const Shape& shape) {
+  int64 num_elements = ShapeUtil::ElementsIn(shape);
   return absl::c_count_if(
-      fusion.getFusionParameters(), [&](mlir::Value parameter) {
-        Shape parameter_shape = GetShape(parameter);
-        return ShapeUtil::ElementsIn(parameter_shape) > num_elements;
+      unnested_hlo->fused_parameters(), [&](const HloInstruction* parameter) {
+        return ShapeUtil::ElementsIn(parameter->shape()) > num_elements;
       });
 }
 
@@ -5949,1700 +3188,271 @@ int64_t NumInputsWithMoreElementsThan(mlir::lmhlo::FusionOp fusion,
 // the kernel to run slower. This routine uses a simple heuristic to estimate
 // the benefit as well as the overhead of unrolling in order to decide whether
 // unrolling is beneficial for the given kInput fusion.
-bool IsUnrollingColumnReductionBeneficial(mlir::lmhlo::FusionOp fusion,
-                                          HloComputation* fused_computation,
+bool IsUnrollingColumnReductionBeneficial(const HloInstruction* unnested_hlo,
                                           const Shape& input_shape,
-                                          int64_t num_kept_minor,
-                                          bool reduction_is_race_free) {
-  if (num_kept_minor % WarpSize() != 0) {
+                                          int64 num_kept_minor) {
+  // TODO(b/122468062): Need further investigate to see whether we can
+  // remove the constraint on IsPowerOfTwo.
+  if (!IsPowerOfTwo(static_cast<uint64>(num_kept_minor))) {
     return false;
   }
 
-  if (input_shape.dimensions()[input_shape.rank() - 1] < 64) {
-    return false;
+  if (IsReductionFromOrToContiguousDimensions(*unnested_hlo)) {
+    return true;
   }
 
-  int64_t can_be_vectorized = 0;
-  int64_t cannot_be_vectorized = 0;
-  llvm::SmallVector<mlir::Operation*> fusion_roots = fusion.getFusionRoots();
-  absl::flat_hash_set<mlir::Operation*> use_chain_endings;
-  std::vector<HloInstruction*> hlo_roots = GetFusionRoots(fused_computation);
-
-  for (int i = 0; i < fusion_roots.size(); i++) {
-    if (!reduction_is_race_free &&
-        IsReductionFromOrToContiguousDimensions(*hlo_roots[i])) {
-      // Atomics cannot be vectorized.
-      cannot_be_vectorized++;
-    } else {
-      can_be_vectorized++;
+  CHECK_EQ(unnested_hlo->opcode(), HloOpcode::kFusion);
+  int64 can_be_vectorized = 0;
+  int64 cannot_be_vectorized = 0;
+  const HloInstruction* fused_root = unnested_hlo->fused_expression_root();
+  ConstHloInstructionSet use_chain_endings;
+  if (IsReductionFromOrToContiguousDimensions(*fused_root)) {
+    use_chain_endings.insert(fused_root);
+    // Atomic.add of the reduction result can't be vectorized.
+    cannot_be_vectorized++;
+  } else {
+    CHECK_EQ(fused_root->opcode(), HloOpcode::kTuple);
+    for (const HloInstruction* instr : fused_root->operands()) {
+      if (IsReductionFromOrToContiguousDimensions(*instr)) {
+        // Atomic.add of the reduction result can't be vectorized.
+        cannot_be_vectorized++;
+      } else {
+        // Write of the non-reduction result can be vectorized.
+        can_be_vectorized++;
+      }
+      use_chain_endings.insert(instr);
     }
-    use_chain_endings.insert(fusion_roots[i]);
   }
   // Fusion inputs that have the same dimension as the reduce input and
   // only involve in elementwise operations can be vectorized.
-  can_be_vectorized += NumInputsInvolveInOnlyElementwiseOps(fusion, input_shape,
-                                                            use_chain_endings);
+  can_be_vectorized += NumInputsInvolveInOnlyElementwiseOps(
+      unnested_hlo, input_shape, use_chain_endings);
   // Fusion inputs with more elements than the reduce op input must participate
   // in non-elementwise operations and we assume that they are not vectorizable
   // for the purpose of estimating the benefit of unrolling. If the kernel is
   // unrolled even with such an assumption,  and the accesses to those inputs
   // turn out to be vectorizable, the compiler will still vectorize them.
-  cannot_be_vectorized += NumInputsWithMoreElementsThan(fusion, input_shape);
+  cannot_be_vectorized +=
+      NumInputsWithMoreElementsThan(unnested_hlo, input_shape);
   return can_be_vectorized >= cannot_be_vectorized;
 }
 
-int64_t NearestPowerOfTwo(int64_t v) {
-  if (v < 0) {
-    return 0;
-  }
-  int64_t upper = absl::bit_ceil<uint64_t>(v);
-  int64_t lower = upper >> 1;
-  return upper - v < v - lower ? upper : lower;
-}
-
 }  // namespace
 
-// Returns primitive bitwidth for shape of the value.
-static int GetPrimitiveBitwidth(mlir::Value i) {
-  // TODO(timshen): may not be efficient.
-  return primitive_util::BitWidth(GetShape(i).element_type());
-}
+std::tuple<KernelMappingScheme, bool>
+IrEmitterUnnested::ComputeMappingSchemeAndReductionKind(
+    const HloInstruction* unnested_hlo, const HloInstruction* first_reduce) {
+  const Shape& input_shape = first_reduce->operand(0)->shape();
+  bool is_row_reduction;
+  DimensionVector dims_in_elem;
+  std::tie(is_row_reduction, dims_in_elem) =
+      GetReductionKindAndContiguousComponents(input_shape,
+                                              first_reduce->dimensions());
+  VLOG(10) << "is_row_reduction " << is_row_reduction << " " << dims_in_elem[0]
+           << " " << dims_in_elem[1] << " " << dims_in_elem[2];
 
-// Experimentally determined values to achieve optimal number of
-// bytes-in-flight. With a bound of #warps/SM which can be concurrently
-// scheduled, for small reduced values it can be hard to achieve optimal
-// number of bytes-in-flight. In order to address it, we increase the # of
-// threads/block (physically, while keeping logical mapping the same), which
-// allows larger # of bytes-in-flight.
-static int CalculateVirtualThreadScalingFactorForReduction(
-    const ReductionDimensions& reduction_dimensions,
-    const Vector3& reduction_tiling, const Vector3& num_threads,
-    const se::CudaComputeCapability& cc) {
-  int64_t dimx = reduction_dimensions.dimensions[kDimX];
-  if (reduction_dimensions.is_row_reduction && dimx <= 128) {
-    int rows_per_warp = RowReductionGetRowsPerWarp(dimx);
-    if ((dimx == 4 || dimx == 8) &&
-        reduction_dimensions.dimensions[1] >= 1024 &&
-        reduction_tiling[kDimX] == dimx && num_threads[kDimX] == 1 &&
-        num_threads[kDimY] == 1) {
-      return WarpSize();
-    }
-    if (cc.IsAtLeast(se::CudaComputeCapability::AMPERE)) {
-      return rows_per_warp * 3;
-    }
-    return rows_per_warp * 5;
-  }
-  return 1;
-}
-
-llvm::Type* IrEmitterUnnested::ThreadIdInfo::GEPIntoSharedMemoryType(
-    llvm::GlobalVariable* shared,
-    absl::Span<llvm::Value* const> idx_major_to_minor) const {
-  std::vector<llvm::Value*> idxs_scaled;
-  idxs_scaled.push_back(llvm::ConstantInt::get(scaling->getType(), 0));
-  idxs_scaled.push_back(scaling);
-  idxs_scaled.insert(idxs_scaled.end(), idx_major_to_minor.begin(),
-                     idx_major_to_minor.end());
-  return llvm::GetElementPtrInst::getIndexedType(shared->getValueType(),
-                                                 idxs_scaled);
-}
-
-llvm::Value* IrEmitterUnnested::ThreadIdInfo::GEPIntoSharedMemory(
-    llvm::IRBuilder<>* b, llvm::GlobalVariable* shared,
-    absl::Span<llvm::Value* const> idx_major_to_minor,
-    const llvm::Twine& name) const {
-  std::vector<llvm::Value*> idxs_scaled;
-  idxs_scaled.push_back(llvm::ConstantInt::get(scaling->getType(), 0));
-  idxs_scaled.push_back(scaling);
-  idxs_scaled.insert(idxs_scaled.end(), idx_major_to_minor.begin(),
-                     idx_major_to_minor.end());
-  llvm::Value* gep =
-      b->CreateInBoundsGEP(shared->getValueType(), shared, idxs_scaled, name);
-
-  llvm::PointerType* pointer_in_addressspace =
-      llvm::PointerType::getWithSamePointeeType(
-          llvm::cast<llvm::PointerType>(gep->getType()), /*AddressSpace=*/0);
-
-  // __shared__ memory uses a different address space, so we cast it to
-  // global address space before writing or reading.
-  return b->CreateAddrSpaceCast(gep, pointer_in_addressspace);
-}
-
-llvm::GlobalVariable* IrEmitterUnnested::AllocateShared(
-    const TilingScheme& tiling_scheme, llvm::Type* element_type,
-    absl::Span<int64_t const> dimensions_major_to_minor,
-    absl::string_view buffer_name) {
-  CHECK(!dimensions_major_to_minor.empty());
-  llvm::Type* array_type = nullptr;
-  for (int i = dimensions_major_to_minor.size() - 1; i >= 0; i--) {
-    // Iterate in minor-to-major order.
-    int64_t dim = dimensions_major_to_minor[i];
-    if (!array_type) {
-      array_type = llvm::ArrayType::get(element_type, dim);
+  int64 tile_size_x = 1;
+  int64 tile_size_y = 1;
+  int64 block_size_z = 1;
+  int64 num_threads_x = 1;
+  int64 num_threads_y = 1;
+  bool dilated_x = true;
+  if (is_row_reduction) {
+    if (dims_in_elem[1] == 1) {
+      // Scalar reduction is handled differently than the other kind of row
+      // reduction.
+      CHECK_EQ(dims_in_elem[0], 1);
+      tile_size_x = kWarpSize * 16;
+      num_threads_x = kWarpSize;
     } else {
-      array_type = llvm::ArrayType::get(array_type, dim);
-    }
-  }
-  array_type = llvm::ArrayType::get(array_type,
-                                    tiling_scheme.GetThreadIdScalingFactor());
-  return llvm_ir::AllocateSharedMemoryTile(b_.GetInsertBlock()->getModule(),
-                                           array_type, buffer_name);
-}
-
-// Whether the reduction can be vectorized.
-static bool CanVectorizeReduction(
-    se::CudaComputeCapability cc, mlir::lmhlo::FusionOp fusion,
-    HloComputation* fused_computation,
-    const ReductionDimensions& reduction_dimensions, int num_threads_x,
-    Vector3 reduction_tiling, const Shape& input_shape,
-    bool reduction_is_race_free) {
-  if (!reduction_dimensions.is_row_reduction) {
-    return IsUnrollingColumnReductionBeneficial(
-        fusion, fused_computation, input_shape,
-        reduction_dimensions.dimensions[kDimX], reduction_is_race_free);
-  }
-
-  if (reduction_dimensions.dimensions[kDimX] % 2 != 0 ||
-      MayPreventVectorization(fusion)) {
-    return false;
-  }
-
-  // Enabling vectorization if number of threads is <= warpsize leads to half or
-  // more of the threads not doing any work.
-  if (reduction_dimensions.is_row_reduction && num_threads_x <= WarpSize()) {
-    return false;
-  }
-
-  if (cc.IsAtLeast(se::CudaComputeCapability::VOLTA)) {
-    return true;
-  }
-
-  int smallest_input_dtype_bits = std::numeric_limits<int>::max();
-  for (mlir::Value operand : fusion.getInputBuffers()) {
-    smallest_input_dtype_bits =
-        std::min(GetPrimitiveBitwidth(operand), smallest_input_dtype_bits);
-  }
-  if (cc.IsAtLeast(se::CudaComputeCapability::PASCAL_)) {
-    return smallest_input_dtype_bits <= 32 &&
-           reduction_dimensions.dimensions[kDimX] %
-                   (reduction_tiling[2] * num_threads_x) ==
-               0;
-  }
-  return false;
-}
-
-// Projected shmem usage of reduction fusion.
-static int64_t ProjectedShmemUsageBytes(
-    const ReductionDimensions& reduction_dimensions,
-    const std::vector<std::vector<HloInstruction*>>& instr_index_groups) {
-  int64_t out = 0;
-  // Different groups are computed in parallel on different blocks, so they are
-  // not sharing the shmem budget. The overall usage is given by the largest
-  // one.
-  for (const std::vector<HloInstruction*>& group : instr_index_groups) {
-    int64_t sum = 0;
-    for (HloInstruction* root : group) {
-      if (IsReductionFromOrToContiguousDimensions(*root)) {
-        sum += SharedMemoryUsage(*root);
-      }
-    }
-    out = std::max(out, sum);
-  }
-  return out;
-}
-
-// Computes the data multiples for row reduction.
-int ComputeDataMultiplesForRowReduction(const HloComputation* fused_computation,
-                                        int unroll_factor) {                           
-  if (getenv("MCTF_DISABLE_DATA_MULTIPLES") || unroll_factor == 1) {
-    return 1;
-  }
-
-  int data_multiples = std::min(unroll_factor, 4);
-
-  // disable some op for some situation
-  for (const HloInstruction* inst : fused_computation->instructions()) {
-    if (inst->opcode() == HloOpcode::kParameter) {
-      if (data_multiples != 1 &&
-          xla::ShapeUtil::ElementsIn(inst->shape()) % data_multiples != 0) {
-        VLOG(1) << "fusion kernel parameters do not meet the requirements to "
-                   "enable data_multiples, set data_multiples = 1";
-        return 1;
-      }
-    }
-
-    if (inst->opcode() == HloOpcode::kPad) {
-      return 1;
-    }
-
-    if (inst->opcode() == HloOpcode::kBroadcast) {
-      return 1;
-    }
-
-    // For slice op, the number of elements in the last dimension of the slice
-    // op's output must be divisible by data_multiples, and last dimension
-    // stride is 1.
-    if (inst->opcode() == HloOpcode::kSlice) {
-      auto sit = inst->slice_starts().end();
-      auto lit = inst->slice_limits().end();
-      auto stit = inst->slice_strides().end();
-      --sit;
-      --lit;
-      --stit;
-      int64_t last_dimension_element_nums = (*lit) - (*sit);
-      int64_t last_dimension_stride = *stit;
-      if (last_dimension_stride != 1) {
-        VLOG(1) << "slice op do not meet the requirements to enable "
-                   "data_multiples, set data_multiples = 1";
-        return 1;
-      }
-
-      if (last_dimension_element_nums % data_multiples != 0) {
-        if (data_multiples == 4 && last_dimension_element_nums % 2 == 0) {
-          VLOG(1) << "slice op set data_multiples = 2";
-          data_multiples = 2;
-        } else {
-          VLOG(1) << "slice op do not meet the requirements to enable "
-                     "data_multiples, set data_multiples = 1";
-          return 1;
-        }
-      }
-    }
-
-    // For row reduction vectorization, a vector load consumes consecutive
-    // elements from the physical minor dimension of the reduce input. If the
-    // minor dimension is not divisible by the vector width, the final vector
-    // load in the row would need scalar tail handling. Keep the IR emission
-    // simple by only enabling vectorization for divisible rows.
-    if (inst->opcode() == HloOpcode::kReduce) {
-      for (const HloInstruction* operand : inst->operands()) {
-        const Shape& shape = operand->shape();
-        if (!shape.IsArray() || shape.rank() == 0) {
-          continue;
-        }
-
-        int64_t physical_minor_dim = LayoutUtil::Minor(shape.layout(), 0);
-        int64_t physical_minor_dim_elements =
-            shape.dimensions(physical_minor_dim);
-        if (physical_minor_dim_elements % data_multiples == 0) {
-          continue;
-        }
-
-        if (data_multiples == 4 && physical_minor_dim_elements % 2 == 0) {
-          VLOG(1) << "row reduction reduce input physical minor dimension "
-                     "set data_multiples = 2";
-          data_multiples = 2;
-          continue;
-        }
-
-        VLOG(1) << "row reduction reduce input physical minor dimension does "
-                   "not meet the requirements to enable data_multiples, set "
-                   "data_multiples = 1";
-        return 1;
-      }
-    }
-
-    if (inst->opcode() == HloOpcode::kConcatenate) {
-      return 1;
-    }
-
-    if (inst->opcode() == HloOpcode::kTranspose) {
-      return 1;
-    }
-
-    if (inst->opcode() == HloOpcode::kGather) {
-      return 1;
-    }
-
-    if (inst->opcode() == HloOpcode::kReverse) {
-      return 1;
-    }
-  }
-
-  return data_multiples;
-}
-
-StatusOr<ReductionCodegenInfo> IrEmitterUnnested::ComputeReductionCodegenInfo(
-    mlir::lmhlo::FusionOp fusion, HloComputation* fused_computation,
-    HloInstruction* first_reduce,
-    const std::vector<std::vector<HloInstruction*>>& instr_index_groups) {
-  Shape input_shape = first_reduce->operand(0)->shape();
-  ReductionDimensions reduction_dimensions =
-      GetReductionKindAndContiguousComponents(*first_reduce);
-  VLOG(1) << "is_row_reduction " << reduction_dimensions.is_row_reduction
-           << " " << reduction_dimensions.dimensions[0] << " "
-           << reduction_dimensions.dimensions[1] << " "
-           << reduction_dimensions.dimensions[2];
-  std::pair<Vector3,Vector3> res = GetReductionTilingAndNumThreads(reduction_dimensions, instr_index_groups, 
-                                                  ir_emitter_context_->gpu_device_info(), fused_computation);
-  Vector3 reduction_tiling = res.first;
-
-
-  Vector3 num_threads = res.second;
-  int64_t num_threads_x = num_threads[2], num_threads_y = num_threads[1];
-  VLOG(1) << "Tile Config: {" <<  reduction_tiling[0] << ", " <<  reduction_tiling[1] << ", " << reduction_tiling[2] << "}"; 
-  VLOG(1) << "num_threads: {" <<  num_threads[0] << ", " <<  num_threads[1] << ", " << num_threads[2] << "}"; 
-
-  se::CudaComputeCapability cc = ir_emitter_context_->cuda_compute_capability();
-
-  int smallest_input_dtype_bits = std::numeric_limits<int>::max();
-  for (mlir::Value operand : fusion.getInputBuffers()) {
-    smallest_input_dtype_bits =
-        std::min(GetPrimitiveBitwidth(operand), smallest_input_dtype_bits);
-  }
-
-  TilingScheme::IndexingOrder indexing_order =
-      reduction_dimensions.is_row_reduction ? kStridedIndexingX
-                                            : kLinearIndexingX;
-  int64_t shmem_usage =
-      ProjectedShmemUsageBytes(reduction_dimensions, instr_index_groups);
-  const int64_t shmem_budget =
-      ir_emitter_context_->gpu_device_info().shared_memory_per_block;
-  bool reduction_is_race_free = ReductionIsRaceFree(reduction_dimensions, reduction_tiling);
-  bool vectorize =
-      // Vectorization might cause us to run out of budget.
-      (shmem_usage * 2 <= shmem_budget) &&
-      CanVectorizeReduction(cc, fusion, fused_computation, reduction_dimensions,
-                            num_threads_x, reduction_tiling, input_shape,
-                            reduction_is_race_free);
-  int vector_size = vectorize ? 2 : 1;
-
-  // we get ~2200us performance bump for mock v2 cases
-  // by disabling vectorize for column reduction.
-  // should investigate register spilling.
-  auto enable_vectorize_option = getenv("MCTF_ENABLE_COLUMN_REDUCTION_VECTORIZE");
-  bool enable_vectorize = enable_vectorize_option && enable_vectorize_option[0];
-  if (!reduction_dimensions.is_row_reduction && !enable_vectorize) {
-    vector_size = 1;
-    vectorize = false;
-  }
-
-  if (reduction_dimensions.is_row_reduction && vectorize) {
-    vector_size = ComputeDataMultiplesForRowReduction(fused_computation,
-                                                      reduction_tiling[kDimX]);
-  }
-
-  int num_partial_results = 1;
-  if (!reduction_dimensions.is_row_reduction && vectorize) {
-    if (smallest_input_dtype_bits <= 32) {
-      // Make sure to use all the data read at once.
-      // Instead of hardcoding the granularity, we can query the granularity we
-      // need like this:
-      //   size_t granularity = 0;
-      //   CUresult res = cuCtxGetLimit(&granularity,
-      //   CU_LIMIT_MAX_L2_FETCH_GRANULARITY); // 0x05
-      // But we need a context to be active. Which isn't the case here.
-      num_partial_results = std::min(64 / smallest_input_dtype_bits, 8);
-
-      // Limit register presure, PRED dtype is only one bit.
-      num_partial_results = std::min(num_partial_results, 8);
-      // Limit register presure for MOF, but still use a minimum of 2.
-      int64_t fan_out = fusion.getFusionRoots().size();
-      num_partial_results /= fan_out;
-      num_partial_results = std::max(num_partial_results, 2);
-    } else {
-      num_partial_results = 2;
-    }
-  }
-
-  while (shmem_usage * num_partial_results > shmem_budget) {
-    num_partial_results /= 2;
-    if (num_partial_results == 1) {
-      break;
-    }
-  }
-
-  VLOG(1) << "Each thread will produce " << num_partial_results << " output(s)";
-  reduction_tiling[kDimX] *= num_partial_results;
-
-  int virtual_thread_scaling_factor =
-      CalculateVirtualThreadScalingFactorForReduction(
-        reduction_dimensions, reduction_tiling, num_threads, cc);
-  VLOG(1) << "Using virtual thread scaling: " << virtual_thread_scaling_factor;
-
-  TilingScheme tiling_scheme(reduction_dimensions.dimensions, reduction_tiling,
-                             num_threads, indexing_order, vector_size,
-                             virtual_thread_scaling_factor);
-  VLOG(1) << "tiling scheme: " << tiling_scheme.ToString();
-  return ReductionCodegenInfo(tiling_scheme, num_partial_results,
-                              reduction_dimensions.is_row_reduction,
-                              reduction_is_race_free);
-}
-
-const HloInstruction* GetLaneFoldReducerRoot(
-    const HloReduceInstruction& reduction) {
-  const HloComputation* reducer = reduction.to_apply();
-  if (reduction.inputs().size() != 1 || reducer->num_parameters() != 2) {
-    return nullptr;
-  }
-  const HloInstruction* root = reducer->root_instruction();
-  if (root->operand_count() != 2) {
-    return nullptr;
-  }
-
-  auto supports_lane_fold = [](const HloInstruction* root) {
-    PrimitiveType element_type = root->shape().element_type();
-    switch (root->opcode()) {
-      case HloOpcode::kAnd:
-      case HloOpcode::kOr:
-        return true;
-      case HloOpcode::kAdd:
-      case HloOpcode::kMultiply:
-      case HloOpcode::kMaximum:
-      case HloOpcode::kMinimum:
-        return element_type == PRED ||
-               primitive_util::IsIntegralType(element_type) ||
-               element_type == F16 || element_type == F32 ||
-               element_type == F64;
-      default:
-        return false;
-    }
-  };
-
-  if (!supports_lane_fold(root)) {
-    return nullptr;
-  }
-  const HloInstruction* lhs = reducer->parameter_instruction(0);
-  const HloInstruction* rhs = reducer->parameter_instruction(1);
-  return ((root->operand(0) == lhs && root->operand(1) == rhs) ||
-          (root->operand(0) == rhs && root->operand(1) == lhs))
-             ? root
-             : nullptr;
-}
-
-llvm::Value* FoldRowReductionLaneValues(const HloInstruction& reducer_root,
-                                        llvm::Value* lhs, llvm::Value* rhs,
-                                        llvm::IRBuilder<>* b) {
-  PrimitiveType element_type = reducer_root.shape().element_type();
-  switch (reducer_root.opcode()) {
-    case HloOpcode::kAnd:
-      return b->CreateAnd(lhs, rhs);
-    case HloOpcode::kOr:
-      return b->CreateOr(lhs, rhs);
-    case HloOpcode::kAdd:
-      if (element_type == PRED) {
-        return b->CreateOr(lhs, rhs);
-      }
-      return lhs->getType()->isFloatingPointTy() ? b->CreateFAdd(lhs, rhs)
-                                                 : b->CreateAdd(lhs, rhs);
-    case HloOpcode::kMultiply:
-      if (element_type == PRED) {
-        return b->CreateAnd(lhs, rhs);
-      }
-      return lhs->getType()->isFloatingPointTy() ? b->CreateFMul(lhs, rhs)
-                                                 : b->CreateMul(lhs, rhs);
-    case HloOpcode::kMaximum:
-      if (element_type == PRED) {
-        return b->CreateOr(lhs, rhs);
-      }
-      if (lhs->getType()->isFloatingPointTy()) {
-        return llvm_ir::EmitFloatMax(lhs, rhs, b, /*enable_fast_min_max=*/false,
-                                     reducer_root.name());
-      }
-      return b->CreateSelect(
-          b->CreateICmp(primitive_util::IsSignedIntegralType(element_type)
-                            ? llvm::ICmpInst::ICMP_SGE
-                            : llvm::ICmpInst::ICMP_UGE,
-                        lhs, rhs),
-          lhs, rhs);
-    case HloOpcode::kMinimum:
-      if (element_type == PRED) {
-        return b->CreateAnd(lhs, rhs);
-      }
-      if (lhs->getType()->isFloatingPointTy()) {
-        return llvm_ir::EmitFloatMin(lhs, rhs, b, /*enable_fast_min_max=*/false,
-                                     reducer_root.name());
-      }
-      return b->CreateSelect(
-          b->CreateICmp(primitive_util::IsSignedIntegralType(element_type)
-                            ? llvm::ICmpInst::ICMP_SLE
-                            : llvm::ICmpInst::ICMP_ULE,
-                        lhs, rhs),
-          lhs, rhs);
-    default:
-      LOG(FATAL) << "Unsupported lane-fold reducer root: "
-                 << HloOpcodeString(reducer_root.opcode());
-  }
-  return nullptr;
-}
-
-llvm::Value* FoldRowReductionVectorLanes(const HloInstruction& reducer_root,
-                                         llvm::Value* values,
-                                         int64_t vector_width,
-                                         llvm::IRBuilder<>* b) {
-  llvm::Value* folded = b->CreateExtractElement(values, b->getInt32(0));
-  for (int64_t lane = 1; lane < vector_width; ++lane) {
-    llvm::Value* value = b->CreateExtractElement(values, b->getInt32(lane));
-    folded = FoldRowReductionLaneValues(reducer_root, folded, value, b);
-  }
-  return folded;
-}
-
-// Generate a single element of the tile (update the accumulator state) for a
-// given reducer of index `i`.
-void IrEmitterUnnested::GenerateElementForReducer(
-    const HloReduceInstruction* reduction, llvm::Value* partial_result_index,
-    const ReductionCodegenState& codegen_state,
-    const llvm_ir::IrArray::Index& index_without_linear,
-    const IrArray::Index& input_index, int num_partial_results,
-    FusedIrEmitter& fused_emitter, const ReductionOutputMap& result_ir_arrays,
-    const ExtraOutputGensMap& extra_output_gens,
-    ReductionExtraOutputValueCache* value_cache) {
-  HloComputation* reducer = reduction->to_apply();
-  CHECK_EQ(reducer->num_parameters() % 2, 0);
-
-  absl::InlinedVector<llvm::Value*, 2> input_values;
-  input_values.reserve(reducer->num_parameters() / 2);
-  for (int red_idx = 0; red_idx < reducer->num_parameters() / 2; ++red_idx) {
-    const ReductionCodegenState::ReductionCalculationState& state =
-        codegen_state.GetCalculationStateFor(reduction, red_idx);
-    const HloInstruction* reduction_input = reduction->inputs()[red_idx];
-    const IrArray::Index& reduction_input_index =
-        num_partial_results > 1 ? index_without_linear : input_index;
-    std::vector<const HloInstruction*> reusable_extra_outputs;
-    const HloInstruction* chain_instruction = reduction_input;
-    while (chain_instruction != nullptr) {
-      if (extra_output_gens.find(chain_instruction) !=
-          extra_output_gens.end()) {
-        reusable_extra_outputs.push_back(chain_instruction);
-      }
-      chain_instruction = GetValueReuseSource(chain_instruction);
-    }
-
-    // FusedIrEmitter already caches a reduction input that is itself an extra
-    // output, keyed by the same HLO instruction and multidimensional index.
-    // Preserve that path. A source-generator bridge is needed only when an
-    // extra output is a different node in the value-preserving chain.
-    const bool only_native_cache_reuse =
-        reusable_extra_outputs.size() == 1 &&
-        reusable_extra_outputs.front() == reduction_input;
-    const bool use_source_generator =
-        !reusable_extra_outputs.empty() && !only_native_cache_reuse;
-
-    llvm::Value* input_value = nullptr;
-    if (!use_source_generator) {
-      input_value = *state.input_gen(reduction_input_index);
-    } else {
-      const HloInstruction* value_source = reduction_input;
-      IrArray::Index source_index = reduction_input_index;
-      llvm_ir::ElementGenerator input_gen = state.input_gen;
-      while (const HloInstruction* source =
-                 GetValueReuseSource(value_source)) {
-        source_index = MapValueReuseIndex(value_source, source_index);
-        value_source = source;
-        StatusOr<llvm_ir::ElementGenerator> source_gen =
-            fused_emitter.GetGenerator(*value_source);
-        TF_CHECK_OK(source_gen.status());
-        input_gen = *source_gen;
-      }
-      input_value = *input_gen(source_index);
-
-      if (value_cache != nullptr) {
-        for (const HloInstruction* extra_output : reusable_extra_outputs) {
-          bool found = false;
-          for (ReductionExtraOutputValueCacheEntry& entry : *value_cache) {
-            if (entry.extra_output == extra_output) {
-              // Do not reuse an output if this callback generated it from
-              // different sources or for different indices. A null value
-              // marks the entry as ambiguous.
-              const bool is_same_value =
-                  entry.source == value_source && entry.value == input_value;
-              entry.value = is_same_value ? entry.value : nullptr;
-              found = true;
-              break;
-            }
-          }
-          if (!found) {
-            value_cache->push_back(
-                {extra_output, value_source, input_value});
-          }
-        }
-      }
-    }
-    input_values.push_back(input_value);
-  }
-  GenerateElementForReducerFromValues(reduction, partial_result_index,
-                                      codegen_state, input_values);
-}
-
-const HloInstruction* IrEmitterUnnested::GetValueReuseSource(
-    const HloInstruction* instruction) const {
-  if (instruction == nullptr) {
-    return nullptr;
-  }
-  switch (instruction->opcode()) {
-    case HloOpcode::kBitcast:
-      return instruction->operand(0);
-    default:
-      return nullptr;
-  }
-}
-
-llvm_ir::IrArray::Index IrEmitterUnnested::MapValueReuseIndex(
-    const HloInstruction* instruction, const llvm_ir::IrArray::Index& index) {
-  CHECK(instruction != nullptr);
-  const HloInstruction* source = GetValueReuseSource(instruction);
-  CHECK(source != nullptr);
-  switch (instruction->opcode()) {
-    case HloOpcode::kBitcast:
-      return index.SourceIndexOfBitcast(instruction->shape(), source->shape(),
-                                        &b_);
-    default:
-      LOG(FATAL) << "Missing value reuse index mapping for "
-                 << HloOpcodeString(instruction->opcode());
-  }
-  return index;
-}
-
-void IrEmitterUnnested::GenerateElementForReducerFromValues(
-    const HloReduceInstruction* reduction, llvm::Value* partial_result_index,
-    const ReductionCodegenState& codegen_state,
-    absl::Span<llvm::Value* const> input_values) {
-  HloComputation* reducer = reduction->to_apply();
-  CHECK_EQ(reducer->num_parameters() % 2, 0);
-  CHECK_EQ(input_values.size(), reducer->num_parameters() / 2);
-
-  absl::InlinedVector<llvm::Value*, 2> reduction_accumulators;
-  absl::InlinedVector<llvm::Value*, 2> reduction_input_value;
-  for (int red_idx = 0; red_idx < reducer->num_parameters() / 2; red_idx++) {
-    const ReductionCodegenState::ReductionCalculationState& state =
-        codegen_state.GetCalculationStateFor(reduction, red_idx);
-
-    llvm::AllocaInst* input_address = state.input_address;
-    llvm::AllocaInst* partial_reduction_result_address =
-        state.partial_result_address;
-    b_.CreateStore(input_values[red_idx], input_address);
-    llvm::Value* partial_result_address =
-        InBoundsGEP(partial_reduction_result_address->getAllocatedType(),
-                    partial_reduction_result_address, {partial_result_index});
-    reduction_accumulators.push_back(partial_result_address);
-    reduction_input_value.push_back(input_address);
-  }
-
-  absl::InlinedVector<llvm::Value*, 4> reduction_params;
-  for (llvm::Value* acc : reduction_accumulators) {
-    reduction_params.push_back(acc);
-  }
-  for (llvm::Value* value : reduction_input_value) {
-    reduction_params.push_back(value);
-  }
-
-  // Emit a call to the variadic reducer. Since it may be returning a
-  // tuple, we can't return it directly as a value. Instead, before
-  // the call, we create N (N = # arguments in the tuple) allocas, one
-  // for each returned argument, then when we make the call we pass N
-  // pointers as last parameters, the called computation writes into
-  // those pointers, and we have returned values on the stack (as well
-  // as pointers to them).
-  StatusOr<std::vector<llvm::Value*>> returned_scalars =
-      ComputeNestedElementFromAddrs(*reducer, reduction_params);
-  TF_CHECK_OK(returned_scalars.status());
-
-  for (int i = 0; i < returned_scalars->size(); i++) {
-    b_.CreateStore(returned_scalars->at(i), reduction_accumulators[i]);
-  }
-}
-
-Status IrEmitterUnnested::EmitIRForReduction(
-    mlir::lmhlo::FusionOp fusion,
-    absl::Span<HloInstruction* const> instr_index_group,
-    FusedIrEmitter& fused_emitter, const ReductionOutputMap& result_ir_arrays,
-    const ReductionCodegenInfo& reduction_info, const Shape& input_shape,
-    const std::vector<llvm_ir::IrArray>& ir_arrays) {
-  std::vector<const HloReduceInstruction*> reductions;
-  std::vector<const HloInstruction*> extra_outputs;
-
-  for (const HloInstruction* hlo : instr_index_group) {
-    if (IsReductionFromOrToContiguousDimensions(*hlo)) {
-      reductions.push_back(Cast<HloReduceInstruction>(hlo));
-    } else {
-      extra_outputs.push_back(hlo);
-    }
-  }
-
-  CHECK(!reductions.empty()) << " expect at least one reduce instructions.";
-  const TilingScheme& tiling_scheme = reduction_info.GetTilingScheme();
-  const int64_t row_reduction_vector_width = tiling_scheme.GetVectorSize();
-  const bool use_row_reduction_vector_loads =
-      reduction_info.IsRowReduction() && row_reduction_vector_width > 1;
-
-  ExtraOutputGensMap extra_output_gens;
-  ExtraOutputGensMap vector_extra_output_gens;
-  for (const HloInstruction* hlo : extra_outputs) {
-    if (use_row_reduction_vector_loads) {
-      vector_extra_output_gens[hlo] = *fused_emitter.GetGenerator(*hlo);
-    } else {
-      extra_output_gens[hlo] = *fused_emitter.GetGenerator(*hlo);
-    }
-  }
-
-  CHECK_EQ(tiling_scheme.GetNumThreadsPerBlockPhysical() % WarpSize(), 0);
-  llvm::Type* index_ty =
-      GetIndexTypeForKernel(fusion,
-                            tiling_scheme.GetNumThreadsPerBlockPhysical() *
-                                tiling_scheme.GetNumberOfBlocksPhysical(),
-                            &b_);
-  ReductionCodegenState codegen_state = GenerateReductionCodegenState(
-      fusion, reduction_info, reductions, fused_emitter);
-
-  EmitElementFunction emit_reduction_element = [&](const ThreadIdInfo&
-                                                       thread_id_info,
-                                                   const IrArray::Index& index,
-                                                   llvm::Value* y_loc,
-                                                   llvm::Value* x_loc) {
-    IrArray::Index input_index =
-        GetUnnormalizedIndex(index, input_shape, &b_,
-                             codegen_state.GetTilingScheme().GetDimsInElems());
-    llvm::Value* partial_result_index =
-        codegen_state.IsRowReduction()
-            ? b_.getInt32(0)
-            : b_.CreateSub(x_loc, GetStartOffsetX(tiling_scheme,
-                                                  thread_id_info.thread_id_x,
-                                                  index_ty, &b_));
-
-    // Clear the linear index field of the IrArray::Index to enable the use
-    // of GetElementPointer with array types. This enables the vectorization
-    // of the computation for different partial results. Use this index if
-    // 'num_partial_results > 1'.
-    int num_partial_results = codegen_state.GetNumPartialResults();
-    IrArray::Index index_without_linear{input_index.multidim(), input_shape,
-                                        input_index.GetType()};
-
-    if (use_row_reduction_vector_loads) {
-      struct RowReductionVectorIndex {
-        const Shape* shape;
-        IrArray::Index index;
-      };
-      std::vector<RowReductionVectorIndex> row_reduction_vector_indices;
-      row_reduction_vector_indices.push_back({&input_shape, input_index});
-      auto find_row_reduction_vector_index =
-          [&](const Shape& shape) -> std::optional<IrArray::Index> {
-        for (const RowReductionVectorIndex& entry :
-             row_reduction_vector_indices) {
-          if (ShapeUtil::EqualIgnoringElementType(*entry.shape, shape)) {
-            return entry.index;
-          }
-        }
-        return std::nullopt;
-      };
-
-      // Computes the index used to write an extra output.
-      //
-      // Extra outputs must be written using their own output shape semantics.
-      // When an extra output has the same shape as the reduction operand, the
-      // current input index can be used directly. Otherwise, map the reduction
-      // operand index to the extra-output shape using HLO bitcast semantics.
-      auto get_extra_output_index = [&](const HloInstruction* instr,
-                                        const IrArray::Index& index) {
-        const Shape& shape = instr->shape();
-        return ShapeUtil::EqualIgnoringElementType(input_shape, shape)
-                   ? index
-                   : index.SourceIndexOfBitcast(input_shape, shape, &b_);
-      };
-
-      // Computes the index used to generate an extra-output value in the
-      // row-vector path.
-      //
-      // Value generation is different from writing: if the extra output shape
-      // matches a reduce-input producer that was already emitted with a vector
-      // index, reuse that vector index so the generator produces the same
-      // vector value. The actual store index is still computed separately by
-      // get_extra_output_index, lane by lane.
-      auto get_vector_extra_output_index = [&](const HloInstruction* instr,
-                                               const IrArray::Index& index) {
-        if (std::optional<IrArray::Index> vector_index =
-                find_row_reduction_vector_index(instr->shape())) {
-          return *vector_index;
-        }
-        return get_extra_output_index(instr, index);
-      };
-
-      for (const HloReduceInstruction* reduce : reductions) {
-        absl::InlinedVector<llvm::Value*, 2> vector_input_values;
-        HloComputation* reducer = reduce->to_apply();
-        CHECK_EQ(reducer->num_parameters() % 2, 0);
-        vector_input_values.reserve(reducer->num_parameters() / 2);
-        for (int red_idx = 0; red_idx < reducer->num_parameters() / 2;
-             ++red_idx) {
-          const ReductionCodegenState::ReductionCalculationState& state =
-              codegen_state.GetCalculationStateFor(reduce, red_idx);
-          llvm_ir::ElementGenerator input_gen = state.input_gen;
-          IrArray::Index reduce_input_index = input_index;
-          const HloInstruction* reduce_input = reduce->inputs()[red_idx];
-          // HLO bitcast only changes indexing, not the underlying value. Emit
-          // the bitcast operand directly with the source index so row-vector
-          // reduction gets a vector value from the real producer. Also record
-          // the operand shape/index so matching extra outputs can reuse this
-          // vector index for value generation.
-          if (reduce_input->opcode() == HloOpcode::kBitcast) {
-            reduce_input_index = input_index.SourceIndexOfBitcast(
-                reduce_input->shape(), reduce_input->operand(0)->shape(), &b_);
-            row_reduction_vector_indices.push_back(
-                {&reduce_input->operand(0)->shape(), reduce_input_index});
-            StatusOr<llvm_ir::ElementGenerator> operand_gen =
-                fused_emitter.GetGenerator(*reduce_input->operand(0));
-            TF_CHECK_OK(operand_gen.status());
-            input_gen = *operand_gen;
-          }
-
-          StatusOr<llvm::Value*> input_values = input_gen(reduce_input_index);
-          TF_CHECK_OK(input_values.status());
-          llvm::FixedVectorType* vector_type =
-              llvm::dyn_cast<llvm::FixedVectorType>(
-                  input_values.value()->getType());
-          CHECK_NE(vector_type, nullptr);
-          CHECK_EQ(vector_type->getNumElements(), row_reduction_vector_width);
-          vector_input_values.push_back(input_values.value());
-        }
-
-        if (const HloInstruction* reducer_root =
-                GetLaneFoldReducerRoot(*reduce)) {
-          CHECK_EQ(vector_input_values.size(), 1);
-          llvm::Value* folded_value = FoldRowReductionVectorLanes(
-              *reducer_root, vector_input_values.front(),
-              row_reduction_vector_width, &b_);
-          GenerateElementForReducerFromValues(reduce, partial_result_index,
-                                              codegen_state,
-                                              absl::MakeSpan(&folded_value, 1));
-          continue;
-        } else {
-          for (int64_t lane = 0; lane < row_reduction_vector_width; ++lane) {
-            absl::InlinedVector<llvm::Value*, 2> lane_input_values;
-            lane_input_values.reserve(vector_input_values.size());
-            for (llvm::Value* vector_input_value : vector_input_values) {
-              lane_input_values.push_back(b_.CreateExtractElement(
-                  vector_input_value, b_.getInt32(lane)));
-            }
-            GenerateElementForReducerFromValues(
-                reduce, partial_result_index, codegen_state, lane_input_values);
-          }
-        }
-      }
-
-      struct PendingVectorExtraOutput {
-        const HloInstruction* instr;
-        llvm::Value* value;
-      };
-      std::vector<PendingVectorExtraOutput> pending_vector_extra_outputs;
-      pending_vector_extra_outputs.reserve(vector_extra_output_gens.size());
-      for (const auto& [instr, generator] : vector_extra_output_gens) {
-        StatusOr<llvm::Value*> extra_output_value =
-            generator(get_vector_extra_output_index(instr, input_index));
-        TF_CHECK_OK(extra_output_value.status());
-        llvm::FixedVectorType* vector_type =
-            llvm::dyn_cast<llvm::FixedVectorType>(
-                extra_output_value.value()->getType());
-        CHECK_NE(vector_type, nullptr);
-        CHECK_EQ(vector_type->getNumElements(), row_reduction_vector_width);
-        pending_vector_extra_outputs.push_back(
-            {instr, extra_output_value.value()});
-      }
-
-      for (int64_t lane = 0; lane < row_reduction_vector_width; ++lane) {
-        IrArray::Index lane_input_index = input_index;
-        if (lane != 0) {
-          IrArray::Index lane_normalized_index =
-              index.AddOffsetToDim(index.GetConstantWithIndexType(lane),
-                                   tiling_scheme.GetTilingDimension(1), &b_);
-          lane_input_index = GetUnnormalizedIndex(
-              lane_normalized_index, input_shape, &b_,
-              codegen_state.GetTilingScheme().GetDimsInElems());
-        }
-
-        for (const PendingVectorExtraOutput& pending :
-             pending_vector_extra_outputs) {
-          absl::Span<llvm_ir::IrArray const> result_ir =
-              result_ir_arrays.at(pending.instr);
-          CHECK_EQ(result_ir.size(), 1);
-          IrArray::Index lane_output_index =
-              get_extra_output_index(pending.instr, lane_input_index);
-          llvm::Value* lane_value =
-              b_.CreateExtractElement(pending.value, b_.getInt32(lane));
-          result_ir[0].EmitWriteArrayElement(
-              lane_output_index, lane_value, &b_, /*use_linear_index=*/
-              reduction_info.GetNumPartialResults() == 1);
-        }
-      }
-    } else {
-      ReductionExtraOutputValueCache reduction_extra_output_value_cache;
-      // Emit code to generate the input and perform the reduction computation
-      // for each reduction instruction.
-      for (const HloReduceInstruction* reduce : reductions) {
-        GenerateElementForReducer(
-            reduce, partial_result_index, codegen_state, index_without_linear,
-            input_index, num_partial_results, fused_emitter, result_ir_arrays,
-            extra_output_gens, &reduction_extra_output_value_cache);
-      }
-
-      // Emit code to generate the output for the non-reduction instructions
-      // in the fusion, if any.
-      TF_CHECK_OK(EmitExtraOutputsForReduce(
-          input_shape, result_ir_arrays, input_index, reduction_info,
-          extra_output_gens, &reduction_extra_output_value_cache));
-    }
-  };
-
-  TF_ASSIGN_OR_RETURN(
-      TilingKernelInfo tiling_kernel_info,
-      EmitTilingKernel(
-          tiling_scheme, index_ty,
-          [&](const ThreadIdInfo& thread_id_info, const IrArray::Index& index,
-              ValueVector2 tile_dimensions) {
-            const int64_t elements_per_callback =
-                use_row_reduction_vector_loads ? row_reduction_vector_width : 1;
-            EmitTile(codegen_state.GetTilingScheme(), index, thread_id_info,
-                     tile_dimensions, emit_reduction_element,
-                     elements_per_callback);
-          }));
-
-  KernelSupportLibrary ksl(&b_);
-  for (const HloReduceInstruction* reduce : reductions) {
-    for (int partial_result_idx = 0;
-         partial_result_idx < reduction_info.GetNumPartialResults();
-         ++partial_result_idx) {
-      if (codegen_state.IsRowReduction()) {
-        EmitReductionOutputForRowReduction(tiling_kernel_info, codegen_state,
-                                           index_ty, result_ir_arrays, reduce,
-                                           partial_result_idx);
+      num_threads_x = kWarpSize;
+      if (dims_in_elem[2] % (kWarpSize * 64) == 0) {
+        tile_size_x = kWarpSize * 64;
       } else {
-        EmitReductionOutputForColumnReduction(tiling_kernel_info, codegen_state,
-                                              index_ty, result_ir_arrays,
-                                              reduce, partial_result_idx);
-      }
-    }
-  }
-
-  return OkStatus();
-}
-
-namespace {
-
-// Returns whether the `instr` is either a constant, a scalar, or a
-// broadcasted constant/scalar.
-bool IsBroadcastedConstantOrScalar(const HloInstruction& instr) {
-  return instr.IsConstant() || ShapeUtil::IsScalar(instr.shape()) ||
-         (HloOpcode::kBroadcast == instr.opcode() &&
-          (instr.operand(0)->IsConstant() ||
-           ShapeUtil::IsScalar(instr.operand(0)->shape())));
-}
-
-// Divides `num_reduces` reduces into groups. Different groups will be executed
-// in parallel. Generally speaking, we'd like to run the reduce instructions
-// in parallel without incurring too much recomputation overhead. The current
-// heuristic is to place reduce instructions who share nothing or only
-// (broadcasted) scalars/constants into different groups; otherwise, they are
-// placed in the same group. Non-reduce instructions always go with the reduce
-// instructions into the same group so long as they share any predecessors.
-std::vector<std::vector<HloInstruction*>> GroupDisjointReductions(
-    HloComputation* fused_computation) {
-  const Shape& root_shape = fused_computation->root_instruction()->shape();
-  int num_fusion_outputs =
-      fused_computation->root_instruction()->opcode() == HloOpcode::kTuple
-          ? root_shape.tuple_shapes_size()
-          : 1;
-  CHECK_NE(0, num_fusion_outputs);
-  if (num_fusion_outputs == 1) {
-    return {{fused_computation->root_instruction()}};
-  }
-
-  std::vector<HloInstruction*> roots = GetFusionRoots(fused_computation);
-  HloInstructionMap<tensorflow::UnionFind<HloInstruction*>> disjoint_sets;
-
-  // TODO(b/249976438): we currently do not treat properly
-  // aliasing between inputs and outputs of the fusion, so for now put all
-  // non-reduction roots into one group to avoid read-after-write conflicts.
-  HloInstruction* first_non_reduction_root = nullptr;
-
-  for (HloInstruction* root : roots) {
-    disjoint_sets[root].Get() = root;
-    if (!IsReductionFromOrToContiguousDimensions(*root)) {
-      if (!first_non_reduction_root) {
-        first_non_reduction_root = root;
-      } else {
-        disjoint_sets[first_non_reduction_root].Merge(&disjoint_sets[root]);
-      }
-    }
-  }
-
-  std::unique_ptr<HloReachabilityMap> reachability_map =
-      HloReachabilityMap::Build(fused_computation);
-  for (HloInstruction* instr : fused_computation->instructions()) {
-    std::vector<HloInstruction*> reached_output_ids;
-    bool added_to_reduce = false;
-    for (HloInstruction* output : roots) {
-      if (IsReductionFromOrToContiguousDimensions(*output) &&
-          (IsBroadcastedConstantOrScalar(*instr))) {
-        if (added_to_reduce) {
-          // Do not group more than one output reduce instructions through
-          // broadcasted constants or scalars, as the recomputation should be
-          // acceptable.
-          VLOG(3) << "Skip broadcasted constant or scalar "
-                  << instr->ToString();
-          continue;
-        }
-      }
-      // Now group output instructions if they have common predecessors.
-      if (reachability_map->IsReachable(instr, output)) {
-        VLOG(3) << "Reaching " << output->ToString() << " from "
-                << instr->ToString();
-        reached_output_ids.push_back(output);
-        if (IsReductionFromOrToContiguousDimensions(*output)) {
-          added_to_reduce = true;
+        tile_size_x = kWarpSize * 8;
+        block_size_z = 8;
+        while (dims_in_elem[0] % block_size_z != 0) {
+          block_size_z -= 1;
         }
       }
     }
-    for (size_t j = 1; j < reached_output_ids.size(); ++j) {
-      disjoint_sets[reached_output_ids[0]].Merge(
-          &disjoint_sets[reached_output_ids[j]]);
+  } else {
+    // Column reduction without transpose doesn't require communication among
+    // threads processing elements in the same tile. The current implementation
+    // only support the use of one hardware thread block to process one block of
+    // tiles in the KernelMappingScheme. We try to use one thread to compute
+    // the partial results for two tensor elements and to maximize the values of
+    // num_threads_x and tile_size_x to allow a bigger hardware thread block.
+    int64 hw_threads_per_block_limit =
+        ThreadsPerBlockLimit(ir_emitter_context_->device_description());
+    if (IsUnrollingColumnReductionBeneficial(unnested_hlo, input_shape,
+                                             dims_in_elem[2])) {
+      tile_size_x = std::min(2 * hw_threads_per_block_limit, dims_in_elem[2]);
+      num_threads_x = tile_size_x / 2;
+      dilated_x = false;
+    } else {
+      tile_size_x = std::min(hw_threads_per_block_limit, dims_in_elem[2]);
+      num_threads_x = tile_size_x;
     }
+    int64 kNumElementsPerPartialSum = 128;
+    tile_size_y = kNumElementsPerPartialSum;
   }
 
-  // Place output instructions in the same set into the same group.
-  HloInstructionMap<std::vector<HloInstruction*>> groups;
-  for (HloInstruction* root : roots) {
-    groups[disjoint_sets[root].Get()].push_back(root);
-  }
-
-  std::vector<std::vector<HloInstruction*>> ret;
-  absl::c_for_each(
-      groups, [&](auto& iter) { ret.emplace_back(std::move(iter.second)); });
-  return ret;
+  DimensionVector req_block_sizes{block_size_z, 1, 1};
+  llvm_ir::KernelMappingScheme mapping_scheme(
+      dims_in_elem, tile_size_y, tile_size_x, req_block_sizes, num_threads_y,
+      num_threads_x, &b_);
+  mapping_scheme.SetDilatedX(dilated_x);
+  return std::make_tuple(mapping_scheme, is_row_reduction);
 }
 
-}  // namespace
+Status IrEmitterUnnested::EmitReductionFromOrToContiguousDimensions(
+    HloInstruction* unnested_hlo) {
+  VLOG(10) << "Emitting reduction to vector " << unnested_hlo->ToString();
 
-Status IrEmitterUnnested::EmitUnnestedReduction(
-    mlir::lmhlo::FusionOp fusion, HloComputation* fused_computation) {
-  llvm::SmallVector<mlir::Operation*> fusion_roots = fusion.getFusionRoots();
+  HloInstruction* reduce_or_tuple = unnested_hlo->opcode() == HloOpcode::kFusion
+                                        ? unnested_hlo->fused_expression_root()
+                                        : unnested_hlo;
+  // A group of instructions that generate the output for the kernel
+  // containing the given HLO instruction. The result may be an unnested kReduce
+  // HLO, a nested kReduce HLO of a kInput fusion, or the operands of the tuple
+  // for a multiple output fusion.
+  auto output_instructions = ([&]() -> absl::Span<HloInstruction* const> {
+    if (reduce_or_tuple->opcode() == HloOpcode::kReduce) {
+      return absl::Span<HloInstruction* const>(&reduce_or_tuple, 1);
+    }
+    CHECK(reduce_or_tuple->opcode() == HloOpcode::kTuple);
+    return reduce_or_tuple->operands();
+  })();
 
-  // Group disjoint reductions in groups, to be executed in parallel.
-  std::vector<std::vector<HloInstruction*>> instr_index_groups =
-      GroupDisjointReductions(fused_computation);
+  std::vector<const HloInstruction*> reduce_instructions;
+  absl::c_for_each(output_instructions, [&](const HloInstruction* instr) {
+    if (IsReductionFromOrToContiguousDimensions(*instr)) {
+      reduce_instructions.push_back(instr);
+    }
+  });
 
-  VLOG(2) << StrCat("Generate in ", instr_index_groups.size(), " groups for ",
-                    llvm_ir::DumpToString(fusion));
+  const HloInstruction* first_reduce = reduce_instructions.at(0);
+  if (output_instructions.size() > 1) {
+    TF_RETURN_IF_ERROR(
+        AreFusedReductionOutputsConsistent(output_instructions, first_reduce));
+  }
 
-  // hlo_roots has same ordering as fusion_roots.
-  auto hlo_roots = GetFusionRoots(fused_computation);
-  HloInstruction* first_reduce =
-      *absl::c_find_if(hlo_roots, [](HloInstruction* instr) {
-        return IsReductionFromOrToContiguousDimensions(*instr);
+  // Build an initializer thunk to initialize each reduction output.
+  std::vector<std::unique_ptr<Thunk>> thunks;
+  for (int i = 0, e = output_instructions.size(); i != e; ++i) {
+    if (!IsReductionFromOrToContiguousDimensions(*output_instructions[i])) {
+      continue;
+    }
+    TF_ASSIGN_OR_RETURN(
+        std::unique_ptr<Thunk> initializer_thunk,
+        BuildInitializerThunk(unnested_hlo,
+                              (output_instructions[i] == reduce_or_tuple)
+                                  ? ShapeIndex()
+                                  : ShapeIndex({i})));
+    thunks.push_back(std::move(initializer_thunk));
+  }
+
+  // Build a kernel thunk to compute all the outputs.
+  std::unique_ptr<KernelThunk> kernel_thunk =
+      BuildKernelThunk(unnested_hlo, /*implements_whole_instruction=*/false);
+
+  const Shape& input_shape = first_reduce->operand(0)->shape();
+  // The layout of a reduction input is either set by LayoutAssignment for
+  // unnested kReduce or by InstructionFusion for fused kReduce.
+  CHECK(input_shape.has_layout()) << "LayoutAssignment or InstructionFusion "
+                                     "doesn't set the input layout of "
+                                  << first_reduce->ToString();
+
+  bool is_row_reduction;
+  llvm_ir::KernelMappingScheme mapping_scheme;
+  std::tie(mapping_scheme, is_row_reduction) =
+      ComputeMappingSchemeAndReductionKind(unnested_hlo, first_reduce);
+  ReductionCodegenInfo reduction_info(&mapping_scheme, is_row_reduction);
+  EmitElementFunction emit_reduction_tile =
+      [&](const llvm_ir::IrArray::Index& index, llvm::Value* y_loc,
+          llvm::Value* x_loc, int64 x_iter_num) {
+        EmitTileElementForReduction(unnested_hlo, input_shape,
+                                    output_instructions, index, &reduction_info,
+                                    x_iter_num);
+      };
+
+  KernelCodeGenerator kernel_generator(
+      /*tile_element_generator=*/
+      [&](llvm::Value* y, llvm::Value* x, const IrArray::Index& index,
+          const string& loop_name, llvm::Value* tile_height,
+          llvm::Value* tile_width, KernelSupportLibrary* ksl) {
+        EmitTiledElementalCodeWithBoundsCheck(&mapping_scheme, index, loop_name,
+                                              ksl, &b_, y, x, tile_height,
+                                              tile_width, emit_reduction_tile);
+      },
+      /*block_prologue_generator=*/
+      [&](HloInstruction* hlo, KernelCodegenInfo* kernel_info) {
+        EmitPrologueForReduction(hlo, kernel_info, output_instructions);
+      },
+      /*block_epilogue_generator*/
+      [&](HloInstruction* hlo, KernelCodegenInfo* kernel_info) {
+        EmitEpilogueForReduction(hlo, kernel_info, reduce_instructions);
       });
 
-  // We always use the first reduce as representative to construct
-  // ReductionCodegenInfo, since all the reductions are required to have the
-  // same shape and layout as verified by `IsFusedReductionOutputConsistent()`.
-  TF_ASSIGN_OR_RETURN(
-      ReductionCodegenInfo reduction_codegen_info,
-      ComputeReductionCodegenInfo(fusion, fused_computation, first_reduce,
-                                  instr_index_groups));
-  const TilingScheme& tiling_scheme = reduction_codegen_info.GetTilingScheme();
+  LaunchDimensions launch_dimensions = EmitKernel(
+      unnested_hlo, /*param_ids=*/{}, kernel_generator, &reduction_info);
+  UpdateLaunchDimensions(launch_dimensions, kernel_thunk.get(),
+                         ir_emitter_context_->llvm_module());
 
-  // block_y_count is set to instr_index_groups.size(), so that each reduction
-  // group can be run in parallel by a different BlockIdy.
-  LaunchDimensions launch_dimensions(
-      {/*x=*/tiling_scheme.GetNumberOfBlocksPhysical(),
-       /*y=*/static_cast<int64_t>(instr_index_groups.size()),
-       /*z=*/1},
-      {/*x=*/tiling_scheme.GetNumThreadsPerBlockPhysical(), /*y=*/1, /*z=*/1});
+  thunks.push_back(std::move(kernel_thunk));
+  auto sequential_thunk =
+      absl::make_unique<SequentialThunk>(std::move(thunks), unnested_hlo);
+  AddThunkToThunkSequence(std::move(sequential_thunk));
 
-  VLOG(1) << "Launch dimensions of "
-          << mlir::mhlo::GetDebugNameFromLocation(fusion.getLoc()) << ": "
-          << launch_dimensions.ToString();
-  if (!reduction_codegen_info.IsRaceFree()) {
-    for (int i = 0; i < fusion_roots.size(); ++i) {
-      if (IsReductionFromOrToContiguousDimensions(*hlo_roots[i])) {
-        TF_RETURN_IF_ERROR(BuildFusedInitializerThunk(fusion, i));
-      }
-    }
-  }
-  TF_ASSIGN_OR_RETURN(
-      std::optional<std::vector<llvm_ir::IrArray>> opt_ir_arrays,
-      BuildKernelThunkForFusion(fusion, launch_dimensions));
-  if (!opt_ir_arrays.has_value()) {
-    // The kernel was reused, no need to emit code.
-    return OkStatus();
-  }
-  std::vector<llvm_ir::IrArray>& ir_arrays = opt_ir_arrays.value();
-
-  FusedIrEmitter fused_emitter(elemental_emitter_);
-  const int64_t row_reduction_vector_width = tiling_scheme.GetVectorSize();
-  const bool use_row_reduction_vector_loads =
-      reduction_codegen_info.IsRowReduction() && row_reduction_vector_width > 1;
-  if (use_row_reduction_vector_loads) {
-    fused_emitter.setMultiData(row_reduction_vector_width);
-  }
-  CHECK_LT(fused_computation->num_parameters(), ir_arrays.size());
-  for (int i = 0; i < fused_computation->num_parameters(); i++) {
-    llvm_ir::IrArray ir_array = ir_arrays[i];
-    if (use_row_reduction_vector_loads) {
-      ir_array.setMultiData(row_reduction_vector_width);
-      ir_array.setSpecialData(false);
-    }
-    HloInstruction* fused_operand = fused_computation->parameter_instruction(i);
-    fused_emitter.BindGenerator(
-        *fused_operand,
-        [this, ir_array, fused_operand](const llvm_ir::IrArray::Index& index) {
-          return ir_array.EmitReadArrayElement(index, &b_,
-                                               fused_operand->name());
-        });
-  }
-
-  // Get outputs.
-  ReductionOutputMap result_ir_arrays;
-
-  // Skip all parameter buffers first.
-  int ir_arrays_idx = fused_computation->num_parameters();
-  for (HloInstruction* root : hlo_roots) {
-    int get_num_results = GetNumOutputs(root->shape());
-    result_ir_arrays[root] =
-        absl::MakeSpan(ir_arrays).subspan(ir_arrays_idx, get_num_results);
-    ir_arrays_idx += get_num_results;
-  }
-
-  KernelSupportLibrary ksl(&b_, llvm_ir::UnrollMode::kDefaultUnroll);
-
-  // Use raw block_id_y to select the i-th parallel reduction to run. Using
-  // block_id_y instead of block_id_x simplifies the index calculation
-  // for reduction code generation as the block_id_y is orthogonal to
-  // the indices used within the reductions.
-  llvm::CallInst* raw_block_id_y = gpu::EmitCallToTargetIntrinsic(
-      gpu::TargetIntrinsicID::kBlockIdy, {}, {}, &b_);
-  llvm_ir::AddRangeMetadata(0, instr_index_groups.size(),
-                            llvm::cast<llvm::Instruction>(raw_block_id_y));
-  for (int i = 0; i < instr_index_groups.size(); ++i) {
-    TF_RETURN_IF_ERROR(
-        ksl.IfWithStatus(StrCat("reduce-group-", i),
-                         b_.CreateICmpEQ(raw_block_id_y, b_.getInt32(i)), [&] {
-                           return EmitIRForReduction(
-                               fusion, instr_index_groups[i], fused_emitter,
-                               result_ir_arrays, reduction_codegen_info,
-                               first_reduce->operand(0)->shape(), ir_arrays);
-                         }));
-  }
-
-  return OkStatus();
+  return Status::OK();
 }
 
-// Emits code for slices based on the below structure. An if statement with
-// a guarding condition is generated for each ROOT slice.
-//
-// Pseudo code:
-//
-// Compute values of slice input operands
-//
-// Compute guarding_cond0
-// if (guarding_cond0) {
-//   Write to output of slice0
-// }
-//
-// Compute guarding_cond1
-// if (guarding_cond1) {
-//   Write to output of slice1
-// }
-//
-Status IrEmitterUnnested::EmitElementForInputFusibleSlices(
-    const HloComputation* fused_computation,
-    absl::Span<const llvm_ir::IrArray> ir_arrays,
-    const llvm_ir::IrArray::Index& index) {
-  VLOG(10) << "Emitting slice input fusion for "
-           << fused_computation->ToString();
-
-  HloInstruction* slice_or_tuple = fused_computation->root_instruction();
-  auto slice_instructions = [&]() -> absl::Span<HloInstruction* const> {
-    if (slice_or_tuple->opcode() == HloOpcode::kSlice) {
-      return absl::Span<HloInstruction* const>(&slice_or_tuple, 1);
-    }
-    CHECK_EQ(slice_or_tuple->opcode(), HloOpcode::kTuple);
-    return slice_or_tuple->operands();
-  }();
-
-  // Emit input operand values of slices.
-  std::vector<llvm::Value*> input_ir_values;
-  FusedIrEmitter fused_emitter(elemental_emitter_);
-  for (int i = 0; i < fused_computation->num_parameters(); i++) {
-    fused_emitter.BindGenerator(
-        *fused_computation->parameter_instruction(i),
-        [this, &ir_arrays, i](llvm_ir::IrArray::Index index) {
-          return ir_arrays[i].EmitReadArrayElement(index, &b_);
-        });
-  }
-  for (const HloInstruction* slice : slice_instructions) {
-    auto input_generator = *fused_emitter.GetGenerator(*slice->operand(0));
-    input_ir_values.push_back(input_generator(index).value());
-  }
-
-  // Emit for slice_instructions.
-  KernelSupportLibrary ksl(&b_, llvm_ir::UnrollMode::kDefaultUnroll);
-  for (int64_t i = 0; i < slice_instructions.size(); ++i) {
-    HloInstruction* slice = slice_instructions[i];
-
-    // guarding_cond := index >= start && index < limit, for each dim.
-    std::vector<llvm::Value*> index_within_ranges;
-    for (size_t dim = 0; dim < slice->slice_starts().size(); ++dim) {
-      CHECK_EQ(slice->slice_strides(dim), 1);
-      auto larger_or_equal_than_start = b_.CreateICmpSGE(
-          index.multidim()[dim],
-          index.GetConstantWithIndexType(slice->slice_starts(dim)));
-      llvm::Value* smaller_than_limit = b_.CreateICmpSLT(
-          index.multidim()[dim],
-          index.GetConstantWithIndexType(slice->slice_limits(dim)));
-      llvm::Value* within_range =
-          b_.CreateAnd(larger_or_equal_than_start, smaller_than_limit);
-      index_within_ranges.push_back(within_range);
-    }
-    llvm::Value* guarding_cond = b_.CreateAnd(index_within_ranges);
-
-    auto emit_slice_elem_func = [&] {
-      const std::vector<llvm::Value*>& src_multidim = index.multidim();
-      std::vector<llvm::Value*> dst_multidim(src_multidim.size());
-      for (size_t dim = 0; dim < src_multidim.size(); ++dim) {
-        dst_multidim[dim] =
-            Sub(src_multidim[dim],
-                index.GetConstantWithIndexType(slice->slice_starts(dim)));
-      }
-      llvm_ir::IrArray src_ir_array =
-          ir_arrays[fused_computation->num_parameters() + i];
-      IrArray::Index slice_dst_index(dst_multidim, slice->shape(),
-                                     index.GetType());
-      src_ir_array.EmitWriteArrayElement(slice_dst_index, input_ir_values[i],
-                                         &b_);
-    };
-
-    ksl.If(StrCat("slice", i), guarding_cond, emit_slice_elem_func);
-  }
-  return OkStatus();
-}
-
-Status IrEmitterUnnested::EmitInputFusibleNonStridedSlices(
-    mlir::Operation* op) {
-  auto fusion = mlir::cast<mlir::lmhlo::FusionOp>(op);
-
-  constexpr int unroll_factor = 1;
-
-  TF_ASSIGN_OR_RETURN(const HloComputation* fused_computation,
-                      GetOrCreateSubComputationFromRegion(&fusion.getRegion(),
-                                                          /*is_fusion=*/true));
-
-  TF_ASSIGN_OR_RETURN(Shape element_shape,
-                      GetConsistentInputShapeForRootSlices(fused_computation));
-  TF_ASSIGN_OR_RETURN(LaunchDimensions launch_dimensions,
-                      CalculateLaunchDimensions(
-                          element_shape, ir_emitter_context_->gpu_device_info(),
-                          {unroll_factor}));
-
-  TF_ASSIGN_OR_RETURN(
-      std::optional<std::vector<llvm_ir::IrArray>> opt_ir_arrays,
-      BuildKernelThunkForFusion(fusion, launch_dimensions));
-  if (!opt_ir_arrays.has_value()) {
-    // The kernel was reused, no need to emit code.
-    return OkStatus();
-  }
-  std::vector<llvm_ir::IrArray>& ir_arrays = opt_ir_arrays.value();
-
-  return ParallelLoopEmitter(
-             [&](const llvm_ir::IrArray::Index index) -> Status {
-               return EmitElementForInputFusibleSlices(fused_computation,
-                                                       ir_arrays, index);
-             },
-             element_shape, launch_dimensions, &b_)
-      .EmitLoop(
-          IrName(GetIrNameFromLoc(fusion.getLoc())),
-          GetIndexTypeForKernel(fusion, launch_dimensions.launch_bound(), &b_));
-}
-
-Status IrEmitterUnnested::EmitDynamicUpdateSlice(
-    mlir::lmhlo::FusionOp fusion_op, const HloComputation* fused_computation) {
-  // Fusion node with dynamic-update-slice as the root where the op's input
-  // (i.e. array to update) shares the same slice as its output.  In this case
-  // we have a special algorithm that modifies the output in place without
-  // touching the un-updated elements.
-  CHECK_EQ(1, GetHloOutputs(fusion_op).size());
-
-  // Shape of the dynamic-update-slice's "update" operand.
-  Shape update_shape =
-      fused_computation->root_instruction()->operand(1)->shape();
-
-  TF_ASSIGN_OR_RETURN(
-      LaunchDimensions launch_dimensions,
-      CalculateLaunchDimensions(update_shape,
-                                ir_emitter_context_->gpu_device_info()));
-
-  // Set up kernel thunk and fused ir emitter.
-  TF_ASSIGN_OR_RETURN(
-      std::optional<std::vector<llvm_ir::IrArray>> opt_ir_arrays,
-      BuildKernelThunkForFusion(fusion_op, launch_dimensions));
-  if (!opt_ir_arrays.has_value()) {
-    // The kernel was reused, no need to emit code.
-    return OkStatus();
-  }
-  std::vector<llvm_ir::IrArray>& ir_arrays = opt_ir_arrays.value();
-
-  FusedIrEmitter fused_emitter(elemental_emitter_);
-  for (int i = 0; i < fused_computation->num_parameters(); i++) {
-    auto fused_operand = fused_computation->parameter_instruction(i);
-    fused_emitter.BindGenerator(
-        *fused_operand, [this, &ir_arrays, i,
-                         fused_operand](const llvm_ir::IrArray::Index& index) {
-          return ir_arrays[i].EmitReadArrayElement(index, &b_,
-                                                   fused_operand->name());
-        });
-  }
-
-  // Array to write into.  Because this is an in-place operation, this is the
-  // same as operand 0's array.
-  const IrArray& output_array = ir_arrays.back();
-
-  return llvm_ir::EmitParallelFusedDynamicUpdateSliceInPlace(
-      fused_computation, output_array, &fused_emitter, launch_dimensions, &b_);
-}
-
-Status IrEmitterUnnested::EmitScatter(mlir::lmhlo::FusionOp fusion_op,
-                                      const HloComputation* fused_computation) {
-  auto* root = fused_computation->root_instruction();
-
-  // The initialization from 'operand' is using different loop bounds, so
-  // emit it in a separate kernel. Treat it like a loop fusion, writing to
-  // the output buffer.
-  TF_RETURN_IF_ERROR([&] {
-    auto unroll_factor = ComputeMaxUnrollFactor(fusion_op, hlo_module_config_);
-    const Shape& element_shape = root->shape();
-    TF_ASSIGN_OR_RETURN(
-        LaunchDimensions launch_dimensions,
-        CalculateLaunchDimensions(element_shape,
-                                  ir_emitter_context_->gpu_device_info(),
-                                  {unroll_factor, /*few_waves=*/false}));
-
-    TF_ASSIGN_OR_RETURN(
-        std::optional<std::vector<llvm_ir::IrArray>> opt_ir_arrays,
-        BuildKernelThunkForFusion(fusion_op, launch_dimensions,
-                                  /*discriminator=*/"init"));
-    if (!opt_ir_arrays.has_value()) {
-      // The kernel was reused, no need to emit code.
-      return OkStatus();
-    }
-    std::vector<llvm_ir::IrArray>& ir_arrays = opt_ir_arrays.value();
-
-    FusedIrEmitter operand_fused_emitter(elemental_emitter_);
-    for (int i = 0; i < fused_computation->num_parameters(); i++) {
-      auto fused_operand = fused_computation->parameter_instruction(i);
-      operand_fused_emitter.BindGenerator(
-          *fused_operand,
-          [this, &ir_arrays, i, fused_operand](llvm_ir::IrArray::Index index) {
-            return ir_arrays[i].EmitReadArrayElement(index, &b_,
-                                                     fused_operand->name());
-          });
-    }
-    TF_ASSIGN_OR_RETURN(auto generator,
-                        operand_fused_emitter.GetGenerator(*root->operand(0)));
-
-    TF_RETURN_IF_ERROR(
-        ParallelLoopEmitter(generator, {ir_arrays.back()}, launch_dimensions,
-                            &b_, {unroll_factor})
-            .EmitLoop(IrName(GetIrNameFromLoc(fusion_op.getLoc())),
-                      GetIndexTypeForKernel(
-                          fusion_op, launch_dimensions.launch_bound(), &b_)));
-
-    return OkStatus();
-  }());
-
-  // Now build the actual scatter, reading and writing to the freshly
-  // filled output buffer.
-  {
-    const Shape& updates_shape = root->operand(2)->shape();
-    TF_ASSIGN_OR_RETURN(
-        LaunchDimensions launch_dimensions,
-        CalculateLaunchDimensions(updates_shape,
-                                  ir_emitter_context_->gpu_device_info()));
-
-    TF_ASSIGN_OR_RETURN(
-        std::optional<std::vector<llvm_ir::IrArray>> opt_ir_arrays,
-        BuildKernelThunkForFusion(fusion_op, launch_dimensions,
-                                  /*discriminator=*/"scatter"));
-    if (!opt_ir_arrays.has_value()) {
-      // The kernel was reused, no need to emit code.
-      return OkStatus();
-    }
-    std::vector<llvm_ir::IrArray>& ir_arrays = opt_ir_arrays.value();
-
-    // Spin up a new fused emitter for the scatter kernel and emit it.
-    FusedIrEmitter scatter_fused_emitter = FusedIrEmitter(elemental_emitter_);
-    for (int i = 0; i < fused_computation->num_parameters(); i++) {
-      auto fused_operand = fused_computation->parameter_instruction(i);
-      scatter_fused_emitter.BindGenerator(
-          *fused_operand,
-          [this, &ir_arrays, i, fused_operand](llvm_ir::IrArray::Index index) {
-            return ir_arrays[i].EmitReadArrayElement(index, &b_,
-                                                     fused_operand->name());
-          });
+Status IrEmitterUnnested::EmitConstantGlobals() {
+  for (const BufferAllocation& allocation :
+       ir_emitter_context_->buffer_assignment().Allocations()) {
+    if (!allocation.is_constant()) {
+      continue;
     }
 
-    TF_ASSIGN_OR_RETURN(const auto dim_numbers,
-                        mlir::LhloDialectEmitter::GetScatterDimensionNumbers(
-                            root, fusion_op.getContext()));
-
-    ScatterDescriptor desc;
-    desc.name = IrName(root);
-    desc.operand_shape = root->operand(0)->shape();
-    desc.scatter_indices_shape = root->operand(1)->shape();
-    desc.updates_shape = updates_shape;
-    desc.dim_numbers = dim_numbers;
-    desc.unique_indices = root->unique_indices();
-    desc.update_computation = root->called_computations()[0];
-    desc.output = ir_arrays.back();
-    TF_ASSIGN_OR_RETURN(desc.scatter_indices_gen,
-                        scatter_fused_emitter.GetGenerator(*root->operand(1)));
-    TF_ASSIGN_OR_RETURN(desc.updates_gen,
-                        scatter_fused_emitter.GetGenerator(*root->operand(2)));
-    desc.get_index_type = [&](int64_t launch_size) {
-      return GetIndexTypeForKernel(root, launch_size, &b_);
-    };
-    TF_RETURN_IF_ERROR(EmitScatter(desc, launch_dimensions));
-  }
-
-  return OkStatus();
-}
-
-Status IrEmitterUnnested::EmitOp(mlir::Operation* op) {
-  if (mlir::isa<mlir::memref::CollapseShapeOp, mlir::func::ConstantOp,
-                mlir::arith::ConstantOp, mlir::memref::ReinterpretCastOp,
-                mlir::func::ReturnOp, mlir::lmhlo::TerminatorOp,
-                mlir::memref::ViewOp>(op)) {
-    return OkStatus();
-  }
-
-  if (mlir::isa<mlir::memref::GetGlobalOp>(op)) {
-    return EmitConstant(op);
-  }
-
-  if (auto call = mlir::dyn_cast<mlir::lmhlo::CustomCallOp>(op)) {
-    if (call.getCallTargetName() == "PadToStatic") {
-      return EmitPadToStatic(op);
+    const Literal& literal = llvm_ir::LiteralForConstantAllocation(allocation);
+    const bool should_emit_initializer = ShouldEmitLiteralInLlvmIr(literal);
+    llvm::ArrayType* global_type =
+        llvm::ArrayType::get(b_.getInt8Ty(), allocation.size());
+    llvm::Constant* initializer =
+        should_emit_initializer
+            ? llvm_ir::ConvertLiteralToIrConstant(literal, module_)
+            : llvm::ConstantAggregateZero::get(global_type);
+    if (should_emit_initializer) {
+      VLOG(3) << "Emitted initializer for constant with shape "
+              << ShapeUtil::HumanString(literal.shape());
     }
-    if (call.getCallTargetName() == "SliceToDynamic") {
-      return EmitSliceToDynamic(op);
-    }
-    const llvm::StringRef call_target = call.getCallTargetName();
-#if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
-    if (absl::string_view(call_target.data(), call_target.size()) ==
-        kTriangularSolveCallTarget) {
-      return EmitTriangularSolveCustomCall(op);
-    }
-#endif  // GOOGLE_CUDA || TENSORFLOW_USE_ROCM
 
-    return EmitCustomCallThunk(op);
+    // These globals will be looked up by name by GpuExecutable so we need to
+    // give them an external linkage.  Not all of their uses are visible in
+    // the LLVM IR (e.g. TupleThunk) so we can't give then a linkage that
+    // merely preserves their names (like available_externally), we also need
+    // to ensure that they stick around even if they're "unused".
+    //
+    // We may have to be more more clever here in the future if we notice that
+    // we're keeping around too many globals because of their linkage.
+    unsigned global_address_space = llvm_ir::GetGlobalMemoryAddressSpace(
+        *ir_emitter_context_->llvm_module());
+    llvm::GlobalVariable* global_for_const = new llvm::GlobalVariable(
+        global_type, /*isConstant=*/should_emit_initializer,
+        llvm::GlobalValue::ExternalLinkage,
+        /*Initializer=*/initializer,
+        llvm_ir::ConstantBufferAllocationToGlobalName(allocation),
+        /*TLMode=*/llvm::GlobalValue::NotThreadLocal,
+        /*AddressSpace=*/global_address_space,
+        /*isExternallyInitialized=*/false);
+    global_for_const->setAlignment(kConstantBufferAlignBytes);
+    ir_emitter_context_->llvm_module()->getGlobalList().push_back(
+        global_for_const);
   }
 
-  if (mlir::isa<mlir::lmhlo_gpu::GEMMOp>(op)) {
-    return EmitGemmThunk(op);
-  }
-
-#if GOOGLE_CUDA
-  if (mlir::isa<mlir::lmhlo_gpu::CublasLtMatmulOp>(op)) {
-    return EmitCublasLtMatmulThunk(op);
-  }
-  if (mlir::isa<mlir::lmhlo_gpu::CublasLtMatmulF8Op>(op)) {
-    return EmitCublasLtMatmulThunkF8(op);
-  }
-  if (mlir::isa<mlir::lmhlo_gpu::CudnnConvReorderFilterOp,
-                mlir::lmhlo_gpu::CudnnConvReorderFilterAndBiasOp>(op)) {
-    return EmitConvolutionReorderThunk(op);
-  }
-#endif  // GOOGLE_CUDA
-
-  if (mlir::isa<mlir::lmhlo_gpu::ConvForwardOp,
-                mlir::lmhlo_gpu::ConvForwardFusedOp,
-                mlir::lmhlo_gpu::ConvForwardFusedSideInputOp,
-                mlir::lmhlo_gpu::ConvBackwardFilterOp,
-                mlir::lmhlo_gpu::ConvBackwardInputOp>(op)) {
-    return EmitConvolutionThunk(op);
-  }
-
-#if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
-  if (mlir::isa<mlir::lmhlo_gpu::CholeskyOp>(op)) {
-    return EmitCholeskyThunk(op);
-  }
-#endif  // GOOGLE_CUDA || TENSORFLOW_USE_ROCM
-
-  if (mlir::isa<mlir::lmhlo::FftOp>(op)) {
-    return EmitFftThunk(op);
-  }
-
-  if (mlir::isa<mlir::lmhlo::TriangularSolveOp>(op)) {
-    return InternalError(
-        "TriangularSolve is implemented as a custom-call; we do not expect to "
-        "lower a true HLO TriangularSolve op.");
-  }
-
-  if (mlir::isa<mlir::lmhlo::FusionOp>(op)) {
-    return EmitFusion(op);
-  }
-
-  if (mlir::isa<mlir::lmhlo::SelectAndScatterOp>(op)) {
-    return EmitSelectAndScatter(op);
-  }
-
-  if (mlir::isa<mlir::lmhlo::RngGetAndUpdateStateOp>(op)) {
-    return EmitRngGetAndUpdateState(op);
-  }
-
-  if (mlir::isa<mlir::lmhlo::ScatterOp>(op)) {
-    return EmitScatter(op);
-  }
-
-  if (mlir::isa<mlir::lmhlo::SortOp>(op)) {
-    return EmitSort(op);
-  }
-
-  if (mlir::isa<mlir::lmhlo::ReplicaIdOp>(op)) {
-    return EmitReplicaOrPartitionId<ReplicaIdThunk, mlir::lmhlo::ReplicaIdOp>(
-        op);
-  }
-
-  if (mlir::isa<mlir::lmhlo::PartitionIdOp>(op)) {
-    return EmitReplicaOrPartitionId<PartitionIdThunk,
-                                    mlir::lmhlo::PartitionIdOp>(op);
-  }
-
-  if (mlir::isa<mlir::lmhlo::CollectivePermuteOp>(op)) {
-    return EmitCollectivePermute<NcclCollectivePermuteThunk,
-                                 mlir::lmhlo::CollectivePermuteOp>(op);
-  }
-
-  if (mlir::isa<mlir::lmhlo_gpu::CollectivePermuteStartOp>(op)) {
-    return EmitCollectivePermute<NcclCollectivePermuteStartThunk,
-                                 mlir::lmhlo_gpu::CollectivePermuteStartOp>(op);
-  }
-
-  if (mlir::isa<mlir::lmhlo_gpu::CollectivePermuteDoneOp>(op)) {
-    return EmitNcclAsyncDone<NcclCollectivePermuteDoneThunk,
-                             mlir::lmhlo_gpu::CollectivePermuteDoneOp>(op);
-  }
-
-  if (mlir::isa<mlir::lmhlo::AllGatherOp>(op)) {
-    return EmitNcclThunk<NcclAllGatherThunk, mlir::lmhlo::AllGatherOp>(op);
-  }
-
-  if (mlir::isa<mlir::lmhlo_gpu::AllGatherStartOp>(op)) {
-    return EmitNcclThunk<NcclAllGatherStartThunk,
-                         mlir::lmhlo_gpu::AllGatherStartOp>(op);
-  }
-
-  if (mlir::isa<mlir::lmhlo_gpu::AllGatherDoneOp>(op)) {
-    return EmitNcclAsyncDone<NcclAllGatherDoneThunk,
-                             mlir::lmhlo_gpu::AllGatherDoneOp>(op);
-  }
-
-  if (mlir::isa<mlir::lmhlo::AllReduceOp>(op)) {
-    return EmitNcclThunk<NcclAllReduceThunk, mlir::lmhlo::AllReduceOp>(op);
-  }
-
-  if (mlir::isa<mlir::lmhlo_gpu::AllReduceStartOp>(op)) {
-    return EmitNcclThunk<NcclAllReduceStartThunk,
-                         mlir::lmhlo_gpu::AllReduceStartOp>(op);
-  }
-
-  if (mlir::isa<mlir::lmhlo_gpu::AllReduceDoneOp>(op)) {
-    return EmitNcclAsyncDone<NcclAllReduceDoneThunk,
-                             mlir::lmhlo_gpu::AllReduceDoneOp>(op);
-  }
-
-  if (mlir::isa<mlir::lmhlo::ReduceScatterOp>(op)) {
-    return EmitNcclThunk<NcclReduceScatterThunk, mlir::lmhlo::ReduceScatterOp>(
-        op);
-  }
-
-  if (mlir::isa<mlir::lmhlo_gpu::ReduceScatterStartOp>(op)) {
-    return EmitNcclThunk<NcclReduceScatterStartThunk,
-                         mlir::lmhlo_gpu::ReduceScatterStartOp>(op);
-  }
-
-  if (mlir::isa<mlir::lmhlo_gpu::ReduceScatterDoneOp>(op)) {
-    return EmitNcclAsyncDone<NcclReduceScatterDoneThunk,
-                             mlir::lmhlo_gpu::ReduceScatterDoneOp>(op);
-  }
-
-  if (mlir::isa<mlir::lmhlo::AllToAllOp>(op)) {
-    return EmitNcclThunk<NcclAllToAllThunk, mlir::lmhlo::AllToAllOp>(op);
-  }
-
-  if (mlir::isa<mlir::lmhlo_gpu::AllToAllStartOp>(op)) {
-    return EmitNcclThunk<NcclAllToAllStartThunk,
-                         mlir::lmhlo_gpu::AllToAllStartOp>(op);
-  }
-
-  if (mlir::isa<mlir::lmhlo_gpu::AllToAllDoneOp>(op)) {
-    return EmitNcclAsyncDone<NcclAllToAllDoneThunk,
-                             mlir::lmhlo_gpu::AllToAllDoneOp>(op);
-  }
-
-  if (mlir::isa<mlir::lmhlo::InfeedOp>(op)) {
-    return EmitInfeed(op);
-  }
-
-  if (mlir::isa<mlir::lmhlo::OutfeedOp>(op)) {
-    return EmitOutfeed(op);
-  }
-
-  if (mlir::isa<mlir::lmhlo::CaseOp>(op)) {
-    return EmitConditional(op);
-  }
-
-  if (mlir::isa<mlir::lmhlo::WhileOp>(op)) {
-    return EmitWhile(op);
-  }
-
-  if (mlir::isa<mlir::gpu::LaunchFuncOp>(op)) {
-    return EmitLaunchFunc(op);
-  }
-
-  // Remaining arith.constant ops are the gpu.launch_func dimensions as a result
-  // of inlining the fusion region after lowering. They can safely be skipped
-  // because constants have no side effects.
-  if (mlir::isa<mlir::arith::ConstantOp>(op)) {
-    return OkStatus();
-  }
-
-  // Point to point communication operations are only implemented as XLA
-  // GPU runtime custom calls.
-  bool is_gpu_runtime = hlo_module_config_.debug_options()
-                            .xla_gpu_enable_xla_runtime_executable();
-  if (is_gpu_runtime &&
-      mlir::isa<mlir::lmhlo::SendOp, mlir::lmhlo::RecvOp,
-                mlir::lmhlo::SendDoneOp, mlir::lmhlo::RecvDoneOp>(op)) {
-    return EmitUnreachable(op,
-                           "Point-to-point communication operations are not "
-                           "implemented as thunks");
-  }
-
-  return InternalError("Unrecognized op: %s", llvm_ir::DumpToString(op));
-}
-
-Status IrEmitterUnnested::EmitLmhloRegion(mlir::Region* region) {
-  for (mlir::Operation& op : llvm::make_early_inc_range(region->front())) {
-    TF_RETURN_IF_ERROR(EmitOp(&op));
-  }
-  return OkStatus();
-}
-
-void IrEmitterUnnested::GetDependentDialects(mlir::DialectRegistry& registry) {
-  registry.insert<mlir::arith::ArithDialect, mlir::func::FuncDialect,
-                  mlir::gpu::GPUDialect, mlir::lmhlo::LmhloDialect,
-                  mlir::lmhlo_gpu::LmhloGpuDialect, mlir::mhlo::MhloDialect,
-                  mlir::memref::MemRefDialect>();
-  mlir::registerBuiltinDialectTranslation(registry);
-  mlir::registerLLVMDialectTranslation(registry);
-  mlir::registerNVVMDialectTranslation(registry);
-  mlir::registerROCDLDialectTranslation(registry);
-}
-
-Thunk::ThunkInfo IrEmitterUnnested::GetThunkInfo(mlir::Operation* op) {
-  Thunk::ThunkInfo thunk_info(op);
-  thunk_info.profile_annotation = absl::StrFormat(
-      "Thunk:#hlo_op=%s#", mlir::mhlo::GetDebugNameFromLocation(op->getLoc()));
-  return thunk_info;
+  return Status::OK();
 }
 
 }  // namespace gpu
 }  // namespace xla
-

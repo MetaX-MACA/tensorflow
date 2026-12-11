@@ -14,8 +14,7 @@ limitations under the License.
 ==============================================================================*/
 
 #include "tensorflow/compiler/xla/service/batch_dot_simplification.h"
-
-#include "tensorflow/compiler/xla/hlo/utils/hlo_matchers.h"
+#include "tensorflow/compiler/xla/service/hlo_matchers.h"
 #include "tensorflow/compiler/xla/test.h"
 #include "tensorflow/compiler/xla/tests/hlo_test_base.h"
 
@@ -28,7 +27,7 @@ class BatchDotSimplificationTest : public HloTestBase {};
 
 TEST_F(BatchDotSimplificationTest,
        ElideSingleDegenerateBatchDotDim_VectorVector) {
-  const std::string hlo_text = R"(
+  const string hlo_text = R"(
 HloModule BatchDot
 
 main {
@@ -41,7 +40,7 @@ main {
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m,
                           ParseAndReturnVerifiedModule(hlo_text));
   BatchDotSimplification pass;
-  ASSERT_TRUE(pass.Run(m.get()).value());
+  ASSERT_TRUE(pass.Run(m.get()).ValueOrDie());
 
   HloInstruction* root = m->entry_computation()->root_instruction();
   EXPECT_THAT(root,
@@ -52,7 +51,7 @@ main {
 
 TEST_F(BatchDotSimplificationTest,
        ElideSingleDegenerateBatchDotDim_MatrixVector) {
-  const std::string hlo_text = R"(
+  const string hlo_text = R"(
 HloModule BatchDot
 
 main {
@@ -65,7 +64,7 @@ main {
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m,
                           ParseAndReturnVerifiedModule(hlo_text));
   BatchDotSimplification pass;
-  ASSERT_TRUE(pass.Run(m.get()).value());
+  ASSERT_TRUE(pass.Run(m.get()).ValueOrDie());
 
   HloInstruction* root = m->entry_computation()->root_instruction();
   EXPECT_THAT(root,
@@ -76,7 +75,7 @@ main {
 
 TEST_F(BatchDotSimplificationTest,
        ElideSingleDegenerateBatchDotDim_MatrixMatrix) {
-  const std::string hlo_text = R"(
+  const string hlo_text = R"(
 HloModule BatchDot
 
 main {
@@ -89,7 +88,7 @@ main {
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m,
                           ParseAndReturnVerifiedModule(hlo_text));
   BatchDotSimplification pass;
-  ASSERT_TRUE(pass.Run(m.get()).value());
+  ASSERT_TRUE(pass.Run(m.get()).ValueOrDie());
 
   HloInstruction* root = m->entry_computation()->root_instruction();
   EXPECT_THAT(root,
@@ -100,7 +99,7 @@ main {
 
 TEST_F(BatchDotSimplificationTest,
        ElideMultipleDegenerateBatchDotDims_VectorVector) {
-  const std::string hlo_text = R"(
+  const string hlo_text = R"(
 HloModule BatchDot
 
 main {
@@ -113,7 +112,7 @@ main {
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m,
                           ParseAndReturnVerifiedModule(hlo_text));
   BatchDotSimplification pass;
-  ASSERT_TRUE(pass.Run(m.get()).value());
+  ASSERT_TRUE(pass.Run(m.get()).ValueOrDie());
 
   HloInstruction* root = m->entry_computation()->root_instruction();
   EXPECT_THAT(root,
@@ -124,7 +123,7 @@ main {
 
 TEST_F(BatchDotSimplificationTest,
        ElideMultipleDegenerateBatchDotDims_VectorMatrix) {
-  const std::string hlo_text = R"(
+  const string hlo_text = R"(
 HloModule BatchDot
 
 main {
@@ -137,7 +136,7 @@ main {
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m,
                           ParseAndReturnVerifiedModule(hlo_text));
   BatchDotSimplification pass;
-  ASSERT_TRUE(pass.Run(m.get()).value());
+  ASSERT_TRUE(pass.Run(m.get()).ValueOrDie());
 
   HloInstruction* root = m->entry_computation()->root_instruction();
   EXPECT_THAT(root,
@@ -148,7 +147,7 @@ main {
 
 TEST_F(BatchDotSimplificationTest,
        ElideMultipleDegenerateBatchDotDims_MatrixMatrix) {
-  const std::string hlo_text = R"(
+  const string hlo_text = R"(
 HloModule BatchDot
 
 main {
@@ -161,7 +160,7 @@ main {
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m,
                           ParseAndReturnVerifiedModule(hlo_text));
   BatchDotSimplification pass;
-  ASSERT_TRUE(pass.Run(m.get()).value());
+  ASSERT_TRUE(pass.Run(m.get()).ValueOrDie());
 
   HloInstruction* root = m->entry_computation()->root_instruction();
   EXPECT_THAT(root,
@@ -188,7 +187,7 @@ main {
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m,
                           ParseAndReturnVerifiedModule(hlo_text));
   BatchDotSimplification pass;
-  ASSERT_FALSE(pass.Run(m.get()).value());
+  ASSERT_FALSE(pass.Run(m.get()).ValueOrDie());
 }
 
 TEST_F(BatchDotSimplificationTest,
@@ -209,7 +208,7 @@ main {
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m,
                           ParseAndReturnVerifiedModule(hlo_text));
   BatchDotSimplification pass;
-  ASSERT_FALSE(pass.Run(m.get()).value());
+  ASSERT_FALSE(pass.Run(m.get()).ValueOrDie());
 }
 
 }  // namespace

@@ -14,36 +14,36 @@
 # =============================================================================
 """Implementation of Neural Net (NN) functions."""
 
+from __future__ import absolute_import
+from __future__ import division
+from __future__ import print_function
+
 import math
 
-from tensorflow.python.distribute import distribute_lib
+from tensorflow.python.compat import compat
+from tensorflow.python.distribute import distribution_strategy_context as ds
 from tensorflow.python.framework import constant_op
 from tensorflow.python.framework import dtypes
 from tensorflow.python.framework import ops
 from tensorflow.python.ops import array_ops
-from tensorflow.python.ops import array_ops_stack
 from tensorflow.python.ops import candidate_sampling_ops
-from tensorflow.python.ops import check_ops
-from tensorflow.python.ops import cond as tf_cond
+from tensorflow.python.ops import control_flow_ops
 from tensorflow.python.ops import custom_gradient
 from tensorflow.python.ops import embedding_ops
 from tensorflow.python.ops import gen_array_ops  # pylint: disable=unused-import
 from tensorflow.python.ops import gen_nn_ops
-from tensorflow.python.ops import gen_sparse_ops
 from tensorflow.python.ops import linalg_ops
 from tensorflow.python.ops import math_ops
 from tensorflow.python.ops import nn_ops
+from tensorflow.python.ops import gen_sparse_ops
 from tensorflow.python.ops import variables
 from tensorflow.python.ops.losses import util as losses_util
-from tensorflow.python.platform import device_context
-from tensorflow.python.util import dispatch
 from tensorflow.python.util.deprecation import deprecated_args
 from tensorflow.python.util.deprecation import deprecated_argument_lookup
 from tensorflow.python.util.tf_export import tf_export
 
 
 @tf_export("nn.log_poisson_loss")
-@dispatch.add_dispatch_support
 def log_poisson_loss(targets, log_input, compute_full_loss=False, name=None):
   """Computes log Poisson loss given `log_input`.
 
@@ -86,11 +86,11 @@ def log_poisson_loss(targets, log_input, compute_full_loss=False, name=None):
     log_input = ops.convert_to_tensor(log_input, name="log_input")
     targets = ops.convert_to_tensor(targets, name="targets")
     try:
-      targets.get_shape().assert_is_compatible_with(log_input.get_shape())
+      targets.get_shape().merge_with(log_input.get_shape())
     except ValueError:
       raise ValueError(
-          "`log_input` and `targets` must have the same shape, received "
-          f"({log_input.get_shape()} vs {targets.get_shape()}).")
+          "log_input and targets must have the same shape (%s vs %s)" %
+          (log_input.get_shape(), targets.get_shape()))
 
     result = math_ops.exp(log_input) - log_input * targets
     if compute_full_loss:
@@ -109,60 +109,17 @@ def log_poisson_loss(targets, log_input, compute_full_loss=False, name=None):
 
 
 @tf_export(v1=["nn.sigmoid_cross_entropy_with_logits"])
-@dispatch.add_dispatch_support
-def sigmoid_cross_entropy_with_logits(
+def sigmoid_cross_entropy_with_logits(  # pylint: disable=invalid-name
+    _sentinel=None,
     labels=None,
     logits=None,
     name=None):
-  """See sigmoid_cross_entropy_with_logits_v2."""
-  # pylint: disable=protected-access
-  nn_ops._ensure_xent_args("sigmoid_cross_entropy_with_logits", labels, logits)
-  # pylint: enable=protected-access
+  """Computes sigmoid cross entropy given `logits`.
 
-  with ops.name_scope(name, "logistic_loss", [logits, labels]) as name:
-    logits = ops.convert_to_tensor(logits, name="logits")
-    labels = ops.convert_to_tensor(labels, name="labels")
-    try:
-      labels.get_shape().assert_is_compatible_with(logits.get_shape())
-    except ValueError:
-      raise ValueError("`logits` and `labels` must have the same shape, "
-                       f"received ({logits.get_shape()} vs "
-                       f"{labels.get_shape()}).")
-
-    # The logistic loss formula from above is
-    #   x - x * z + log(1 + exp(-x))
-    # For x < 0, a more numerically stable formula is
-    #   -x * z + log(1 + exp(x))
-    # Note that these two expressions can be combined into the following:
-    #   max(x, 0) - x * z + log(1 + exp(-abs(x)))
-    # To allow computing gradients at zero, we define custom versions of max and
-    # abs functions.
-    zeros = array_ops.zeros_like(logits, dtype=logits.dtype)
-    cond = (logits >= zeros)
-    relu_logits = array_ops.where(cond, logits, zeros)
-    neg_abs_logits = array_ops.where(cond, -logits, logits)  # pylint: disable=invalid-unary-operand-type
-    return math_ops.add(
-        relu_logits - logits * labels,
-        math_ops.log1p(math_ops.exp(neg_abs_logits)),
-        name=name)
-
-
-# Note: intentionally calling this v2 to not allow existing code with indirect
-# imports to ignore the sentinel behavior.
-@tf_export("nn.sigmoid_cross_entropy_with_logits", v1=[])
-@dispatch.register_binary_elementwise_api
-@dispatch.add_dispatch_support
-def sigmoid_cross_entropy_with_logits_v2(  # pylint: disable=invalid-name
-    labels=None,
-    logits=None,
-    name=None):
-  r"""Computes sigmoid cross entropy given `logits`.
-
-  Measures the probability error in tasks with two outcomes in which each
-  outcome is independent and need not have a fully certain label. For instance,
-  one could perform a regression where the probability of an event happening is
-  known and used as a label. This loss may also be used for binary
-  classification, where labels are either zero or one.
+  Measures the probability error in discrete classification tasks in which each
+  class is independent and not mutually exclusive.  For instance, one could
+  perform multilabel classification where a picture can contain both an elephant
+  and a dog at the same time.
 
   For brevity, let `x = logits`, `z = labels`.  The logistic loss is
 
@@ -186,51 +143,90 @@ def sigmoid_cross_entropy_with_logits_v2(  # pylint: disable=invalid-name
 
   `logits` and `labels` must have the same type and shape.
 
-  >>> logits = tf.constant([1., -1., 0., 1., -1., 0., 0.])
-  >>> labels = tf.constant([0., 0., 0., 1., 1., 1., 0.5])
-  >>> tf.nn.sigmoid_cross_entropy_with_logits(
-  ...     labels=labels, logits=logits).numpy()
-  array([1.3132617, 0.3132617, 0.6931472, 0.3132617, 1.3132617, 0.6931472,
-         0.6931472], dtype=float32)
+  Args:
+    _sentinel: Used to prevent positional parameters. Internal, do not use.
+    labels: A `Tensor` of the same type and shape as `logits`.
+    logits: A `Tensor` of type `float32` or `float64`.
+    name: A name for the operation (optional).
 
-  Compared to the losses which handle multiple outcomes,
-  `tf.nn.softmax_cross_entropy_with_logits` for general multi-class
-  classification and `tf.nn.sparse_softmax_cross_entropy_with_logits` for more
-  efficient multi-class classification with hard labels,
-  `sigmoid_cross_entropy_with_logits` is a slight simplification for binary
-  classification:
+  Returns:
+    A `Tensor` of the same shape as `logits` with the componentwise
+    logistic losses.
 
-        sigmoid(x) = softmax([x, 0])[0]
+  Raises:
+    ValueError: If `logits` and `labels` do not have the same shape.
+  """
+  # pylint: disable=protected-access
+  nn_ops._ensure_xent_args("sigmoid_cross_entropy_with_logits", _sentinel,
+                           labels, logits)
+  # pylint: enable=protected-access
 
-  $$\frac{1}{1 + e^{-x}} = \frac{e^x}{e^x + e^0}$$
+  with ops.name_scope(name, "logistic_loss", [logits, labels]) as name:
+    logits = ops.convert_to_tensor(logits, name="logits")
+    labels = ops.convert_to_tensor(labels, name="labels")
+    try:
+      labels.get_shape().merge_with(logits.get_shape())
+    except ValueError:
+      raise ValueError("logits and labels must have the same shape (%s vs %s)" %
+                       (logits.get_shape(), labels.get_shape()))
 
-  While `sigmoid_cross_entropy_with_logits` works for soft binary labels
-  (probabilities between 0 and 1), it can also be used for binary classification
-  where the labels are hard. There is an equivalence between all three symbols
-  in this case, with a probability 0 indicating the second class or 1 indicating
-  the first class:
+    # The logistic loss formula from above is
+    #   x - x * z + log(1 + exp(-x))
+    # For x < 0, a more numerically stable formula is
+    #   -x * z + log(1 + exp(x))
+    # Note that these two expressions can be combined into the following:
+    #   max(x, 0) - x * z + log(1 + exp(-abs(x)))
+    # To allow computing gradients at zero, we define custom versions of max and
+    # abs functions.
+    zeros = array_ops.zeros_like(logits, dtype=logits.dtype)
+    cond = (logits >= zeros)
+    relu_logits = array_ops.where(cond, logits, zeros)
+    neg_abs_logits = array_ops.where(cond, -logits, logits)
+    return math_ops.add(
+        relu_logits - logits * labels,
+        math_ops.log1p(math_ops.exp(neg_abs_logits)),
+        name=name)
 
-  >>> sigmoid_logits = tf.constant([1., -1., 0.])
-  >>> softmax_logits = tf.stack([sigmoid_logits, tf.zeros_like(sigmoid_logits)],
-  ...                           axis=-1)
-  >>> soft_binary_labels = tf.constant([1., 1., 0.])
-  >>> soft_multiclass_labels = tf.stack(
-  ...     [soft_binary_labels, 1. - soft_binary_labels], axis=-1)
-  >>> hard_labels = tf.constant([0, 0, 1])
-  >>> tf.nn.sparse_softmax_cross_entropy_with_logits(
-  ...     labels=hard_labels, logits=softmax_logits).numpy()
-  array([0.31326166, 1.3132616 , 0.6931472 ], dtype=float32)
-  >>> tf.nn.softmax_cross_entropy_with_logits(
-  ...     labels=soft_multiclass_labels, logits=softmax_logits).numpy()
-  array([0.31326166, 1.3132616, 0.6931472], dtype=float32)
-  >>> tf.nn.sigmoid_cross_entropy_with_logits(
-  ...     labels=soft_binary_labels, logits=sigmoid_logits).numpy()
-  array([0.31326166, 1.3132616, 0.6931472], dtype=float32)
+
+# Note: intentionally calling this v2 to not allow existing code with indirect
+# imports to ignore the sentinel behavior.
+@tf_export("nn.sigmoid_cross_entropy_with_logits", v1=[])
+def sigmoid_cross_entropy_with_logits_v2(  # pylint: disable=invalid-name
+    labels=None,
+    logits=None,
+    name=None):
+  """Computes sigmoid cross entropy given `logits`.
+
+  Measures the probability error in discrete classification tasks in which each
+  class is independent and not mutually exclusive.  For instance, one could
+  perform multilabel classification where a picture can contain both an elephant
+  and a dog at the same time.
+
+  For brevity, let `x = logits`, `z = labels`.  The logistic loss is
+
+        z * -log(sigmoid(x)) + (1 - z) * -log(1 - sigmoid(x))
+      = z * -log(1 / (1 + exp(-x))) + (1 - z) * -log(exp(-x) / (1 + exp(-x)))
+      = z * log(1 + exp(-x)) + (1 - z) * (-log(exp(-x)) + log(1 + exp(-x)))
+      = z * log(1 + exp(-x)) + (1 - z) * (x + log(1 + exp(-x))
+      = (1 - z) * x + log(1 + exp(-x))
+      = x - x * z + log(1 + exp(-x))
+
+  For x < 0, to avoid overflow in exp(-x), we reformulate the above
+
+        x - x * z + log(1 + exp(-x))
+      = log(exp(x)) - x * z + log(1 + exp(-x))
+      = - x * z + log(1 + exp(x))
+
+  Hence, to ensure stability and avoid overflow, the implementation uses this
+  equivalent formulation
+
+      max(x, 0) - x * z + log(1 + exp(-abs(x)))
+
+  `logits` and `labels` must have the same type and shape.
 
   Args:
-    labels: A `Tensor` of the same type and shape as `logits`. Between 0 and 1,
-      inclusive.
-    logits: A `Tensor` of type `float32` or `float64`. Any real number.
+    labels: A `Tensor` of the same type and shape as `logits`.
+    logits: A `Tensor` of type `float32` or `float64`.
     name: A name for the operation (optional).
 
   Returns:
@@ -244,12 +240,7 @@ def sigmoid_cross_entropy_with_logits_v2(  # pylint: disable=invalid-name
       logits=logits, labels=labels, name=name)
 
 
-sigmoid_cross_entropy_with_logits.__doc__ = (
-    sigmoid_cross_entropy_with_logits_v2.__doc__)
-
-
 @tf_export("nn.weighted_cross_entropy_with_logits", v1=[])
-@dispatch.add_dispatch_support
 def weighted_cross_entropy_with_logits_v2(labels, logits, pos_weight,
                                           name=None):
   """Computes a weighted cross entropy.
@@ -291,22 +282,10 @@ def weighted_cross_entropy_with_logits_v2(labels, logits, pos_weight,
 
   `logits` and `labels` must have the same type and shape.
 
-  >>> labels = tf.constant([1., 0.5, 0.])
-  >>> logits = tf.constant([1.5, -0.1, -10.])
-  >>> tf.nn.weighted_cross_entropy_with_logits(
-  ...     labels=labels, logits=logits, pos_weight=tf.constant(1.5)).numpy()
-  array([3.0211994e-01, 8.8049585e-01, 4.5776367e-05], dtype=float32)
-  >>> tf.nn.weighted_cross_entropy_with_logits(
-  ...     labels=labels, logits=logits, pos_weight=tf.constant(0.5)).numpy()
-  array([1.00706644e-01, 5.08297503e-01, 4.57763672e-05], dtype=float32)
-
   Args:
-    labels: A `Tensor` of the same type and shape as `logits`, with values
-      between 0 and 1 inclusive.
-    logits: A `Tensor` of type `float32` or `float64`, any real numbers.
-    pos_weight: A coefficient to use on the positive examples, typically a
-      scalar but otherwise broadcastable to the shape of `logits`. Its value
-      should be non-negative.
+    labels: A `Tensor` of the same type and shape as `logits`.
+    logits: A `Tensor` of type `float32` or `float64`.
+    pos_weight: A coefficient to use on the positive examples.
     name: A name for the operation (optional).
 
   Returns:
@@ -320,11 +299,10 @@ def weighted_cross_entropy_with_logits_v2(labels, logits, pos_weight,
     logits = ops.convert_to_tensor(logits, name="logits")
     labels = ops.convert_to_tensor(labels, name="labels")
     try:
-      labels.get_shape().assert_is_compatible_with(logits.get_shape())
+      labels.get_shape().merge_with(logits.get_shape())
     except ValueError:
-      raise ValueError("`logits` and `labels` must have the same shape, "
-                       f"received ({logits.get_shape()} vs "
-                       f"{labels.get_shape()}).")
+      raise ValueError("logits and labels must have the same shape (%s vs %s)" %
+                       (logits.get_shape(), labels.get_shape()))
 
     # The logistic loss formula from above is
     #   (1 - z) * x + (1 + (q - 1) * z) * log(1 + exp(-x))
@@ -336,12 +314,11 @@ def weighted_cross_entropy_with_logits_v2(labels, logits, pos_weight,
     return math_ops.add(
         (1 - labels) * logits,
         log_weight * (math_ops.log1p(math_ops.exp(-math_ops.abs(logits))) +
-                      nn_ops.relu(-logits)),  # pylint: disable=invalid-unary-operand-type
+                      nn_ops.relu(-logits)),
         name=name)
 
 
 @tf_export(v1=["nn.weighted_cross_entropy_with_logits"])
-@dispatch.add_dispatch_support
 @deprecated_args(None, "targets is deprecated, use labels instead", "targets")
 def weighted_cross_entropy_with_logits(labels=None,
                                        logits=None,
@@ -406,7 +383,6 @@ def weighted_cross_entropy_with_logits(labels=None,
 
 
 @tf_export("nn.compute_average_loss")
-@dispatch.add_dispatch_support
 def compute_average_loss(per_example_loss,
                          sample_weight=None,
                          global_batch_size=None):
@@ -424,7 +400,7 @@ def compute_average_loss(per_example_loss,
           labels, predictions)
 
       # Compute loss that is scaled by sample_weight and by global batch size.
-      return tf.nn.compute_average_loss(
+      return tf.compute_average_loss(
           per_example_loss,
           sample_weight=sample_weight,
           global_batch_size=GLOBAL_BATCH_SIZE)
@@ -437,45 +413,32 @@ def compute_average_loss(per_example_loss,
       first dimension of `losses`) * (number of replicas).
 
   Returns:
-    Scalar loss value, obtained by summing the `per_example_loss` and dividing
-    by `global_batch_size`. If `global_batch_size` is zero, the result is zero.
+    Scalar loss value.
   """  # pylint: disable=g-doc-exception
   per_example_loss = ops.convert_to_tensor(per_example_loss)
   input_dtype = per_example_loss.dtype
 
   with losses_util.check_per_example_loss_rank(per_example_loss):
     if sample_weight is not None:
-      sample_weight = ops.convert_to_tensor(sample_weight)
       per_example_loss = losses_util.scale_losses_by_sample_weight(
           per_example_loss, sample_weight)
     per_example_loss = math_ops.cast(per_example_loss, input_dtype)
 
     if global_batch_size is None:
-      if (distribute_lib.has_strategy()
-          and distribute_lib.in_cross_replica_context()):
+      if ds.has_strategy() and ds.in_cross_replica_context():
         raise RuntimeError(
             "You are calling `compute_average_loss` in cross replica context, "
             "while it was expected to be called in replica context.")
 
-      num_replicas = distribute_lib.get_strategy().num_replicas_in_sync
+      num_replicas = ds.get_strategy().num_replicas_in_sync
       per_replica_batch_size = array_ops.shape_v2(per_example_loss)[0]
       global_batch_size = per_replica_batch_size * num_replicas
+      global_batch_size = math_ops.cast(global_batch_size, input_dtype)
 
-    check_ops.assert_scalar_v2(
-        global_batch_size, message="global_batch_size must be scalar.")
-    check_ops.assert_integer_v2(
-        global_batch_size,
-        message="global_batch_size must be an integer.")
-    check_ops.assert_non_negative_v2(
-        global_batch_size, message="global_batch_size must be non-negative.")
-
-    loss = math_ops.reduce_sum(per_example_loss)
-    global_batch_size = math_ops.cast(global_batch_size, input_dtype)
-    return math_ops.div_no_nan(loss, global_batch_size)
+    return math_ops.reduce_sum(per_example_loss) / global_batch_size
 
 
 @tf_export("nn.scale_regularization_loss")
-@dispatch.add_dispatch_support
 def scale_regularization_loss(regularization_loss):
   """Scales the sum of the given regularization losses by number of replicas.
 
@@ -488,13 +451,13 @@ def scale_regularization_loss(regularization_loss):
           labels, predictions)
 
       # Compute loss that is scaled by sample_weight and by global batch size.
-      loss = tf.nn.compute_average_loss(
+      loss = tf.compute_average_loss(
           per_example_loss,
           sample_weight=sample_weight,
           global_batch_size=GLOBAL_BATCH_SIZE)
 
       # Add scaled regularization losses.
-      loss += tf.nn.scale_regularization_loss(tf.nn.l2_loss(weights))
+      loss += tf.scale_regularization_loss(tf.nn.l2_loss(weights))
       return loss
   ```
 
@@ -504,18 +467,16 @@ def scale_regularization_loss(regularization_loss):
   Returns:
     Scalar loss value.
   """  # pylint: disable=g-doc-exception
-  if (distribute_lib.has_strategy()
-      and distribute_lib.in_cross_replica_context()):
+  if ds.has_strategy() and ds.in_cross_replica_context():
     raise RuntimeError(
         "You are calling `scale_regularization_loss` in cross replica context, "
         "while it was expected to be called in replica context.")
 
-  num_replicas = distribute_lib.get_strategy().num_replicas_in_sync
+  num_replicas = ds.get_strategy().num_replicas_in_sync
   return math_ops.reduce_sum(regularization_loss) / num_replicas
 
 
 @tf_export(v1=["nn.relu_layer"])
-@dispatch.add_dispatch_support
 def relu_layer(x, weights, biases, name=None):
   """Computes Relu(x * weight + biases).
 
@@ -538,65 +499,44 @@ def relu_layer(x, weights, biases, name=None):
     return nn_ops.relu(xw_plus_b, name=name)
 
 
-@tf_export("nn.silu", "nn.swish")
-@dispatch.register_unary_elementwise_api
-@dispatch.add_dispatch_support
-def swish(features, beta=1.0):
+@tf_export("nn.swish")
+@custom_gradient.custom_gradient
+def swish(features):
   # pylint: disable=g-doc-args
-  """Computes the SiLU or Swish activation function: `x * sigmoid(beta * x)`.
+  """Computes the Swish activation function: `x * sigmoid(x)`.
 
-  beta : Hyperparameter for Swish activation function. Default value 1.0.
-
-  The SiLU activation function was introduced in "Gaussian Error Linear Units
-  (GELUs)" [Hendrycks et al. 2016](https://arxiv.org/abs/1606.08415) and
-  "Sigmoid-Weighted Linear Units for Neural Network Function Approximation in
-  Reinforcement Learning"
-  [Elfwing et al. 2017](https://arxiv.org/abs/1702.03118) and was independently
-  discovered (and called swish) in "Searching for Activation Functions"
-  [Ramachandran et al. 2017](https://arxiv.org/abs/1710.05941)
+  Source: "Searching for Activation Functions" (Ramachandran et al. 2017)
+  https://arxiv.org/abs/1710.05941
 
   Args:
     features: A `Tensor` representing preactivation values.
-    beta: A 'Tensor' representing value of beta hyperparameter.
+    name: A name for the operation (optional).
 
   Returns:
     The activation value.
   """
   # pylint: enable=g-doc-args
   features = ops.convert_to_tensor(features, name="features")
-  beta = ops.convert_to_tensor(beta, name="beta")
-  beta = math_ops.cast(beta, features.dtype)
 
-  @custom_gradient.custom_gradient
-  def swish_impl(features, beta):
+  def grad(dy):
+    """Gradient for the Swish activation function"""
+    # Naively, x * tf.nn.sigmoid(x) requires keeping both x and sigmoid(x)
+    # around for backprop, effectively doubling the tensor's memory consumption.
+    # We use a control dependency here so that sigmoid(features) is re-computed
+    # during backprop (the control dep prevents it being de-duped with the
+    # forward pass) and we can free the sigmoid(features) expression immediately
+    # after use during the forward pass.
+    with ops.control_dependencies([dy]):
+      sigmoid_features = math_ops.sigmoid(features)
+    activation_grad = (
+        sigmoid_features * (1.0 + features * (1.0 - sigmoid_features)))
+    return dy * activation_grad
 
-    def grad(dy):
-      """Gradient for the Swish activation function."""
-      # Naively, x * tf.nn.sigmoid(x) requires keeping both x and sigmoid(x)
-      # around for backprop, effectively doubling the tensor's memory
-      # consumption. We use a control dependency here so that sigmoid(features)
-      # is re-computed during backprop (the control dep prevents it being
-      # de-duped with the forward pass) and we can free the sigmoid(features)
-      # expression immediately after use during the forward pass.
-      with ops.control_dependencies([dy]):
-        sigmoid_features = math_ops.sigmoid(beta * features)
-
-      activation_grad = (
-          sigmoid_features * (1.0 + (beta * features) *
-                              (1.0 - sigmoid_features)))
-      beta_grad = math_ops.reduce_sum(
-          dy * math_ops.square(features) * sigmoid_features *
-          (1.0 - sigmoid_features))
-      return (dy * activation_grad, beta_grad)
-
-    return features * math_ops.sigmoid(beta * features), grad
-
-  return swish_impl(features, beta)
+  return features * math_ops.sigmoid(features), grad
 
 
 # pylint: disable=redefined-builtin
 @tf_export("linalg.normalize")
-@dispatch.add_dispatch_support
 def normalize(tensor, ord="euclidean", axis=None, name=None):
   """Normalizes `tensor` along dimension `axis` using specified norm.
 
@@ -648,9 +588,7 @@ def normalize(tensor, ord="euclidean", axis=None, name=None):
     return normalized, norm
 
 
-@tf_export("math.l2_normalize", "linalg.l2_normalize", "nn.l2_normalize",
-           v1=["math.l2_normalize", "linalg.l2_normalize", "nn.l2_normalize"])
-@dispatch.add_dispatch_support
+@tf_export(v1=["math.l2_normalize", "linalg.l2_normalize", "nn.l2_normalize"])
 @deprecated_args(None, "dim is deprecated, use axis instead", "dim")
 def l2_normalize(x, axis=None, epsilon=1e-12, name=None, dim=None):
   """Normalizes along dimension `axis` using an L2 norm.
@@ -662,21 +600,32 @@ def l2_normalize(x, axis=None, epsilon=1e-12, name=None, dim=None):
   For `x` with more dimensions, independently normalizes each 1-D slice along
   dimension `axis`.
 
-  1-D tensor example:
-  >>> x = tf.constant([3.0, 4.0])
-  >>> tf.math.l2_normalize(x).numpy()
-  array([0.6, 0.8], dtype=float32)
+  Args:
+    x: A `Tensor`.
+    axis: Dimension along which to normalize.  A scalar or a vector of
+      integers.
+    epsilon: A lower bound value for the norm. Will use `sqrt(epsilon)` as the
+      divisor if `norm < sqrt(epsilon)`.
+    name: A name for this operation (optional).
+    dim: Deprecated alias for axis.
 
-  2-D tensor example:
-  >>> x = tf.constant([[3.0], [4.0]])
-  >>> tf.math.l2_normalize(x, 0).numpy()
-  array([[0.6],
-       [0.8]], dtype=float32)
+  Returns:
+    A `Tensor` with the same shape as `x`.
+  """
+  axis = deprecated_argument_lookup("axis", axis, "dim", dim)
+  return l2_normalize_v2(x, axis, epsilon, name)
 
-  >>> x = tf.constant([[3.0], [4.0]])
-  >>> tf.math.l2_normalize(x, 1).numpy()
-  array([[1.],
-       [1.]], dtype=float32)
+
+@tf_export("math.l2_normalize", "linalg.l2_normalize", "nn.l2_normalize", v1=[])
+def l2_normalize_v2(x, axis=None, epsilon=1e-12, name=None):
+  """Normalizes along dimension `axis` using an L2 norm.
+
+  For a 1-D tensor with `axis = 0`, computes
+
+      output = x / sqrt(max(sum(x**2), epsilon))
+
+  For `x` with more dimensions, independently normalizes each 1-D slice along
+  dimension `axis`.
 
   Args:
     x: A `Tensor`.
@@ -685,23 +634,12 @@ def l2_normalize(x, axis=None, epsilon=1e-12, name=None, dim=None):
     epsilon: A lower bound value for the norm. Will use `sqrt(epsilon)` as the
       divisor if `norm < sqrt(epsilon)`.
     name: A name for this operation (optional).
-    dim: Deprecated, do not use.
 
   Returns:
     A `Tensor` with the same shape as `x`.
   """
-  axis = deprecated_argument_lookup("axis", axis, "dim", dim)
   with ops.name_scope(name, "l2_normalize", [x]) as name:
     x = ops.convert_to_tensor(x, name="x")
-    if x.dtype.is_complex:
-      square_real = math_ops.square(math_ops.real(x))
-      square_imag = math_ops.square(math_ops.imag(x))
-      square_sum = math_ops.real(
-          math_ops.reduce_sum(square_real + square_imag, axis, keepdims=True))
-      x_inv_norm = math_ops.rsqrt(math_ops.maximum(square_sum, epsilon))
-      norm_real = math_ops.multiply(math_ops.real(x), x_inv_norm)
-      norm_imag = math_ops.multiply(math_ops.imag(x), x_inv_norm)
-      return math_ops.complex(norm_real, norm_imag, name=name)
     square_sum = math_ops.reduce_sum(math_ops.square(x), axis, keepdims=True)
     x_inv_norm = math_ops.rsqrt(math_ops.maximum(square_sum, epsilon))
     return math_ops.multiply(x, x_inv_norm, name=name)
@@ -729,7 +667,6 @@ def _count_nonzero(input_tensor, dtype=dtypes.int64):
 
 
 @tf_export("math.zero_fraction", "nn.zero_fraction")
-@dispatch.add_dispatch_support
 def zero_fraction(value, name=None):
   """Returns the fraction of zeros in `value`.
 
@@ -753,7 +690,7 @@ def zero_fraction(value, name=None):
     value = ops.convert_to_tensor(value, name="value")
     size = array_ops.size(value, out_type=dtypes.int64)
     # If the count is small, we can save memory/CPU with an int32 reduction.
-    num_nonzero = tf_cond.cond(
+    num_nonzero = control_flow_ops.cond(
         size <= dtypes.int32.max,
         # pylint: disable=g-long-lambda
         true_fn=lambda: math_ops.cast(
@@ -770,9 +707,24 @@ def zero_fraction(value, name=None):
     return array_ops.identity(zero_fraction_float32, "fraction")
 
 
+# copybara:strip_begin
+# TODO(b/138808492): Remove code inside copybara
+# to make TPU code and CPU code consistent.
+def _enclosing_tpu_context():
+  # pylint: disable=protected-access
+  context = ops.get_default_graph()._get_control_flow_context()
+  # pylint: enable=protected-access
+  while context is not None and not isinstance(
+      context, control_flow_ops.XLAControlFlowContext):
+    context = context.outer_context
+  return context
+
+
+# copybara:strip_end
+
+
 # pylint: disable=redefined-builtin
 @tf_export(v1=["nn.depthwise_conv2d"])
-@dispatch.add_dispatch_support
 def depthwise_conv2d(input,
                      filter,
                      strides,
@@ -803,51 +755,14 @@ def depthwise_conv2d(input,
   convolution, in which case all values in the `strides` tensor must be equal
   to 1.
 
-  Usage Example:
-
-  >>> x = np.array([
-  ...     [1., 2.],
-  ...     [3., 4.],
-  ...     [5., 6.]
-  ... ], dtype=np.float32).reshape((1, 3, 2, 1))
-  >>> kernel = np.array([
-  ...     [1., 2.],
-  ...     [3., 4]
-  ... ], dtype=np.float32).reshape((2, 1, 1, 2))
-  >>> tf.compat.v1.nn.depthwise_conv2d(x, kernel, strides=[1, 1, 1, 1],
-  ...                                  padding='VALID').numpy()
-    array([[[[10., 14.],
-             [14., 20.]],
-            [[18., 26.],
-             [22., 32.]]]], dtype=float32)
-
-  >>> tf.compat.v1.nn.depthwise_conv2d(x, kernel, strides=[1, 1, 1, 1],
-  ...                                  padding=[[0, 0], [1, 0], [1, 0], [0, 0]]
-  ...                                 ).numpy()
-    array([[[[ 0.,  0.],
-             [ 3.,  4.],
-             [ 6.,  8.]],
-            [[ 0.,  0.],
-             [10., 14.],
-             [14., 20.]],
-            [[ 0.,  0.],
-             [18., 26.],
-             [22., 32.]]]], dtype=float32)
-
   Args:
     input: 4-D with shape according to `data_format`.
     filter: 4-D with shape
       `[filter_height, filter_width, in_channels, channel_multiplier]`.
     strides: 1-D of size 4.  The stride of the sliding window for each
       dimension of `input`.
-    padding: Controls how to pad the image before applying the convolution. Can
-      be the string `"SAME"` or `"VALID"` indicating the type of padding
-      algorithm to use, or a list indicating the explicit paddings at the start
-      and end of each dimension. When explicit padding is used and data_format
-      is `"NHWC"`, this should be in the form `[[0, 0], [pad_top, pad_bottom],
-      [pad_left, pad_right], [0, 0]]`. When explicit padding used and
-      data_format is `"NCHW"`, this should be in the form `[[0, 0], [0, 0],
-      [pad_top, pad_bottom], [pad_left, pad_right]]`.
+    padding: A string, either `'VALID'` or `'SAME'`. The padding algorithm.
+      See the "returns" section of `tf.nn.convolution` for details.
     rate: 1-D of size 2. The dilation rate in which we sample input values
       across the `height` and `width` dimensions in atrous convolution. If it is
       greater than 1, then all values of strides must be 1.
@@ -867,8 +782,11 @@ def depthwise_conv2d(input,
     if rate is None:
       rate = [1, 1]
 
+    # copybara:strip_begin
+    # TODO(b/138808492): Remove code inside copybara
+    # to make TPU code and CPU code consistent.
     # Use depthwise_conv2d_native if executing on TPU.
-    if device_context.enclosing_tpu_context() is not None:
+    if _enclosing_tpu_context() is not None:
       if data_format == "NCHW":
         dilations = [1, 1, rate[0], rate[1]]
       else:
@@ -881,6 +799,7 @@ def depthwise_conv2d(input,
           data_format=data_format,
           dilations=dilations,
           name=name)
+    # copybara:strip_end
 
     def op(input_converted, _, padding):
       return nn_ops.depthwise_conv2d_native(
@@ -901,7 +820,6 @@ def depthwise_conv2d(input,
 
 
 @tf_export("nn.depthwise_conv2d", v1=[])
-@dispatch.add_dispatch_support
 def depthwise_conv2d_v2(input,
                         filter,
                         strides,
@@ -921,46 +839,15 @@ def depthwise_conv2d_v2(input,
 
   In detail, with the default NHWC format,
 
-      output[b, i, j, k * channel_multiplier + q] =
-          sum_{di, dj} filter[di, dj, k, q] *
-                       input[b, strides[1] * i + dilations[0] * di,
-                                strides[2] * j + dilations[1] * dj, k]
+      output[b, i, j, k * channel_multiplier + q] = sum_{di, dj}
+           filter[di, dj, k, q] * input[b, strides[1] * i + rate[0] * di,
+                                           strides[2] * j + rate[1] * dj, k]
 
   Must have `strides[0] = strides[3] = 1`.  For the most common case of the
   same horizontal and vertical strides, `strides = [1, stride, stride, 1]`.
-  If any value in `dilations` is greater than 1, we perform atrous depthwise
+  If any value in `rate` is greater than 1, we perform atrous depthwise
   convolution, in which case all values in the `strides` tensor must be equal
   to 1.
-
-  Usage Example:
-
-  >>> x = np.array([
-  ...     [1., 2.],
-  ...     [3., 4.],
-  ...     [5., 6.]
-  ... ], dtype=np.float32).reshape((1, 3, 2, 1))
-  >>> kernel = np.array([
-  ...     [1., 2.],
-  ...     [3., 4]
-  ... ], dtype=np.float32).reshape((2, 1, 1, 2))
-  >>> tf.nn.depthwise_conv2d(x, kernel, strides=[1, 1, 1, 1],
-  ...                        padding='VALID').numpy()
-    array([[[[10., 14.],
-             [14., 20.]],
-            [[18., 26.],
-             [22., 32.]]]], dtype=float32)
-
-  >>> tf.nn.depthwise_conv2d(x, kernel, strides=[1, 1, 1, 1],
-  ...                        padding=[[0, 0], [1, 0], [1, 0], [0, 0]]).numpy()
-    array([[[[ 0.,  0.],
-             [ 3.,  4.],
-             [ 6.,  8.]],
-            [[ 0.,  0.],
-             [10., 14.],
-             [14., 20.]],
-            [[ 0.,  0.],
-             [18., 26.],
-             [22., 32.]]]], dtype=float32)
 
   Args:
     input: 4-D with shape according to `data_format`.
@@ -968,16 +855,8 @@ def depthwise_conv2d_v2(input,
       `[filter_height, filter_width, in_channels, channel_multiplier]`.
     strides: 1-D of size 4.  The stride of the sliding window for each
       dimension of `input`.
-    padding: Controls how to pad the image before applying the convolution. Can
-      be the string `"SAME"` or `"VALID"` indicating the type of padding
-      algorithm to use, or a list indicating the explicit paddings at the start
-      and end of each dimension. See
-      [here](https://www.tensorflow.org/api_docs/python/tf/nn#notes_on_padding_2)
-      for more information. When explicit padding is used and data_format
-      is `"NHWC"`, this should be in the form `[[0, 0], [pad_top, pad_bottom],
-      [pad_left, pad_right], [0, 0]]`. When explicit padding used and
-      data_format is `"NCHW"`, this should be in the form `[[0, 0], [0, 0],
-      [pad_top, pad_bottom], [pad_left, pad_right]]`.
+    padding: A string, either `'VALID'` or `'SAME'`. The padding algorithm.
+      See the "returns" section of `tf.nn.convolution` for details.
     data_format: The data format for input. Either "NHWC" (default) or "NCHW".
     dilations: 1-D of size 2. The dilation rate in which we sample input values
       across the `height` and `width` dimensions in atrous convolution. If it is
@@ -1002,7 +881,6 @@ def depthwise_conv2d_v2(input,
 
 # pylint: disable=redefined-builtin,line-too-long
 @tf_export(v1=["nn.separable_conv2d"])
-@dispatch.add_dispatch_support
 def separable_conv2d(input,
                      depthwise_filter,
                      pointwise_filter,
@@ -1044,14 +922,8 @@ def separable_conv2d(input,
       filter to mix channels after `depthwise_filter` has convolved spatially.
     strides: 1-D of size 4.  The strides for the depthwise convolution for
       each dimension of `input`.
-    padding: Controls how to pad the image before applying the depthwise
-      convolution. Can be the string `"SAME"` or `"VALID"` indicating the type
-      of padding algorithm to use, or a Python list indicating the explicit
-      paddings at the start and end of each dimension. When explicit padding is
-      used and data_format is `"NHWC"`, this should be in the form `[[0, 0],
-      [pad_top, pad_bottom], [pad_left, pad_right], [0, 0]]`. When explicit
-      padding used and data_format is `"NCHW"`, this should be in the form
-      `[[0, 0], [0, 0], [pad_top, pad_bottom], [pad_left, pad_right]]`.
+    padding: A string, either `'VALID'` or `'SAME'`.  The padding algorithm.
+      See the "returns" section of `tf.nn.convolution` for details.
     rate: 1-D of size 2. The dilation rate in which we sample input values
       across the `height` and `width` dimensions in atrous convolution. If it is
       greater than 1, then all values of strides must be 1.
@@ -1081,7 +953,7 @@ def separable_conv2d(input,
       rate = [1, 1]
 
     # The layout of the ops in the graph are expected to be as follows:
-    # depthwise_conv2d  // Conv2D op corresponding to native depthwise conv.
+    # depthwise_conv2d  // Conv2D op corresponding to native deptwise conv.
     # separable_conv2d  // Conv2D op corresponding to the pointwise conv.
 
     def op(input_converted, _, padding):
@@ -1110,7 +982,6 @@ def separable_conv2d(input,
 
 
 @tf_export("nn.separable_conv2d", v1=[])
-@dispatch.add_dispatch_support
 def separable_conv2d_v2(
     input,
     depthwise_filter,
@@ -1153,14 +1024,8 @@ def separable_conv2d_v2(
       `depthwise_filter` has convolved spatially.
     strides: 1-D of size 4.  The strides for the depthwise convolution for each
       dimension of `input`.
-    padding: Controls how to pad the image before applying the depthwise
-      convolution. Can be the string `"SAME"` or `"VALID"` indicating the type
-      of padding algorithm to use, or a Python list indicating the explicit
-      paddings at the start and end of each dimension. When explicit padding is
-      used and data_format is `"NHWC"`, this should be in the form `[[0, 0],
-      [pad_top, pad_bottom], [pad_left, pad_right], [0, 0]]`. When explicit
-      padding used and data_format is `"NCHW"`, this should be in the form
-      `[[0, 0], [0, 0], [pad_top, pad_bottom], [pad_left, pad_right]]`.
+    padding: A string, either `'VALID'` or `'SAME'`.  The padding algorithm. See
+      the "returns" section of `tf.nn.convolution` for details.
     data_format: The data format for input. Either "NHWC" (default) or "NCHW".
     dilations: 1-D of size 2. The dilation rate in which we sample input values
       across the `height` and `width` dimensions in atrous convolution. If it is
@@ -1186,7 +1051,6 @@ def separable_conv2d_v2(
 
 
 @tf_export(v1=["nn.sufficient_statistics"])
-@dispatch.add_dispatch_support
 def sufficient_statistics(x, axes, shift=None, keep_dims=None, name=None,
                           keepdims=None):
   """Calculate the sufficient statistics for the mean and variance of `x`.
@@ -1195,23 +1059,9 @@ def sufficient_statistics(x, axes, shift=None, keep_dims=None, name=None,
   an input that's optionally shifted. See:
   https://en.wikipedia.org/wiki/Algorithms_for_calculating_variance#Computing_shifted_data
 
-  For example:
-  >>> t = [[1, 2, 3], [4, 5, 6]]
-  >>> sufficient_statistics(t, [1])
-  (<tf.Tensor: shape=(), dtype=int32, numpy=3>, <tf.Tensor: shape=(2,),
-  dtype=int32, numpy=array([ 6, 15], dtype=int32)>, <tf.Tensor: shape=(2,),
-  dtype=int32, numpy=array([14, 77], dtype=int32)>, None)
-  >>> sufficient_statistics(t, [-1])
-  (<tf.Tensor: shape=(), dtype=int32, numpy=3>, <tf.Tensor: shape=(2,),
-  dtype=int32, numpy=array([ 6, 15], dtype=int32)>, <tf.Tensor: shape=(2,),
-  dtype=int32, numpy=array([14, 77], dtype=int32)>, None)
-
   Args:
     x: A `Tensor`.
-    axes: Array of ints. Axes along which to compute mean and variance. As in
-      Python, the axes can also be negative numbers. A negative axis is
-      interpreted as counting from the end of the rank, i.e., axis +
-      rank(values)-th dimension.
+    axes: Array of ints. Axes along which to compute mean and variance.
     shift: A `Tensor` containing the value by which to shift the data for
       numerical stability, or `None` if no shift is to be performed. A shift
       close to the true mean provides the most numerically stable results.
@@ -1242,11 +1092,8 @@ def sufficient_statistics(x, axes, shift=None, keep_dims=None, name=None,
         counts *= x_shape.dims[d].value
       counts = constant_op.constant(counts, dtype=x.dtype)
     else:  # shape needs to be inferred at runtime.
-      # Normalize axes to be positive. Required for gather.
-      rank = array_ops.rank(x)
-      positive_axes = [axis + rank if axis < 0 else axis for axis in axes]
       x_dims = array_ops.gather(
-          math_ops.cast(array_ops.shape(x), x.dtype), positive_axes)
+          math_ops.cast(array_ops.shape(x), x.dtype), axes)
       counts = math_ops.reduce_prod(x_dims, name="count")
     if shift is not None:
       shift = ops.convert_to_tensor(shift, name="shift")
@@ -1261,7 +1108,6 @@ def sufficient_statistics(x, axes, shift=None, keep_dims=None, name=None,
 
 
 @tf_export("nn.sufficient_statistics", v1=[])
-@dispatch.add_dispatch_support
 def sufficient_statistics_v2(x, axes, shift=None, keepdims=False, name=None):
   """Calculate the sufficient statistics for the mean and variance of `x`.
 
@@ -1291,7 +1137,6 @@ def sufficient_statistics_v2(x, axes, shift=None, keepdims=False, name=None):
 
 
 @tf_export("nn.normalize_moments")
-@dispatch.add_dispatch_support
 def normalize_moments(counts, mean_ss, variance_ss, shift, name=None):
   """Calculate the mean and variance of based on the sufficient statistics.
 
@@ -1324,7 +1169,6 @@ def normalize_moments(counts, mean_ss, variance_ss, shift, name=None):
 
 
 @tf_export(v1=["nn.moments"])
-@dispatch.add_dispatch_support
 def moments(
     x,
     axes,
@@ -1390,7 +1234,6 @@ def moments(
 
 
 @tf_export("nn.moments", v1=[])
-@dispatch.add_dispatch_support
 def moments_v2(
     x,
     axes,
@@ -1427,7 +1270,6 @@ def moments_v2(
 
 
 @tf_export(v1=["nn.weighted_moments"])
-@dispatch.add_dispatch_support
 def weighted_moments(x, axes, frequency_weights, name=None, keep_dims=None,
                      keepdims=None):
   """Returns the frequency-weighted mean and variance of `x`.
@@ -1472,7 +1314,7 @@ def weighted_moments(x, axes, frequency_weights, name=None, keep_dims=None,
     # The shape of the weights isn't necessarily the same as x's
     # shape, just broadcast-compatible with it -- so this expression
     # performs broadcasting to give a per-item weight, with the same
-    # shape as (frequency_weights * x). This avoids having to reason
+    # shape as (freqency_weights * x). This avoids having to reason
     # through all the broadcast logic to compute a correct
     # sum_of_weights.
     broadcasted_weights = frequency_weights + array_ops.zeros_like(x)
@@ -1480,7 +1322,9 @@ def weighted_moments(x, axes, frequency_weights, name=None, keep_dims=None,
     sum_of_weights = math_ops.reduce_sum(
         broadcasted_weights, axes, name="sum_of_weights", keepdims=True)
 
-    weighted_mean = math_ops.div_no_nan(weighted_input_sum, sum_of_weights)
+    divisor = math_ops.reciprocal(sum_of_weights, name="inv_weight_sum")
+
+    weighted_mean = math_ops.multiply(weighted_input_sum, divisor)
 
     # Have the weighted mean; now on to variance:
     weighted_distsq = math_ops.reduce_sum(
@@ -1489,7 +1333,7 @@ def weighted_moments(x, axes, frequency_weights, name=None, keep_dims=None,
         name="weighted_distsq",
         keepdims=True)
 
-    weighted_variance = math_ops.div_no_nan(weighted_distsq, sum_of_weights)
+    weighted_variance = math_ops.multiply(weighted_distsq, divisor)
 
     if not keep_dims:
       weighted_mean = array_ops.squeeze(weighted_mean, axis=axes)
@@ -1504,7 +1348,6 @@ def weighted_moments(x, axes, frequency_weights, name=None, keep_dims=None,
 
 
 @tf_export("nn.weighted_moments", v1=[])
-@dispatch.add_dispatch_support
 def weighted_moments_v2(x, axes, frequency_weights, keepdims=False, name=None):
   """Returns the frequency-weighted mean and variance of `x`.
 
@@ -1529,7 +1372,6 @@ def weighted_moments_v2(x, axes, frequency_weights, keepdims=False, name=None):
 
 
 @tf_export("nn.batch_normalization")
-@dispatch.add_dispatch_support
 def batch_normalization(x,
                         mean,
                         variance,
@@ -1552,7 +1394,7 @@ def batch_normalization(x,
       normalized over (the 'depth' dimension(s)), and dimension 1 for the
       others which are being normalized over.
       `mean` and `variance` in this case would typically be the outputs of
-      `tf.nn.moments(..., keepdims=True)` during training, or running averages
+      `tf.nn.moments(..., keep_dims=True)` during training, or running averages
       thereof during inference.
     * In the common case where the 'depth' dimension is the last dimension in
       the input tensor `x`, they may be one dimensional tensors of the same
@@ -1561,11 +1403,10 @@ def batch_normalization(x,
       fully-connected layers, and `[batch, height, width, depth]` for
       convolutions.
       `mean` and `variance` in this case would typically be the outputs of
-      `tf.nn.moments(..., keepdims=False)` during training, or running averages
+      `tf.nn.moments(..., keep_dims=False)` during training, or running averages
       thereof during inference.
 
-  See equation 11 in Algorithm 2 of source:
-  [Batch Normalization: Accelerating Deep Network Training by
+  See Source: [Batch Normalization: Accelerating Deep Network Training by
   Reducing Internal Covariate Shift; S. Ioffe, C. Szegedy]
   (http://arxiv.org/abs/1502.03167).
 
@@ -1582,12 +1423,6 @@ def batch_normalization(x,
 
   Returns:
     the normalized, scaled, offset tensor.
-
-  References:
-    Batch Normalization - Accelerating Deep Network Training by Reducing
-    Internal Covariate Shift:
-      [Ioffe et al., 2015](http://arxiv.org/abs/1502.03167)
-      ([pdf](http://proceedings.mlr.press/v37/ioffe15.pdf))
   """
   with ops.name_scope(name, "batchnorm", [x, mean, variance, scale, offset]):
     inv = math_ops.rsqrt(variance + variance_epsilon)
@@ -1600,7 +1435,6 @@ def batch_normalization(x,
 
 
 @tf_export(v1=["nn.fused_batch_norm"])
-@dispatch.add_dispatch_support
 def fused_batch_norm(
     x,
     scale,
@@ -1610,100 +1444,81 @@ def fused_batch_norm(
     epsilon=0.001,
     data_format="NHWC",
     is_training=True,
-    name=None,
-    exponential_avg_factor=1.0):
+    name=None):
   r"""Batch normalization.
-
 
   See Source: [Batch Normalization: Accelerating Deep Network Training by
   Reducing Internal Covariate Shift; S. Ioffe, C. Szegedy]
   (http://arxiv.org/abs/1502.03167).
 
   Args:
-    x: Input `Tensor` of 4 or 5 dimensions.
+    x: Input `Tensor` of 4 dimensions.
     scale: A `Tensor` of 1 dimension for scaling.
     offset: A `Tensor` of 1 dimension for bias.
-    mean: A `Tensor` of 1 dimension for population mean. The shape and meaning
-          of this argument depends on the value of is_training and
-          exponential_avg_factor as follows:
-          is_training==False (inference):
-            Mean must be a `Tensor` of the same shape as scale containing the
-            estimated population mean computed during training.
-          is_training==True and exponential_avg_factor == 1.0:
-            Mean must be None.
-          is_training==True and exponential_avg_factor != 1.0:
-            Mean must be a `Tensor` of the same shape as scale containing the
-            exponential running mean.
-    variance: A `Tensor` of 1 dimension for population variance. The shape and
-          meaning of this argument depends on the value of is_training and
-          exponential_avg_factor as follows:
-          is_training==False (inference):
-            Variance must be a `Tensor` of the same shape as scale containing
-            the estimated population variance computed during training.
-          is_training==True and exponential_avg_factor == 1.0:
-            Variance must be None.
-          is_training==True and exponential_avg_factor != 1.0:
-            Variance must be a `Tensor` of the same shape as scale containing
-            the exponential running variance.
+    mean: A `Tensor` of 1 dimension for population mean used for inference.
+    variance: A `Tensor` of 1 dimension for population variance
+              used for inference.
     epsilon: A small float number added to the variance of x.
-    data_format: The data format for x. Support "NHWC" (default) or "NCHW" for
-                 4D tenors and "NDHWC" or "NCDHW" for 5D tensors.
+    data_format: The data format for x. Either "NHWC" (default) or "NCHW".
     is_training: A bool value to specify if the operation is used for
                  training or inference.
     name: A name for this operation (optional).
-    exponential_avg_factor: A float number (usually between 0 and 1) used
-                            for controlling the decay of the running
-                            population average of mean and variance.
-                            If set to 1.0, the current batch average is
-                            returned.
 
   Returns:
-    y: A 4D or 5D Tensor for the normalized, scaled, offsetted x.
-    running_mean: A 1D Tensor for the exponential running mean of x.
-                  The output value is (1 - exponential_avg_factor) * mean +
-                  exponential_avg_factor * batch_mean), where batch_mean
-                  is the mean of the current batch in x.
-    running_var: A 1D Tensor for the exponential running variance
-                 The output value is (1 - exponential_avg_factor) * variance +
-                 exponential_avg_factor * batch_variance), where batch_variance
-                 is the variance of the current batch in x.
+    y: A 4D Tensor for the normalized, scaled, offsetted x.
+    batch_mean: A 1D Tensor for the mean of x.
+    batch_var: A 1D Tensor for the variance of x.
 
-  References:
-    Batch Normalization - Accelerating Deep Network Training by Reducing
-    Internal Covariate Shift:
-      [Ioffe et al., 2015](http://proceedings.mlr.press/v37/ioffe15.html)
-      ([pdf](http://proceedings.mlr.press/v37/ioffe15.pdf))
+  Raises:
+    ValueError: If mean or variance is not None when is_training is True.
   """
-  if (not is_training or exponential_avg_factor != 1.0) and (
-      (mean is None) or (variance is None)):
-    raise ValueError("Both `mean` and `variance` must be a 1D tensor when "
-                     "`is_training` is False or `exponential_avg_factor` != "
-                     f"1.0. Received: `mean` {mean!r} and `variance` "
-                     f"{variance!r}")
   x = ops.convert_to_tensor(x, name="input")
   scale = ops.convert_to_tensor(scale, name="scale")
   offset = ops.convert_to_tensor(offset, name="offset")
+  if is_training:
+    if (mean is not None) or (variance is not None):
+      raise ValueError("Both 'mean' and 'variance' must be None "
+                       "if is_training is True.")
   if mean is None:
     mean = constant_op.constant([])
   if variance is None:
     variance = constant_op.constant([])
+  # Set a minimum epsilon to 1.001e-5, which is a requirement by CUDNN to
+  # prevent exception (see cudnn.h).
+  min_epsilon = 1.001e-5
+  epsilon = epsilon if epsilon > min_epsilon else min_epsilon
 
-  y, running_mean, running_var, _, _, _ = gen_nn_ops.fused_batch_norm_v3(
+  if compat.forward_compatible(2019, 6, 6):
+    y, batch_mean, batch_var, _, _, _ = gen_nn_ops.fused_batch_norm_v3(
+        x,
+        scale,
+        offset,
+        mean,
+        variance,
+        epsilon=epsilon,
+        data_format=data_format,
+        is_training=is_training,
+        name=name)
+    return y, batch_mean, batch_var
+
+  if x.dtype == dtypes.float16 or x.dtype == dtypes.bfloat16:
+    fused_batch_norm_func = gen_nn_ops.fused_batch_norm_v2
+  else:
+    fused_batch_norm_func = gen_nn_ops._fused_batch_norm  # pylint: disable=protected-access
+  y, batch_mean, batch_var, _, _ = fused_batch_norm_func(
       x,
       scale,
       offset,
       mean,
       variance,
       epsilon=epsilon,
-      exponential_avg_factor=exponential_avg_factor,
       data_format=data_format,
       is_training=is_training,
       name=name)
-  return y, running_mean, running_var
+  return y, batch_mean, batch_var
 
 
 @tf_export(v1=["nn.batch_norm_with_global_normalization"])
-@dispatch.add_dispatch_support
 def batch_norm_with_global_normalization(t=None,
                                          m=None,
                                          v=None,
@@ -1742,12 +1557,6 @@ def batch_norm_with_global_normalization(t=None,
 
   Returns:
      A batch-normalized `t`.
-
-  References:
-    Batch Normalization - Accelerating Deep Network Training by Reducing
-    Internal Covariate Shift:
-      [Ioffe et al., 2015](http://proceedings.mlr.press/v37/ioffe15.html)
-      ([pdf](http://proceedings.mlr.press/v37/ioffe15.pdf))
   """
   t = deprecated_argument_lookup("input", input, "t", t)
   m = deprecated_argument_lookup("mean", mean, "m", m)
@@ -1758,7 +1567,6 @@ def batch_norm_with_global_normalization(t=None,
 
 # pylint: disable=redefined-builtin,line-too-long
 @tf_export("nn.batch_norm_with_global_normalization", v1=[])
-@dispatch.add_dispatch_support
 def batch_norm_with_global_normalization_v2(input,
                                             mean,
                                             variance,
@@ -1791,11 +1599,6 @@ def batch_norm_with_global_normalization_v2(input,
 
   Returns:
      A batch-normalized `t`.
-
-  References:
-    Batch Normalization - Accelerating Deep Network Training by Reducing Internal Covariate Shift:
-      [Ioffe et al., 2015](http://proceedings.mlr.press/v37/ioffe15.html)
-      ([pdf](http://proceedings.mlr.press/v37/ioffe15.pdf))
   """
   return batch_norm_with_global_normalization(t=input,
                                               m=mean,
@@ -1817,7 +1620,7 @@ def _sum_rows(x):
   # we use _sum_rows(x) in the nce_loss() computation since the loss
   # is mostly used for training.
   cols = array_ops.shape(x)[1]
-  ones_shape = array_ops_stack.stack([cols, 1])
+  ones_shape = array_ops.stack([cols, 1])
   ones = array_ops.ones(ones_shape, x.dtype)
   return array_ops.reshape(math_ops.matmul(x, ones), [-1])
 
@@ -1926,12 +1729,11 @@ def _compute_sampled_logits(weights,
 
     # true_w shape is [batch_size * num_true, dim]
     true_w = array_ops.slice(all_w, [0, 0],
-                             array_ops_stack.stack(
+                             array_ops.stack(
                                  [array_ops.shape(labels_flat)[0], -1]))
 
     sampled_w = array_ops.slice(
-        all_w,
-        array_ops_stack.stack([array_ops.shape(labels_flat)[0], 0]), [-1, -1])
+        all_w, array_ops.stack([array_ops.shape(labels_flat)[0], 0]), [-1, -1])
     # inputs has shape [batch_size, dim]
     # sampled_w has shape [num_sampled, dim]
     # Apply X*W', which yields [batch_size, num_sampled]
@@ -2009,7 +1811,6 @@ def _compute_sampled_logits(weights,
 
 
 @tf_export("nn.nce_loss", v1=[])
-@dispatch.add_dispatch_support
 def nce_loss_v2(weights,
                 biases,
                 labels,
@@ -2024,7 +1825,7 @@ def nce_loss_v2(weights,
 
   See [Noise-contrastive estimation: A new estimation principle for
   unnormalized statistical
-  models](https://arxiv.org/abs/1806.03664).
+  models](http://www.jmlr.org/proceedings/papers/v9/gutmann10a/gutmann10a.pdf).
   Also see our [Candidate Sampling Algorithms
   Reference](https://www.tensorflow.org/extras/candidate_sampling.pdf)
 
@@ -2114,7 +1915,6 @@ def nce_loss_v2(weights,
 
 
 @tf_export(v1=["nn.nce_loss"])
-@dispatch.add_dispatch_support
 def nce_loss(weights,
              biases,
              labels,
@@ -2127,6 +1927,12 @@ def nce_loss(weights,
              partition_strategy="mod",
              name="nce_loss"):
   """Computes and returns the noise-contrastive estimation training loss.
+
+  See [Noise-contrastive estimation: A new estimation principle for
+  unnormalized statistical
+  models](http://www.jmlr.org/proceedings/papers/v9/gutmann10a/gutmann10a.pdf).
+  Also see our [Candidate Sampling Algorithms
+  Reference](https://www.tensorflow.org/extras/candidate_sampling.pdf)
 
   A common use case is to use this method for training, and calculate the full
   sigmoid loss for evaluation or inference. In this case, you must set
@@ -2187,9 +1993,9 @@ def nce_loss(weights,
     remove_accidental_hits:  A `bool`.  Whether to remove "accidental hits"
         where a sampled class equals one of the target classes.  If set to
         `True`, this is a "Sampled Logistic" loss instead of NCE, and we are
-        learning to generate log-odds instead of log probabilities. See
-        our Candidate Sampling Algorithms Reference
-        ([pdf](https://www.tensorflow.org/extras/candidate_sampling.pdf)).
+        learning to generate log-odds instead of log probabilities.  See
+        our [Candidate Sampling Algorithms Reference]
+        (https://www.tensorflow.org/extras/candidate_sampling.pdf).
         Default is False.
     partition_strategy: A string specifying the partitioning strategy, relevant
         if `len(weights) > 1`. Currently `"div"` and `"mod"` are supported.
@@ -2198,12 +2004,6 @@ def nce_loss(weights,
 
   Returns:
     A `batch_size` 1-D tensor of per-example NCE losses.
-
-  References:
-    Noise-contrastive estimation - A new estimation principle for unnormalized
-    statistical models:
-      [Gutmann et al., 2010](http://proceedings.mlr.press/v9/gutmann10a)
-      ([pdf](http://proceedings.mlr.press/v9/gutmann10a/gutmann10a.pdf))
   """
   logits, labels = _compute_sampled_logits(
       weights=weights,
@@ -2226,7 +2026,6 @@ def nce_loss(weights,
 
 
 @tf_export("nn.sampled_softmax_loss", v1=[])
-@dispatch.add_dispatch_support
 def sampled_softmax_loss_v2(weights,
                             biases,
                             labels,
@@ -2247,7 +2046,7 @@ def sampled_softmax_loss_v2(weights,
   the full softmax loss.
 
   A common use case is to use this method for training, and calculate the full
-  softmax loss for evaluation or inference as in the following example:
+  sigmoid loss for evaluation or inference as in the following example:
 
   ```python
   if mode == "train":
@@ -2318,7 +2117,6 @@ def sampled_softmax_loss_v2(weights,
 
 
 @tf_export(v1=["nn.sampled_softmax_loss"])
-@dispatch.add_dispatch_support
 def sampled_softmax_loss(weights,
                          biases,
                          labels,
@@ -2362,9 +2160,11 @@ def sampled_softmax_loss(weights,
         logits=logits)
   ```
 
-  See our Candidate Sampling Algorithms Reference
-  ([pdf](https://www.tensorflow.org/extras/candidate_sampling.pdf)).
-  Also see Section 3 of (Jean et al., 2014) for the math.
+  See our [Candidate Sampling Algorithms Reference]
+  (https://www.tensorflow.org/extras/candidate_sampling.pdf)
+
+  Also see Section 3 of [Jean et al., 2014](http://arxiv.org/abs/1412.2007)
+  ([pdf](http://arxiv.org/pdf/1412.2007.pdf)) for the math.
 
   Args:
     weights: A `Tensor` of shape `[num_classes, dim]`, or a list of `Tensor`
@@ -2395,11 +2195,6 @@ def sampled_softmax_loss(weights,
   Returns:
     A `batch_size` 1-D tensor of per-example sampled softmax losses.
 
-  References:
-    On Using Very Large Target Vocabulary for Neural Machine Translation:
-      [Jean et al., 2014]
-      (https://aclanthology.coli.uni-saarland.de/papers/P15-1001/p15-1001)
-      ([pdf](http://aclweb.org/anthology/P15-1001))
   """
   logits, labels = _compute_sampled_logits(
       weights=weights,

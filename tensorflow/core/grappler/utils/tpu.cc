@@ -21,7 +21,7 @@ limitations under the License.
 namespace tensorflow {
 namespace grappler {
 
-bool IsLegacyTPUBridgeGraphDef(const GraphDef& def) {
+bool IsTPUGraphDef(const GraphDef& def) {
   for (const auto& node : def.node()) {
     if (node.op() == "TPUCompile" || node.op() == "TPUPartitionedCall") {
       return true;

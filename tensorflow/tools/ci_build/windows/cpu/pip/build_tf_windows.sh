@@ -24,7 +24,6 @@
 #   - Msys2
 #   - Anaconda3
 # * Bazel windows executable copied as "bazel.exe" and included in PATH.
-# change
 
 # All commands shall pass, and all should be visible.
 set -x
@@ -68,6 +67,7 @@ EXTRA_TEST_FLAGS=""
 # --release_build        Build for release, compilation time will be longer to
 #                        ensure performance
 # --test_core_only       Use tensorflow/python/... as test target
+# --test_contrib_only    Use tensorflow/contrib/... as test target
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --tf_nightly) TF_NIGHTLY=1 ;;
@@ -75,6 +75,7 @@ while [[ $# -gt 0 ]]; do
     --enable_remote_cache) set_remote_cache_options ;;
     --release_build) RELEASE_BUILD=1 ;;
     --test_core_only) TEST_TARGET="//${PY_TEST_DIR}/tensorflow/python/..." ;;
+    --test_contrib_only) TEST_TARGET="//${PY_TEST_DIR}/tensorflow/contrib/..." ;;
     --extra_build_flags)
       shift
       if [[ -z "$1" ]]; then
@@ -105,7 +106,8 @@ if [[ "$RELEASE_BUILD" == 1 ]]; then
   # Overriding eigen strong inline speeds up the compiling of conv_grad_ops_3d.cc and conv_ops_3d.cc
   # by 20 minutes. See https://github.com/tensorflow/tensorflow/issues/10521
   # Because this hurts the performance of TF, we don't override it in release build.
-  export TF_OVERRIDE_EIGEN_STRONG_INLINE=0
+  # TODO(ggadde): Temporarily override for release builds as well to debug failures.
+  export TF_OVERRIDE_EIGEN_STRONG_INLINE=1
 else
   export TF_OVERRIDE_EIGEN_STRONG_INLINE=1
 fi
@@ -121,10 +123,6 @@ if [[ "$TF_NIGHTLY" == 1 ]]; then
   else
     EXTRA_PIP_FLAGS="--project_name ${PROJECT_NAME} --nightly_flag"
   fi
-else
-  if [[ -v PROJECT_NAME  ]]; then
-    EXTRA_PIP_FLAGS="--project_name ${PROJECT_NAME}"
-  fi
 fi
 
 # Enable short object file path to avoid long path issue on Windows.
@@ -136,15 +134,12 @@ fi
 
 run_configure_for_cpu_build
 
-bazel build ${EXTRA_BUILD_FLAGS}  \
-  --experimental_cc_shared_library \
-  --build_tag_filters=-no_pip,-no_windows,-windows_excluded,-no_oss,-oss_excluded,-gpu,-tpu \
+bazel build --announce_rc --config=opt ${EXTRA_BUILD_FLAGS}  \
+  --build_tag_filters=-no_pip,-no_windows,-no_oss,-gpu \
   --output_filter=^$ \
   tensorflow/lite:framework tensorflow/lite/examples/minimal:minimal || exit $?
 
-bazel build \
-  --experimental_cc_shared_library \
-  --config=release_cpu_windows ${EXTRA_BUILD_FLAGS} \
+bazel build --announce_rc --config=opt ${EXTRA_BUILD_FLAGS} \
   --output_filter=^$ \
   tensorflow/tools/pip_package:build_pip_package || exit $?
 
@@ -162,7 +157,7 @@ if [[ "$TF_NIGHTLY" == 1 ]]; then
 fi
 
 # Running python tests on Windows needs pip package installed
-PIP_NAME=$(ls ${PY_TEST_DIR}/tensorflow*.whl)
+PIP_NAME=$(ls ${PY_TEST_DIR}/tensorflow-*.whl)
 reinstall_tensorflow_pip ${PIP_NAME}
 
 # NUMBER_OF_PROCESSORS is predefined on Windows
@@ -170,12 +165,14 @@ N_JOBS="${NUMBER_OF_PROCESSORS}"
 
 # Define no_tensorflow_py_deps=true so that every py_test has no deps anymore,
 # which will result testing system installed tensorflow
+# TODO(pcloudy): remove --experimental_windows_native_test_wrapper once
+# native test wrapper is enabled by default.
+# https://github.com/bazelbuild/bazel/issues/6622
 bazel test --announce_rc --config=opt -k --test_output=errors \
-  --experimental_cc_shared_library \
   ${EXTRA_TEST_FLAGS} \
   --define=no_tensorflow_py_deps=true --test_lang_filters=py \
-  --test_tag_filters=-no_pip,-no_windows,-windows_excluded,-no_oss,-oss_excluded,-gpu,-tpu,-v1only \
-  --build_tag_filters=-no_pip,-no_windows,-windows_excluded,-no_oss,-oss_excluded,-gpu,-tpu --build_tests_only \
+  --test_tag_filters=-no_pip,-no_windows,-no_oss,-gpu \
+  --build_tag_filters=-no_pip,-no_windows,-no_oss,-gpu --build_tests_only \
   --test_size_filters=small,medium \
   --jobs="${N_JOBS}" --test_timeout="300,450,1200,3600" \
   --flaky_test_attempts=3 \

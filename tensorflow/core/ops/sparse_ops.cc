@@ -16,8 +16,6 @@ limitations under the License.
 #include "tensorflow/core/framework/common_shape_fns.h"
 #include "tensorflow/core/framework/op.h"
 #include "tensorflow/core/framework/shape_inference.h"
-#include "tensorflow/core/framework/types.pb.h"
-#include "tensorflow/core/platform/errors.h"
 
 namespace tensorflow {
 
@@ -38,7 +36,7 @@ Status SparseSparseMinOrMaxShapeFn(InferenceContext* c) {
   c->set_output(0, c->Matrix(InferenceContext::kUnknownDim,
                              InferenceContext::kUnknownDim));
   c->set_output(1, c->Vector(InferenceContext::kUnknownDim));
-  return OkStatus();
+  return Status::OK();
 }
 
 }  // namespace
@@ -58,7 +56,7 @@ REGISTER_OP("SparseAddGrad")
       TF_RETURN_IF_ERROR(c->WithRank(c->input(2), 2, &b_indices));
       c->set_output(0, c->Vector(c->Dim(a_indices, 0)));
       c->set_output(1, c->Vector(c->Dim(b_indices, 0)));
-      return OkStatus();
+      return Status::OK();
     });
 
 REGISTER_OP("SparseAdd")
@@ -81,7 +79,7 @@ REGISTER_OP("SparseAdd")
           0, c->Matrix(InferenceContext::kUnknownDim, c->Dim(a_shape, 0)));
       c->set_output(1, c->Vector(InferenceContext::kUnknownDim));
       c->set_output(2, a_shape);
-      return OkStatus();
+      return Status::OK();
     });
 
 REGISTER_OP("SparseTensorDenseMatMul")
@@ -116,7 +114,7 @@ REGISTER_OP("SparseTensorDenseMatMul")
       DimensionHandle inner_right = c->Dim(b, adjoint_b ? 1 : 0);
       TF_RETURN_IF_ERROR(c->Merge(inner_left, inner_right, &unused_dim));
       c->set_output(0, c->Matrix(output_left, output_right));
-      return OkStatus();
+      return Status::OK();
     });
 
 REGISTER_OP("SerializeSparse")
@@ -132,7 +130,7 @@ REGISTER_OP("SerializeSparse")
       TF_RETURN_IF_ERROR(c->WithRank(c->input(1), 1, &unused));
       TF_RETURN_IF_ERROR(c->WithRank(c->input(2), 1, &unused));
       c->set_output(0, c->Vector(3));
-      return OkStatus();
+      return Status::OK();
     });
 
 REGISTER_OP("SerializeManySparse")
@@ -148,7 +146,7 @@ REGISTER_OP("SerializeManySparse")
       TF_RETURN_IF_ERROR(c->WithRank(c->input(1), 1, &unused));
       TF_RETURN_IF_ERROR(c->WithRank(c->input(2), 1, &unused));
       c->set_output(0, c->Matrix(InferenceContext::kUnknownDim, 3));
-      return OkStatus();
+      return Status::OK();
     });
 
 REGISTER_OP("DeserializeSparse")
@@ -160,15 +158,13 @@ REGISTER_OP("DeserializeSparse")
     .Attr("Tserialized: {string, variant} = DT_STRING")
     .SetShapeFn([](InferenceContext* c) {
       // serialized sparse is [?, ..., ?, 3] vector.
-      ShapeHandle unused_shape;
-      TF_RETURN_IF_ERROR(c->WithRankAtLeast(c->input(0), 1, &unused_shape));
       DimensionHandle unused;
       TF_RETURN_IF_ERROR(c->WithValue(c->Dim(c->input(0), -1), 3, &unused));
       c->set_output(0, c->Matrix(InferenceContext::kUnknownDim,
                                  InferenceContext::kUnknownDim));
       c->set_output(1, c->Vector(InferenceContext::kUnknownDim));
       c->set_output(2, c->Vector(InferenceContext::kUnknownDim));
-      return OkStatus();
+      return Status::OK();
     });
 
 REGISTER_OP("DeserializeManySparse")
@@ -189,7 +185,7 @@ REGISTER_OP("DeserializeManySparse")
                                  InferenceContext::kUnknownDim));
       c->set_output(1, c->Vector(InferenceContext::kUnknownDim));
       c->set_output(2, c->Vector(InferenceContext::kUnknownDim));
-      return OkStatus();
+      return Status::OK();
     });
 
 REGISTER_OP("SparseToDense")
@@ -205,7 +201,7 @@ REGISTER_OP("SparseToDense")
       ShapeHandle out;
       TF_RETURN_IF_ERROR(c->MakeShapeFromShapeTensor(1, &out));
       c->set_output(0, out);
-      return OkStatus();
+      return Status::OK();
     });
 
 REGISTER_OP("SparseConcat")
@@ -250,7 +246,7 @@ REGISTER_OP("SparseConcat")
       c->set_output(0, c->Matrix(output_row_count, output_ind_cols));
       c->set_output(1, c->Vector(output_row_count));
       c->set_output(2, output_shape);
-      return OkStatus();
+      return Status::OK();
     });
 
 REGISTER_OP("SparseCross")
@@ -273,47 +269,7 @@ REGISTER_OP("SparseCross")
       c->set_output(0, c->Matrix(c->UnknownDim(), 2));
       c->set_output(1, c->Vector(c->UnknownDim()));
       c->set_output(2, c->Vector(2));
-      return OkStatus();
-    });
-
-REGISTER_OP("SparseCrossV2")
-    .Input("indices: N * int64")
-    .Input("values: sparse_types")
-    .Input("shapes: N * int64")
-    .Input("dense_inputs: dense_types")
-    .Input("sep: string")
-    .Output("output_indices: int64")
-    .Output("output_values: string")
-    .Output("output_shape: int64")
-    .Attr("N: int >= 0")
-    .Attr("sparse_types: list({int64, string}) >= 0")
-    .Attr("dense_types: list({int64, string}) >= 0")
-    .SetShapeFn([](shape_inference::InferenceContext* c) {
-      c->set_output(0, c->Matrix(c->UnknownDim(), 2));
-      c->set_output(1, c->Vector(c->UnknownDim()));
-      c->set_output(2, c->Vector(2));
-      return OkStatus();
-    });
-
-REGISTER_OP("SparseCrossHashed")
-    .Input("indices: N * int64")
-    .Input("values: sparse_types")
-    .Input("shapes: N * int64")
-    .Input("dense_inputs: dense_types")
-    .Input("num_buckets: int64")
-    .Input("strong_hash: bool")
-    .Input("salt: int64")
-    .Output("output_indices: int64")
-    .Output("output_values: int64")
-    .Output("output_shape: int64")
-    .Attr("N: int >= 0")
-    .Attr("sparse_types: list({int64, string}) >= 0")
-    .Attr("dense_types: list({int64, string}) >= 0")
-    .SetShapeFn([](shape_inference::InferenceContext* c) {
-      c->set_output(0, c->Matrix(c->UnknownDim(), 2));
-      c->set_output(1, c->Vector(c->UnknownDim()));
-      c->set_output(2, c->Vector(2));
-      return OkStatus();
+      return Status::OK();
     });
 
 REGISTER_OP("SparseSplit")
@@ -342,7 +298,7 @@ REGISTER_OP("SparseSplit")
         c->set_output(out_idx++, output_values);
       for (int i = 0; i < num_splits; ++i)
         c->set_output(out_idx++, output_shape);
-      return OkStatus();
+      return Status::OK();
     });
 
 REGISTER_OP("SparseSliceGrad")
@@ -356,7 +312,7 @@ REGISTER_OP("SparseSliceGrad")
       ShapeHandle indices;
       TF_RETURN_IF_ERROR(c->WithRank(c->input(1), 2, &indices));
       c->set_output(0, c->Vector(c->Dim(indices, 0)));
-      return OkStatus();
+      return Status::OK();
     });
 
 REGISTER_OP("SparseSlice")
@@ -379,7 +335,7 @@ REGISTER_OP("SparseSlice")
       c->set_output(0, output_indices);
       c->set_output(1, output_values);
       c->set_output(2, output_shape);
-      return OkStatus();
+      return Status::OK();
     });
 
 REGISTER_OP("SparseReorder")
@@ -400,7 +356,7 @@ REGISTER_OP("SparseReorder")
 
       c->set_output(0, indices);
       c->set_output(1, values);
-      return OkStatus();
+      return Status::OK();
     });
 
 REGISTER_OP("SparseReshape")
@@ -420,7 +376,7 @@ REGISTER_OP("SparseReshape")
 
       c->set_output(0, c->Matrix(c->Dim(indices, 0), c->Dim(new_shape, 0)));
       c->set_output(1, new_shape);
-      return OkStatus();
+      return Status::OK();
     });
 
 REGISTER_OP("SparseTensorDenseAdd")
@@ -433,7 +389,7 @@ REGISTER_OP("SparseTensorDenseAdd")
     .Attr("Tindices: {int32, int64}")
     .SetShapeFn([](InferenceContext* c) {
       c->set_output(0, c->input(3));
-      return OkStatus();
+      return Status::OK();
     });
 
 REGISTER_OP("SparseReduceMax")
@@ -491,7 +447,7 @@ REGISTER_OP("SparseReduceSumSparse")
         ShapeHandle input;                                       \
         TF_RETURN_IF_ERROR(c->WithRank(c->input(0), 2, &input)); \
         c->set_output(0, c->Vector(c->Dim(input, 0)));           \
-        return OkStatus();                                       \
+        return Status::OK();                                     \
       })
 
 REGISTER_OP("SparseDenseCwiseMul").SPARSE_DENSE_CWISE_SIGNATURE();
@@ -507,7 +463,7 @@ REGISTER_OP("SparseSoftmax")
     .Input("sp_values: T")
     .Input("sp_shape: int64")
     .Output("output: T")
-    .Attr("T: {half, float, double}")
+    .Attr("T: {float, double}")
     .SetShapeFn([](InferenceContext* c) {
       ShapeHandle unused;
       ShapeHandle values;
@@ -515,7 +471,7 @@ REGISTER_OP("SparseSoftmax")
       TF_RETURN_IF_ERROR(c->WithRank(c->input(1), 1, &values));  // sp_values
       TF_RETURN_IF_ERROR(c->WithRank(c->input(2), 1, &unused));
       c->set_output(0, values);
-      return OkStatus();
+      return Status::OK();
     });
 
 REGISTER_OP("SparseSparseMaximum")
@@ -557,7 +513,7 @@ REGISTER_OP("AddSparseToTensorsMap")
       TF_RETURN_IF_ERROR(c->WithRank(c->input(1), 1, &unused));
       TF_RETURN_IF_ERROR(c->WithRank(c->input(2), 1, &unused));
       c->set_output(0, c->Scalar());
-      return OkStatus();
+      return Status::OK();
     });
 
 REGISTER_OP("AddManySparseToTensorsMap")
@@ -575,7 +531,7 @@ REGISTER_OP("AddManySparseToTensorsMap")
       TF_RETURN_IF_ERROR(c->WithRank(c->input(1), 1, &unused));
       TF_RETURN_IF_ERROR(c->WithRank(c->input(2), 1, &unused));
       c->set_output(0, c->Vector(InferenceContext::kUnknownDim));
-      return OkStatus();
+      return Status::OK();
     });
 
 REGISTER_OP("TakeManySparseFromTensorsMap")
@@ -596,7 +552,7 @@ REGISTER_OP("TakeManySparseFromTensorsMap")
                                  InferenceContext::kUnknownDim));
       c->set_output(1, c->Vector(InferenceContext::kUnknownDim));
       c->set_output(2, c->Vector(InferenceContext::kUnknownDim));
-      return OkStatus();
+      return Status::OK();
     });
 
 REGISTER_OP("SparseFillEmptyRows")
@@ -623,8 +579,6 @@ REGISTER_OP("SparseFillEmptyRows")
       DimensionHandle unused_dim;
       TF_RETURN_IF_ERROR(c->Merge(c->Dim(input_indices, 1),
                                   c->Dim(input_shape, 0), &unused_dim));
-      if (c->Value(c->NumElements(input_shape)) == 0)
-        return errors::InvalidArgument("dense_shape must not be empty");
       ShapeHandle output_indices =
           c->Matrix(InferenceContext::kUnknownDim, c->NumElements(input_shape));
       ShapeHandle output_values = c->Vector(InferenceContext::kUnknownDim);
@@ -637,7 +591,7 @@ REGISTER_OP("SparseFillEmptyRows")
       c->set_output(1, output_values);
       c->set_output(2, empty_row_indicator);
       c->set_output(3, reverse_index_map);
-      return OkStatus();
+      return Status::OK();
     });
 
 REGISTER_OP("SparseFillEmptyRowsGrad")
@@ -653,7 +607,7 @@ REGISTER_OP("SparseFillEmptyRowsGrad")
       TF_RETURN_IF_ERROR(c->WithRank(grad_values, 1, &grad_values));
       c->set_output(0, reverse_index_map);
       c->set_output(1, c->Scalar());
-      return OkStatus();
+      return Status::OK();
     });
 
 }  // namespace tensorflow

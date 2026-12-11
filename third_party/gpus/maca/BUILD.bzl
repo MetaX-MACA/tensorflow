@@ -19,7 +19,7 @@ cc_library(
             "include/mctx",
             "include/mckl",
             "include/mcpti",
-            "include/flash_attn"
+            "mxgpu_llvm/lib/clang/19/include/maca_std_wrappers/bits"
         ]
 )
 
@@ -29,21 +29,6 @@ cc_library(
         visibility = ["//visibility:public"],
         includes = [
             "include/cub",
-        ],
-        deps = [":maca-include"]
-)
-
-cc_library(
-        name = "FlashAttn",
-        data = ["lib/libmcFlashAttn.so"],
-        hdrs = glob(["include/flash_attn/**"]),
-        linkopts = [
-        "-L ./lib/libmcFlashAttn.so",  # 定位.so文件所在目录
-        "-lmcFlashAttn",  # 链接库（注意：若文件是libabc.so，此处写-labc）
-        ],
-        visibility = ["//visibility:public"],
-        includes = [
-            "include/flash_attn",
         ],
         deps = [":maca-include"]
 )

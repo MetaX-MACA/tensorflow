@@ -15,30 +15,28 @@ limitations under the License.
 
 #include "tensorflow/compiler/xla/service/tuple_points_to_analysis.h"
 
-#include <memory>
 #include <ostream>
 #include <utility>
 #include <vector>
 
 #include "absl/algorithm/container.h"
 #include "absl/container/flat_hash_set.h"
+#include "absl/memory/memory.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/str_join.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_casting_utils.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_instruction.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_instructions.h"
 #include "tensorflow/compiler/xla/map_util.h"
 #include "tensorflow/compiler/xla/service/hlo_dataflow_analysis.h"
+#include "tensorflow/compiler/xla/service/hlo_instruction.h"
 #include "tensorflow/compiler/xla/shape_util.h"
 #include "tensorflow/compiler/xla/types.h"
 #include "tensorflow/compiler/xla/util.h"
-#include "tensorflow/tsl/platform/errors.h"
-#include "tensorflow/tsl/platform/logging.h"
+#include "tensorflow/core/lib/core/errors.h"
+#include "tensorflow/core/platform/logging.h"
 
 namespace xla {
 
-std::string BufferAlias::ToString() const {
+string BufferAlias::ToString() const {
   return absl::StrCat("BufferAlias(", instruction_->name(), "[",
                       absl::StrJoin(index_, ","), "])");
 }
@@ -141,7 +139,7 @@ void GatherFusionInstructions(
 TuplePointsToAnalysis::Run(const HloModule* module) {
   auto logical_buffer_analysis = LogicalBufferAnalysis::Run(module);
   std::unique_ptr<TuplePointsToAnalysis> analysis(new TuplePointsToAnalysis(
-      module, std::move(logical_buffer_analysis).value()));
+      module, logical_buffer_analysis.ConsumeValueOrDie()));
   TF_RETURN_IF_ERROR(analysis->Analyze());
   return std::move(analysis);
 }
@@ -174,12 +172,11 @@ Status TuplePointsToAnalysis::Analyze() {
 
   XLA_VLOG_LINES(3, ToString());
 
-  return OkStatus();
+  return Status::OK();
 }
 
-Status TuplePointsToAnalysis::PopulateDefinedBuffersAndAliases(
-    const decltype(std::declval<HloComputation>()
-                       .instructions())& instructions) {
+Status TuplePointsToAnalysis::PopulateDefinedBuffersAndAliases(const decltype(
+    std::declval<HloComputation>().instructions())& instructions) {
   for (auto* instruction : instructions) {
     PerInstruction* pi = PerInst(instruction);
     TF_RETURN_IF_ERROR(GatherBuffersDefinedByInstruction(
@@ -196,7 +193,7 @@ Status TuplePointsToAnalysis::PopulateDefinedBuffersAndAliases(
           }
         });
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 Status TuplePointsToAnalysis::DefaultAction(HloInstruction* hlo_instruction) {
@@ -217,14 +214,14 @@ Status TuplePointsToAnalysis::DefaultAction(HloInstruction* hlo_instruction) {
     points_to_set.add_tuple_source({}, hlo_instruction);
   }
 
-  return OkStatus();
+  return Status::OK();
 }
 
 Status TuplePointsToAnalysis::HandleGetTupleElement(
     HloInstruction* get_tuple_element) {
   // GetTupleElement forwards a pointer to a particular element of the tuple
   // operand.
-  int64_t element_index = get_tuple_element->tuple_index();
+  int64 element_index = get_tuple_element->tuple_index();
 
   PointsToSet& points_to_set = CreateEmptyPointsToSet(get_tuple_element);
   const PointsToSet& operand_points_to_set =
@@ -249,7 +246,7 @@ Status TuplePointsToAnalysis::HandleGetTupleElement(
         }
       });
 
-  return OkStatus();
+  return Status::OK();
 }
 
 Status TuplePointsToAnalysis::HandleCopy(HloInstruction* copy) {
@@ -262,7 +259,7 @@ Status TuplePointsToAnalysis::HandleCopy(HloInstruction* copy) {
       logical_buffer_analysis_->GetBuffer(copy, /*index=*/{}),
       /*index=*/{});
 
-  return OkStatus();
+  return Status::OK();
 }
 
 Status TuplePointsToAnalysis::HandleBitcast(HloInstruction* bitcast) {
@@ -270,7 +267,7 @@ Status TuplePointsToAnalysis::HandleBitcast(HloInstruction* bitcast) {
   // result *is* the buffer of its operand, so just copy the operands points-to
   // set.
   CreateCopiedPointsToSet(bitcast, bitcast->operand(0));
-  return OkStatus();
+  return Status::OK();
 }
 
 Status TuplePointsToAnalysis::HandleDomain(HloInstruction* domain) {
@@ -278,14 +275,14 @@ Status TuplePointsToAnalysis::HandleDomain(HloInstruction* domain) {
   // result *is* the buffer of its operand, so just copy the operands points-to
   // set.
   CreateCopiedPointsToSet(domain, domain->operand(0));
-  return OkStatus();
+  return Status::OK();
 }
 
 Status TuplePointsToAnalysis::HandleAddDependency(
     HloInstruction* add_dependency) {
   // AddDependency just forwards the value of its zero-th operand.
   CreateCopiedPointsToSet(add_dependency, add_dependency->operand(0));
-  return OkStatus();
+  return Status::OK();
 }
 
 Status TuplePointsToAnalysis::HandleRecvDone(HloInstruction* recv_done) {
@@ -315,96 +312,7 @@ Status TuplePointsToAnalysis::HandleRecvDone(HloInstruction* recv_done) {
           points_to_set.add_tuple_source(index, tuple_source);
         }
       });
-  return OkStatus();
-}
-
-Status TuplePointsToAnalysis::HandleAsyncStart(HloInstruction* async_start) {
-  // AsyncStart forwards its aliased operands to {0}.
-  PointsToSet& points_to_set = CreateEmptyPointsToSet(async_start);
-
-  points_to_set.ForEachMutableElement(
-      [&](const ShapeIndex& target_index, PointsToSet::BufferList* buffers) {
-        if (target_index.size() >= 2 && target_index.front() == 0) {
-          const PointsToSet& operand_points_to_set =
-              GetPointsToSet(async_start->operand(target_index.at(1)));
-          ShapeIndex source_index(target_index.begin() + 2, target_index.end());
-          *buffers = operand_points_to_set.element(source_index);
-          for (HloInstruction* tuple :
-               operand_points_to_set.tuple_sources(source_index)) {
-            points_to_set.add_tuple_source(target_index, tuple);
-          }
-        } else {
-          buffers->push_back(
-              &logical_buffer_analysis_->GetBuffer(async_start, target_index));
-        }
-      });
-
-  return OkStatus();
-}
-
-Status TuplePointsToAnalysis::HandleAsyncUpdate(HloInstruction* async_update) {
-  // AsyncUpdate forwards its aliased operand to {}.
-  PointsToSet& points_to_set = CreateEmptyPointsToSet(async_update);
-  const PointsToSet& operand_points_to_set =
-      GetPointsToSet(async_update->operand(0));
-  CHECK_EQ(async_update->shape(), async_update->operand(0)->shape());
-
-  points_to_set.ForEachMutableElement([&](const ShapeIndex& index,
-                                          PointsToSet::BufferList* buffers) {
-    *buffers = operand_points_to_set.element(index);
-    for (HloInstruction* tuple : operand_points_to_set.tuple_sources(index)) {
-      points_to_set.add_tuple_source(index, tuple);
-    }
-  });
-
-  return OkStatus();
-}
-
-Status TuplePointsToAnalysis::HandleAsyncDone(HloInstruction* async_done) {
-  // AsyncDone forwards its aliased operand.
-  PointsToSet& points_to_set = CreateEmptyPointsToSet(async_done);
-  const PointsToSet& operand_points_to_set =
-      GetPointsToSet(async_done->operand(0));
-  operand_points_to_set.ForEachElement(
-      [&points_to_set, &operand_points_to_set](
-          const ShapeIndex& src_index,
-          const PointsToSet::BufferList& points_to) {
-        if (!src_index.empty() && src_index.front() == 1) {
-          const ShapeIndex target_index(src_index.begin() + 1, src_index.end());
-          *points_to_set.mutable_element(target_index) = points_to;
-
-          for (HloInstruction* tuple :
-               operand_points_to_set.tuple_sources(src_index)) {
-            points_to_set.add_tuple_source(target_index, tuple);
-          }
-        }
-      });
-
-  return OkStatus();
-}
-
-Status TuplePointsToAnalysis::HandleCopyStart(HloInstruction* copy_start) {
-  // CopyStart forwards its aliased operand to {1}.
-  PointsToSet& points_to_set = CreateEmptyPointsToSet(copy_start);
-  const PointsToSet& operand_points_to_set =
-      GetPointsToSet(copy_start->operand(0));
-
-  points_to_set.ForEachMutableElement(
-      [&](const ShapeIndex& target_index, PointsToSet::BufferList* buffers) {
-        if (target_index == ShapeIndex({1})) {
-          *buffers = operand_points_to_set.element(/*index=*/{});
-        } else {
-          buffers->push_back(
-              &logical_buffer_analysis_->GetBuffer(copy_start, target_index));
-        }
-      });
-
-  for (HloInstruction* tuple :
-       operand_points_to_set.tuple_sources(/*index=*/{})) {
-    points_to_set.add_tuple_source(/*index=*/{1}, tuple);
-  }
-
-  return OkStatus();
+  return Status::OK();
 }
 
 Status TuplePointsToAnalysis::HandleCopyDone(HloInstruction* copy_done) {
@@ -427,7 +335,7 @@ Status TuplePointsToAnalysis::HandleCopyDone(HloInstruction* copy_done) {
         }
       });
 
-  return OkStatus();
+  return Status::OK();
 }
 
 Status TuplePointsToAnalysis::HandleSend(HloInstruction* send) {
@@ -466,7 +374,7 @@ Status TuplePointsToAnalysis::HandleSend(HloInstruction* send) {
         }
       });
 
-  return OkStatus();
+  return Status::OK();
 }
 
 Status TuplePointsToAnalysis::HandleTuple(HloInstruction* tuple) {
@@ -478,7 +386,7 @@ Status TuplePointsToAnalysis::HandleTuple(HloInstruction* tuple) {
 
   // A tuple contains references to all input operands and transitively any
   // references in those operands.
-  for (int64_t i = 0; i < operands.size(); ++i) {
+  for (int64 i = 0; i < operands.size(); ++i) {
     const PointsToSet& operand_points_to_set =
         *PerInst(operands[i])->points_to_set;
 
@@ -505,79 +413,40 @@ Status TuplePointsToAnalysis::HandleTuple(HloInstruction* tuple) {
 
   points_to_set.add_tuple_source({}, tuple);
 
-  return OkStatus();
+  return Status::OK();
 }
 
-Status TuplePointsToAnalysis::HandleCustomCall(HloInstruction* custom_call) {
-  auto ccall = Cast<HloCustomCallInstruction>(custom_call);
-  PointsToSet& points_to_set = CreateEmptyPointsToSet(custom_call);
-  absl::flat_hash_map<ShapeIndex, std::pair<int64_t, ShapeIndex>>
-      aliased_outputs;
-  for (const auto& pair : ccall->output_to_operand_aliasing()) {
-    aliased_outputs.emplace(pair.first, pair.second);
-  }
-  points_to_set.ForEachMutableElement([&](const ShapeIndex& index,
-                                          PointsToSet::BufferList* buffers) {
-    auto it = aliased_outputs.find(index);
-    if (it == aliased_outputs.end()) {
-      points_to_set.AddPointedToBuffer(
-          logical_buffer_analysis_->GetBuffer(custom_call, index), index);
-    } else {
-      const PointsToSet& input_set =
-          *PerInst(ccall->operand(it->second.first))->points_to_set;
-      for (const LogicalBuffer* input_buffer :
-           input_set.element(it->second.second)) {
-        points_to_set.AddPointedToBuffer(*input_buffer, index);
-      }
+Status TuplePointsToAnalysis::HandleTupleSelect(HloInstruction* tuple_select) {
+  // Select allocates a new buffer and then shallow copies the on_true or
+  // on_false buffer into this new buffer. Which side is chosen cannot be
+  // determined statically so conservatively set the points-to set to the union
+  // of these on_true and on_false operands.
+  //
+  // First create a copy of the on_true points-to set (and tuple sources), then
+  // add in elements of the on_false points-to set (tuple sources).
+  auto on_true = tuple_select->operand(1);
+  auto on_false = tuple_select->operand(2);
+  PointsToSet& points_to_set = CreateCopiedPointsToSet(tuple_select, on_true);
+  const PointsToSet& false_points_to_set = *PerInst(on_false)->points_to_set;
+  points_to_set.ForEachMutableElement(
+      [&](const ShapeIndex& index, PointsToSet::BufferList* buffers) {
+        for (const LogicalBuffer* false_buffer :
+             false_points_to_set.element(index)) {
+          points_to_set.AddPointedToBuffer(*false_buffer, index);
+        }
 
-      for (HloInstruction* tuple : input_set.tuple_sources(it->second.second)) {
-        points_to_set.add_tuple_source(index, tuple);
-      }
-    }
-  });
-  points_to_set.add_tuple_source({}, custom_call);
-  return OkStatus();
-}
+        for (HloInstruction* tuple : false_points_to_set.tuple_sources(index)) {
+          points_to_set.add_tuple_source(index, tuple);
+        }
+      });
 
-// WARNING:
-// Adding this, which essentially does the same thing as HandleCustomCall
-// Not sure if it is really needed or it will break anything
-Status TuplePointsToAnalysis::HandleFusion(HloInstruction* fusion) {
-  auto cfusion = Cast<HloFusionInstruction>(fusion);
-  PointsToSet& points_to_set = CreateEmptyPointsToSet(fusion);
-  absl::flat_hash_map<ShapeIndex, std::pair<int64_t, ShapeIndex>>
-      aliased_outputs;
-  for (const auto& pair : cfusion->output_to_operand_aliasing()) {
-    aliased_outputs.emplace(pair.first, pair.second);
-  }
-  points_to_set.ForEachMutableElement([&](const ShapeIndex& index,
-                                          PointsToSet::BufferList* buffers) {
-    auto it = aliased_outputs.find(index);
-    if (it == aliased_outputs.end()) {
-      points_to_set.AddPointedToBuffer(
-          logical_buffer_analysis_->GetBuffer(fusion, index), index);
-    } else {
-      const PointsToSet& input_set =
-          *PerInst(cfusion->operand(it->second.first))->points_to_set;
-      for (const LogicalBuffer* input_buffer :
-           input_set.element(it->second.second)) {
-        points_to_set.AddPointedToBuffer(*input_buffer, index);
-      }
-
-      for (HloInstruction* tuple : input_set.tuple_sources(it->second.second)) {
-        points_to_set.add_tuple_source(index, tuple);
-      }
-    }
-  });
-  points_to_set.add_tuple_source({}, fusion);
-  return OkStatus();
-}
-
-Status TuplePointsToAnalysis::HandleOptimizationBarrier(
-    HloInstruction* barrier) {
-  // A kOptimizationBarrier instruction is a no-op.
-  CreateCopiedPointsToSet(barrier, barrier->operand(0));
-  return OkStatus();
+  // Select creates a new (top-level) buffer to store its result, so its
+  // respective element in the points-to set should contain only itself.
+  points_to_set.mutable_element({})->clear();
+  points_to_set.AddPointedToBuffer(
+      logical_buffer_analysis_->GetBuffer(tuple_select, /*index=*/{}),
+      /*index=*/{});
+  return Status::OK();
 }
 
 const PointsToSet& TuplePointsToAnalysis::GetPointsToSet(
@@ -590,7 +459,7 @@ PointsToSet& TuplePointsToAnalysis::CreateEmptyPointsToSet(
   PerInstruction* pi = PerInst(instruction);
   CHECK(pi->points_to_set == nullptr)
       << "instruction should not have been present in the map.";
-  auto set = std::make_unique<PointsToSet>(&instruction->shape());
+  auto set = absl::make_unique<PointsToSet>(&instruction->shape());
   pi->points_to_set = std::move(set);
   // Return *set using the iterator returned by emplace.
   return *pi->points_to_set;
@@ -622,7 +491,7 @@ Status TuplePointsToAnalysis::VerifyBuffer(const LogicalBuffer& buffer) const {
         buffer.ToString(), GetBuffer(buffer.id()).ToString());
   }
 
-  return OkStatus();
+  return Status::OK();
 }
 
 const LogicalBuffer& TuplePointsToAnalysis::GetBuffer(
@@ -678,7 +547,7 @@ Status TuplePointsToAnalysis::GatherBuffersDefinedByInstruction(
           }
         }
       });
-  return OkStatus();
+  return Status::OK();
 }
 
 PointsToSet& TuplePointsToAnalysis::CreateCopiedPointsToSet(
@@ -698,8 +567,8 @@ PointsToSet& TuplePointsToAnalysis::CreateCopiedPointsToSet(
   return *PerInst(instruction)->points_to_set;
 }
 
-std::string TuplePointsToAnalysis::ToString() const {
-  std::string output =
+string TuplePointsToAnalysis::ToString() const {
+  string output =
       absl::StrFormat("TuplePointsToSet for module %s:\n", module_->name());
   for (const auto* computation : module_->MakeNonfusionComputations()) {
     const char* entry =
@@ -727,22 +596,21 @@ std::string TuplePointsToAnalysis::ToString() const {
 }
 
 void TuplePointsToAnalysis::InstructionToString(
-    const HloInstruction* instruction, std::string* output) const {
-  const std::string prefix = instruction->IsFused() ? "    " : "";
+    const HloInstruction* instruction, string* output) const {
+  const string prefix = instruction->IsFused() ? "    " : "";
   absl::StrAppend(output, prefix, "  instruction ",
                   instruction->ToShortString(), ":\n");
   const PointsToSet& points_to_set = GetPointsToSet(instruction);
-  points_to_set.ForEachElement(
-      [&prefix, &output](const ShapeIndex& index,
-                         const PointsToSet::BufferList& points_to) {
-        absl::StrAppend(
-            output, prefix, "    {", absl::StrJoin(index, ","), "}: ",
-            absl::StrJoin(points_to, ", ",
-                          [](std::string* out, const LogicalBuffer* source) {
-                            out->append(source->ToString());
-                          }),
-            "\n");
-      });
+  points_to_set.ForEachElement([&prefix, &output](
+                                   const ShapeIndex& index,
+                                   const PointsToSet::BufferList& points_to) {
+    absl::StrAppend(output, prefix, "    {", absl::StrJoin(index, ","), "}: ",
+                    absl::StrJoin(points_to, ", ",
+                                  [](string* out, const LogicalBuffer* source) {
+                                    out->append(source->ToString());
+                                  }),
+                    "\n");
+  });
 }
 
 bool TuplePointsToAnalysis::DoesNotUseOperandBuffer(
@@ -764,7 +632,7 @@ bool TuplePointsToAnalysis::DoesNotUseOperandBuffer(
     // Iterate through all users of all buffer aliases of the buffer in the
     // points-to set of fusion parameter at 'index'.
     // Return false if any uses are detected at 'index', returns true otherwise.
-    const LogicalBuffer* buffer = GetBufferDefinedAt(*it, index).value();
+    const LogicalBuffer* buffer = GetBufferDefinedAt(*it, index).ValueOrDie();
     for (const BufferAlias& alias : GetBufferAliases(*buffer)) {
       for (HloInstruction* alias_user : alias.instruction()->users()) {
         if (DoesNotUseOperandBuffer(alias.instruction(), alias.index(),
@@ -782,14 +650,14 @@ bool TuplePointsToAnalysis::DoesNotUseOperandBuffer(
 }
 
 // Returns all uses of all aliases of 'instruction' at 'index' in 'uses'.
-// Each use in 'uses' is a pair (HloInstruction* user, int64_t operand_index)
+// Each use in 'uses' is a pair (HloInstruction* user, int64 operand_index)
 // where 'user' is a user of an alias of 'instruction' at 'index', and
 // 'operand_index' is the operand index at which the alias appears in the
 // operand list of 'user'.
-std::vector<std::pair<HloInstruction*, int64_t>>
+std::vector<std::pair<HloInstruction*, int64>>
 TuplePointsToAnalysis::GetAllUsesOfInstructionAtIndex(
     HloInstruction* instruction, const ShapeIndex& index) const {
-  std::vector<std::pair<HloInstruction*, int64_t>> uses;
+  std::vector<std::pair<HloInstruction*, int64>> uses;
   const PointsToSet::BufferList& points_to =
       GetPointsToSet(instruction).element(index);
   for (const LogicalBuffer* buffer : points_to) {
@@ -799,7 +667,7 @@ TuplePointsToAnalysis::GetAllUsesOfInstructionAtIndex(
                                     alias_user)) {
           continue;
         }
-        for (int64_t op_idx : alias_user->OperandIndices(alias.instruction())) {
+        for (int64 op_idx : alias_user->OperandIndices(alias.instruction())) {
           uses.emplace_back(alias_user, op_idx);
         }
       }
@@ -815,7 +683,7 @@ TuplePointsToAnalysis::GetAllUsesOfInstructionAtIndex(
 // REQUIRES: 'fusion' opcode is a kFusion instruction.
 bool TuplePointsToAnalysis::HasUniqueFusedUseOfOperandAt(
     HloInstruction* operand, const ShapeIndex& operand_index,
-    HloInstruction* fusion, const int64_t use_operand_index) const {
+    HloInstruction* fusion, const int64 use_operand_index) const {
   CHECK_EQ(HloOpcode::kFusion, fusion->opcode());
   // Check that 'operand' is unique in the operand list of 'fusion'.
   if (fusion->OperandIndices(operand).size() > 1) {

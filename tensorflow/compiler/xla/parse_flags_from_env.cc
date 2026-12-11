@@ -17,23 +17,24 @@ limitations under the License.
 // modules to parse flags from an environtment variable, or a file named by the
 // environment variable.
 
-#include "tensorflow/compiler/xla/parse_flags_from_env.h"
-
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
 #include <memory>
-#include <string>
+#include <unordered_map>
 #include <vector>
 
-#include "absl/container/flat_hash_map.h"
 #include "absl/strings/ascii.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/str_join.h"
 #include "absl/types/span.h"
-#include "tensorflow/tsl/platform/logging.h"
-#include "tensorflow/tsl/util/command_line_flags.h"
+#include "tensorflow/compiler/xla/parse_flags_from_env.h"
+#include "tensorflow/compiler/xla/types.h"
+#include "tensorflow/core/platform/logging.h"
+#include "tensorflow/core/platform/macros.h"
+#include "tensorflow/core/platform/mutex.h"
+#include "tensorflow/core/platform/types.h"
+#include "tensorflow/core/util/command_line_flags.h"
 
 namespace xla {
 
@@ -72,7 +73,7 @@ static void AppendToEnvArgv(const char* s0, size_t s0len, const char* s1,
     a->argv.push_back(nullptr);
     a->argv_save.push_back(nullptr);
   } else {
-    std::string s = std::string(s0, s0len) + std::string(s1, s1len);
+    string s = string(s0, s0len) + string(s1, s1len);
     char* str = strdup(s.c_str());
     a->argv.push_back(str);
     a->argv_save.emplace_back(str);
@@ -81,23 +82,23 @@ static void AppendToEnvArgv(const char* s0, size_t s0len, const char* s1,
 }
 
 // Like s.find_first_of(x, pos), but return s.size() when find_first_of() would
-// return std::string::npos.  This avoids if-statements elsewhere.
-static size_t FindFirstOf(const std::string& s, const char* x, size_t pos) {
+// return string::npos.  This avoids if-statements elsewhere.
+static size_t FindFirstOf(const string& s, const char* x, size_t pos) {
   size_t result = s.find_first_of(x, pos);
-  return result == std::string::npos ? s.size() : result;
+  return result == string::npos ? s.size() : result;
 }
 
 // Like s.find_first_not_of(x, pos), but return s.size() when
-// find_first_not_of() would return std::string::npos.  This avoids
-// if-statements elsewhere.
-static size_t FindFirstNotOf(const std::string& s, const char* x, size_t pos) {
+// find_first_not_of() would return string::npos.  This avoids if-statements
+// elsewhere.
+static size_t FindFirstNotOf(const string& s, const char* x, size_t pos) {
   size_t result = s.find_first_not_of(x, pos);
-  return result == std::string::npos ? s.size() : result;
+  return result == string::npos ? s.size() : result;
 }
 
 // Given a string containing flags, parse them into the XLA command line flags.
 // The parse is best effort, and gives up on the first syntax error.
-static void ParseArgvFromString(const std::string& flag_str, EnvArgv* a) {
+static void ParseArgvFromString(const string& flag_str, EnvArgv* a) {
   size_t b = FindFirstNotOf(flag_str, kWS, 0);
   while (b != flag_str.size() && flag_str[b] == '-') {
     // b is the index of the start of a flag.
@@ -117,7 +118,7 @@ static void ParseArgvFromString(const std::string& flag_str, EnvArgv* a) {
       char quote = flag_str[e];
       e++;  // point just past quote
       // Put in value the string with quotes removed.
-      std::string value;
+      string value;
       for (; e != flag_str.size() && (c = flag_str[e]) != quote; e++) {
         if (quote == '"' && c == '\\' && e + 1 != flag_str.size()) {
           // Handle backslash in double quoted strings.  They are literal in
@@ -147,7 +148,7 @@ static void SetArgvFromEnv(absl::string_view envvar, EnvArgv* a) {
     static const char kDummyArgv[] = "<argv[0]>";
     AppendToEnvArgv(kDummyArgv, strlen(kDummyArgv), nullptr, 0,
                     a);  // dummy argv[0]
-    const char* env = getenv(std::string(envvar).c_str());
+    const char* env = getenv(string(envvar).c_str());
     if (env == nullptr || env[0] == '\0') {
       // nothing
     } else if (env[strspn(env, kWS)] == '-') {  // flags in env var value
@@ -155,7 +156,7 @@ static void SetArgvFromEnv(absl::string_view envvar, EnvArgv* a) {
     } else {  // assume it's a file name
       FILE* fp = fopen(env, "r");
       if (fp != nullptr) {
-        std::string str;
+        string str;
         char buf[512];
         int n;
         while ((n = fread(buf, 1, sizeof(buf), fp)) > 0) {
@@ -163,12 +164,6 @@ static void SetArgvFromEnv(absl::string_view envvar, EnvArgv* a) {
         }
         fclose(fp);
         ParseArgvFromString(str, a);
-      } else {
-        LOG(QFATAL)
-            << "Could not open file \"" << env
-            << "\" to read flags for environment variable \"" << envvar
-            << "\". (We assumed \"" << env
-            << "\" was a file name because it did not start with a \"--\".)";
       }
     }
     AppendToEnvArgv(nullptr, 0, nullptr, 0, a);  // add trailing nullptr to *a.
@@ -178,18 +173,18 @@ static void SetArgvFromEnv(absl::string_view envvar, EnvArgv* a) {
 
 // The simulated argv[] parsed from the environment, one for each different
 // environment variable we've seen.
-static absl::flat_hash_map<std::string, EnvArgv>& EnvArgvs() {
-  static auto* env_argvs = new absl::flat_hash_map<std::string, EnvArgv>();
+static std::unordered_map<string, EnvArgv>& EnvArgvs() {
+  static auto* env_argvs = new std::unordered_map<string, EnvArgv>();
   return *env_argvs;
 }
 
 // Used to protect accesses to env_argvs.
-static absl::Mutex env_argv_mu(absl::kConstInit);
+static tensorflow::mutex env_argv_mu(tensorflow::LINKER_INITIALIZED);
 
-bool ParseFlagsFromEnvAndDieIfUnknown(absl::string_view envvar,
-                                      const std::vector<tsl::Flag>& flag_list) {
-  absl::MutexLock lock(&env_argv_mu);
-  auto* env_argv = &EnvArgvs()[envvar];
+bool ParseFlagsFromEnvAndDieIfUnknown(
+    absl::string_view envvar, const std::vector<tensorflow::Flag>& flag_list) {
+  tensorflow::mutex_lock lock(env_argv_mu);
+  auto* env_argv = &EnvArgvs()[string(envvar)];
   SetArgvFromEnv(envvar, env_argv);  // a no-op if already initialized
 
   if (VLOG_IS_ON(1)) {
@@ -200,7 +195,7 @@ bool ParseFlagsFromEnvAndDieIfUnknown(absl::string_view envvar,
   }
 
   bool result =
-      tsl::Flags::Parse(&env_argv->argc, &env_argv->argv[0], flag_list);
+      tensorflow::Flags::Parse(&env_argv->argc, &env_argv->argv[0], flag_list);
 
   // There's always at least one unparsed argc, namely the fake argv[0].
   if (result && env_argv->argc != 1) {
@@ -210,22 +205,22 @@ bool ParseFlagsFromEnvAndDieIfUnknown(absl::string_view envvar,
 
     // Some flags are set on XLA_FLAGS, others on TF_XLA_FLAGS.  If we find an
     // unrecognized flag, suggest the alternative.
-    std::string alternate_envvar;
+    string alternate_envvar;
     if (envvar == "TF_XLA_FLAGS") {
       alternate_envvar = "XLA_FLAGS";
     } else if (envvar == "XLA_FLAGS") {
       alternate_envvar = "TF_XLA_FLAGS";
     }
-    std::string did_you_mean;
+    string did_you_mean;
     if (!alternate_envvar.empty()) {
       did_you_mean = absl::StrFormat(
           "\nPerhaps you meant to specify these on the %s envvar?",
           alternate_envvar);
     }
 
-    LOG(QFATAL) << "Unknown flag" << (unknown_flags.size() > 1 ? "s" : "")
-                << " in " << envvar << ": " << absl::StrJoin(unknown_flags, " ")
-                << did_you_mean;
+    LOG(FATAL) << "Unknown flag" << (unknown_flags.size() > 1 ? "s" : "")
+               << " in " << envvar << ": " << absl::StrJoin(unknown_flags, " ")
+               << did_you_mean;
     return false;
   }
   return result;
@@ -239,9 +234,9 @@ bool ParseFlagsFromEnvAndDieIfUnknown(absl::string_view envvar,
 // internal locations of the argc and argv constructed from the environment.
 void ResetFlagsFromEnvForTesting(absl::string_view envvar, int** pargc,
                                  std::vector<char*>** pargv) {
-  absl::MutexLock lock(&env_argv_mu);
-  EnvArgvs().erase(envvar);
-  auto& env_argv = EnvArgvs()[envvar];
+  tensorflow::mutex_lock lock(env_argv_mu);
+  EnvArgvs().erase(string(envvar));
+  auto& env_argv = EnvArgvs()[string(envvar)];
   *pargc = &env_argv.argc;
   *pargv = &env_argv.argv;
 }

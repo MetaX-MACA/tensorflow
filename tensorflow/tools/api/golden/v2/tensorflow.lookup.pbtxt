@@ -6,11 +6,11 @@ tf_module {
   }
   member {
     name: "StaticHashTable"
-    mtype: "<class \'tensorflow.python.trackable.resource._ResourceMetaclass\'>"
+    mtype: "<type \'type\'>"
   }
   member {
     name: "StaticVocabularyTable"
-    mtype: "<class \'tensorflow.python.trackable.resource._ResourceMetaclass\'>"
+    mtype: "<type \'type\'>"
   }
   member {
     name: "TextFileIndex"

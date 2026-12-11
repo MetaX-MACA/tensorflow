@@ -15,14 +15,13 @@ limitations under the License.
 
 #include "tensorflow/compiler/xla/service/reshape_mover.h"
 
-#include <memory>
-
-#include "tensorflow/compiler/xla/hlo/ir/hlo_computation.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_instruction.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_opcode.h"
-#include "tensorflow/compiler/xla/hlo/utils/hlo_matchers.h"
+#include "absl/memory/memory.h"
 #include "tensorflow/compiler/xla/layout_util.h"
 #include "tensorflow/compiler/xla/literal.h"
+#include "tensorflow/compiler/xla/service/hlo_computation.h"
+#include "tensorflow/compiler/xla/service/hlo_instruction.h"
+#include "tensorflow/compiler/xla/service/hlo_matchers.h"
+#include "tensorflow/compiler/xla/service/hlo_opcode.h"
 #include "tensorflow/compiler/xla/shape_util.h"
 #include "tensorflow/compiler/xla/test.h"
 #include "tensorflow/compiler/xla/test_helpers.h"
@@ -57,7 +56,7 @@ TEST_F(ReshapeMoverTest, ReshapesWithDifferentInputShapesNotMoved) {
   EXPECT_THAT(computation->root_instruction(),
               op::Add(op::Reshape(param0), op::Reshape(param1)));
 
-  EXPECT_FALSE(ReshapeMover().Run(m.get()).value());
+  EXPECT_FALSE(ReshapeMover().Run(m.get()).ValueOrDie());
 
   EXPECT_THAT(computation->root_instruction(),
               op::Add(op::Reshape(param0), op::Reshape(param1)));
@@ -100,7 +99,7 @@ TEST_F(ReshapeMoverTest, 1ConstantAnd1ReshapesOnRngNotMoved) {
   EXPECT_THAT(computation->root_instruction(),
               op::Add(op::Reshape(rng0), const1));
 
-  EXPECT_FALSE(ReshapeMover().Run(m.get()).value());
+  EXPECT_FALSE(ReshapeMover().Run(m.get()).ValueOrDie());
 
   EXPECT_THAT(computation->root_instruction(),
               op::Add(op::Reshape(rng0), const1));
@@ -126,7 +125,7 @@ TEST_F(ReshapeMoverTest, ScalarReshapesNotMoved) {
   EXPECT_THAT(computation->root_instruction(),
               op::Add(op::Reshape(param0), op::Reshape(param1)));
 
-  EXPECT_FALSE(ReshapeMover().Run(m.get()).value());
+  EXPECT_FALSE(ReshapeMover().Run(m.get()).ValueOrDie());
 
   EXPECT_THAT(
       computation->root_instruction(),
@@ -152,7 +151,7 @@ TEST_F(ReshapeMoverTest, EquivalentReshapesMoved) {
 
   EXPECT_THAT(computation->root_instruction(),
               op::Add(op::Reshape(param0), op::Reshape(param1)));
-  EXPECT_TRUE(ReshapeMover().Run(m.get()).value());
+  EXPECT_TRUE(ReshapeMover().Run(m.get()).ValueOrDie());
 
   EXPECT_THAT(computation->root_instruction(),
               op::Reshape(op::Add(param0, param1)));
@@ -207,7 +206,7 @@ TEST_F(ReshapeMoverTest, 1ConstantAnd2ReshapesMoved) {
   EXPECT_THAT(computation->root_instruction(),
               op::Select(const0, reshape1, reshape2));
 
-  EXPECT_TRUE(ReshapeMover().Run(m.get()).value());
+  EXPECT_TRUE(ReshapeMover().Run(m.get()).ValueOrDie());
 
   EXPECT_THAT(computation->root_instruction(),
               op::Reshape(op::Select(op::Reshape(const0), param1, param2)));
@@ -243,7 +242,7 @@ TEST_F(ReshapeMoverTest, 1ParameterAnd1ReshapeNotMoved) {
 
   EXPECT_THAT(computation->root_instruction(),
               op::Add(op::Reshape(param0), param1));
-  EXPECT_FALSE(ReshapeMover().Run(m.get()).value());
+  EXPECT_FALSE(ReshapeMover().Run(m.get()).ValueOrDie());
 
   EXPECT_THAT(computation->root_instruction(),
               op::Add(op::Reshape(param0), param1));
@@ -288,7 +287,7 @@ TEST_F(ReshapeMoverTest, 2TrivialConstantReshapeNotMoved) {
   EXPECT_THAT(computation->root_instruction(),
               op::Select(pred, op::Reshape(const0), op::Reshape(const1)));
 
-  EXPECT_FALSE(ReshapeMover().Run(m.get()).value());
+  EXPECT_FALSE(ReshapeMover().Run(m.get()).ValueOrDie());
 
   EXPECT_THAT(computation->root_instruction(),
               op::Select(pred, op::Reshape(const0), op::Reshape(const1)));
@@ -334,7 +333,7 @@ TEST_F(ReshapeMoverTest, 1NonTrivialReshapeMoved) {
   EXPECT_THAT(computation->root_instruction(),
               op::Add(op::Reshape(param0), const1));
 
-  EXPECT_TRUE(ReshapeMover().Run(m.get()).value());
+  EXPECT_TRUE(ReshapeMover().Run(m.get()).ValueOrDie());
 
   EXPECT_THAT(computation->root_instruction(),
               op::Reshape(op::Add(param0, op::Reshape(const1))));
@@ -377,7 +376,7 @@ TEST_F(ReshapeMoverTest, 1NonTrivialReshapeWith1ReshapedConstNotMoved) {
   EXPECT_THAT(computation->root_instruction(),
               op::Add(op::Reshape(param0), op::Reshape(const1)));
 
-  EXPECT_FALSE(ReshapeMover().Run(m.get()).value());
+  EXPECT_FALSE(ReshapeMover().Run(m.get()).ValueOrDie());
 
   EXPECT_THAT(computation->root_instruction(),
               op::Add(op::Reshape(param0), op::Reshape(const1)));
@@ -407,7 +406,7 @@ TEST_F(ReshapeMoverTest, EquivalentReshapesMovedAcrossFusion) {
   EXPECT_THAT(computation->root_instruction(),
               op::Fusion(op::Reshape(param0), op::Reshape(param1)));
 
-  EXPECT_TRUE(ReshapeMover().Run(m.get()).value());
+  EXPECT_TRUE(ReshapeMover().Run(m.get()).ValueOrDie());
 
   EXPECT_THAT(computation->root_instruction(),
               op::Reshape(op::Fusion(param0, param1)));
@@ -441,7 +440,7 @@ TEST_F(ReshapeMoverTest, EquivalentReshapesMovedAcrossSelect) {
       computation->root_instruction(),
       op::Select(op::Reshape(pred), op::Reshape(param0), op::Reshape(param1)));
 
-  EXPECT_TRUE(ReshapeMover().Run(m.get()).value());
+  EXPECT_TRUE(ReshapeMover().Run(m.get()).ValueOrDie());
 
   EXPECT_THAT(computation->root_instruction(),
               op::Reshape(op::Select(pred, param0, param1)));
@@ -469,7 +468,7 @@ TEST_F(ReshapeMoverTest, ScalarReshapeNotMovedAcrossSelect) {
   EXPECT_THAT(computation->root_instruction(),
               op::Select(op::Reshape(pred), param0, param1));
 
-  EXPECT_FALSE(ReshapeMover().Run(m.get()).value());
+  EXPECT_FALSE(ReshapeMover().Run(m.get()).ValueOrDie());
 
   EXPECT_THAT(computation->root_instruction(),
               op::Select(op::Reshape(pred), param0, param1));
@@ -521,7 +520,7 @@ TEST_F(ReshapeMoverTest, MultiplePasses) {
       op::Add(op::Reshape(param2),
               op::Reshape(op::Add(op::Reshape(param0), op::Reshape(param1)))));
 
-  EXPECT_TRUE(ReshapeMover().Run(m.get()).value());
+  EXPECT_TRUE(ReshapeMover().Run(m.get()).ValueOrDie());
 
   EXPECT_THAT(
       computation->root_instruction(),
@@ -529,7 +528,7 @@ TEST_F(ReshapeMoverTest, MultiplePasses) {
 }
 
 TEST_F(ReshapeMoverTest, SinkTransposeAcrossBroadcastScalar) {
-  const std::string hlo_string = R"(
+  const string hlo_string = R"(
     HloModule TransposeMulInversedTransposeModule
     ENTRY TransposeMulInversedTranspose {
       src0 = f32[20,8]{1,0} parameter(0)
@@ -549,7 +548,7 @@ TEST_F(ReshapeMoverTest, SinkTransposeAcrossBroadcastScalar) {
 }
 
 TEST_F(ReshapeMoverTest, ReshapeWithUsersOutsideCandidatesNotSink) {
-  const std::string hlo_string = R"(
+  const string hlo_string = R"(
     HloModule ReshapeWithUsersOutsideCandidates
     ENTRY ReshapeWithMultipleUsers {
       param0 = f32[20,8]{1,0} parameter(0)
@@ -575,7 +574,7 @@ TEST_F(ReshapeMoverTest, ReshapeWithUsersOutsideCandidatesNotSink) {
 }
 
 TEST_F(ReshapeMoverTest, ReshapeNoUsersOutsideCandidatesSink1) {
-  const std::string hlo_string = R"(
+  const string hlo_string = R"(
     HloModule ReshapeNoUsersOutsideCandidates1
     ENTRY ReshapeWithMultipleUsers1 {
       param0 = f32[20,8]{1,0} parameter(0)
@@ -602,7 +601,7 @@ TEST_F(ReshapeMoverTest, ReshapeNoUsersOutsideCandidatesSink1) {
 }
 
 TEST_F(ReshapeMoverTest, ReshapeNoUsersOutsideCandidatesSink2) {
-  const std::string hlo_string = R"(
+  const string hlo_string = R"(
     HloModule ReshapeNoUsersOutsideCandidates2
     ENTRY ReshapeWithMultipleUsers2 {
       param0 = f32[20,8]{1,0} parameter(0)

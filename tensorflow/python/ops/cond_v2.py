@@ -19,29 +19,27 @@ function for If ops produced by cond_v2. This will eventually replace the
 current tf.cond implementation once it reaches feature and performance parity.
 """
 
+from __future__ import absolute_import
+from __future__ import division
+from __future__ import print_function
+
 import collections
 
-from tensorflow.core.framework import types_pb2
-from tensorflow.python.eager import backprop_util
-from tensorflow.python.framework import auto_control_deps
-from tensorflow.python.framework import auto_control_deps_utils as acd
-from tensorflow.python.framework import constant_op
+from tensorflow.python.compat import compat
 from tensorflow.python.framework import dtypes
-from tensorflow.python.framework import errors_impl
 from tensorflow.python.framework import func_graph as func_graph_module
-from tensorflow.python.framework import indexed_slices
+from tensorflow.python.framework import function_def_to_graph
 from tensorflow.python.framework import ops
-from tensorflow.python.framework import tensor_shape
 from tensorflow.python.framework import tensor_util
-from tensorflow.python.framework import type_spec
 from tensorflow.python.ops import array_ops
 from tensorflow.python.ops import control_flow_util
 from tensorflow.python.ops import control_flow_util_v2 as util
+from tensorflow.python.ops import custom_gradient
 from tensorflow.python.ops import default_gradient
+from tensorflow.python.ops import gen_dataset_ops
 from tensorflow.python.ops import gen_functional_ops
-from tensorflow.python.ops import gen_optional_ops
+from tensorflow.python.ops import gen_resource_variable_ops
 from tensorflow.python.ops import gradients_util
-from tensorflow.python.ops import handle_data_util
 from tensorflow.python.ops import math_ops
 from tensorflow.python.util import nest
 
@@ -73,7 +71,7 @@ def cond_v2(pred, true_fn, false_fn, name="cond"):
     # graphs. Propagate that behavior here.
     add_control_dependencies = ops.get_default_graph()._add_control_dependencies
     pred = ops.convert_to_tensor(pred)
-    if (tensor_util.is_tf_type(pred) and
+    if (tensor_util.is_tensor(pred) and
         (pred.shape.dims is None or pred.shape.dims)):
       pred = array_ops.squeeze_v2(pred)
 
@@ -122,11 +120,6 @@ def _IfGrad(op, *grads):  # pylint: disable=invalid-name
       true_graph, grads, util.unique_grad_fn_name(true_graph.name))
   false_grad_graph = _create_grad_func(
       false_graph, grads, util.unique_grad_fn_name(false_graph.name))
-
-  # Replaces output None grads with zeros if at least one branch has non-None
-  # grad at that index.
-  _create_zeros_for_none_grads([true_graph, false_graph],
-                               [true_grad_graph, false_grad_graph])
 
   if (true_grad_graph.op_needs_rewrite or false_grad_graph.op_needs_rewrite):
     # Modify 'op' to output the intermediates needed by the grad functions. Note
@@ -204,7 +197,7 @@ def _build_cond(pred,
   computation.
 
   true_graph and false_graph need not have the same input types, but they must
-  have the same output types.
+  have the same outpute types.
 
   Args:
     pred: boolean Tensor
@@ -226,6 +219,8 @@ def _build_cond(pred,
   # this modifies true_graph and false_graph.
   cond_inputs = _make_inputs_match([true_graph, false_graph],
                                    [true_inputs, false_inputs])
+  # Save the original number of outputs to return to the caller.
+  num_cond_outputs = len(true_graph.outputs)
   # We do not output intermediates of the gradient If op since this is just
   # for backwards compatibility with existing code.
   if not building_gradient and util.output_all_intermediates():
@@ -254,47 +249,35 @@ def _build_cond(pred,
 
   # Create the If op.
   with ops.control_dependencies(
-      list(true_graph.function_captures.control) + list(
-          false_graph.function_captures.control)):
+      list(true_graph.control_captures) + list(false_graph.control_captures)):
     true_stateful_ops = [
         op for op in true_graph.get_operations() if op._is_stateful
     ]
     false_stateful_ops = [
         op for op in false_graph.get_operations() if op._is_stateful
     ]
-    if (true_stateful_ops or false_stateful_ops):
+    # TODO(srbs): Remove this after July 22, 2019. This is required to abide by
+    # 3-week forward compat window of new TF python op generating code with
+    # stale runtime binaries.
+    if (true_stateful_ops or false_stateful_ops or
+        not compat.forward_compatible(2019, 7, 22)):
       op_fn = gen_functional_ops._if
     else:
       op_fn = gen_functional_ops.stateless_if
 
-    def _make_op(inputs):
-      if_op, tensors = util.get_op_and_outputs(op_fn(
-          pred,
-          inputs, [t.dtype for t in true_graph.outputs],
-          util.create_new_tf_function(true_graph),
-          util.create_new_tf_function(false_graph),
-          output_shapes=_get_output_shapes(true_graph.outputs,
-                                           false_graph.outputs),
-          name=name))
-      _copy_handle_data(tensors, true_graph.outputs, false_graph.outputs)
-      # `if_op` is None if this is a `StatelessIf` op with no outputs.
-      if if_op is not None:
-        # The true and false graphs have already been created, and we need that
-        # to happen before we know which tensors will be captured and so whether
-        # to wrap the cond in a tf.function. Post-hoc mutation of the branch
-        # `outer_graph` properties seems like the only option if we want to
-        # conditionally wrap in a function.
-        true_graph.outer_graph = ops.get_default_graph()
-        false_graph.outer_graph = ops.get_default_graph()
-        if_op._true_graph = true_graph
-        if_op._false_graph = false_graph
-        util.maybe_set_lowering_attr(if_op)
-        util.maybe_propagate_compile_time_consts_in_xla(if_op)
-        _set_read_only_resource_inputs_attr(if_op, [true_graph, false_graph])
-        # Prevent fetching since the variant outputs can't be fetched directly.
-        if_op.graph.prevent_fetching(if_op)
-      return tensors
-    tensors = util.run_as_function_for_tape_gradients(_make_op, cond_inputs)
+    tensors = op_fn(
+        pred,
+        cond_inputs, [t.dtype for t in true_graph.outputs],
+        util.create_new_tf_function(true_graph),
+        util.create_new_tf_function(false_graph),
+        output_shapes=_get_output_shapes(true_graph.outputs,
+                                         false_graph.outputs),
+        name=name)
+
+  # TODO(b/110167197) this approach requires cond_v2 to have at least 1 output
+  if_op = tensors[0].op
+  util.maybe_set_lowering_attr(if_op)
+  util.maybe_propagate_compile_time_consts_in_xla(if_op)
 
   # Return identities for each output of the If op, rather than the output of
   # the If op directly. This makes pruning work if the output of cond() is
@@ -306,9 +289,10 @@ def _build_cond(pred,
   # correct output structure
   tensors = [array_ops.identity(t) for t in tensors]
 
-  structured_output_specs = _get_compatible_structured_output_specs(true_graph,
-                                                                    false_graph)
-  return _pack_sequence_as(structured_output_specs, tensors)
+  # Prevent fetching since the variant outputs can't be fetched directly.
+  if_op.graph.prevent_fetching(if_op)
+  return func_graph_module.pack_sequence_as(true_graph.structured_outputs,
+                                            tensors[:num_cond_outputs])
 
 
 def get_func_graphs(op):
@@ -322,70 +306,35 @@ def get_func_graphs(op):
     for Case).
   """
 
-  def _get_func_graph_for_branch(name_attr_list, cached_attr_name=None):
+  def _get_func_graph_for_branch(name_attr_list):
     """Generates and returns a FuncGraph for the given branch."""
-    func_graph = None
-    if cached_attr_name is not None:
-      func_graph = getattr(op, cached_attr_name, None)
     inputs = op.inputs[1:]  # First input is pred.
-    if func_graph is None:
-      input_shapes = [t.shape for t in inputs]
-      func_graph = util.get_func_graph(op, input_shapes, name_attr_list.name)
+    input_shapes = [t.shape for t in inputs]
+    fdef = op.graph._get_function(name_attr_list.name).definition
+    # `op.graph` may not be the same as `ops.get_default_graph()` e.g.
+    # in the case of nested if ops or when the gradient is being computed
+    # from inside a Defun. We build the `func_graph` with `op.graph` as its
+    # `outer_graph`. This resembles how the `FuncGraph` was built in the
+    # forward pass. We need this so that we can resolve references to tensors
+    # in `func_graph` from its gradient graph in `_resolve_grad_inputs`.
+    with op.graph.as_default():
+      func_graph = function_def_to_graph.function_def_to_graph(
+          fdef, input_shapes)
     for external_t, internal_t in zip(inputs, func_graph.inputs):
-      handle_data_util.copy_handle_data(external_t, internal_t)
-    func_graph.function_captures.reset_captures(inputs, func_graph.inputs)
+      custom_gradient.copy_handle_data(external_t, internal_t)
+    func_graph.reset_captures(zip(inputs, func_graph.inputs))
     # Link the op so that the gradient code can use it.
     func_graph._forward_cond = op
     return func_graph
 
   if op.type in ["If", "StatelessIf"]:
-    return (_get_func_graph_for_branch(
-        op.get_attr("then_branch"), "_true_graph"),
-            _get_func_graph_for_branch(
-                op.get_attr("else_branch"), "_false_graph"))
-  elif op.type in ["Case", "StatelessCase"]:
-    return [_get_func_graph_for_branch(branch_fn, "_branch_graph_{}".format(i))
-            for i, branch_fn in enumerate(op.get_attr("branches"))]
+    return (_get_func_graph_for_branch(op.get_attr("then_branch")),
+            _get_func_graph_for_branch(op.get_attr("else_branch")))
+  elif op.type == "Case":
+    return [_get_func_graph_for_branch(branch_fn)
+            for branch_fn in op.get_attr("branches")]
   else:
     raise ValueError("Unsupported op type: {}".format(op.type))
-
-
-def _get_compatible_structured_output_specs(true_graph, false_graph):
-  """Returns the most specific compatible specs of graph structured outputs."""
-  return nest.map_structure(_get_compatible_spec,
-                            true_graph.structured_outputs,
-                            false_graph.structured_outputs)
-
-
-def _get_compatible_spec(value_or_spec1, value_or_spec2):
-  """Returns the most specific compatible spec.
-
-  Args:
-    value_or_spec1: A TypeSpecs or a value that has a defined TypeSpec.
-    value_or_spec2: A TypeSpecs or a value that has a defined TypeSpec.
-
-  Returns:
-    The most specific compatible TypeSpecs of the input.
-
-  Raises:
-    ValueError: If value_or_spec1 is not compatible with value_or_spec2.
-  """
-  spec1 = _get_spec_for(value_or_spec1)
-  spec2 = _get_spec_for(value_or_spec2)
-
-  # pylint: disable=protected-access
-  common = spec1._without_tensor_names().most_specific_common_supertype(
-      [spec2._without_tensor_names()])
-  if common is None:
-    raise TypeError(f"No common supertype of {spec1} and {spec2}.")
-  return common
-
-
-def _get_spec_for(value_or_spec):
-  """Returns TypeSpec of a value or itself if it is a TypeSpec already."""
-  if isinstance(value_or_spec, type_spec.TypeSpec):
-    return value_or_spec
-  return type_spec.type_spec_from_value(value_or_spec)
 
 
 def _grad_fn(func_graph, grads):
@@ -410,7 +359,7 @@ def _grad_fn(func_graph, grads):
   ys = []
   grad_ys = []
   for y, grad_y in zip(func_graph.outputs, grads):
-    if not backprop_util.IsTrainable(y):
+    if not gradients_util.IsTrainable(y):
       continue
     ys.append(y)
     grad_ys.append(grad_y)
@@ -422,6 +371,18 @@ def _grad_fn(func_graph, grads):
   result = gradients_util._GradientsHelper(
       ys, func_graph.inputs, grad_ys=grad_ys,
       src_graph=func_graph)
+
+  # Functions can't return None; replace Nones with zero tensors.
+  # TODO(b/80444525): don't return anything here and make _IfGrad return None if
+  # both branches have zero gradient.
+  for i in range(len(result)):
+    if result[i] is None:
+      if func_graph.inputs[i].dtype == dtypes.resource:
+        result[i] = array_ops.zeros(
+            gen_resource_variable_ops.variable_shape(func_graph.inputs[i]),
+            dtype=default_gradient.get_zeros_dtype(func_graph.inputs[i]))
+      else:
+        result[i] = array_ops.zeros_like(func_graph.inputs[i])
 
   return result
 
@@ -584,38 +545,9 @@ def _make_inputs_match(branch_graphs, branch_inputs):
     branch_graph.inputs = input_list
 
     # Rewrite the FuncGraphs' state to reflect the new inputs.
-    branch_graph.function_captures.reset_captures(
-        new_inputs, branch_graph.inputs)
+    branch_graph.reset_captures(zip(new_inputs, branch_graph.inputs))
 
   return new_inputs
-
-
-def _create_zeros_for_none_grads(forward_graphs, grad_graphs):
-  """Creates zeros for None out grads if at least one branch has non-None grad.
-
-  Args:
-    forward_graphs: List of forward FuncGraphs.
-    grad_graphs: List of grad FuncGraphs.
-  """
-  assert len(forward_graphs) == len(grad_graphs)
-  branch_outputs = [g.structured_outputs for g in grad_graphs]
-  num_outputs_per_branch = [len(outs) for outs in branch_outputs]
-  assert len(set(num_outputs_per_branch)) == 1, num_outputs_per_branch
-  for output_idx, branch_outs in enumerate(zip(*branch_outputs)):
-    if (any(t is None for t in branch_outs) and
-        any(t is not None for t in branch_outs)):
-      for branch_index, t in enumerate(branch_outs):
-        if t is None:
-          with grad_graphs[branch_index].as_default():
-            zeros = default_gradient.zeros_like(
-                forward_graphs[branch_index].inputs[output_idx])
-            grad_graphs[branch_index].structured_outputs[output_idx] = zeros
-
-  for grad_graph in grad_graphs:
-    grad_graph.outputs = [
-        t for t in func_graph_module.flatten(grad_graph.structured_outputs)
-        if t is not None
-    ]
 
 
 def _make_output_composite_tensors_match(op_type, branch_graphs):
@@ -644,11 +576,10 @@ def _make_output_composite_tensors_match(op_type, branch_graphs):
   for output_idx, branch_outs in enumerate(zip(*branch_outputs)):
     if len(set(type(out) for out in branch_outs)) == 1:
       continue
-    if not any(
-        isinstance(out, indexed_slices.IndexedSlices) for out in branch_outs):
+    if not any(isinstance(out, ops.IndexedSlices) for out in branch_outs):
       continue
     for branch_idx, branch_out in enumerate(branch_outs):
-      if isinstance(branch_out, indexed_slices.IndexedSlices):
+      if isinstance(branch_out, ops.IndexedSlices):
         continue
       elif isinstance(branch_out, ops.Tensor):
         with branch_graphs[branch_idx].as_default():
@@ -664,20 +595,14 @@ def _make_output_composite_tensors_match(op_type, branch_graphs):
 
   for branch_graph, branch_outs in zip(branch_graphs, branch_outputs):
     branch_graph.structured_outputs = branch_outs
-    branch_graph.outputs = [
-        t for t in func_graph_module.flatten(branch_outs) if t is not None
-    ]
+    branch_graph.outputs = func_graph_module.flatten(branch_outs)
 
 
 def _make_indexed_slices_indices_types_match(op_type, branch_graphs):
   """Match dtype of IndexedSlices.indices in outputs of branch_graphs."""
   assert branch_graphs
-  # Indices of `IndexedSlices.indices` tensors in `branch_graphs[i].outputs`.
   indexed_slice_indices = []
   current_index = 0
-  # Note that this still contains Nones. We leave those in so that error
-  # messages contain the correct indices. We handle the Nones later when
-  # updating `current_index`.
   branch_outputs_flat_with_composites = [
       nest.flatten(branch_graph.structured_outputs, expand_composites=False)
       for branch_graph in branch_graphs
@@ -687,30 +612,23 @@ def _make_indexed_slices_indices_types_match(op_type, branch_graphs):
   # Store indices of IndexedSlices.indices in `indexed_slice_indices`.
   for output_idx, branch_outs in enumerate(
       zip(*branch_outputs_flat_with_composites)):
-    if len(
-        set(
-            isinstance(out, indexed_slices.IndexedSlices)
-            for out in branch_outs)) != 1:
+    if len(set(isinstance(out, ops.IndexedSlices) for out in branch_outs)) != 1:
       raise TypeError("Cannot reconcile tf.{op_name} {output_idx}-th outputs:\n"
                       "  branches returned: {outputs}".format(
                           op_name="cond" if op_type == _COND else "switch_case",
                           output_idx=output_idx,
                           outputs=branch_outs))
-    if isinstance(branch_outs[0], indexed_slices.IndexedSlices):
+    if isinstance(branch_outs[0], ops.IndexedSlices):
       # indices is the second component of the composite tensor.
       indexed_slice_indices.append(current_index + 1)
-    if nest.is_nested_or_composite(branch_outs[0]):
+    if nest.is_sequence_or_composite(branch_outs[0]):
       current_index += len(nest.flatten(branch_outs[0], expand_composites=True))
-    elif branch_outs[0] is not None:
-      # `FuncGraph.outputs` does not contain Nones so no need to update the
-      # counter in that case.
+    else:
       current_index += 1
 
   if not indexed_slice_indices:
     return
 
-  # `FuncGraph.outputs` is the flattened `FuncGraph.structured_outputs` minus
-  # the Nones.
   if current_index != len(branch_graphs[0].outputs):
     raise ValueError("Insufficient elements in branch_graphs[0].outputs.\n"
                      "Expected: %i\n"
@@ -732,40 +650,13 @@ def _make_indexed_slices_indices_types_match(op_type, branch_graphs):
                 branch_graph.outputs[index], dtypes.int64)
 
   for branch_graph in branch_graphs:
-    branch_graph.structured_outputs = _pack_sequence_as(
+    branch_graph.structured_outputs = func_graph_module.pack_sequence_as(
         branch_graph.structured_outputs, branch_graph.outputs)
-
-
-def _pack_sequence_as(structured_outputs, op_outputs):
-  """Packs the outputs of the gradient If/Case op.
-
-  The branch functions may contain None's in the list of `structured_outputs`.
-  `op_outputs` has those outputs missing. So we need to add those Nones to the
-  list of `op_outputs` and then pack it in the same structure as
-  `structured_outputs`.
-
-  Args:
-    structured_outputs: structured_outputs from one of the branch functions.
-    op_outputs: List of output tensors of the op.
-
-  Returns:
-    `op_outputs` packed like `structured_outputs`.
-  """
-  outputs_with_nones = []
-  counter = 0
-  for output in nest.flatten(structured_outputs, expand_composites=True):
-    if output is None:
-      outputs_with_nones.append(None)
-    else:
-      outputs_with_nones.append(op_outputs[counter])
-      counter += 1
-  return func_graph_module.pack_sequence_as(structured_outputs,
-                                            outputs_with_nones)
 
 
 def _wrap_intermediates(func_graph, intermediates):
   with func_graph.as_default():
-    return [gen_optional_ops.optional_from_value([t]) for t in intermediates]
+    return [gen_dataset_ops.optional_from_value([t]) for t in intermediates]
 
 
 def _create_dummy_input(func_graph, template_tensor):
@@ -794,45 +685,14 @@ def _create_none_optionals(func_graph, n):
     A list of tensors in func_graph.
   """
   with func_graph.as_default():
-    return [gen_optional_ops.optional_none() for _ in range(n)]
-
-
-# TODO(b/265317139): remove this function and move this dynamic dimension
-# handling logic to XLA once XLA shape is ready for dynamic dimensions.
-def _convert_dynamic_dimension_to_zero(shape):
-  """Converts dynamic dimensions in `shape` to zero.
-
-  The fake params created to match the intermediates captured in other branches
-  could have dynamic dimensions. But the XLA shape is not able to handle
-  dynamic dimensions in TF TensorShape. Setting the dynamic dimensions to
-  size zero will help avoid failing safety checks in bridge. When XLA
-  DynamicConditional op reconciles branch differences, XLA will replace the
-  dimension size 0 with a bounded dimension determined from the shape of
-  real argument in the other branch.
-
-  Note: Rank unknown shapes are returned as they are.
-
-  Args:
-    shape: The TensorShape of fake param.
-
-  Returns:
-    The new TensorShape with dynamic dimensions set to zero.
-  """
-  if shape.rank is None:
-    return shape
-
-  return tensor_shape.TensorShape(
-      [0 if d is None else d for d in shape.as_list()]
-  )
+    return [gen_dataset_ops.optional_none() for _ in range(n)]
 
 
 def _create_fakeparams(func_graph, template_tensors):
-  """Creates FakeParams for the XLA case."""
+  """Create FakeParams for the XLA case."""
   with func_graph.as_default():
-    return [
-        gen_functional_ops.fake_param(
-            dtype=t.dtype, shape=_convert_dynamic_dimension_to_zero(t.shape))
-        for t in template_tensors]
+    return [gen_functional_ops.fake_param(dtype=t.dtype, shape=t.shape)
+            for t in template_tensors]
 
 
 def _check_same_outputs(op_type, graphs):
@@ -889,40 +749,6 @@ def _get_output_shapes(*branch_graph_outputs):
   return output_shapes
 
 
-def _copy_handle_data(external_tensors, *branch_graph_outputs):
-  """Combines shapes in handle data and sets metadata on `external_tensors`."""
-  for tensors in zip(external_tensors, *branch_graph_outputs):
-    external = tensors[0]
-    internal = tensors[1:]
-    internal_handle_data = []
-    for tensor in internal:
-      handle_data = handle_data_util.get_resource_handle_data(tensor)
-      # NOTE: Assumes handle data has only one ShapeAndType entry. It's
-      # unclear how to combine different lengths across branches.
-      if not handle_data.is_set or len(handle_data.shape_and_type) != 1:
-        break
-      internal_handle_data.append(handle_data)
-    else:  # There is handle data, so we need to combine it.
-      combined_shape = tensor_shape.TensorShape(None)
-      combined_dtype = None
-      for handle_data in internal_handle_data:
-        handle_shape = tensor_shape.TensorShape(
-            handle_data.shape_and_type[0].shape)
-        combined_shape = combined_shape.most_specific_compatible_shape(
-            handle_shape)
-        if combined_dtype is None:
-          combined_dtype = handle_data.shape_and_type[0].dtype
-        elif handle_data.shape_and_type[0].dtype != combined_dtype:
-          # Variants from different branches have different dtypes. The
-          # combined variant has no static dtype.
-          combined_dtype = types_pb2.DT_INVALID
-      combined_handle_data = internal_handle_data[0]
-      combined_handle_data.shape_and_type[0].shape.CopyFrom(
-          combined_shape.as_proto())
-      combined_handle_data.shape_and_type[0].dtype = combined_dtype
-      handle_data_util.set_handle_data(external, combined_handle_data)
-
-
 def verify_captures(op_type, branch_graphs):
   """Verify that a branch's tensor is not accessed in another branch fn."""
   # Note: It is technically not possible for lower-branch_index branches to
@@ -967,9 +793,6 @@ class _CondGradFuncGraph(util.CondBranchFuncGraph):
     # Raw intermediates captured from the forward graph. Populated iff we're in
     # an XLA context.
     self._xla_intermediates = []
-    # Maps forward intermediate constant valued tensor's id to the constant
-    # created in this graph for that tensor.
-    self._captured_constants = {}
 
   @property
   def wrapped_intermediates(self):
@@ -987,17 +810,6 @@ class _CondGradFuncGraph(util.CondBranchFuncGraph):
         any(tensor is t for t in self._forward_graph.outputs)):
       return super(_CondGradFuncGraph, self)._capture_helper(tensor, name)
 
-    tensor_id = ops.tensor_id(tensor)
-
-    # If `tensor` is a graph-building time constant, we create a constant with
-    # the same value in the backward graph instead of capturing it.
-    if tensor_id in self._captured_constants:
-      return self._captured_constants[tensor_id]
-    elif constant_op.is_constant(tensor):
-      self._captured_constants[tensor_id] = constant_op.constant(
-          tensor_util.constant_value(tensor), dtype=tensor.dtype)
-      return self._captured_constants[tensor_id]
-
     if control_flow_util.GraphOrParentsInXlaContext(ops.get_default_graph()):
       # XLA does not yet support optionals, so capture intermediates directly.
       # TODO(skyewm,jpienaar): can XLA support optionals?
@@ -1006,6 +818,7 @@ class _CondGradFuncGraph(util.CondBranchFuncGraph):
         self.op_needs_rewrite = True
       return super(_CondGradFuncGraph, self)._capture_helper(tensor, name)
 
+    tensor_id = ops.tensor_id(tensor)
     captured_tensor = self._indirect_captures.get(tensor_id)
     if captured_tensor is not None:
       return captured_tensor
@@ -1014,7 +827,7 @@ class _CondGradFuncGraph(util.CondBranchFuncGraph):
     # If it is not a resource, we wrap it in an optional in the forward graph
     # and capture the optional normally. We then unwrap the captured optional
     # value in the gradient graph to get the raw intermediate value.
-    # If it is a resource, we trace the resource up to the input in the forward
+    # If it is a resource, we trace the resource upto the input in the forward
     # graph and capture that.
 
     if tensor.dtype == dtypes.resource:
@@ -1040,25 +853,21 @@ class _CondGradFuncGraph(util.CondBranchFuncGraph):
         else:
           # 'tensor' hasn't been wrapped, do it now.
           with self._forward_graph.as_default():
-            optional = gen_optional_ops.optional_from_value([tensor])
+            optional = gen_dataset_ops.optional_from_value([tensor])
           self.op_needs_rewrite = True
         self._wrapped_intermediates[tensor_id] = optional
 
       optional = self._wrapped_intermediates[tensor_id]
       captured_optional = super(_CondGradFuncGraph,
                                 self)._capture_helper(optional, name)
-      captured_tensor = gen_optional_ops.optional_get_value(
-          captured_optional, [tensor.dtype], [tensor.shape]
-      )[0]
+      captured_tensor = gen_dataset_ops.optional_get_value(
+          captured_optional, [tensor.dtype], [tensor.shape])[0]
 
     self._indirect_captures[tensor_id] = captured_tensor
     return captured_tensor
 
 
-def indexed_case(branch_index,
-                 branch_fns,
-                 name="indexed_case",
-                 lower_using_switch_merge=None):
+def indexed_case(branch_index, branch_fns, name="indexed_case"):
   """Like conv_v2, except emits a Case op instead of an If."""
   if isinstance(branch_index, int):
     raise TypeError("branch_index must not be a Python int", branch_index)
@@ -1092,12 +901,10 @@ def indexed_case(branch_index,
     return _build_case(
         branch_index,
         branch_graphs, [g.external_captures for g in branch_graphs],
-        name=scope,
-        lower_using_switch_merge=lower_using_switch_merge)
+        name=scope)
 
 
 @ops.RegisterGradient("Case")
-@ops.RegisterGradient("StatelessCase")
 def _CaseGrad(op, *grads):  # pylint: disable=invalid-name
   """The gradient of a Case op produced by tf.switch_case."""
   # Get the Case operator (this logic handles the case where op is a MockOp)
@@ -1117,9 +924,6 @@ def _CaseGrad(op, *grads):  # pylint: disable=invalid-name
     branch_grad_graphs.append(
         _create_grad_func(branch_graph, grads,
                           util.unique_grad_fn_name(branch_graph.name)))
-  # Replaces output None grads with zeros if at least one branch has non-None
-  # grad at that index.
-  _create_zeros_for_none_grads(branch_graphs, branch_grad_graphs)
 
   if any(g.op_needs_rewrite for g in branch_grad_graphs):
     # Modify 'op' to output the intermediates needed by the grad functions. Note
@@ -1175,27 +979,14 @@ def _CaseGrad(op, *grads):  # pylint: disable=invalid-name
   # This modifies the graphs in branch_grad_graphs.
   _make_output_composite_tensors_match(_CASE, branch_grad_graphs)
 
-  try:
-    lowering = case_op._get_attr_bool("_lower_using_switch_merge")
-  except errors_impl.NotFoundError:
-    lowering = None
-
-  outputs = _build_case(
-      case_op.inputs[0],
-      branch_grad_graphs,
-      branches_grad_inputs,
-      name="gradient",
-      lower_using_switch_merge=lowering)
+  outputs = _build_case(case_op.inputs[0], branch_grad_graphs,
+                        branches_grad_inputs, name="gradient")
 
   # The predicate has no gradient.
   return [None] + outputs
 
 
-def _build_case(branch_index,
-                branch_graphs,
-                branch_inputs,
-                name=None,
-                lower_using_switch_merge=None):
+def _build_case(branch_index, branch_graphs, branch_inputs, name=None):
   """Creates an `Case` op from `branch_index`, branch graphs and inputs.
 
   Note that this modifies `branch_graphs` to make the inputs match, and to
@@ -1203,7 +994,7 @@ def _build_case(branch_index,
   computation.
 
   `branch_graphs` need not have the same input types, but they must
-  have the same output types.
+  have the same outpute types.
 
   Args:
     branch_index: integer Tensor
@@ -1211,7 +1002,6 @@ def _build_case(branch_index,
     branch_inputs: List of lists of Tensors to be passed to corresponding
       branch_graph as input.
     name: the name for the Case op.
-    lower_using_switch_merge: Lower this op using switch merge ops (optional).
 
   Returns:
     A list of Tensors which are the outputs of the Case op. Does not include
@@ -1224,44 +1014,20 @@ def _build_case(branch_index,
   # graphs in `branch_graphs`.
   case_inputs = _make_inputs_match(branch_graphs, branch_inputs)
 
-  stateful_ops = []
-  for bg in branch_graphs:
-    stateful_ops.extend([
-        op for op in bg.get_operations() if auto_control_deps.op_is_stateful(op)
-    ])
-
-  if stateful_ops:
-    op_fn = gen_functional_ops.case
-  else:
-    op_fn = gen_functional_ops.stateless_case
-
   # Create the Case op.
   with ops.control_dependencies(
-      sum((list(bg.function_captures.control) for bg in branch_graphs), [])):
+      sum((list(bg.control_captures) for bg in branch_graphs), [])):
+    tensors = gen_functional_ops.case(
+        branch_index,
+        case_inputs, [t.dtype for t in branch_graphs[0].outputs],
+        [util.create_new_tf_function(g) for g in branch_graphs],
+        output_shapes=_get_output_shapes(*[g.outputs for g in branch_graphs]),
+        name=name)
 
-    def _make_op(inputs):
-      case_op, tensors = util.get_op_and_outputs(op_fn(
-          branch_index,
-          inputs, [t.dtype for t in branch_graphs[0].outputs],
-          [util.create_new_tf_function(g) for g in branch_graphs],
-          output_shapes=_get_output_shapes(*[g.outputs for g in branch_graphs]),
-          name=name))
-      _copy_handle_data(tensors, *[g.outputs for g in branch_graphs])
-      if case_op is not None:
-        util.maybe_set_lowering_attr(case_op, lower_using_switch_merge)
-        util.maybe_propagate_compile_time_consts_in_xla(case_op)
-        _set_read_only_resource_inputs_attr(case_op, branch_graphs)
-        # Prevent fetching since the variant outputs can't be fetched directly.
-        case_op.graph.prevent_fetching(case_op)
-
-        # Store the branch graphs so they can be reused during the gradient
-        # pass.
-        for i, bg in enumerate(branch_graphs):
-          bg.outer_graph = ops.get_default_graph()
-          setattr(case_op, "_branch_graph_{}".format(i), bg)
-
-      return tensors
-    tensors = util.run_as_function_for_tape_gradients(_make_op, case_inputs)
+  # TODO(b/110167197): this requires Case to have at least 1 output
+  case_op = tensors[0].op
+  util.maybe_set_lowering_attr(case_op)
+  util.maybe_propagate_compile_time_consts_in_xla(case_op)
 
   # Return identities for each output of the Case op, rather than the output of
   # the Case op directly. This makes pruning work if the output of switch_case()
@@ -1273,29 +1039,7 @@ def _build_case(branch_index,
   # correct output structure
   tensors = [array_ops.identity(t) for t in tensors]
 
-  return _pack_sequence_as(branch_graphs[0].structured_outputs, tensors)
-
-
-def _set_read_only_resource_inputs_attr(op, branch_graphs):
-  """Sets the list of resource inputs which are read-only.
-
-  This is used by AutomaticControlDependencies.
-
-  Args:
-    op: If or Case Operation.
-    branch_graphs: List of branch FuncGraphs.
-  """
-  # The first entry in `op.inputs` is the predicate which is not passed to
-  # branch graphs so len(branch_graph[i].inputs) == len(op.inputs) - 1.
-  read_only_indices = set(range(len(op.inputs) - 1))
-  for branch_graph in branch_graphs:
-    assert len(branch_graph.inputs) == len(op.inputs) - 1, "should never happen"
-    if not read_only_indices:
-      break
-    branch_read_only_indices = acd.get_read_only_resource_input_indices_graph(
-        branch_graph)
-    read_only_indices = read_only_indices.intersection(branch_read_only_indices)
-  # Convert indices in `branch_graphs[i].inputs` to `op.inputs`.
-  read_only_indices = [i + 1 for i in read_only_indices]
-  ops.set_int_list_attr(op, acd.READ_ONLY_RESOURCE_INPUTS_ATTR,
-                        sorted(read_only_indices))
+  # Prevent fetching since the variant outputs can't be fetched directly.
+  case_op.graph.prevent_fetching(case_op)
+  return func_graph_module.pack_sequence_as(branch_graphs[0].structured_outputs,
+                                            tensors)

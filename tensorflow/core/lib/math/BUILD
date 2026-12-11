@@ -1,15 +1,8 @@
-load("//tensorflow:tensorflow.default.bzl", "filegroup")
-load(
-    "//tensorflow/core/platform:rules_cc.bzl",
-    "cc_library",
-)
-
 package(
-    # copybara:uncomment default_applicable_licenses = ["//tensorflow:license"],
     default_visibility = [
         "//tensorflow:__subpackages__",
     ],
-    licenses = ["notice"],
+    licenses = ["notice"],  # Apache 2.0
 )
 
 # Todo(bmzhao): Remaining targets to add to this BUILD file are: math_util_test.
@@ -20,19 +13,10 @@ cc_library(
     deps = [
         "//tensorflow/core/platform:logging",
         "//tensorflow/core/platform:types",
-        "//tensorflow/tsl/lib/math:math_util",
     ],
-)
-
-# Export source files needed for mobile builds, which do not use granular targets.
-filegroup(
-    name = "mobile_srcs_only_runtime",
-    srcs = [
-        "math_util.h",
-    ],
-    visibility = ["//tensorflow/core:__pkg__"],
 )
 
 exports_files([
     "math_util.h",
+    "math_util_test.cc",
 ])

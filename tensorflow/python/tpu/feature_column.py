@@ -13,6 +13,10 @@
 # limitations under the License.
 # ===================================================================
 """TPU Feature Column Library."""
+from __future__ import absolute_import
+from __future__ import division
+from __future__ import print_function
+
 import math
 
 from tensorflow.python.feature_column import feature_column as fc
@@ -23,7 +27,6 @@ from tensorflow.python.ops import init_ops
 from tensorflow.python.ops import variable_scope
 from tensorflow.python.tpu import tpu
 from tensorflow.python.tpu import tpu_function
-from tensorflow.python.tpu import tpu_replication
 # pylint: disable=protected-access
 
 
@@ -31,15 +34,11 @@ _TPU_FC_TO_SCOPE = '_tpu_feature_column_scope'
 _SUPPORTED_SEQUENCE_COLUMNS = (fc._SequenceCategoricalColumn,
                                fc_lib.SequenceCategoricalColumn)
 
-
-# For V2 columns, we support anything that inherits from CategoricalColumn
-# other than those in the denylist. User-provided columns that inherit from
-# CategoricalColumn may or may not be compatible; it is up to the user to
-# manage TPU compatibility for custom columns.
-_SUPPORTED_CATEGORICAL_COLUMNS_V2 = (fc_lib.CategoricalColumn,)
-_DENYLISTED_CATEGORICAL_COLUMNS_V2 = (fc_lib.HashedCategoricalColumn,
-                                      fc_lib.BucketizedColumn,
-                                      fc_lib.CrossedColumn)
+_SUPPORTED_CATEGORICAL_COLUMNS_V2 = (fc_lib.IdentityCategoricalColumn,
+                                     fc_lib.VocabularyFileCategoricalColumn,
+                                     fc_lib.VocabularyListCategoricalColumn,
+                                     fc_lib.WeightedCategoricalColumn,
+                                     fc_lib.SequenceCategoricalColumn)
 _SUPPORTED_CATEGORICAL_COLUMNS = (fc._IdentityCategoricalColumn,
                                   fc._VocabularyFileCategoricalColumn,
                                   fc._VocabularyListCategoricalColumn,
@@ -54,8 +53,7 @@ def embedding_column(categorical_column,
                      combiner='mean',
                      initializer=None,
                      max_sequence_length=0,
-                     learning_rate_fn=None,
-                     use_safe_embedding_lookup=True):
+                     learning_rate_fn=None):
   """TPU embedding_column for `tf.feature_column.embedding_column`.
 
   Note that the interface for TPU embedding_column is different from the non-TPU
@@ -83,17 +81,7 @@ def embedding_column(categorical_column,
       and any sequence longer will be truncated. This must be positive for
       sequence features and 0 for non-sequence features.
     learning_rate_fn: A function that takes global step and returns learning
-      rate for the embedding table. If you intend to use the same learning rate
-      for multiple embedding tables, please ensure that you pass the exact same
-      python function to all calls of embedding_column, otherwise performence
-      may suffer.
-    use_safe_embedding_lookup: If true, uses safe_embedding_lookup_sparse
-      instead of embedding_lookup_sparse. safe_embedding_lookup_sparse ensures
-      there are no empty rows and all weights and ids are positive at the
-      expense of extra compute cost. This only applies to rank 2 (NxM) shaped
-      input tensors. Defaults to true, consider turning off if the above checks
-      are not needed. Note that having empty rows will not trigger any error
-      though the output result might be 0 or omitted.
+      rate for the embedding table.
 
   Returns:
     A  _TPUEmbeddingColumn.
@@ -101,16 +89,11 @@ def embedding_column(categorical_column,
   Raises:
     ValueError: if `dimension` not > 0.
     ValueError: if `initializer` is specified but not callable.
-    TypeError: if categorical_column is not a supported type.
   """
-  if isinstance(categorical_column, _DENYLISTED_CATEGORICAL_COLUMNS_V2):
-    raise TypeError('categorical_column for tpu '
-                    ' embedding_column was '
-                    f'denylisted type {type(categorical_column)}')
   if not isinstance(categorical_column, _SUPPORTED_CATEGORICAL_COLUMNS):
     raise TypeError(
         'categorical_column for tpu '
-        ' embedding_column must be type {}, got {}.'.format(' or '.join([
+        ' embedding_column must be type %s, got %s.' % (' or '.join([
             cc.__name__ for cc in _SUPPORTED_CATEGORICAL_COLUMNS
         ]), type(categorical_column)))
   if (dimension is None) or (dimension < 1):
@@ -145,10 +128,9 @@ def embedding_column(categorical_column,
       max_norm=None,
       trainable=True,
       max_sequence_length=max_sequence_length,
-      learning_rate_fn=learning_rate_fn,
-      use_safe_embedding_lookup=use_safe_embedding_lookup)
+      learning_rate_fn=learning_rate_fn)
   # For Embedding column, the initializer is hidden inside the creator Fn, which
-  # is not accessible later. So, we attach it to a special field. Also note
+  # is not accessiable later. So, we attach it to a speicial field. Also note
   # that non-TPU Embedding column and non-TPU shared Embedding column handle the
   # initializer differently. See shared_embedding_columns for details.
   column._tpu_initializer = initializer
@@ -161,8 +143,7 @@ def shared_embedding_columns(categorical_columns,
                              initializer=None,
                              shared_embedding_collection_name=None,
                              max_sequence_lengths=None,
-                             learning_rate_fn=None,
-                             use_safe_embedding_lookup=True):
+                             learning_rate_fn=None):
   """List of dense columns that convert from sparse, categorical input.
 
   Note that the interface for TPU embedding_column is different from the non-TPU
@@ -196,17 +177,7 @@ def shared_embedding_columns(categorical_columns,
       sequence shorter then this will be padded with 0 embeddings and any
       sequence longer will be truncated.
     learning_rate_fn: A function that takes global step and returns learning
-      rate for the embedding table. If you intend to use the same learning rate
-      for multiple embedding tables, please ensure that you pass the exact same
-      python function to all calls of shared_embedding_columns, otherwise
-      performence may suffer.
-    use_safe_embedding_lookup: If true, uses safe_embedding_lookup_sparse
-      instead of embedding_lookup_sparse. safe_embedding_lookup_sparse ensures
-      there are no empty rows and all weights and ids are positive at the
-      expense of extra compute cost. This only applies to rank 2 (NxM) shaped
-      input tensors. Defaults to true, consider turning off if the above checks
-      are not needed. Note that having empty rows will not trigger any error
-      though the output result might be 0 or omitted.
+      rate for the embedding table.
 
   Returns:
     A  _TPUEmbeddingColumn.
@@ -220,17 +191,12 @@ def shared_embedding_columns(categorical_columns,
       or 0 for a sequence column.
   """
   for categorical_column in categorical_columns:
-    if isinstance(categorical_column, _DENYLISTED_CATEGORICAL_COLUMNS_V2):
-      raise TypeError('categorical_column for tpu '
-                      ' embedding_column was denylisted type '
-                      f'{type(categorical_column)}')
     if not isinstance(categorical_column, _SUPPORTED_CATEGORICAL_COLUMNS):
       raise TypeError(
           'categorical_column for tpu '
-          ' shared_embedding_columns must be type {}, got {}.'.format(
-              ' or '.join(
-                  [cc.__name__ for cc in _SUPPORTED_CATEGORICAL_COLUMNS]),
-              type(categorical_column)))
+          ' shared_embedding_columns must be type %s, got %s.' % (' or '.join([
+              cc.__name__ for cc in _SUPPORTED_CATEGORICAL_COLUMNS
+          ]), type(categorical_column)))
 
   if not max_sequence_lengths:
     max_sequence_lengths = [0] * len(categorical_columns)
@@ -282,8 +248,7 @@ def shared_embedding_columns(categorical_columns,
         max_norm=None,
         trainable=True,
         max_sequence_length=max_sequence_length,
-        learning_rate_fn=learning_rate_fn,
-        use_safe_embedding_lookup=use_safe_embedding_lookup)
+        learning_rate_fn=learning_rate_fn)
     tpu_columns.append(column)
 
   return tpu_columns
@@ -369,14 +334,10 @@ class _TPUEmbeddingColumn(_TPUBaseEmbeddingColumn, fc._EmbeddingColumn):
               max_norm=None,
               trainable=True,
               max_sequence_length=0,
-              learning_rate_fn=None,
-              use_safe_embedding_lookup=True,
-              bypass_scope_validation=False):
+              learning_rate_fn=None):
     # Note, args ckpt_to_load_from, tensor_name_in_ckpt, max_norm and trainable
     # are not supported on TPU. They are solely for matching the signature of
     # __new__ of parent class fc._EmbeddingColumn.
-    del bypass_scope_validation
-    # pylint: disable=redundant-keyword-arg
     return fc._EmbeddingColumn.__new__(
         cls,
         categorical_column,
@@ -386,8 +347,7 @@ class _TPUEmbeddingColumn(_TPUBaseEmbeddingColumn, fc._EmbeddingColumn):
         ckpt_to_load_from=ckpt_to_load_from,
         tensor_name_in_ckpt=tensor_name_in_ckpt,
         max_norm=max_norm,
-        trainable=trainable,
-        use_safe_embedding_lookup=use_safe_embedding_lookup)
+        trainable=trainable)
 
   def __init__(self,
                categorical_column,
@@ -399,19 +359,13 @@ class _TPUEmbeddingColumn(_TPUBaseEmbeddingColumn, fc._EmbeddingColumn):
                max_norm=None,
                trainable=True,
                max_sequence_length=0,
-               learning_rate_fn=None,
-               use_safe_embedding_lookup=True,
-               bypass_scope_validation=False):
+               learning_rate_fn=None):
     _TPUBaseEmbeddingColumn.__init__(
         self,
         categorical_column,
         max_sequence_length=max_sequence_length,
         learning_rate_fn=learning_rate_fn)
     self._key = None
-    # If true, scope validation is skipped to allow the same column to be used
-    # in multiple variable scopes. By default, this is False, and we expect a
-    # 1:1 mapping between feature columns and scopes.
-    self._bypass_scope_validation = bypass_scope_validation
 
   def get_combiner(self):
     return self.combiner
@@ -454,8 +408,7 @@ class _TPUEmbeddingColumn(_TPUBaseEmbeddingColumn, fc._EmbeddingColumn):
       def host_computation():
         return fc._EmbeddingColumn._get_dense_tensor(
             self, inputs, weight_collections, trainable)
-
-      return tpu_replication.outside_compilation(host_computation)
+      return tpu.outside_compilation(host_computation)
 
     if _is_running_on_cpu():
       return fc._EmbeddingColumn._get_dense_tensor(
@@ -466,10 +419,8 @@ class _TPUEmbeddingColumn(_TPUBaseEmbeddingColumn, fc._EmbeddingColumn):
     tensor = inputs.get(self.get_feature_key_name())
 
     # Add to collection for _create_tpu_embedding_variables_and_ops
-    _record_variable_scope_and_name(
-        self.get_embedding_var_name(),
-        'embedding_weights',
-        bypass_scope_validation=self._bypass_scope_validation)
+    _record_variable_scope_and_name(self.get_embedding_var_name(),
+                                    'embedding_weights')
 
     return tensor
 
@@ -479,8 +430,7 @@ class _TPUEmbeddingColumn(_TPUBaseEmbeddingColumn, fc._EmbeddingColumn):
       def host_computation():
         return fc._EmbeddingColumn._get_sequence_dense_tensor(
             self, inputs, weight_collections, trainable)
-
-      return tpu_replication.outside_compilation(host_computation)
+      return tpu.outside_compilation(host_computation)
 
     if _is_running_on_cpu():
       return fc._EmbeddingColumn._get_sequence_dense_tensor(
@@ -494,10 +444,8 @@ class _TPUEmbeddingColumn(_TPUBaseEmbeddingColumn, fc._EmbeddingColumn):
     tensor_lengths = array_ops.squeeze(tensor_lengths, -1)
 
     # Add to collection for _create_tpu_embedding_variables_and_ops
-    _record_variable_scope_and_name(
-        self.get_embedding_var_name(),
-        'embedding_weights',
-        bypass_scope_validation=self._bypass_scope_validation)
+    _record_variable_scope_and_name(self.get_embedding_var_name(),
+                                    'embedding_weights')
 
     return fc._SequenceDenseColumn.TensorSequenceLengthPair(
         dense_tensor=tensor, sequence_length=tensor_lengths)
@@ -518,8 +466,7 @@ class _TPUSharedEmbeddingColumn(_TPUBaseEmbeddingColumn,
               max_norm=None,
               trainable=True,
               max_sequence_length=0,
-              learning_rate_fn=None,
-              use_safe_embedding_lookup=True):
+              learning_rate_fn=None):
     return fc._SharedEmbeddingColumn.__new__(
         cls,
         categorical_column,
@@ -530,8 +477,7 @@ class _TPUSharedEmbeddingColumn(_TPUBaseEmbeddingColumn,
         ckpt_to_load_from=ckpt_to_load_from,
         tensor_name_in_ckpt=tensor_name_in_ckpt,
         max_norm=max_norm,
-        trainable=trainable,
-        use_safe_embedding_lookup=use_safe_embedding_lookup)
+        trainable=trainable)
 
   def __init__(self,
                categorical_column,
@@ -544,8 +490,7 @@ class _TPUSharedEmbeddingColumn(_TPUBaseEmbeddingColumn,
                max_norm=None,
                trainable=True,
                max_sequence_length=0,
-               learning_rate_fn=None,
-               use_safe_embedding_lookup=True):
+               learning_rate_fn=None):
 
     _TPUBaseEmbeddingColumn.__init__(
         self,
@@ -595,8 +540,7 @@ class _TPUSharedEmbeddingColumn(_TPUBaseEmbeddingColumn,
       def host_computation():
         return fc._SharedEmbeddingColumn._get_dense_tensor(
             self, inputs, weight_collections, trainable)
-
-      return tpu_replication.outside_compilation(host_computation)
+      return tpu.outside_compilation(host_computation)
 
     if _is_running_on_cpu():
       return fc._SharedEmbeddingColumn._get_dense_tensor(
@@ -619,8 +563,7 @@ class _TPUSharedEmbeddingColumn(_TPUBaseEmbeddingColumn,
       def host_computation():
         return fc._SharedEmbeddingColumn._get_sequence_dense_tensor(
             self, inputs, weight_collections, trainable)
-
-      return tpu_replication.outside_compilation(host_computation)
+      return tpu.outside_compilation(host_computation)
 
     if _is_running_on_cpu():
       return fc._SharedEmbeddingColumn._get_sequence_dense_tensor(
@@ -641,8 +584,7 @@ class _TPUSharedEmbeddingColumn(_TPUBaseEmbeddingColumn,
 
 def _record_variable_scope_and_name(embedding_var_name,
                                     embedding_var_name_in_fc,
-                                    is_shared_embedding=False,
-                                    bypass_scope_validation=False):
+                                    is_shared_embedding=False):
   """Add embedding variable name and scope to collection."""
   g = ops.get_default_graph()
   collection = g.get_collection_ref(_TPU_FC_TO_SCOPE)
@@ -655,8 +597,8 @@ def _record_variable_scope_and_name(embedding_var_name,
   captured_scope_name = captured_scope.name
 
   if embedding_var_name in var_def_dict:
-    if (var_def_dict[embedding_var_name][0] != captured_scope_name and
-        not is_shared_embedding and not bypass_scope_validation):
+    if (var_def_dict[embedding_var_name][0] != captured_scope_name
+        and not is_shared_embedding):
       raise ValueError(
           'For embedding var name {}, the variable scope name is different, '
           'got {}; expected {}'.format(embedding_var_name,
@@ -717,7 +659,7 @@ def split_sequence_columns(feature_columns):
     if not isinstance(column, (_TPUEmbeddingColumn, _TPUSharedEmbeddingColumn)):
       raise TypeError(
           'column must be a _TPUEmbeddingColumn or  _TPUSharedEmbeddingColumn '
-          f'but got {type(column)} instead.')
+          'but got %s instead.' % (type(column)))
     if column.is_sequence_column():
       sequence_columns.append(column)
     else:

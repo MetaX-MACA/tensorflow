@@ -52,29 +52,29 @@ bool ResolveAttributes(Model* model, T* op) {
   switch (op->type) {
     case OperatorType::kMean:
       *modified = ResolveAttributes(model, static_cast<MeanOperator*>(op));
-      return ::tensorflow::OkStatus();
+      return ::tensorflow::Status::OK();
     case OperatorType::kSum:
       *modified =
           ResolveAttributes(model, static_cast<TensorFlowSumOperator*>(op));
-      return ::tensorflow::OkStatus();
+      return ::tensorflow::Status::OK();
     case OperatorType::kReduceProd:
       *modified =
           ResolveAttributes(model, static_cast<TensorFlowProdOperator*>(op));
-      return ::tensorflow::OkStatus();
+      return ::tensorflow::Status::OK();
     case OperatorType::kReduceMin:
       *modified =
           ResolveAttributes(model, static_cast<TensorFlowMinOperator*>(op));
-      return ::tensorflow::OkStatus();
+      return ::tensorflow::Status::OK();
     case OperatorType::kReduceMax:
       *modified =
           ResolveAttributes(model, static_cast<TensorFlowMaxOperator*>(op));
-      return ::tensorflow::OkStatus();
+      return ::tensorflow::Status::OK();
     case OperatorType::kAny:
       *modified =
           ResolveAttributes(model, static_cast<TensorFlowMaxOperator*>(op));
-      return ::tensorflow::OkStatus();
+      return ::tensorflow::Status::OK();
     default:
-      return ::tensorflow::OkStatus();
+      return ::tensorflow::Status::OK();
   }
 }
 

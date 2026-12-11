@@ -10,21 +10,38 @@ microcontrollers. It also outlines the supported operations and gives some
 guidance on designing and training a model to fit in limited memory.
 
 For an end-to-end, runnable example of building and converting a model, see the
-following Colab which is part of the *Hello World* example:
+following Jupyter notebook:
 
-<a class="button button-primary" href="https://colab.research.google.com/github/tensorflow/tflite-micro/blob/main/tensorflow/lite/micro/examples/hello_world/train/train_hello_world_model.ipynb">train_hello_world_model.ipynb</a>
+<a class="button button-primary" href="https://github.com/tensorflow/tensorflow/tree/master/tensorflow/lite/experimental/micro/examples/hello_world/create_sine_model.ipynb">create_sine_model.ipynb</a>
 
 ## Model conversion
 
 To convert a trained TensorFlow model to run on microcontrollers, you should use
 the
-[TensorFlow Lite converter Python API](https://www.tensorflow.org/lite/models/convert/).
+[TensorFlow Lite converter Python API](https://www.tensorflow.org/lite/convert/python_api).
 This will convert the model into a
 [`FlatBuffer`](https://google.github.io/flatbuffers/), reducing the model size,
 and modify it to use TensorFlow Lite operations.
 
+### Quantization
+
 To obtain the smallest possible model size, you should consider using
-[post-training quantization](https://www.tensorflow.org/lite/performance/post_training_quantization).
+[Post-training quantization](https://www.tensorflow.org/lite/performance/post_training_quantization).
+This will reduce the precision of the numbers in your model, which results in a
+smaller model size. However, this is likely to reduce accuracy, particularly for
+small models. It is important to profile the accuracy of your model before and
+after quantization to confirm that this loss is acceptable.
+
+The following Python snippet shows how to convert a model using post-training
+quantization:
+
+```python
+import tensorflow as tf
+converter = tf.lite.TFLiteConverter.from_saved_model(saved_model_dir)
+converter.optimizations = [tf.lite.Optimize.OPTIMIZE_FOR_SIZE]
+tflite_quant_model = converter.convert()
+open("converted_model.tflite", "wb").write(tflite_quant_model)
+```
 
 ### Convert to a C array
 
@@ -41,7 +58,7 @@ xxd -i converted_model.tflite > model_data.cc
 
 The output will look similar to the following:
 
-```c
+```C
 unsigned char converted_model_tflite[] = {
   0x18, 0x00, 0x00, 0x00, 0x54, 0x46, 0x4c, 0x33, 0x00, 0x00, 0x0e, 0x00,
   // <Lines omitted>
@@ -53,12 +70,9 @@ Once you have generated the file, you can include it in your program. It is
 important to change the array declaration to `const` for better memory
 efficiency on embedded platforms.
 
-<!-- 
-Removing this link for now because it is broken. Need to update TF example repos. b/244204652
 For an example of how to include and use a model in your program, see
-[`model.cc`](https://github.com/tensorflow/tflite-micro/blob/main/tensorflow/lite/micro/examples/hello_world/model.cc)
-in the *Hello World* example.
--->
+[`tiny_conv_micro_features_model_data.h`](https://github.com/tensorflow/tensorflow/blob/master/tensorflow/lite/experimental/micro/examples/micro_speech/micro_features/tiny_conv_micro_features_model_data.h)
+in the micro speech example.
 
 ## Model architecture and training
 
@@ -95,4 +109,4 @@ to run. We are working on expanding operation support, both in terms of
 reference implementations and optimizations for specific architectures.
 
 The supported operations can be seen in the file
-[`all_ops_resolver.cc`](https://github.com/tensorflow/tflite-micro/blob/main/tensorflow/lite/micro/all_ops_resolver.cc)
+[`all_ops_resolver.cc`](https://github.com/tensorflow/tensorflow/blob/master/tensorflow/lite/experimental/micro/kernels/all_ops_resolver.cc)

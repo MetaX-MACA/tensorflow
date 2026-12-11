@@ -19,12 +19,12 @@ limitations under the License.
 #include "tensorflow/lite/delegates/gpu/cl/cl_command_queue.h"
 #include "tensorflow/lite/delegates/gpu/cl/cl_context.h"
 #include "tensorflow/lite/delegates/gpu/cl/cl_device.h"
+#include "tensorflow/lite/delegates/gpu/cl/precision.h"
 #include "tensorflow/lite/delegates/gpu/cl/program_cache.h"
+#include "tensorflow/lite/delegates/gpu/cl/tensor.h"
+#include "tensorflow/lite/delegates/gpu/cl/tensor_type.h"
 #include "tensorflow/lite/delegates/gpu/common/data_type.h"
-#include "tensorflow/lite/delegates/gpu/common/gpu_info.h"
-#include "tensorflow/lite/delegates/gpu/common/precision.h"
 #include "tensorflow/lite/delegates/gpu/common/status.h"
-#include "tensorflow/lite/delegates/gpu/common/task/tensor_desc.h"
 #include "tensorflow/lite/delegates/gpu/common/tensor.h"
 
 namespace tflite {
@@ -37,6 +37,7 @@ class Environment {
   explicit Environment(CLDevice&& device, CLContext&& context,
                        CLCommandQueue&& queue,
                        ProfilingCommandQueue&& profiling_queue);
+
   // Move only
   Environment(Environment&& environment);
   Environment& operator=(Environment&& environment);
@@ -54,14 +55,8 @@ class Environment {
 
   std::vector<CalculationsPrecision> GetSupportedPrecisions() const;
   bool IsSupported(CalculationsPrecision precision) const;
+  std::vector<TensorStorageType> GetSupportedTextureStorages() const;
   std::vector<TensorStorageType> GetSupportedStorages() const;
-  // returns storage types that support zero clamping when reading OOB in HW
-  // (Height/Width) dimensions.
-  std::vector<TensorStorageType> GetSupportedStoragesWithHWZeroClampSupport()
-      const;
-  bool IsSupported(TensorStorageType storage_type) const;
-
-  absl::Status Init();
 
   void SetHighPerformance() const;
   void SetDefaultPerformance() const;
@@ -75,14 +70,21 @@ class Environment {
   ProgramCache program_cache_;
 };
 
-TensorStorageType GetFastestStorageType(const GpuInfo& gpu_info);
-TensorStorageType GetStorageTypeWithMinimalMemoryConsumption(
-    const GpuInfo& gpu_info);
+TensorStorageType GetOptimalStorageType(const CLDevice& gpu);
 
-// Checks if image 2D creation from sub-buffer is supported.
-bool CanUseSubBufferForImage2d(const GpuInfo& gpu_info);
+Status CreateDefaultEnvironment(Environment* result);
 
-absl::Status CreateEnvironment(Environment* result);
+Status CreateEnvironment(Environment* result);
+Status CreateGLCompatibleEnvironment(cl_context_properties egl_context,
+                                     cl_context_properties egl_display,
+                                     Environment* result);
+
+Status CreateKernel(const std::string& code, const std::string& function_name,
+                    Environment* env, CLKernel* result);
+
+Status CreateKernel(const std::string& code, const std::string& function_name,
+                    const std::vector<CompilerOptions>& compiler_options,
+                    Environment* env, CLKernel* result);
 
 }  // namespace cl
 }  // namespace gpu

@@ -20,12 +20,10 @@ limitations under the License.
 #ifndef TENSORFLOW_COMPILER_XLA_SERVICE_GPU_INFEED_MANAGER_H_
 #define TENSORFLOW_COMPILER_XLA_SERVICE_GPU_INFEED_MANAGER_H_
 
-#include "absl/base/thread_annotations.h"
-#include "tensorflow/compiler/xla/literal.h"
 #include "tensorflow/compiler/xla/service/gpu/xfeed_queue.h"
 #include "tensorflow/compiler/xla/shape_tree.h"
-#include "tensorflow/compiler/xla/stream_executor/stream_executor.h"
 #include "tensorflow/compiler/xla/types.h"
+#include "tensorflow/core/platform/stream_executor_no_cuda.h"
 
 namespace xla {
 namespace gpu {
@@ -42,24 +40,49 @@ namespace gpu {
 // memory. Potential solution is to pre-allocate a fixed amount of
 // memory and block when that memory is full.
 
-// Client-side class used to enqueue infeed buffers.
-class InfeedManager
-    : public BlockingXfeedQueue<ShapeTree<se::ScopedDeviceMemory<uint8_t>>> {
+// Defines an infeed buffer that is passed to the runtime by
+// the client. The client manages the memory of the buffer.
+class InfeedBuffer {
  public:
-  explicit InfeedManager(se::StreamExecutor* executor);
+  InfeedBuffer() = default;
+  InfeedBuffer(se::StreamExecutor* executor, int64 length)
+      : device_memory_(executor, executor->AllocateArray<uint8>(length)),
+        length_(length) {
+    CHECK(!device_memory_->is_null());
+  }
 
-  Status TransferLiteralToInfeed(se::StreamExecutor* executor,
-                                 const LiteralSlice& literal);
+  int64 length() const { return length_; }
+
+  se::DeviceMemoryBase* device_memory() { return device_memory_.ptr(); }
 
  private:
-  se::Stream* stream() const { return stream_.get(); }
-
-  // Stream used to enqueue infeed device copies.
-  std::unique_ptr<se::Stream> stream_;
+  se::ScopedDeviceMemory<uint8> device_memory_;
+  int64 length_;
 };
 
-// Returns the GPU infeed manager for the given stream executor,
-InfeedManager* GetOrCreateInfeedManager(se::StreamExecutor* executor);
+// Client-side class used to enqueue infeed buffers.
+class InfeedManager : public XfeedQueue<ShapeTree<InfeedBuffer>> {
+ public:
+  // Returns a cached stream associated with an executor. Allocates a
+  // new stream on the first invocation. On subsequent invocations, if
+  // the cached executor is not the same as the requested executor,
+  // returns null.
+  se::Stream* GetStream(se::StreamExecutor* executor);
+
+ private:
+  // Mutex for serializing the creation of host_to_device_stream_.
+  tensorflow::mutex host_to_device_stream_mu_;
+
+  // Cached host to device stream for queuing infeed data.
+  std::unique_ptr<se::Stream> host_to_device_stream_
+      GUARDED_BY(host_to_device_stream_mu_);
+
+  // Executor that the host_to_device_stream belongs to. Not owned.
+  se::StreamExecutor* host_to_device_executor_ = nullptr;
+};
+
+// Singleton creator-or-accessor: Returns the GPU infeed manager.
+InfeedManager* GetOrCreateInfeedManager();
 
 }  // namespace gpu
 }  // namespace xla

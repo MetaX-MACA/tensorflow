@@ -14,6 +14,10 @@
 # ==============================================================================
 """Upgrader for Python scripts from 1.* TensorFlow to 2.0 TensorFlow."""
 
+from __future__ import absolute_import
+from __future__ import division
+from __future__ import print_function
+
 import ast
 import copy
 import functools
@@ -43,12 +47,8 @@ class VersionedTFImport(ast_edits.AnalysisResult):
 
   def __init__(self, version):
     self.log_level = ast_edits.INFO
-    self.log_message = ("Not upgrading symbols because `tensorflow." + version +
-                        "` was directly imported as `tf`.")
-
-
-compat_v1_import = VersionedTFImport("compat.v1")
-compat_v2_import = VersionedTFImport("compat.v2")
+    self.log_message = ("Not upgrading symbols because `tensorflow." + version
+                        + "` was directly imported as `tf`.")
 
 
 class TFAPIImportAnalysisSpec(ast_edits.APIAnalysisSpec):
@@ -57,37 +57,15 @@ class TFAPIImportAnalysisSpec(ast_edits.APIAnalysisSpec):
     self.symbols_to_detect = {}
     self.imports_to_detect = {
         ("tensorflow", None): UnaliasedTFImport(),
-        ("tensorflow.compat.v1", "tf"): compat_v1_import,
-        ("tensorflow.compat.v2", "tf"): compat_v2_import,
+        ("tensorflow.compat.v1", "tf"): VersionedTFImport("compat.v1"),
+        ("tensorflow.compat.v2", "tf"): VersionedTFImport("compat.v2"),
     }
-
-
-class CompatV1ImportReplacer(ast.NodeVisitor):
-  """AST Visitor that replaces `import tensorflow.compat.v1 as tf`.
-
-  Converts `import tensorflow.compat.v1 as tf` to `import tensorflow as tf`
-  """
-
-  def visit_Import(self, node):  # pylint: disable=invalid-name
-    """Handle visiting an import node in the AST.
-
-    Args:
-      node: Current Node
-    """
-    for import_alias in node.names:
-      # Detect based on full import name and alias
-      if (import_alias.name == "tensorflow.compat.v1" and
-          import_alias.asname == "tf"):
-        import_alias.name = "tensorflow"
-    self.generic_visit(node)
 
 
 class TFAPIChangeSpec(ast_edits.NoUpdateSpec):
   """List of maps that describe what changed in the API."""
 
-  def __init__(self, import_rename=False, upgrade_compat_v1_import=False):
-    self.upgrade_compat_v1_import = upgrade_compat_v1_import
-
+  def __init__(self):
     # Maps from a function name to a dictionary that describes how to
     # map from an old argument keyword to the new argument keyword.
     # If the new argument is None, it will be removed.
@@ -187,6 +165,7 @@ class TFAPIChangeSpec(ast_edits.NoUpdateSpec):
         },
         "tf.nn.softmax_cross_entropy_with_logits": {
             "dim": "axis",
+            "_sentinel": None,
         },
         "tf.nn.softmax_cross_entropy_with_logits_v2": {
             "dim": "axis"
@@ -251,10 +230,6 @@ class TFAPIChangeSpec(ast_edits.NoUpdateSpec):
             "keep_dims": "keepdims"
         },
         "tf.debugging.assert_all_finite": {
-            "t": "x",
-            "msg": "message",
-        },
-        "tf.verify_tensor_all_finite": {
             "t": "x",
             "msg": "message",
         },
@@ -530,35 +505,22 @@ class TFAPIChangeSpec(ast_edits.NoUpdateSpec):
             "checkpoint_dir": "ckpt_dir_or_file",
         }
     }
-    all_renames_v2.add_contrib_direct_import_support(
-        self.function_keyword_renames)
 
     # Mapping from function to the new name of the function
     # Add additional renames not in renames_v2.py to all_renames_v2.py.
     self.symbol_renames = all_renames_v2.symbol_renames
-    self.import_rename = import_rename
-    if self.import_rename:
-      self.import_renames = {
-          "tensorflow":
-              ast_edits.ImportRename(
-                  "tensorflow.compat.v2",
-                  excluded_prefixes=[
-                      "tensorflow.contrib", "tensorflow.flags",
-                      "tensorflow.compat.v1", "tensorflow.compat.v2",
-                      "tensorflow.google"
-                  ],
-              )
-      }
-    else:
-      self.import_renames = {}
+
+    self.import_renames = {}
 
     # Variables that should be changed to functions.
     self.change_to_function = {}
 
     # pylint: disable=line-too-long
-    # This list contains names of functions that had their arguments reordered.
-    # After modifying this list, run the following to update reorders_v2.py:
-    # bazel run tensorflow/tools/compatibility/update:generate_v2_reorders_map
+    # This list should just contain names of functions that had
+    # their arguments reordered. After adding a function name to the list
+    # run the following to update reorders_v2.py:
+    # bazel build tensorflow/tools/compatibility/update:generate_v2_reorders_map
+    # bazel-bin/tensorflow/tools/compatibility/update/generate_v2_reorders_map
     # pylint: enable=line-too-long
     self.reordered_function_names = {
         "tf.io.serialize_sparse",
@@ -664,12 +626,13 @@ class TFAPIChangeSpec(ast_edits.NoUpdateSpec):
         "tf.estimator.BaselineRegressor",
         "tf.initializers.uniform_unit_scaling",
         "tf.uniform_unit_scaling_initializer",
+        "tf.train.sdca_fprint",
+        "tf.train.sdca_optimizer",
+        "tf.train.sdca_shrink_l1",
         "tf.data.experimental.TensorStructure",
         "tf.data.experimental.SparseTensorStructure",
         "tf.data.experimental.RaggedTensorStructure",
         "tf.data.experimental.TensorArrayStructure",
-        "tf.debugging.assert_all_finite",
-        "tf.gather_nd",
     }
 
     # Manual mapping of function names to be reordered to their list of argument
@@ -848,7 +811,7 @@ class TFAPIChangeSpec(ast_edits.NoUpdateSpec):
         "custom training loop, note the following changes in methods: "
         "make_dataset_iterator->experimental_distribute_dataset, "
         "experimental_make_numpy_iterator->experimental_make_numpy_dataset, "
-        "extended.call_for_each_replica->run, "
+        "extended.call_for_each_replica->experimental_run_v2, "
         "reduce requires an axis argument, "
         "unwrap->experimental_local_results "
         "experimental_initialize and experimental_finalize no longer needed ")
@@ -876,7 +839,7 @@ class TFAPIChangeSpec(ast_edits.NoUpdateSpec):
     contrib_tpu_strategy_warning = (
         ast_edits.ERROR,
         "(Manual edit required) tf.contrib.distribute.TPUStrategy has "
-        "been migrated to tf.distribute.TPUStrategy. Note the "
+        "been migrated to tf.distribute.experimental.TPUStrategy. Note the "
         "slight changes in constructor. " + distribute_strategy_api_changes)
 
     contrib_collective_strategy_warning = (
@@ -888,28 +851,13 @@ class TFAPIChangeSpec(ast_edits.NoUpdateSpec):
         "changes in constructor. " + distribute_strategy_api_changes)
 
     contrib_ps_strategy_warning = (
-        ast_edits.ERROR, "(Manual edit required) "
+        ast_edits.ERROR,
+        "(Manual edit required) "
         "tf.contrib.distribute.ParameterServerStrategy has "
         "been migrated to "
-        "tf.compat.v1.distribute.experimental.ParameterServerStrategy (multi "
-        "machine) and tf.distribute.experimental.CentralStorageStrategy (one "
-        "machine). Note the changes in constructors. " +
-        distribute_strategy_api_changes)
-
-    keras_experimental_export_comment = (
-        ast_edits.WARNING,
-        "tf.keras.experimental.export_saved_model and "
-        "tf.keras.experimental.load_from_saved_model have been deprecated."
-        "Please use model.save(path, save_format='tf') "
-        "(or alternatively tf.keras.models.save_model), and "
-        "tf.keras.models.load_model(path) instead.")
-
-    saved_model_load_warning = (
-        ast_edits.WARNING,
-        "tf.saved_model.load works differently in 2.0 compared to 1.0. See "
-        "migration information in the documentation of "
-        "tf.compat.v1.saved_model.load."
-        "\nThe calls have been converted to compat.v1.")
+        "tf.distribute.experimental.ParameterServerStrategy (multi machine) "
+        " and tf.distribute.experimental.CentralStorageStrategy (one machine). "
+        "Note the changes in constructors. " + distribute_strategy_api_changes)
 
     # Function warnings. <function name> placeholder inside warnings will be
     # replaced by function name.
@@ -970,10 +918,6 @@ class TFAPIChangeSpec(ast_edits.NoUpdateSpec):
             contrib_estimator_head_comment,
         "tf.contrib.estimator.regression_head":
             contrib_estimator_head_comment,
-        "tf.contrib.saved_model.load_keras_model":
-            keras_experimental_export_comment,
-        "tf.contrib.saved_model.save_keras_model":
-            keras_experimental_export_comment,
         "tf.contrib.summary.all_summary_ops":
             contrib_summary_comment,
         "tf.contrib.summary.audio":
@@ -1062,10 +1006,6 @@ class TFAPIChangeSpec(ast_edits.NoUpdateSpec):
              "checkpoints (format used by `keras_model.save_weights` and "
              "`keras_model.load_weights`) by default in 2.0. To continue "
              "saving name-based checkpoints, set `checkpoint_format='saver'`."),
-        "tf.keras.experimental.export_saved_model":
-            keras_experimental_export_comment,
-        "tf.keras.experimental.load_from_saved_model":
-            keras_experimental_export_comment,
         "tf.keras.initializers.Zeros":
             initializers_no_dtype_comment,
         "tf.keras.initializers.zeros":
@@ -1267,10 +1207,7 @@ class TFAPIChangeSpec(ast_edits.NoUpdateSpec):
         "tf.summary.scalar": summary_api_comment,
         "tf.summary.tensor_summary": summary_api_comment,
         "tf.summary.text": summary_api_comment,
-        "tf.saved_model.load": saved_model_load_warning,
-        "tf.saved_model.loader.load": saved_model_load_warning,
     }
-    all_renames_v2.add_contrib_direct_import_support(self.function_warnings)
 
     for symbol, replacement in all_renames_v2.addons_symbol_mappings.items():
       warning = (
@@ -1284,72 +1221,69 @@ class TFAPIChangeSpec(ast_edits.NoUpdateSpec):
     # Warnings that are emitted only if a specific arg is found.
     self.function_arg_warnings = {
         "tf.nn.conv1d": {
-            ("use_cudnn_on_gpu", 4):
-                (ast_edits.WARNING,
-                 "use_cudnn_on_gpu has been removed, behavior is now equivalent"
-                 "to setting it to True."),
+            ("use_cudnn_on_gpu", 4): (
+                ast_edits.WARNING,
+                "use_cudnn_on_gpu has been removed, behavior is now equivalent"
+                "to setting it to True."),
         },
         "tf.nn.conv2d": {
-            ("use_cudnn_on_gpu", 4):
-                (ast_edits.WARNING,
-                 "use_cudnn_on_gpu has been removed, behavior is now equivalent"
-                 "to setting it to True."),
+            ("use_cudnn_on_gpu", 4): (
+                ast_edits.WARNING,
+                "use_cudnn_on_gpu has been removed, behavior is now equivalent"
+                "to setting it to True."),
         },
         "tf.nn.conv2d_backprop_filter": {
-            ("use_cudnn_on_gpu", 5):
-                (ast_edits.WARNING,
-                 "use_cudnn_on_gpu has been removed, behavior is now equivalent"
-                 "to setting it to True."),
+            ("use_cudnn_on_gpu", 5): (
+                ast_edits.WARNING,
+                "use_cudnn_on_gpu has been removed, behavior is now equivalent"
+                "to setting it to True."),
         },
         "tf.nn.conv2d_backprop_input": {
-            ("use_cudnn_on_gpu", 5):
-                (ast_edits.WARNING,
-                 "use_cudnn_on_gpu has been removed, behavior is now equivalent"
-                 "to setting it to True."),
+            ("use_cudnn_on_gpu", 5): (
+                ast_edits.WARNING,
+                "use_cudnn_on_gpu has been removed, behavior is now equivalent"
+                "to setting it to True."),
         },
         "tf.gradients": {
-            ("colocate_gradients_with_ops", 4):
-                (ast_edits.INFO, "tf.gradients no longer takes "
-                 "'colocate_gradients_with_ops' argument, it behaves as if it "
-                 "was set to True."),
-        },
-        "tf.hessians": {
-            ("colocate_gradients_with_ops", 3):
-                (ast_edits.INFO, "tf.hessians no longer takes "
-                 "'colocate_gradients_with_ops' argument, it behaves as if it "
-                 "was set to True."),
+            ("colocate_gradients_with_ops", 4): (
+                ast_edits.INFO,
+                "tf.gradients no longer takes "
+                "'colocate_gradients_with_ops' argument, it behaves as if it "
+                "was set to True."),
         },
         "*.minimize": {
-            ("colocate_gradients_with_ops", 5):
-                (ast_edits.INFO, "Optimizer.minimize no longer takes "
-                 "'colocate_gradients_with_ops' argument, it behaves as if it "
-                 "was set to True."),
+            ("colocate_gradients_with_ops", 5): (
+                ast_edits.INFO,
+                "Optimizer.minimize no longer takes "
+                "'colocate_gradients_with_ops' argument, it behaves as if it "
+                "was set to True."),
         },
         "*.compute_gradients": {
-            ("colocate_gradients_with_ops", 4):
-                (ast_edits.INFO, "Optimizer.compute_gradients no "
-                 "longer takes 'colocate_gradients_with_ops' argument, it "
-                 "behaves as if it was set to True."),
+            ("colocate_gradients_with_ops", 4): (
+                ast_edits.INFO,
+                "Optimizer.compute_gradients no "
+                "longer takes 'colocate_gradients_with_ops' argument, it "
+                "behaves as if it was set to True."),
         },
         "tf.cond": {
-            ("strict", 3):
-                (ast_edits.WARNING,
-                 "tf.cond no longer takes 'strict' argument, it behaves as "
-                 "if was set to True.")
+            ("strict", 3): (
+                ast_edits.WARNING,
+                "tf.cond no longer takes 'strict' argument, it behaves as "
+                "if was set to True.")
         },
         "tf.contrib.summary.audio": {
             ("family", 4): contrib_summary_family_arg_comment,
         },
         "tf.contrib.summary.create_file_writer": {
-            ("name", 4):
-                (ast_edits.WARNING,
-                 "tf.contrib.summary.create_file_writer() no longer supports "
-                 "implicit writer re-use based on shared logdirs or resource "
-                 "names; this call site passed a 'name' argument that has been "
-                 "removed. The new tf.compat.v2.summary.create_file_writer() "
-                 "replacement has a 'name' parameter but the semantics are "
-                 "the usual ones to name the op itself and do not control "
-                 "writer re-use; writers must be manually re-used if desired.")
+            ("name", 4): (
+                ast_edits.WARNING,
+                "tf.contrib.summary.create_file_writer() no longer supports "
+                "implicit writer re-use based on shared logdirs or resource "
+                "names; this call site passed a 'name' argument that has been "
+                "removed. The new tf.compat.v2.summary.create_file_writer() "
+                "replacement has a 'name' parameter but the semantics are "
+                "the usual ones to name the op itself and do not control "
+                "writer re-use; writers must be manually re-used if desired.")
         },
         "tf.contrib.summary.generic": {
             ("name", 0): (
@@ -1379,49 +1313,47 @@ class TFAPIChangeSpec(ast_edits.NoUpdateSpec):
             ("family", 2): contrib_summary_family_arg_comment,
         },
         "tf.image.resize": {
-            ("align_corners", 3):
-                (ast_edits.WARNING,
-                 "align_corners is not supported by tf.image.resize, the new "
-                 "default transformation is close to what v1 provided. If you "
-                 "require exactly the same transformation as before, use "
-                 "compat.v1.image.resize."),
+            ("align_corners",
+             3): (ast_edits.WARNING,
+                  "align_corners is not supported by tf.image.resize, the new "
+                  "default transformation is close to what v1 provided. If you "
+                  "require exactly the same transformation as before, use "
+                  "compat.v1.image.resize."),
         },
         "tf.image.resize_bilinear": {
-            ("align_corners", 2):
-                (ast_edits.WARNING,
-                 "align_corners is not supported by tf.image.resize, the new "
-                 "default transformation is close to what v1 provided. If you "
-                 "require exactly the same transformation as before, use "
-                 "compat.v1.image.resize_bilinear."),
+            ("align_corners",
+             2): (ast_edits.WARNING,
+                  "align_corners is not supported by tf.image.resize, the new "
+                  "default transformation is close to what v1 provided. If you "
+                  "require exactly the same transformation as before, use "
+                  "compat.v1.image.resize_bilinear."),
         },
         "tf.image.resize_area": {
-            ("align_corners", 2):
-                (ast_edits.WARNING,
-                 "align_corners is not supported by tf.image.resize, the new "
-                 "default transformation is close to what v1 provided. If you "
-                 "require exactly the same transformation as before, use "
-                 "compat.v1.image.resize_area."),
+            ("align_corners",
+             2): (ast_edits.WARNING,
+                  "align_corners is not supported by tf.image.resize, the new "
+                  "default transformation is close to what v1 provided. If you "
+                  "require exactly the same transformation as before, use "
+                  "compat.v1.image.resize_area."),
         },
         "tf.image.resize_bicubic": {
-            ("align_corners", 2):
-                (ast_edits.WARNING,
-                 "align_corners is not supported by tf.image.resize, the new "
-                 "default transformation is close to what v1 provided. If you "
-                 "require exactly the same transformation as before, use "
-                 "compat.v1.image.resize_bicubic."),
+            ("align_corners",
+             2): (ast_edits.WARNING,
+                  "align_corners is not supported by tf.image.resize, the new "
+                  "default transformation is close to what v1 provided. If you "
+                  "require exactly the same transformation as before, use "
+                  "compat.v1.image.resize_bicubic."),
         },
         "tf.image.resize_nearest_neighbor": {
-            ("align_corners", 2):
-                (ast_edits.WARNING,
-                 "align_corners is not supported by tf.image.resize, the new "
-                 "default transformation is close to what v1 provided. If you "
-                 "require exactly the same transformation as before, use "
-                 "compat.v1.image.resize_nearest_neighbor."),
+            ("align_corners",
+             2): (ast_edits.WARNING,
+                  "align_corners is not supported by tf.image.resize, the new "
+                  "default transformation is close to what v1 provided. If you "
+                  "require exactly the same transformation as before, use "
+                  "compat.v1.image.resize_nearest_neighbor."),
         },
     }
-    all_renames_v2.add_contrib_direct_import_support(self.function_arg_warnings)
 
-    # pylint: disable=line-too-long
     # Specially handled functions
     # Each transformer is a callable which will be called with the arguments
     #   transformer(parent, node, full_name, name, logs)
@@ -1437,9 +1369,6 @@ class TFAPIChangeSpec(ast_edits.NoUpdateSpec):
     #   may get messy)
     # - a replacement for node, if the whole call node was replaced. The caller
     #   will take care of changing parent.
-    # After modifying this dict, run the following to update reorders_v2.py:
-    # bazel run tensorflow/tools/compatibility/update:generate_v2_reorders_map
-    # pylint: enable=line-too-long
     canned_estimator_msg_optimizer = (
         "tf.keras.optimizers.* only, so the call was converted to compat.v1. "
         "Please note that tf.train.Optimizers have one-to-one correspondents "
@@ -1643,25 +1572,13 @@ class TFAPIChangeSpec(ast_edits.NoUpdateSpec):
             arg_name="save_format",
             arg_value_ast=ast.Str("h5")),
     }
-    all_renames_v2.add_contrib_direct_import_support(self.function_transformers)
 
     self.module_deprecations = module_deprecations_v2.MODULE_DEPRECATIONS
 
-  def preprocess(self, root_node, after_compat_v1_upgrade=False):
+  def preprocess(self, root_node):
     visitor = ast_edits.PastaAnalyzeVisitor(TFAPIImportAnalysisSpec())
     visitor.visit(root_node)
     detections = set(visitor.results)
-
-    # Upgrade explicit compat v1 imports if `upgrade_compat_v1_import` is
-    # enabled. Then preprocess the updated root node.
-    # We only do this upgrading once, because some forms of the import may
-    # still cause errors but aren't trivially upgradeable, and we don't want
-    # to enter an infinite loop. E.g. `from tensorflow.compat import v1, v2`.
-    if (compat_v1_import in detections and self.upgrade_compat_v1_import and
-        not after_compat_v1_upgrade):
-      CompatV1ImportReplacer().visit(root_node)
-      return self.preprocess(root_node, after_compat_v1_upgrade=True)
-
     # If we have detected the presence of imports of specific TF versions,
     # We want to modify the update spec to check only module deprecations
     # and skip all other conversions.
@@ -1675,11 +1592,10 @@ class TFAPIChangeSpec(ast_edits.NoUpdateSpec):
       self.module_deprecations = module_deprecations_v2.MODULE_DEPRECATIONS
       self.function_transformers = {}
       self.import_renames = {}
-    return root_node, visitor.log, visitor.warnings_and_errors
+    return visitor.log, visitor.warnings_and_errors
 
   def clear_preprocessing(self):
-    self.__init__(import_rename=self.import_rename,
-                  upgrade_compat_v1_import=self.upgrade_compat_v1_import)
+    self.__init__()
 
 
 def _is_ast_str(node):
@@ -1852,10 +1768,7 @@ def _dropout_transformer(parent, node, full_name, name, logs):
                  "automatic fix was disabled. tf.nn.dropout has changed "
                  "the semantics of the second argument."))
   else:
-    rate_arg = ast.keyword(arg="rate", value=node.args[1])
-    _replace_keep_prob_node(rate_arg, rate_arg.value)
-    node.keywords.append(rate_arg)
-    del node.args[1]
+    _replace_keep_prob_node(node, node.args[1])
     logs.append((ast_edits.INFO, node.lineno, node.col_offset,
                  "Changing keep_prob arg of tf.nn.dropout to rate, and "
                  "recomputing value.\n"))
@@ -2042,7 +1955,7 @@ def _pool_seed_transformer(parent, node, full_name, name, logs):
 def _extract_glimpse_transformer(parent, node, full_name, name, logs):
 
   def _replace_uniform_noise_node(parent, old_value):
-    """Replaces old_value with 'uniform' or 'gaussian'."""
+    """Replaces old_value with 'uniform' or 'guassian'."""
     uniform = ast.Str(s="uniform")
     gaussian = ast.Str(s="gaussian")
     new_value = ast.IfExp(body=uniform, test=old_value, orelse=gaussian)
@@ -2085,8 +1998,8 @@ def _add_summary_step_transformer(parent, node, full_name, name, logs):
     if keyword_arg.arg == "step":
       return node
   default_value = "tf.compat.v1.train.get_or_create_global_step()"
-  ast_value = ast.parse(default_value).body[0].value
-  del ast_value.lineno  # hack to prevent spurious reordering of call args
+  # Parse with pasta instead of ast to avoid emitting a spurious trailing \n.
+  ast_value = pasta.parse(default_value)
   node.keywords.append(ast.keyword(arg="step", value=ast_value))
   logs.append((
       ast_edits.WARNING, node.lineno, node.col_offset,

@@ -16,24 +16,37 @@ limitations under the License.
 #ifndef TENSORFLOW_LITE_DELEGATES_GPU_CL_GPU_API_DELEGATE_H_
 #define TENSORFLOW_LITE_DELEGATES_GPU_CL_GPU_API_DELEGATE_H_
 
-#define GL_NO_PROTOTYPES
-#define EGL_NO_PROTOTYPES
-#include <EGL/egl.h>
-#include <GLES3/gl31.h>
-#undef GL_NO_PROTOTYPES
-#undef EGL_NO_PROTOTYPES
-
 #include <stdint.h>
 
-#include "tensorflow/lite/core/c/common.h"
-#include "tensorflow/lite/delegates/gpu/delegate.h"
+#include <EGL/egl.h>
+#include <GLES3/gl31.h>
+#include "tensorflow/lite/c/c_api_internal.h"
+
+#ifdef SWIG
+#define TFL_CAPI_EXPORT
+#else
+#if defined(_WIN32)
+#ifdef TFL_COMPILE_LIBRARY
+#define TFL_CAPI_EXPORT __declspec(dllexport)
+#else
+#define TFL_CAPI_EXPORT __declspec(dllimport)
+#endif  // TFL_COMPILE_LIBRARY
+#else
+#define TFL_CAPI_EXPORT __attribute__((visibility("default")))
+#endif  // _WIN32
+#endif  // SWIG
 
 #ifdef __cplusplus
 extern "C" {
 #endif  // __cplusplus
 
+enum TfLiteGpuInferencePriority {
+  TFLITE_GPU_INFERENCE_PRIORITY_MAX_PRECISION = 0,
+  TFLITE_GPU_INFERENCE_PRIORITY_MIN_LATENCY = 1,
+};
+
 // Shader compilation options.
-typedef struct {
+struct TFL_CAPI_EXPORT TfLiteGpuCompileOptions_New {
   // When set to zero, computations are carried out in 32-bit floating point.
   // Otherwise, the GPU may quantify tensors, downcast values, process in FP16
   // (recommended).
@@ -41,9 +54,9 @@ typedef struct {
 
   // Priority is defined in TfLiteGpuInferencePriority.
   int32_t inference_priority;
-} TfLiteGpuCompileOptions_New;
+};
 
-typedef struct {
+struct TFL_CAPI_EXPORT TfLiteGpuDelegateOptions_New {
   TfLiteGpuCompileOptions_New compile_options;
 
   // [Optional]
@@ -59,7 +72,7 @@ typedef struct {
   // incompatible when GPU driver is updated.
   const uint8_t* serialized_binary_cache_data;
   size_t serialized_binary_cache_size;
-} TfLiteGpuDelegateOptions_New;
+};
 
 // Creates a new delegate instance that need to be destroyed with
 // TfLiteGpuDelegateDelete_New when delegate is no longer used by TFLite.
@@ -67,18 +80,18 @@ typedef struct {
 // .compile_options = {
 //   .precision_loss_allowed = false,
 // }
-// .egl_display = EGL_NO_DISPLAY;
-// .egl_context = EGL_NO_CONTEXT;
+// .egl_display = eglGetCurrentDisplay(),
+// .egl_context = eglGetCurrentContext();
 TFL_CAPI_EXPORT TfLiteDelegate* TfLiteGpuDelegateCreate_New(
     const TfLiteGpuDelegateOptions_New* options);
 
 // Destroys a delegate created with `TfLiteGpuDelegateCreate_New` call.
 TFL_CAPI_EXPORT void TfLiteGpuDelegateDelete_New(TfLiteDelegate* delegate);
 
-typedef enum {
+enum TfLiteGpuDataLayout {
   TFLITE_GPU_DATA_LAYOUT_BHWC = 0,
   TFLITE_GPU_DATA_LAYOUT_DHWC4 = 1,
-} TfLiteGpuDataLayout;
+};
 
 // Binds GL shader storage object to an input or an output tensor in the
 // initialized delegate. Bound buffer should have sufficient storage to

@@ -13,6 +13,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include "tensorflow/lite/delegates/gpu/cl/kernels/padding.h"
+
 #include <vector>
 
 #include <gmock/gmock.h>
@@ -20,7 +22,9 @@ limitations under the License.
 #include "tensorflow/lite/delegates/gpu/cl/kernels/cl_test.h"
 #include "tensorflow/lite/delegates/gpu/common/operations.h"
 #include "tensorflow/lite/delegates/gpu/common/status.h"
-#include "tensorflow/lite/delegates/gpu/common/tasks/padding_test_util.h"
+
+using ::testing::FloatNear;
+using ::testing::Pointwise;
 
 namespace tflite {
 namespace gpu {
@@ -28,58 +32,202 @@ namespace cl {
 namespace {
 
 TEST_F(OpenCLOperationTest, PaddingAppendWidth) {
-  auto status = PaddingAppendWidthTest(&exec_env_);
-  ASSERT_TRUE(status.ok()) << status.message();
-}
+  TensorFloat32 src_tensor;
+  src_tensor.shape = BHWC(1, 2, 1, 2);
+  src_tensor.data = {0.0f, 1.0f, 2.0f, 3.0f};
 
-TEST_F(OpenCLOperationTest, PaddingAppendWidthConstValues) {
-  auto status = PaddingAppendWidthConstValuesTest(&exec_env_);
-  ASSERT_TRUE(status.ok()) << status.message();
+  PadAttributes attr;
+  attr.prepended = HWC(0, 0, 0);
+  attr.appended = HWC(0, 1, 0);
+
+  for (auto storage : env_.GetSupportedStorages()) {
+    for (auto precision : env_.GetSupportedPrecisions()) {
+      const float eps = precision == CalculationsPrecision::F32 ? 1e-6f : 1e-3f;
+      OperationDef op_def;
+      op_def.precision = precision;
+      auto data_type = DeduceDataTypeFromPrecision(precision);
+      op_def.src_tensors.push_back({data_type, storage});
+      op_def.dst_tensors.push_back({data_type, storage});
+      TensorFloat32 dst_tensor;
+      Padding operation = CreatePadding(op_def, attr);
+      ASSERT_OK(ExecuteGPUOperation(src_tensor, creation_context_, &operation,
+                                    BHWC(1, 2, 2, 2), &dst_tensor));
+      EXPECT_THAT(dst_tensor.data,
+                  Pointwise(FloatNear(eps),
+                            {0.0f, 1.0f, 0.0f, 0.0f, 2.0f, 3.0f, 0.0f, 0.0f}));
+    }
+  }
 }
 
 TEST_F(OpenCLOperationTest, PaddingPrependWidth) {
-  auto status = PaddingPrependWidthTest(&exec_env_);
-  ASSERT_TRUE(status.ok()) << status.message();
+  TensorFloat32 src_tensor;
+  src_tensor.shape = BHWC(1, 2, 1, 2);
+  src_tensor.data = {0.0f, 1.0f, 2.0f, 3.0f};
+
+  PadAttributes attr;
+  attr.prepended = HWC(0, 1, 0);
+  attr.appended = HWC(0, 0, 0);
+
+  for (auto storage : env_.GetSupportedStorages()) {
+    for (auto precision : env_.GetSupportedPrecisions()) {
+      const float eps = precision == CalculationsPrecision::F32 ? 1e-6f : 1e-3f;
+      OperationDef op_def;
+      op_def.precision = precision;
+      auto data_type = DeduceDataTypeFromPrecision(precision);
+      op_def.src_tensors.push_back({data_type, storage});
+      op_def.dst_tensors.push_back({data_type, storage});
+      TensorFloat32 dst_tensor;
+      Padding operation = CreatePadding(op_def, attr);
+      ASSERT_OK(ExecuteGPUOperation(src_tensor, creation_context_, &operation,
+                                    BHWC(1, 2, 2, 2), &dst_tensor));
+      EXPECT_THAT(dst_tensor.data,
+                  Pointwise(FloatNear(eps),
+                            {0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 2.0f, 3.0f}));
+    }
+  }
 }
 
 TEST_F(OpenCLOperationTest, PaddingAppendHeight) {
-  auto status = PaddingAppendHeightTest(&exec_env_);
-  ASSERT_TRUE(status.ok()) << status.message();
+  TensorFloat32 src_tensor;
+  src_tensor.shape = BHWC(1, 2, 1, 2);
+  src_tensor.data = {0.0f, 1.0f, 2.0f, 3.0f};
+
+  PadAttributes attr;
+  attr.prepended = HWC(0, 0, 0);
+  attr.appended = HWC(1, 0, 0);
+
+  for (auto storage : env_.GetSupportedStorages()) {
+    for (auto precision : env_.GetSupportedPrecisions()) {
+      const float eps = precision == CalculationsPrecision::F32 ? 1e-6f : 1e-3f;
+      OperationDef op_def;
+      op_def.precision = precision;
+      auto data_type = DeduceDataTypeFromPrecision(precision);
+      op_def.src_tensors.push_back({data_type, storage});
+      op_def.dst_tensors.push_back({data_type, storage});
+      TensorFloat32 dst_tensor;
+      Padding operation = CreatePadding(op_def, attr);
+      ASSERT_OK(ExecuteGPUOperation(src_tensor, creation_context_, &operation,
+                                    BHWC(1, 3, 1, 2), &dst_tensor));
+      EXPECT_THAT(
+          dst_tensor.data,
+          Pointwise(FloatNear(eps), {0.0f, 1.0f, 2.0f, 3.0f, 0.0f, 0.0f}));
+    }
+  }
 }
 
 TEST_F(OpenCLOperationTest, PaddingPrependHeight) {
-  auto status = PaddingPrependHeightTest(&exec_env_);
-  ASSERT_TRUE(status.ok()) << status.message();
+  TensorFloat32 src_tensor;
+  src_tensor.shape = BHWC(1, 2, 1, 2);
+  src_tensor.data = {0.0f, 1.0f, 2.0f, 3.0f};
+
+  PadAttributes attr;
+  attr.prepended = HWC(1, 0, 0);
+  attr.appended = HWC(0, 0, 0);
+
+  for (auto storage : env_.GetSupportedStorages()) {
+    for (auto precision : env_.GetSupportedPrecisions()) {
+      const float eps = precision == CalculationsPrecision::F32 ? 1e-6f : 1e-3f;
+      OperationDef op_def;
+      op_def.precision = precision;
+      auto data_type = DeduceDataTypeFromPrecision(precision);
+      op_def.src_tensors.push_back({data_type, storage});
+      op_def.dst_tensors.push_back({data_type, storage});
+      TensorFloat32 dst_tensor;
+      Padding operation = CreatePadding(op_def, attr);
+      ASSERT_OK(ExecuteGPUOperation(src_tensor, creation_context_, &operation,
+                                    BHWC(1, 3, 1, 2), &dst_tensor));
+      EXPECT_THAT(
+          dst_tensor.data,
+          Pointwise(FloatNear(eps), {0.0f, 0.0f, 0.0f, 1.0f, 2.0f, 3.0f}));
+    }
+  }
 }
 
 TEST_F(OpenCLOperationTest, PaddingAppendChannels) {
-  auto status = PaddingAppendChannelsTest(&exec_env_);
-  ASSERT_TRUE(status.ok()) << status.message();
+  TensorFloat32 src_tensor;
+  src_tensor.shape = BHWC(1, 2, 1, 2);
+  src_tensor.data = {0.0f, 1.0f, 2.0f, 3.0f};
+
+  PadAttributes attr;
+  attr.prepended = HWC(0, 0, 0);
+  attr.appended = HWC(0, 0, 1);
+
+  for (auto storage : env_.GetSupportedStorages()) {
+    for (auto precision : env_.GetSupportedPrecisions()) {
+      const float eps = precision == CalculationsPrecision::F32 ? 1e-6f : 1e-3f;
+      OperationDef op_def;
+      op_def.precision = precision;
+      auto data_type = DeduceDataTypeFromPrecision(precision);
+      op_def.src_tensors.push_back({data_type, storage});
+      op_def.dst_tensors.push_back({data_type, storage});
+      TensorFloat32 dst_tensor;
+      Padding operation = CreatePadding(op_def, attr);
+      ASSERT_OK(ExecuteGPUOperation(src_tensor, creation_context_, &operation,
+                                    BHWC(1, 2, 1, 3), &dst_tensor));
+      EXPECT_THAT(
+          dst_tensor.data,
+          Pointwise(FloatNear(eps), {0.0f, 1.0f, 0.0f, 2.0f, 3.0f, 0.0f}));
+    }
+  }
 }
 
 TEST_F(OpenCLOperationTest, PaddingPrependChannels) {
-  auto status = PaddingPrependChannelsTest(&exec_env_);
-  ASSERT_TRUE(status.ok()) << status.message();
-}
+  TensorFloat32 src_tensor;
+  src_tensor.shape = BHWC(1, 2, 1, 2);
+  src_tensor.data = {0.0f, 1.0f, 2.0f, 3.0f};
 
-TEST_F(OpenCLOperationTest, PaddingPrependChannelsX4) {
-  auto status = PaddingPrependChannelsX4Test(&exec_env_);
-  ASSERT_TRUE(status.ok()) << status.message();
+  PadAttributes attr;
+  attr.prepended = HWC(0, 0, 1);
+  attr.appended = HWC(0, 0, 0);
+
+  for (auto storage : env_.GetSupportedStorages()) {
+    for (auto precision : env_.GetSupportedPrecisions()) {
+      const float eps = precision == CalculationsPrecision::F32 ? 1e-6f : 1e-3f;
+      OperationDef op_def;
+      op_def.precision = precision;
+      auto data_type = DeduceDataTypeFromPrecision(precision);
+      op_def.src_tensors.push_back({data_type, storage});
+      op_def.dst_tensors.push_back({data_type, storage});
+      TensorFloat32 dst_tensor;
+      Padding operation = CreatePadding(op_def, attr);
+      ASSERT_OK(ExecuteGPUOperation(src_tensor, creation_context_, &operation,
+                                    BHWC(1, 2, 1, 3), &dst_tensor));
+      EXPECT_THAT(
+          dst_tensor.data,
+          Pointwise(FloatNear(eps), {0.0f, 0.0f, 1.0f, 0.0f, 2.0f, 3.0f}));
+    }
+  }
 }
 
 TEST_F(OpenCLOperationTest, PaddingComplex) {
-  auto status = PaddingComplexTest(&exec_env_);
-  ASSERT_TRUE(status.ok()) << status.message();
-}
+  TensorFloat32 src_tensor;
+  src_tensor.shape = BHWC(1, 2, 1, 2);
+  src_tensor.data = {0.0f, 1.0f, 2.0f, 3.0f};
 
-TEST_F(OpenCLOperationTest, PaddingReflectWidth) {
-  auto status = PaddingReflectWidthTest(&exec_env_);
-  ASSERT_TRUE(status.ok()) << status.message();
-}
+  PadAttributes attr;
+  attr.prepended = HWC(0, 1, 1);
+  attr.appended = HWC(1, 1, 0);
 
-TEST_F(OpenCLOperationTest, PaddingReflectChannels) {
-  auto status = PaddingReflectChannelsTest(&exec_env_);
-  ASSERT_TRUE(status.ok()) << status.message();
+  for (auto storage : env_.GetSupportedStorages()) {
+    for (auto precision : env_.GetSupportedPrecisions()) {
+      const float eps = precision == CalculationsPrecision::F32 ? 1e-6f : 1e-3f;
+      OperationDef op_def;
+      op_def.precision = precision;
+      auto data_type = DeduceDataTypeFromPrecision(precision);
+      op_def.src_tensors.push_back({data_type, storage});
+      op_def.dst_tensors.push_back({data_type, storage});
+      TensorFloat32 dst_tensor;
+      Padding operation = CreatePadding(op_def, attr);
+      ASSERT_OK(ExecuteGPUOperation(src_tensor, creation_context_, &operation,
+                                    BHWC(1, 3, 3, 3), &dst_tensor));
+      EXPECT_THAT(
+          dst_tensor.data,
+          Pointwise(FloatNear(eps),
+                    {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f,
+                     0.0f, 0.0f, 0.0f, 0.0f, 2.0f, 3.0f, 0.0f, 0.0f, 0.0f,
+                     0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}));
+    }
+  }
 }
 
 }  // namespace

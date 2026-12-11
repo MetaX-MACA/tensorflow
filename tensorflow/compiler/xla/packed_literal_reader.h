@@ -22,7 +22,8 @@ limitations under the License.
 #include "tensorflow/compiler/xla/statusor.h"
 #include "tensorflow/compiler/xla/types.h"
 #include "tensorflow/compiler/xla/xla_data.pb.h"
-#include "tensorflow/tsl/platform/env.h"
+#include "tensorflow/core/platform/env.h"
+#include "tensorflow/core/platform/macros.h"
 
 namespace xla {
 
@@ -32,7 +33,7 @@ class PackedLiteralReader {
  public:
   // Ownership of file is passed to this instance -- this instance takes
   // responsibility for closing it.
-  explicit PackedLiteralReader(tsl::RandomAccessFile* file);
+  explicit PackedLiteralReader(tensorflow::RandomAccessFile* file);
   ~PackedLiteralReader();
 
   // Yields the next packed literal with shape "shape" as read from the
@@ -47,11 +48,10 @@ class PackedLiteralReader {
   bool IsExhausted() const;
 
  private:
-  tsl::RandomAccessFile* file_;  // We own and close in our destructor
-  uint64_t offset_;              // Next file offset to read from
+  tensorflow::RandomAccessFile* file_;  // We own and close in our destructor
+  uint64 offset_;                       // Next file offset to read from
 
-  PackedLiteralReader(const PackedLiteralReader&) = delete;
-  PackedLiteralReader& operator=(const PackedLiteralReader&) = delete;
+  TF_DISALLOW_COPY_AND_ASSIGN(PackedLiteralReader);
 };
 
 }  // namespace xla

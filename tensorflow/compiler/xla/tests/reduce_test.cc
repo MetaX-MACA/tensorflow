@@ -26,12 +26,9 @@ limitations under the License.
 //    <possible subsets of dimensions in chosen rank>
 
 #include <stdlib.h>
-
 #include <algorithm>
 #include <cmath>
-#include <functional>
 #include <memory>
-#include <random>
 #include <string>
 #include <utility>
 #include <vector>
@@ -59,8 +56,9 @@ limitations under the License.
 #include "tensorflow/compiler/xla/tests/test_macros.h"
 #include "tensorflow/compiler/xla/util.h"
 #include "tensorflow/compiler/xla/xla_data.pb.h"
-#include "tensorflow/tsl/lib/core/status_test_util.h"
-#include "tensorflow/tsl/platform/test.h"
+#include "tensorflow/core/lib/core/status_test_util.h"
+#include "tensorflow/core/platform/test.h"
+#include "tensorflow/core/platform/types.h"
 
 namespace xla {
 namespace {
@@ -92,28 +90,29 @@ class ReduceTest : public ClientLibraryTestBase {
   }
 
   // Runs an R1 => R0 reduction test with the given number of elements.
-  void RunR1ToR0Test(int64_t element_count) {
+  void RunR1ToR0Test(int64 element_count) {
     XlaBuilder builder(TestName());
     XlaComputation add_f32 = CreateScalarAddComputation(F32, &builder);
     const Shape input_shape = ShapeUtil::MakeShape(F32, {element_count});
     auto input = Parameter(&builder, 0, input_shape, "input");
     auto zero = ConstantR0<float>(&builder, 0.0);
     Reduce(input, zero, add_f32, /*dimensions_to_reduce=*/{0});
-    std::minstd_rand rng(seed_);
 
     std::vector<float> input_data(element_count);
-    for (int64_t i = 0; i < element_count; ++i) {
-      input_data[i] = rng() % 3;
-      if (rng() % 2 == 0) {
+    for (int64 i = 0; i < element_count; ++i) {
+      input_data[i] = rand_r(&seed_) % 3;
+      if (rand_r(&seed_) % 2 == 0) {
         input_data[i] *= -1;
       }
     }
-    Literal input_literal =
-        LiteralUtil::CreateR1(absl::MakeConstSpan(input_data));
+    Literal input_literal = LiteralUtil::CreateR1(AsSlice(input_data));
     std::unique_ptr<GlobalData> input_global_data =
-        client_->TransferToServer(input_literal).value();
+        client_->TransferToServer(input_literal).ConsumeValueOrDie();
 
-    float expected = absl::c_accumulate(input_data, 0.0f);
+    float expected = 0.0;
+    for (float item : input_data) {
+      expected += item;
+    }
     ComputeAndCompareR0<float>(&builder, expected, {input_global_data.get()},
                                ErrorSpec(0.001));
   }
@@ -139,7 +138,7 @@ class ReduceTest : public ClientLibraryTestBase {
 
     Literal input_literal = LiteralUtil::CreateR1(input_data);
     std::unique_ptr<GlobalData> input_global_data =
-        client_->TransferToServer(input_literal).value();
+        client_->TransferToServer(input_literal).ConsumeValueOrDie();
 
     bool expected = and_reduce;
     for (bool item : input_data) {
@@ -155,13 +154,13 @@ class ReduceTest : public ClientLibraryTestBase {
   // Reduce predicate tensor with dimension rows * cols to dimension cols, to
   // test the implementation of atomic operations on misaligned small data
   // types.
-  template <int64_t cols>
-  void RunR2ToR1PredTest(bool and_reduce, int64_t rows, int64_t minor = 1,
-                         int64_t major = 0) {
+  template <int64 cols>
+  void RunR2ToR1PredTest(bool and_reduce, int64 rows, int64 minor = 1,
+                         int64 major = 0) {
     XlaBuilder builder(TestName());
     const Shape input_shape = ShapeUtil::MakeShape(U8, {rows, cols});
     auto input = Parameter(&builder, 0, input_shape, "input");
-    auto input_pred = Eq(input, ConstantR0<uint8_t>(&builder, 1));
+    auto input_pred = Eq(input, ConstantR0<uint8>(&builder, 1));
 
     XlaOp init_value;
     XlaComputation reduce_op;
@@ -176,18 +175,18 @@ class ReduceTest : public ClientLibraryTestBase {
     Reduce(input_pred, init_value, reduce_op,
            /*dimensions_to_reduce=*/{0});
 
-    Array2D<uint8_t> input_data(rows, cols);
+    Array2D<uint8> input_data(rows, cols);
     input_data.FillRandom(0, 1);
     Literal input_literal = LiteralUtil::CreateR2FromArray2D(input_data);
     input_literal =
         input_literal.Relayout(LayoutUtil::MakeLayout({minor, major}));
     std::unique_ptr<GlobalData> input_global_data =
-        client_->TransferToServer(input_literal).value();
+        client_->TransferToServer(input_literal).ConsumeValueOrDie();
 
     std::array<bool, cols> expected;
-    for (int64_t colno = 0; colno < cols; ++colno) {
+    for (int64 colno = 0; colno < cols; ++colno) {
       bool column_sum = and_reduce ? true : false;
-      for (int64_t rowno = 0; rowno < rows; ++rowno) {
+      for (int64 rowno = 0; rowno < rows; ++rowno) {
         if (and_reduce) {
           column_sum = column_sum && input_data(rowno, colno);
         } else {
@@ -201,8 +200,7 @@ class ReduceTest : public ClientLibraryTestBase {
   }
 
   // Runs an R2 => R0 reduction test with the given number of (rows, cols).
-  void RunR2ToR0Test(int64_t rows, int64_t cols, int64_t minor = 1,
-                     int64_t major = 0) {
+  void RunR2ToR0Test(int64 rows, int64 cols, int64 minor = 1, int64 major = 0) {
     XlaBuilder builder(TestName());
     XlaComputation add_f32 = CreateScalarAddComputation(F32, &builder);
     const Shape input_shape = ShapeUtil::MakeShape(F32, {rows, cols});
@@ -216,11 +214,11 @@ class ReduceTest : public ClientLibraryTestBase {
     input_literal =
         input_literal.Relayout(LayoutUtil::MakeLayout({minor, major}));
     std::unique_ptr<GlobalData> input_global_data =
-        client_->TransferToServer(input_literal).value();
+        client_->TransferToServer(input_literal).ConsumeValueOrDie();
 
     float expected = 0.0;
-    for (int64_t rowno = 0; rowno < rows; ++rowno) {
-      for (int64_t colno = 0; colno < cols; ++colno) {
+    for (int64 rowno = 0; rowno < rows; ++rowno) {
+      for (int64 colno = 0; colno < cols; ++colno) {
         expected += input_data(rowno, colno);
       }
     }
@@ -229,8 +227,7 @@ class ReduceTest : public ClientLibraryTestBase {
   }
 
   // Runs an R2 => R1 reduction test with the given number of (rows, cols).
-  void RunR2ToR1Test(int64_t rows, int64_t cols, int64_t minor = 1,
-                     int64_t major = 0) {
+  void RunR2ToR1Test(int64 rows, int64 cols, int64 minor = 1, int64 major = 0) {
     XlaBuilder builder(TestName());
     XlaComputation add_f32 = CreateScalarAddComputation(F32, &builder);
     const Shape input_shape = ShapeUtil::MakeShape(F32, {rows, cols});
@@ -244,13 +241,12 @@ class ReduceTest : public ClientLibraryTestBase {
     input_literal =
         input_literal.Relayout(LayoutUtil::MakeLayout({minor, major}));
     std::unique_ptr<GlobalData> input_global_data =
-        client_->TransferToServer(input_literal).value();
+        client_->TransferToServer(input_literal).ConsumeValueOrDie();
 
     std::vector<float> expected;
-    expected.reserve(cols);
-    for (int64_t colno = 0; colno < cols; ++colno) {
+    for (int64 colno = 0; colno < cols; ++colno) {
       float column_sum = 0;
-      for (int64_t rowno = 0; rowno < rows; ++rowno) {
+      for (int64 rowno = 0; rowno < rows; ++rowno) {
         column_sum += input_data(rowno, colno);
       }
       expected.push_back(column_sum);
@@ -302,14 +298,14 @@ class ReduceTest : public ClientLibraryTestBase {
     input_literal =
         input_literal.Relayout(LayoutUtil::MakeLayout({minor, major}));
     std::unique_ptr<GlobalData> input_global_data =
-        client_->TransferToServer(input_literal).value();
+        client_->TransferToServer(input_literal).ConsumeValueOrDie();
 
     // NativeT can be bool, and std::vector<bool> does not convert to
     // Span.
     std::unique_ptr<NativeT[]> expected(new NativeT[cols]);
-    for (int64_t colno = 0; colno < cols; ++colno) {
+    for (int64 colno = 0; colno < cols; ++colno) {
       NativeT column_result = initial_value;
-      for (int64_t rowno = 0; rowno < rows; ++rowno) {
+      for (int64 rowno = 0; rowno < rows; ++rowno) {
         column_result = reference_reduction_function(column_result,
                                                      input_data(rowno, colno));
       }
@@ -326,12 +322,12 @@ class ReduceTest : public ClientLibraryTestBase {
           reduction_function_generator_for_type,
       const std::function<float(float, float)>&
           reference_reduction_function_for_floats,
-      const std::function<int32_t(int32_t, int32_t)>&
+      const std::function<int32(int32, int32)>&
           reference_reduction_function_for_ints,
-      const std::function<uint32_t(uint32_t, uint32_t)>&
+      const std::function<uint32(uint32, uint32)>&
           reference_reduction_function_for_uints,
-      float floating_point_identity, int32_t signed_int_identity,
-      uint32_t unsigned_int_identity) {
+      float floating_point_identity, int32 signed_int_identity,
+      uint32 unsigned_int_identity) {
     // Float version
     RunVectorizedReduceTestForType<float>(
         [&](XlaBuilder* builder) {
@@ -340,14 +336,14 @@ class ReduceTest : public ClientLibraryTestBase {
         reference_reduction_function_for_floats, floating_point_identity);
 
     // Signed int version
-    RunVectorizedReduceTestForType<int32_t>(
+    RunVectorizedReduceTestForType<int32>(
         [&](XlaBuilder* builder) {
           return reduction_function_generator_for_type(S32, builder);
         },
         reference_reduction_function_for_ints, signed_int_identity);
 
     // Unsigned int version
-    RunVectorizedReduceTestForType<uint32_t>(
+    RunVectorizedReduceTestForType<uint32>(
         [&](XlaBuilder* builder) {
           return reduction_function_generator_for_type(U32, builder);
         },
@@ -356,7 +352,7 @@ class ReduceTest : public ClientLibraryTestBase {
 
   Literal literal_2d_;
   Literal literal_3d_;
-  uint32_t seed_ = 0xdeadbeef;
+  uint32 seed_ = 0xdeadbeef;
 };
 
 XLA_TEST_F(ReduceTest, ReduceR1_0_F32_To_R0) { RunR1ToR0Test(0); }
@@ -440,7 +436,7 @@ XLA_TEST_F(ReduceTest, OrReduceOnesAndZerosR1_10_Pred) {
 }
 
 XLA_TEST_F(ReduceTest, ReduceElementwiseR2_111x50_To_R1) {
-  const int64_t rows = 111, cols = 50;
+  const int64 rows = 111, cols = 50;
 
   XlaBuilder builder(TestName());
   XlaComputation add_f32 = CreateScalarAddComputation(F32, &builder);
@@ -455,13 +451,12 @@ XLA_TEST_F(ReduceTest, ReduceElementwiseR2_111x50_To_R1) {
   Literal input_literal = LiteralUtil::CreateR2FromArray2D(input_data);
   input_literal = input_literal.Relayout(LayoutUtil::MakeLayout({0, 1}));
   std::unique_ptr<GlobalData> input_global_data =
-      client_->TransferToServer(input_literal).value();
+      client_->TransferToServer(input_literal).ConsumeValueOrDie();
 
   std::vector<float> expected;
-  expected.reserve(cols);
-  for (int64_t colno = 0; colno < cols; ++colno) {
+  for (int64 colno = 0; colno < cols; ++colno) {
     float column_sum = 0;
-    for (int64_t rowno = 0; rowno < rows; ++rowno) {
+    for (int64 rowno = 0; rowno < rows; ++rowno) {
       column_sum += std::log(input_data(rowno, colno));
     }
     expected.push_back(column_sum);
@@ -471,7 +466,7 @@ XLA_TEST_F(ReduceTest, ReduceElementwiseR2_111x50_To_R1) {
 }
 
 XLA_TEST_F(ReduceTest, TransposeAndReduceElementwiseR2_111x50_To_R1) {
-  const int64_t rows = 111, cols = 50;
+  const int64 rows = 111, cols = 50;
 
   XlaBuilder builder(TestName());
   XlaComputation add_f32 = CreateScalarAddComputation(F32, &builder);
@@ -487,13 +482,12 @@ XLA_TEST_F(ReduceTest, TransposeAndReduceElementwiseR2_111x50_To_R1) {
   Literal input_literal = LiteralUtil::CreateR2FromArray2D(input_data);
   input_literal = input_literal.Relayout(LayoutUtil::MakeLayout({0, 1}));
   std::unique_ptr<GlobalData> input_global_data =
-      client_->TransferToServer(input_literal).value();
+      client_->TransferToServer(input_literal).ConsumeValueOrDie();
 
   std::vector<float> expected;
-  expected.reserve(cols);
-  for (int64_t colno = 0; colno < cols; ++colno) {
+  for (int64 colno = 0; colno < cols; ++colno) {
     float column_sum = 0;
-    for (int64_t rowno = 0; rowno < rows; ++rowno) {
+    for (int64 rowno = 0; rowno < rows; ++rowno) {
       column_sum += std::log(input_data(rowno, colno));
     }
     expected.push_back(column_sum);
@@ -519,7 +513,7 @@ XLA_TEST_F(ReduceTest, TransposeAndReduceR3_12x111x50_To_R2) {
 }
 
 XLA_TEST_F(ReduceTest, Reshape_111x2x25Reduce_111x50_To_R1) {
-  const int64_t rows = 111, cols = 50;
+  const int64 rows = 111, cols = 50;
 
   XlaBuilder builder(TestName());
   XlaComputation add_f32 = CreateScalarAddComputation(F32, &builder);
@@ -534,14 +528,13 @@ XLA_TEST_F(ReduceTest, Reshape_111x2x25Reduce_111x50_To_R1) {
   input_data.FillRandom(3.14f, 0.04);
   Literal input_literal = LiteralUtil::CreateR3FromArray3D(input_data);
   std::unique_ptr<GlobalData> input_global_data =
-      client_->TransferToServer(input_literal).value();
+      client_->TransferToServer(input_literal).ConsumeValueOrDie();
 
   std::vector<float> expected;
-  expected.reserve(cols);
-  for (int64_t major = 0; major < 2; ++major) {
-    for (int64_t colno = 0; colno < cols / 2; ++colno) {
+  for (int64 major = 0; major < 2; ++major) {
+    for (int64 colno = 0; colno < cols / 2; ++colno) {
       float column_sum = 0;
-      for (int64_t rowno = 0; rowno < rows; ++rowno) {
+      for (int64 rowno = 0; rowno < rows; ++rowno) {
         column_sum += std::tanh(input_data(rowno, major, colno));
       }
       expected.push_back(column_sum);
@@ -552,9 +545,9 @@ XLA_TEST_F(ReduceTest, Reshape_111x2x25Reduce_111x50_To_R1) {
 }
 
 struct BoundsLayout {
-  std::vector<int64_t> bounds;
-  std::vector<int64_t> layout;
-  std::vector<int64_t> reduce_dims;
+  std::vector<int64> bounds;
+  std::vector<int64> layout;
+  std::vector<int64> reduce_dims;
 };
 
 void PrintTo(const BoundsLayout& spec, std::ostream* os) {
@@ -600,7 +593,7 @@ XLA_TEST_F(ReduceTest, MaxReduce2DToR0) {
          ConstantR0<float>(&builder, FLT_MIN), max, {0, 1});
   auto input_max = FLT_MIN;
   input.Each(
-      [&](int64_t, int64_t, float* v) { input_max = std::max(input_max, *v); });
+      [&](int64, int64, float* v) { input_max = std::max(input_max, *v); });
   ComputeAndCompareR0<float>(&builder, input_max, {}, ErrorSpec(0.0001));
 }
 
@@ -616,32 +609,32 @@ XLA_TEST_F(ReduceTest, MinReduce2DToR0) {
 
   auto input_min = FLT_MAX;
   input.Each(
-      [&](int64_t, int64_t, float* v) { input_min = std::min(input_min, *v); });
+      [&](int64, int64, float* v) { input_min = std::min(input_min, *v); });
   ComputeAndCompareR0<float>(&builder, input_min, {}, ErrorSpec(0.0001));
 }
 
 XLA_TEST_F(ReduceTest, UnsignedInt_MinReduce) {
   XlaBuilder builder(TestName());
-  Array2D<uint32_t> input({{1}, {2}});
+  Array2D<uint32> input({{1}, {2}});
   auto min = CreateScalarMinComputation(U32, &builder);
   auto input_literal = LiteralUtil::CreateR2FromArray2D(input);
   auto initial_value =
-      ConstantR0<uint32_t>(&builder, std::numeric_limits<uint32_t>::max());
+      ConstantR0<uint32>(&builder, std::numeric_limits<uint32>::max());
 
   Reduce(ConstantLiteral(&builder, input_literal), initial_value, min, {0, 1});
-  ComputeAndCompareR0<uint32_t>(&builder, 1, {});
+  ComputeAndCompareR0<uint32>(&builder, 1, {});
 }
 
 XLA_TEST_F(ReduceTest, UnsignedInt_MaxReduce) {
   XlaBuilder builder(TestName());
-  Array2D<uint32_t> input({{1}, {2}});
+  Array2D<uint32> input({{1}, {2}});
   auto max = CreateScalarMaxComputation(U32, &builder);
   auto input_literal = LiteralUtil::CreateR2FromArray2D(input);
   auto initial_value =
-      ConstantR0<uint32_t>(&builder, std::numeric_limits<uint32_t>::min());
+      ConstantR0<uint32>(&builder, std::numeric_limits<uint32>::min());
 
   Reduce(ConstantLiteral(&builder, input_literal), initial_value, max, {0, 1});
-  ComputeAndCompareR0<uint32_t>(&builder, 2, {});
+  ComputeAndCompareR0<uint32>(&builder, 2, {});
 }
 
 // Reduces a matrix among dimension 1.
@@ -759,42 +752,42 @@ XLA_TEST_F(ReduceTest, VectorizedReduce_Add) {
   RunVectorizedReduceTest(
       static_cast<FuncGeneratorForType>(CreateScalarAddComputation),
       [](float a, float b) { return a + b; },
-      [](int32_t a, int32_t b) {
-        return static_cast<int32_t>(static_cast<uint32_t>(a) +
-                                    static_cast<uint32_t>(b));
+      [](int32 a, int32 b) {
+        return static_cast<int32>(static_cast<uint32>(a) +
+                                  static_cast<uint32>(b));
       },
-      [](uint32_t a, uint32_t b) { return a + b; }, 0.0, 0, 0);
+      [](uint32 a, uint32 b) { return a + b; }, 0.0, 0, 0);
 }
 
 XLA_TEST_F(ReduceTest, VectorizedReduce_Multiply) {
   RunVectorizedReduceTest(
       static_cast<FuncGeneratorForType>(CreateScalarMultiplyComputation),
       [](float a, float b) { return a * b; },
-      [](int32_t a, int32_t b) {
-        return static_cast<int32_t>(static_cast<uint32_t>(a) *
-                                    static_cast<uint32_t>(b));
+      [](int32 a, int32 b) {
+        return static_cast<int32>(static_cast<uint32>(a) *
+                                  static_cast<uint32>(b));
       },
-      [](uint32_t a, uint32_t b) { return a * b; }, 1.0, 1, 1);
+      [](uint32 a, uint32 b) { return a * b; }, 1.0, 1, 1);
 }
 
 XLA_TEST_F(ReduceTest, VectorizedReduce_Max) {
   RunVectorizedReduceTest(
       static_cast<FuncGeneratorForType>(CreateScalarMaxComputation),
       [](float a, float b) { return std::max(a, b); },
-      [](int32_t a, int32_t b) { return std::max(a, b); },
-      [](uint32_t a, uint32_t b) { return std::max(a, b); },
-      std::numeric_limits<float>::min(), std::numeric_limits<int32_t>::min(),
-      std::numeric_limits<uint32_t>::min());
+      [](int32 a, int32 b) { return std::max(a, b); },
+      [](uint32 a, uint32 b) { return std::max(a, b); },
+      std::numeric_limits<float>::min(), std::numeric_limits<int32>::min(),
+      std::numeric_limits<uint32>::min());
 }
 
 XLA_TEST_F(ReduceTest, VectorizedReduce_Min) {
   RunVectorizedReduceTest(
       static_cast<FuncGeneratorForType>(CreateScalarMinComputation),
       [](float a, float b) { return std::min(a, b); },
-      [](int32_t a, int32_t b) { return std::min(a, b); },
-      [](uint32_t a, uint32_t b) { return std::min(a, b); },
-      std::numeric_limits<float>::max(), std::numeric_limits<int32_t>::max(),
-      std::numeric_limits<uint32_t>::max());
+      [](int32 a, int32 b) { return std::min(a, b); },
+      [](uint32 a, uint32 b) { return std::min(a, b); },
+      std::numeric_limits<float>::max(), std::numeric_limits<int32>::max(),
+      std::numeric_limits<uint32>::max());
 }
 
 XLA_TEST_F(ReduceTest, VectorizedReduce_BooleanAnd) {
@@ -827,7 +820,7 @@ XLA_TEST_P(ReduceR3ToR2Test, ReduceR3ToR2) {
   input_literal =
       input_literal.Relayout(LayoutUtil::MakeLayout(GetParam().layout));
   std::unique_ptr<GlobalData> input_data =
-      client_->TransferToServer(input_literal).value();
+      client_->TransferToServer(input_literal).ConsumeValueOrDie();
 
   auto input_activations =
       Parameter(&builder, 0, input_literal.shape(), "input");
@@ -876,7 +869,7 @@ XLA_TEST_F(ReduceTest, OperationOnConstantAsInitValue) {
 
   Literal b_literal = LiteralUtil::CreateR1<float>({1.0f, 4.0f});
   std::unique_ptr<GlobalData> b_data =
-      client_->TransferToServer(b_literal).value();
+      client_->TransferToServer(b_literal).ConsumeValueOrDie();
   auto b = Parameter(&builder, 0, b_literal.shape(), "b");
   Reduce(b, a2, max_f32, {0});
 
@@ -903,7 +896,8 @@ class ReduceInitializerTest : public ReduceTest {
     auto init = ConstantR0<T>(&builder, initializer);
     std::vector<T> input_arr(num_elems, std::numeric_limits<T>::lowest());
     auto input_literal = LiteralUtil::CreateR1<T>(input_arr);
-    auto input_data = client_->TransferToServer(input_literal).value();
+    auto input_data =
+        client_->TransferToServer(input_literal).ConsumeValueOrDie();
     Reduce(Parameter(&builder, 0, input_literal.shape(), "input"), init, max_fn,
            {0});
 
@@ -911,24 +905,24 @@ class ReduceInitializerTest : public ReduceTest {
   }
 };
 
-XLA_TEST_F(ReduceInitializerTest, U8Small) { DoTest<uint8_t>(42, 2); }
+XLA_TEST_F(ReduceInitializerTest, U8Small) { DoTest<uint8>(42, 2); }
 
-XLA_TEST_F(ReduceInitializerTest, U8BigPowerOf2) { DoTest<uint8_t>(42, 4096); }
+XLA_TEST_F(ReduceInitializerTest, U8BigPowerOf2) { DoTest<uint8>(42, 4096); }
 
 XLA_TEST_F(ReduceInitializerTest, U8InitializerBigNonPowerOf2) {
-  DoTest<uint8_t>(42, 4095);
+  DoTest<uint8>(42, 4095);
 }
 
 XLA_TEST_F(ReduceInitializerTest, U64InitializerZero) {
-  DoTest<uint64_t>(0, 1024);
+  DoTest<uint64>(0, 1024);
 }
 
 XLA_TEST_F(ReduceInitializerTest, U64InitializerOne) {
-  DoTest<uint64_t>(1, 1024);
+  DoTest<uint64>(1, 1024);
 }
 
 XLA_TEST_F(ReduceInitializerTest, U64InitializerBigValue) {
-  DoTest<uint64_t>(1234556789123, 1024);
+  DoTest<uint64>(1234556789123, 1024);
 }
 
 // Test the operational semantic that the init value is passed on the lhs for
@@ -946,17 +940,17 @@ XLA_TEST_F(ReduceTest, ReduceIdentity) {
   Shape operand_shape = ShapeUtil::MakeShape(F32, {1});
   Reduce(Parameter(&builder, 0, operand_shape, "operand"),
          Parameter(&builder, 1, single_float, "init"),
-         computation_status.value(), {0});
+         computation_status.ValueOrDie(), {0});
 
   float operand[] = {42.0f};
   float init = 58.5f;
   float expected = 42.0f;
   Literal input_literal = LiteralUtil::CreateR1<float>(operand);
   std::unique_ptr<GlobalData> input_global_data =
-      client_->TransferToServer(input_literal).value();
+      client_->TransferToServer(input_literal).ConsumeValueOrDie();
   Literal input_literal2 = LiteralUtil::CreateR0<float>(init);
   std::unique_ptr<GlobalData> input_global_data2 =
-      client_->TransferToServer(input_literal2).value();
+      client_->TransferToServer(input_literal2).ConsumeValueOrDie();
   ComputeAndCompareR0<float>(
       &builder, expected, {input_global_data.get(), input_global_data2.get()},
       ErrorSpec(0.0001));
@@ -964,31 +958,29 @@ XLA_TEST_F(ReduceTest, ReduceIdentity) {
 
 XLA_TEST_F(ReduceTest, AndReduceU64) {
   XlaBuilder builder(TestName());
-  Array2D<uint64_t> initializer = {
-      {0x123456789ABCDEF0ULL, 0x3BCDEF12A4567890ULL},
-      {0XFFFFFFFFFFFFFFD6ULL, 101},
-      {1, 0XFFFFFFFFFFFFFFFFULL}};
+  Array2D<uint64> initializer = {{0x123456789ABCDEF0LL, 0x3BCDEF12A4567890LL},
+                                 {0XFFFFFFFFFFFFFFD6LL, 101},
+                                 {1, 0XFFFFFFFFFFFFFFFFLL}};
   auto reducer = CreateScalarAndComputation(U64, &builder);
   auto m = ConstantR2FromArray2D(&builder, initializer);
-  Reduce(m, ConstantR0<uint64_t>(&builder, 0xFFFFFFFFFFFFFFFFLL), reducer, {1});
+  Reduce(m, ConstantR0<uint64>(&builder, 0xFFFFFFFFFFFFFFFFLL), reducer, {1});
 
-  std::vector<uint64_t> expected = {0x1204461080145890LL, 68, 1};
-  ComputeAndCompareR1<uint64_t>(&builder, expected, {});
+  std::vector<uint64> expected = {0x1204461080145890LL, 68, 1};
+  ComputeAndCompareR1<uint64>(&builder, expected, {});
 }
 
 XLA_TEST_F(ReduceTest, OrReduceU64) {
   XlaBuilder builder(TestName());
-  Array2D<uint64_t> initializer = {
-      {0x123456789ABCDEF0ULL, 0x3BCDEF12A4567890ULL},
-      {0xFFFFFFFFFFFFFFD6ULL, 101},
-      {1, 0xCAFEBEEFABABABABULL}};
+  Array2D<uint64> initializer = {{0x123456789ABCDEF0LL, 0x3BCDEF12A4567890LL},
+                                 {0xFFFFFFFFFFFFFFD6LL, 101},
+                                 {1, 0xCAFEBEEFABABABABLL}};
   auto reducer = CreateScalarOrComputation(U64, &builder);
   auto m = ConstantR2FromArray2D(&builder, initializer);
-  Reduce(m, ConstantR0<uint64_t>(&builder, 0), reducer, {1});
+  Reduce(m, ConstantR0<uint64>(&builder, 0), reducer, {1});
 
-  std::vector<uint64_t> expected = {
-      0X3BFDFF7ABEFEFEF0ULL, 0XFFFFFFFFFFFFFFF7ULL, 0xCAFEBEEFABABABABULL};
-  ComputeAndCompareR1<uint64_t>(&builder, expected, {});
+  std::vector<uint64> expected = {0X3BFDFF7ABEFEFEF0LL, 0XFFFFFFFFFFFFFFF7LL,
+                                  0xCAFEBEEFABABABABLL};
+  ComputeAndCompareR1<uint64>(&builder, expected, {});
 }
 
 XLA_TEST_F(ReduceTest, R0ReduceInDisguise) {
@@ -1004,7 +996,7 @@ XLA_TEST_F(ReduceTest, R0ReduceInDisguise) {
   input_data.FillRandom(3.0f);
   Literal input_literal = LiteralUtil::CreateR2FromArray2D(input_data);
   std::unique_ptr<GlobalData> input_global_data =
-      client_->TransferToServer(input_literal).value();
+      client_->TransferToServer(input_literal).ConsumeValueOrDie();
 
   float expected = absl::c_accumulate(input_data, 0.0f);
   ComputeAndCompareR1<float>(&builder, {expected}, {input_global_data.get()},
@@ -1038,7 +1030,7 @@ XLA_TEST_F(ReduceHloTest, HandleReductionToVectorAndOtherReduction) {
     log.0 = f32[2,2,2]{2,1,0} log(abs.0)
     reduce.0 = f32[2,2]{1,0} reduce(log.0, constant_4), dimensions={2},
                to_apply=add
-    ROOT tuple = (f32[2,2]{1,0}, f32[2,2,2]{2,1,0}) tuple(reduce.0, reduce.1)
+    ROOT tuple = (f32[2,2]{1,0}, f64[2,2,2]{2,1,0}) tuple(reduce.0, reduce.1)
   }
   )";
   EXPECT_TRUE(RunAndCompare(hlo_string, ErrorSpec{1e-5, 1e-5}));
@@ -1167,49 +1159,6 @@ XLA_TEST_F(VariadicReduceTest, Reduce_R1x2_to_R0x2_argmax) {
   EXPECT_TRUE(RunAndCompare(hlo_string, ErrorSpec{1e-5, 1e-5}));
 }
 
-XLA_TEST_F(VariadicReduceTest, Reduce_R1x2_to_R0x2_argmax_column) {
-  absl::string_view hlo_string = R"(
-    HloModule Reduce_R1x2_to_R0x2_argmax
-
-    add {
-      acc = f32[] parameter(1)
-      op = f32[] parameter(0)
-      ROOT out = f32[] add(acc, op)
-    }
-
-    argmax {
-      running_max = f32[] parameter(0)
-      running_max_idx = u32[] parameter(1)
-      current_value = f32[] parameter(2)
-      current_value_idx = u32[] parameter(3)
-
-      current = (f32[], u32[]) tuple(running_max, running_max_idx)
-      potential = (f32[], u32[]) tuple(current_value, current_value_idx)
-
-      cmp_code = pred[] compare(current_value, running_max), direction=GT
-
-      new_max = f32[] select(cmp_code, current_value, running_max)
-      new_idx = u32[] select(cmp_code, current_value_idx, running_max_idx)
-
-      ROOT out = (f32[], u32[]) tuple(new_max, new_idx)
-    }
-
-    ENTRY main {
-      input = f32[32,128] parameter(0)
-      idxs = u32[32,128] iota(), iota_dimension=0
-      zero = f32[] constant(0)
-      zero_idx = u32[] constant(0)
-
-      ROOT argmax_result = (f32[128], u32[128]) reduce(
-        input, idxs, zero, zero_idx),
-        dimensions={0},
-        to_apply=%argmax
-    }
-)";
-
-  EXPECT_TRUE(RunAndCompare(hlo_string, ErrorSpec{1e-5, 1e-5}));
-}
-
 XLA_TEST_F(VariadicReduceTest, ReduceMultiOutputVariadicAnd) {
   absl::string_view hlo_string = R"(
     HloModule VariadicReduceMultiOutput
@@ -1237,42 +1186,6 @@ XLA_TEST_F(VariadicReduceTest, ReduceMultiOutputVariadicAnd) {
 
       ROOT returned = u32[] get-tuple-element(out), index=1
     }
-)";
-
-  EXPECT_TRUE(RunAndCompare(hlo_string, ErrorSpec{1e-5, 1e-5}));
-}
-
-XLA_TEST_F(VariadicReduceTest, ReduceMultiOutputVariadicDifferentLayout) {
-  absl::string_view hlo_string = R"(
-HloModule ReduceWithLayoutChangeVariadicDifferent
-
-argmax {
-  running_max = f32[] parameter(0)
-  running_max_idx = u32[] parameter(1)
-  current_value = f32[] parameter(2)
-  current_value_idx = u32[] parameter(3)
-
-  current = (f32[], u32[]) tuple(running_max, running_max_idx)
-  potential = (f32[], u32[]) tuple(current_value, current_value_idx)
-
-  cmp_code = pred[] compare(current_value, running_max), direction=GT
-
-  new_max = f32[] select(cmp_code, current_value, running_max)
-  new_idx = u32[] select(cmp_code, current_value_idx, running_max_idx)
-
-  ROOT out = (f32[], u32[]) tuple(new_max, new_idx)
-}
-
-ENTRY main {
-  arg0 = f32[2,3,4,1024]{2,1,0,3}  parameter(0)
-  idxs = u32[2,3,4,1024]{3,2,1,0}  parameter(1)
-  constant0 = f32[] constant(0)
-  constant1 = u32[] constant(0)
-  ROOT reduce0 = (
-      f32[2,3,4]{2,1,0},
-      u32[2,3,4]{1,0,2}
-    ) reduce(arg0, idxs, constant0,constant1), dimensions={3}, to_apply=argmax
-}
 )";
 
   EXPECT_TRUE(RunAndCompare(hlo_string, ErrorSpec{1e-5, 1e-5}));

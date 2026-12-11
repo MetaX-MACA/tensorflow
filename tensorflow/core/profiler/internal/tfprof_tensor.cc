@@ -15,9 +15,6 @@ limitations under the License.
 
 #include "tensorflow/core/profiler/internal/tfprof_tensor.h"
 
-#include "absl/strings/str_cat.h"
-#include "absl/strings/str_format.h"
-
 namespace tensorflow {
 namespace tfprof {
 void TFProfTensor::Display(string* formatted_str,
@@ -25,7 +22,7 @@ void TFProfTensor::Display(string* formatted_str,
   if (formatted_str) {
     if (formatted_str_.length() >= kTFProfTenosrMaxDisplayLen) {
       *formatted_str =
-          absl::StrCat(formatted_str_, "...omitted from display\n\n");
+          strings::StrCat(formatted_str_, "...omitted from display\n\n");
     } else {
       *formatted_str = formatted_str_;
     }
@@ -54,13 +51,13 @@ void TFProfTensor::Build() {
     // Int64 for all integers.
     case DataType::DT_INT32:
     case DataType::DT_INT64: {
-      std::vector<int64_t> values_vec;
+      std::vector<int64> values_vec;
       if (tensor_->dtype() == DataType::DT_INT32) {
-        GetValueVec<int32, int64_t>(&values_vec);
+        GetValueVec<int32, int64>(&values_vec);
       } else if (tensor_->dtype() == DataType::DT_INT64) {
-        GetValueVec<int64_t, int64_t>(&values_vec);
+        GetValueVec<int64, int64>(&values_vec);
       }
-      BuildOutput<int64_t>(0, 0, values_vec, &tfprof_tensor_pb_);
+      BuildOutput<int64>(0, 0, values_vec, &tfprof_tensor_pb_);
       break;
     }
     case DataType::DT_STRING: {
@@ -71,7 +68,7 @@ void TFProfTensor::Build() {
       break;
     }
     default: {
-      absl::FPrintF(stderr, "Not Supported type %d\n", tensor_->dtype());
+      fprintf(stderr, "Not Supported type %d\n", tensor_->dtype());
       break;
     }
   }

@@ -137,7 +137,7 @@ Status GraphTopologyView::InitializeFromGraph(
     SortAndRemoveDuplicates(&fanouts_[node_idx]);
   }
 
-  return OkStatus();
+  return Status::OK();
 }
 
 Status GraphTopologyView::InitializeFromGraph(

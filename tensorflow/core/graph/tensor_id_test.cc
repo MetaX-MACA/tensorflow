@@ -27,7 +27,6 @@ string ParseHelper(const string& n) { return ParseTensorName(n).ToString(); }
 
 TEST(TensorIdTest, ParseTensorName) {
   EXPECT_EQ(ParseHelper("W1"), "W1:0");
-  EXPECT_EQ(ParseHelper("W1:0"), "W1:0");
   EXPECT_EQ(ParseHelper("weights:0"), "weights:0");
   EXPECT_EQ(ParseHelper("W1:1"), "W1:1");
   EXPECT_EQ(ParseHelper("W1:17"), "W1:17");
@@ -40,8 +39,8 @@ uint32 Skewed(random::SimplePhilox* rnd, int max_log) {
   return rnd->Rand32() % space;
 }
 
-void BM_ParseTensorName(::testing::benchmark::State& state) {
-  const int arg = state.range(0);
+void BM_ParseTensorName(int iters, int arg) {
+  testing::StopTiming();
   random::PhiloxRandom philox(301, 17);
   random::SimplePhilox rnd(&philox);
   std::vector<string> names;
@@ -79,11 +78,11 @@ void BM_ParseTensorName(::testing::benchmark::State& state) {
     }
     names.push_back(name);
   }
-
+  testing::StartTiming();
   TensorId id;
   int index = 0;
   int sum = 0;
-  for (auto s : state) {
+  while (--iters > 0) {
     id = ParseTensorName(names[index++ % names.size()]);
     sum += id.second;
   }
@@ -103,14 +102,6 @@ TEST(TensorIdTest, IsTensorIdControl) {
   input = "foo:2";
   tensor_id = ParseTensorName(input);
   EXPECT_FALSE(IsTensorIdControl(tensor_id));
-}
-
-TEST(TensorIdTest, PortZero) {
-  for (string input : {"foo", "foo:0"}) {
-    TensorId tensor_id = ParseTensorName(input);
-    EXPECT_EQ("foo", tensor_id.node());
-    EXPECT_EQ(0, tensor_id.index());
-  }
 }
 
 }  // namespace

@@ -19,10 +19,7 @@ limitations under the License.
 
 namespace tensorflow {
 namespace functor {
-#if !defined(MLIR_GENERATED_GPU_KERNELS_ENABLED)
-DEFINE_UNARY3(atan, float, double, Eigen::half);
-#endif
-DEFINE_UNARY1(atan, bfloat16);
+DEFINE_UNARY2(atan, float, double);
 }  // namespace functor
 }  // namespace tensorflow
 

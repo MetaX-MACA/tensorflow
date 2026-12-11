@@ -17,10 +17,10 @@ limitations under the License.
 
 #include <vector>
 
-#include "tensorflow/core/platform/coding.h"
+#include "tensorflow/core/lib/core/coding.h"
+#include "tensorflow/core/lib/core/stringpiece.h"
+#include "tensorflow/core/lib/strings/strcat.h"
 #include "tensorflow/core/platform/protobuf.h"
-#include "tensorflow/core/platform/strcat.h"
-#include "tensorflow/core/platform/stringpiece.h"
 
 #if defined(TENSORFLOW_PROTOBUF_USES_CORD)
 #include "strings/cord_varint.h"
@@ -33,7 +33,7 @@ void AssignRefCounted(StringPiece src, core::RefCounted* obj, string* out) {
   out->assign(src.data(), src.size());
 }
 
-void EncodeStringList(const tstring* strings, int64_t n, string* out) {
+void EncodeStringList(const tstring* strings, int64 n, string* out) {
   out->clear();
   for (int i = 0; i < n; ++i) {
     core::PutVarint32(out, strings[i].size());
@@ -43,20 +43,20 @@ void EncodeStringList(const tstring* strings, int64_t n, string* out) {
   }
 }
 
-bool DecodeStringList(const string& src, tstring* strings, int64_t n) {
+bool DecodeStringList(const string& src, tstring* strings, int64 n) {
   std::vector<uint32> sizes(n);
   StringPiece reader(src);
-  int64_t tot = 0;
+  int64 tot = 0;
   for (auto& v : sizes) {
     if (!core::GetVarint32(&reader, &v)) return false;
     tot += v;
   }
-  if (tot != static_cast<int64_t>(reader.size())) {
+  if (tot != static_cast<int64>(reader.size())) {
     return false;
   }
 
   tstring* data = strings;
-  for (int64_t i = 0; i < n; ++i, ++data) {
+  for (int64 i = 0; i < n; ++i, ++data) {
     auto size = sizes[i];
     if (size > reader.size()) {
       return false;
@@ -102,12 +102,12 @@ class StringListDecoderImpl : public StringListDecoder {
   ~StringListDecoderImpl() override = default;
 
   bool ReadSizes(std::vector<uint32>* sizes) override {
-    int64_t total = 0;
+    int64 total = 0;
     for (auto& size : *sizes) {
       if (!core::GetVarint32(&reader_, &size)) return false;
       total += size;
     }
-    if (total != static_cast<int64_t>(reader_.size())) {
+    if (total != static_cast<int64>(reader_.size())) {
       return false;
     }
     return true;
@@ -132,12 +132,19 @@ std::unique_ptr<StringListDecoder> NewStringListDecoder(const string& in) {
 }
 
 #if defined(TENSORFLOW_PROTOBUF_USES_CORD)
-void AssignRefCounted(StringPiece src, core::RefCounted* obj, absl::Cord* out) {
+void AssignRefCounted(StringPiece src, core::RefCounted* obj, Cord* out) {
   obj->Ref();
-  *out = absl::MakeCordFromExternal(src, [obj] { obj->Unref(); });
+  out->Clear();
+  // Defines a lambda to unref "obj" when Cord deletes this piece of
+  // memory. +[] converts the lambda to a C style function pointer.
+  auto cleanup = +[](absl::string_view donotcare, void* obj) {
+    reinterpret_cast<core::RefCounted*>(obj)->Unref();
+  };
+  out->AppendExternalMemory(absl::string_view(src.data(), src.size()), obj,
+                            cleanup);
 }
 
-void EncodeStringList(const tstring* strings, int64_t n, absl::Cord* out) {
+void EncodeStringList(const tstring* strings, int64 n, Cord* out) {
   out->Clear();
   for (int i = 0; i < n; ++i) {
     ::strings::CordAppendVarint(strings[i].size(), out);
@@ -147,33 +154,10 @@ void EncodeStringList(const tstring* strings, int64_t n, absl::Cord* out) {
   }
 }
 
-bool DecodeStringList(const absl::Cord& src, string* strings, int64_t n) {
+bool DecodeStringList(const Cord& src, tstring* strings, int64 n) {
   std::vector<uint32> sizes(n);
   CordReader reader(src);
-  int64_t tot = 0;
-  for (auto& v : sizes) {
-    if (!::strings::CordReaderReadVarint(&reader, &v)) return false;
-    tot += v;
-  }
-  if (tot != reader.Available()) {
-    return false;
-  }
-  string* data = strings;
-  for (int i = 0; i < n; ++i, ++data) {
-    auto size = sizes[i];
-    if (size > reader.Available()) {
-      return false;
-    }
-    gtl::STLStringResizeUninitialized(data, size);
-    reader.ReadN(size, gtl::string_as_array(data));
-  }
-  return true;
-}
-
-bool DecodeStringList(const absl::Cord& src, tstring* strings, int64_t n) {
-  std::vector<uint32> sizes(n);
-  CordReader reader(src);
-  int64_t tot = 0;
+  int64 tot = 0;
   for (auto& v : sizes) {
     if (!::strings::CordReaderReadVarint(&reader, &v)) return false;
     tot += v;
@@ -187,19 +171,24 @@ bool DecodeStringList(const absl::Cord& src, tstring* strings, int64_t n) {
     if (size > reader.Available()) {
       return false;
     }
+#ifdef USE_TSTRING
     data->resize_uninitialized(size);
     reader.ReadN(size, data->data());
+#else   // USE_TSTRING
+    gtl::STLStringResizeUninitialized(data, size);
+    reader.ReadN(size, gtl::string_as_array(data));
+#endif  // USE_TSTRING
   }
   return true;
 }
 
-void CopyFromArray(absl::Cord* c, const char* base, size_t bytes) {
+void CopyFromArray(Cord* c, const char* base, size_t bytes) {
   c->CopyFrom(base, bytes);
 }
 
 class CordStringListEncoderImpl : public StringListEncoder {
  public:
-  explicit CordStringListEncoderImpl(absl::Cord* out) : out_(out) {}
+  explicit CordStringListEncoderImpl(Cord* out) : out_(out) {}
   ~CordStringListEncoderImpl() override = default;
 
   void Append(const protobuf::MessageLite& m) override {
@@ -215,22 +204,22 @@ class CordStringListEncoderImpl : public StringListEncoder {
   void Finalize() override { out_->Append(rest_); }
 
  private:
-  absl::Cord* out_;
+  Cord* out_;
   string rest_;
 };
 
 class CordStringListDecoderImpl : public StringListDecoder {
  public:
-  explicit CordStringListDecoderImpl(const absl::Cord& in) : reader_(in) {}
+  explicit CordStringListDecoderImpl(const Cord& in) : reader_(in) {}
   ~CordStringListDecoderImpl() override = default;
 
   bool ReadSizes(std::vector<uint32>* sizes) override {
-    int64_t total = 0;
+    int64 total = 0;
     for (auto& size : *sizes) {
       if (!::strings::CordReaderReadVarint(&reader_, &size)) return false;
       total += size;
     }
-    if (total != static_cast<int64_t>(reader_.Available())) {
+    if (total != static_cast<int64>(reader_.Available())) {
       return false;
     }
     return true;
@@ -247,11 +236,11 @@ class CordStringListDecoderImpl : public StringListDecoder {
   std::vector<char> tmp_;
 };
 
-std::unique_ptr<StringListEncoder> NewStringListEncoder(absl::Cord* out) {
+std::unique_ptr<StringListEncoder> NewStringListEncoder(Cord* out) {
   return std::unique_ptr<StringListEncoder>(new CordStringListEncoderImpl(out));
 }
 
-std::unique_ptr<StringListDecoder> NewStringListDecoder(const absl::Cord& in) {
+std::unique_ptr<StringListDecoder> NewStringListDecoder(const Cord& in) {
   return std::unique_ptr<StringListDecoder>(new CordStringListDecoderImpl(in));
 }
 

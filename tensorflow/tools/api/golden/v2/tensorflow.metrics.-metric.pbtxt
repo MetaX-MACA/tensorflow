@@ -1,26 +1,17 @@
 path: "tensorflow.metrics.Metric"
 tf_class {
-  is_instance: "<class \'keras.metrics.base_metric.Metric\'>"
-  is_instance: "<class \'keras.engine.base_layer.Layer\'>"
+  is_instance: "<class \'tensorflow.python.keras.metrics.Metric\'>"
+  is_instance: "<class \'tensorflow.python.keras.engine.base_layer.Layer\'>"
   is_instance: "<class \'tensorflow.python.module.module.Module\'>"
-  is_instance: "<class \'tensorflow.python.trackable.autotrackable.AutoTrackable\'>"
-  is_instance: "<class \'tensorflow.python.trackable.base.Trackable\'>"
-  is_instance: "<class \'keras.utils.version_utils.LayerVersionSelector\'>"
+  is_instance: "<class \'tensorflow.python.training.tracking.tracking.AutoTrackable\'>"
+  is_instance: "<class \'tensorflow.python.training.tracking.base.Trackable\'>"
   is_instance: "<type \'object\'>"
   member {
     name: "activity_regularizer"
     mtype: "<type \'property\'>"
   }
   member {
-    name: "compute_dtype"
-    mtype: "<type \'property\'>"
-  }
-  member {
     name: "dtype"
-    mtype: "<type \'property\'>"
-  }
-  member {
-    name: "dtype_policy"
     mtype: "<type \'property\'>"
   }
   member {
@@ -88,15 +79,7 @@ tf_class {
     mtype: "<type \'property\'>"
   }
   member {
-    name: "stateful"
-    mtype: "<type \'property\'>"
-  }
-  member {
     name: "submodules"
-    mtype: "<type \'property\'>"
-  }
-  member {
-    name: "supports_masking"
     mtype: "<type \'property\'>"
   }
   member {
@@ -116,10 +99,6 @@ tf_class {
     mtype: "<type \'property\'>"
   }
   member {
-    name: "variable_dtype"
-    mtype: "<type \'property\'>"
-  }
-  member {
     name: "variables"
     mtype: "<type \'property\'>"
   }
@@ -133,15 +112,15 @@ tf_class {
   }
   member_method {
     name: "add_loss"
-    argspec: "args=[\'self\', \'losses\'], varargs=None, keywords=kwargs, defaults=None"
+    argspec: "args=[\'self\', \'losses\', \'inputs\'], varargs=None, keywords=None, defaults=[\'None\'], "
   }
   member_method {
     name: "add_metric"
-    argspec: "args=[\'self\', \'value\', \'name\'], varargs=None, keywords=kwargs, defaults=[\'None\'], "
+    argspec: "args=[\'self\', \'value\', \'aggregation\', \'name\'], varargs=None, keywords=None, defaults=[\'None\', \'None\'], "
   }
   member_method {
     name: "add_update"
-    argspec: "args=[\'self\', \'updates\'], varargs=None, keywords=None, defaults=None"
+    argspec: "args=[\'self\', \'updates\', \'inputs\'], varargs=None, keywords=None, defaults=[\'None\'], "
   }
   member_method {
     name: "add_variable"
@@ -149,19 +128,19 @@ tf_class {
   }
   member_method {
     name: "add_weight"
-    argspec: "args=[\'self\', \'name\', \'shape\', \'aggregation\', \'synchronization\', \'initializer\', \'dtype\'], varargs=None, keywords=None, defaults=[\'()\', \'VariableAggregationV2.SUM\', \'VariableSynchronization.ON_READ\', \'None\', \'None\'], "
+    argspec: "args=[\'self\', \'name\', \'shape\', \'aggregation\', \'synchronization\', \'initializer\', \'dtype\'], varargs=None, keywords=None, defaults=[\'()\', \'VariableAggregation.SUM\', \'VariableSynchronization.ON_READ\', \'None\', \'None\'], "
+  }
+  member_method {
+    name: "apply"
+    argspec: "args=[\'self\', \'inputs\'], varargs=args, keywords=kwargs, defaults=None"
   }
   member_method {
     name: "build"
     argspec: "args=[\'self\', \'input_shape\'], varargs=None, keywords=None, defaults=None"
   }
   member_method {
-    name: "build_from_config"
-    argspec: "args=[\'self\', \'config\'], varargs=None, keywords=None, defaults=None"
-  }
-  member_method {
     name: "call"
-    argspec: "args=[\'self\', \'inputs\'], varargs=args, keywords=kwargs, defaults=None"
+    argspec: "args=[\'self\', \'inputs\'], varargs=None, keywords=kwargs, defaults=None"
   }
   member_method {
     name: "compute_mask"
@@ -180,16 +159,8 @@ tf_class {
     argspec: "args=[\'self\'], varargs=None, keywords=None, defaults=None"
   }
   member_method {
-    name: "finalize_state"
-    argspec: "args=[\'self\'], varargs=None, keywords=None, defaults=None"
-  }
-  member_method {
     name: "from_config"
     argspec: "args=[\'cls\', \'config\'], varargs=None, keywords=None, defaults=None"
-  }
-  member_method {
-    name: "get_build_config"
-    argspec: "args=[\'self\'], varargs=None, keywords=None, defaults=None"
   }
   member_method {
     name: "get_config"
@@ -208,6 +179,10 @@ tf_class {
     argspec: "args=[\'self\', \'node_index\'], varargs=None, keywords=None, defaults=None"
   }
   member_method {
+    name: "get_losses_for"
+    argspec: "args=[\'self\', \'inputs\'], varargs=None, keywords=None, defaults=None"
+  }
+  member_method {
     name: "get_output_at"
     argspec: "args=[\'self\', \'node_index\'], varargs=None, keywords=None, defaults=None"
   }
@@ -220,19 +195,11 @@ tf_class {
     argspec: "args=[\'self\', \'node_index\'], varargs=None, keywords=None, defaults=None"
   }
   member_method {
+    name: "get_updates_for"
+    argspec: "args=[\'self\', \'inputs\'], varargs=None, keywords=None, defaults=None"
+  }
+  member_method {
     name: "get_weights"
-    argspec: "args=[\'self\'], varargs=None, keywords=None, defaults=None"
-  }
-  member_method {
-    name: "load_own_variables"
-    argspec: "args=[\'self\', \'store\'], varargs=None, keywords=None, defaults=None"
-  }
-  member_method {
-    name: "merge_state"
-    argspec: "args=[\'self\', \'metrics\'], varargs=None, keywords=None, defaults=None"
-  }
-  member_method {
-    name: "reset_state"
     argspec: "args=[\'self\'], varargs=None, keywords=None, defaults=None"
   }
   member_method {
@@ -242,10 +209,6 @@ tf_class {
   member_method {
     name: "result"
     argspec: "args=[\'self\'], varargs=None, keywords=None, defaults=None"
-  }
-  member_method {
-    name: "save_own_variables"
-    argspec: "args=[\'self\', \'store\'], varargs=None, keywords=None, defaults=None"
   }
   member_method {
     name: "set_weights"

@@ -25,14 +25,11 @@ limitations under the License.
 #include "tensorflow/compiler/xla/service/compiler.h"
 #include "tensorflow/compiler/xla/status_macros.h"
 #include "tensorflow/compiler/xla/statusor.h"
-#include "tensorflow/compiler/xla/stream_executor/cuda/cuda_platform_id.h"
-#include "tensorflow/compiler/xla/stream_executor/host/host_platform_id.h"
-#include "tensorflow/compiler/xla/stream_executor/rocm/rocm_platform_id.h"
-#include "tensorflow/compiler/xla/stream_executor/stream_executor.h"
 #include "tensorflow/compiler/xla/types.h"
 #include "tensorflow/compiler/xla/util.h"
-#include "tensorflow/tsl/platform/logging.h"
-#include "tensorflow/tsl/platform/threadpool.h"
+#include "tensorflow/core/lib/core/threadpool.h"
+#include "tensorflow/core/platform/logging.h"
+#include "tensorflow/core/platform/stream_executor_no_cuda.h"
 
 namespace xla {
 
@@ -45,49 +42,66 @@ constexpr char kInterpreter[] = "interpreter";
 
 namespace {
 
-std::string CanonicalPlatformName(const std::string& platform_name) {
-  std::string lowercase_platform_name = absl::AsciiStrToLower(platform_name);
+string CanonicalPlatformName(const string& name) {
+  string platform_str = absl::AsciiStrToLower(name);
   // "cpu" and "host" mean the same thing.
-  if (lowercase_platform_name == "cpu") {
-    return "host";
+  if (platform_str == "cpu") {
+    platform_str = "host";
   }
-  // When configured on CUDA, "gpu" and "cuda" mean the same thing.
-  // When configured on ROCm, "gpu" and "rocm" mean the same thing.
-  if (lowercase_platform_name == "gpu") {
-#if TENSORFLOW_USE_ROCM
-    return "rocm";
-#else
-    return "cuda";
-#endif
+  // "gpu" and "cuda" mean the same thing.
+  if (platform_str == "gpu") {
+    platform_str = "cuda";
   }
-  return lowercase_platform_name;
-}
-
-StatusOr<std::vector<se::Platform*>> GetSupportedPlatforms() {
-  return se::MultiPlatformManager::PlatformsWithFilter(
-      [](const se::Platform* platform) {
-        auto compiler_status = Compiler::GetForPlatform(platform);
-        bool supported = compiler_status.ok();
-        if (!supported) {
-          LOG(INFO) << "platform " << platform->Name() << " present but no "
-                    << "XLA compiler available: "
-                    << compiler_status.status().message();
-        }
-        return supported;
-      });
+  return platform_str;
 }
 
 }  // namespace
 
-/*static */ StatusOr<std::string> PlatformUtil::CanonicalPlatformName(
-    const std::string& platform_name) {
-  return xla::CanonicalPlatformName(platform_name);
-}
-
 /* static */ StatusOr<std::vector<se::Platform*>>
 PlatformUtil::GetSupportedPlatforms() {
+  std::vector<se::Platform*> all_platforms =
+      se::MultiPlatformManager::AllPlatforms();
+  if (all_platforms.empty()) {
+    LOG(WARNING) << "no executor platforms available: platform map is empty";
+  }
+
   // Gather all platforms which have an XLA compiler.
-  return xla::GetSupportedPlatforms();
+  std::vector<se::Platform*> platforms;
+  for (se::Platform* platform : all_platforms) {
+    auto compiler_status = Compiler::GetForPlatform(platform);
+    if (compiler_status.ok()) {
+      if (!platform->Initialized()) {
+        TF_RETURN_IF_ERROR(platform->Initialize({}));
+      }
+      platforms.push_back(platform);
+    } else {
+      LOG(INFO) << "platform " << platform->Name() << " present but no "
+                << "XLA compiler available: "
+                << compiler_status.status().error_message();
+    }
+  }
+  return platforms;
+}
+
+/* static */ StatusOr<se::Platform*> PlatformUtil::GetSolePlatform() {
+  TF_ASSIGN_OR_RETURN(auto platforms, GetSupportedPlatforms());
+  if (platforms.empty()) {
+    return NotFound("no platforms found");
+  } else if (platforms.size() == 1) {
+    se::Platform* platform = platforms[0];
+    if (!platform->Initialized()) {
+      TF_RETURN_IF_ERROR(platform->Initialize({}));
+    }
+    return platform;
+  }
+
+  // Multiple platforms present and we can't pick a reasonable default.
+  string platforms_string = absl::StrJoin(
+      platforms, ", ",
+      [](string* out, const se::Platform* p) { out->append(p->Name()); });
+  return InvalidArgument(
+      "must specify platform because more than one platform found: %s",
+      platforms_string);
 }
 
 /* static */ StatusOr<se::Platform*> PlatformUtil::GetDefaultPlatform() {
@@ -108,26 +122,65 @@ PlatformUtil::GetSupportedPlatforms() {
     }
   }
   if (platform != nullptr) {
+    if (!platform->Initialized()) {
+      TF_RETURN_IF_ERROR(platform->Initialize({}));
+    }
     return platform;
   }
 
   // Multiple platforms present and we can't pick a reasonable default.
-  std::string platforms_string = absl::StrJoin(
+  string platforms_string = absl::StrJoin(
       platforms, ", ",
-      [](std::string* out, const se::Platform* p) { out->append(p->Name()); });
+      [](string* out, const se::Platform* p) { out->append(p->Name()); });
   return InvalidArgument(
       "must specify platform because more than one platform (except for the "
-      "interpreter platform) found: %s.",
+      "interpreter platform) found: %s",
       platforms_string);
 }
 
 /*static*/ StatusOr<se::Platform*> PlatformUtil::GetPlatform(
-    const std::string& platform_name) {
-  TF_ASSIGN_OR_RETURN(se::Platform * platform,
-                      se::MultiPlatformManager::PlatformWithName(
-                          xla::CanonicalPlatformName(platform_name)));
-  TF_RETURN_IF_ERROR(Compiler::GetForPlatform(platform).status());
-  return platform;
+    const string& platform_name) {
+  string platform_str = CanonicalPlatformName(platform_name);
+  TF_ASSIGN_OR_RETURN(auto platforms, PlatformUtil::GetSupportedPlatforms());
+  for (se::Platform* platform : platforms) {
+    if (absl::AsciiStrToLower(platform->Name()) == platform_str) {
+      if (!platform->Initialized()) {
+        TF_RETURN_IF_ERROR(platform->Initialize({}));
+      }
+      return platform;
+    }
+  }
+  return InvalidArgument("platform %s not found", platform_name);
+}
+
+/*static*/ StatusOr<se::Platform*> PlatformUtil::GetPlatformExceptFor(
+    const string& platform_name) {
+  string platform_str = CanonicalPlatformName(platform_name);
+
+  TF_ASSIGN_OR_RETURN(auto platforms, PlatformUtil::GetSupportedPlatforms());
+  std::vector<se::Platform*> matched;
+  for (se::Platform* platform : platforms) {
+    if (absl::AsciiStrToLower(platform->Name()) != platform_name) {
+      matched.push_back(platform);
+    }
+  }
+  if (matched.empty()) {
+    return InvalidArgument("unable to find platform that is not %s",
+                           platform_name);
+  }
+  if (matched.size() == 1) {
+    auto platform = matched[0];
+    if (!platform->Initialized()) {
+      TF_RETURN_IF_ERROR(platform->Initialize({}));
+    }
+    return platform;
+  }
+  string matched_string = absl::StrJoin(
+      matched, ", ",
+      [](string* out, const se::Platform* p) { out->append(p->Name()); });
+  return InvalidArgument(
+      "found multiple platforms %s, but expected one platform except for %s",
+      matched_string, platform_name);
 }
 
 // Returns whether the device underlying the given StreamExecutor is supported
@@ -136,26 +189,19 @@ static bool IsDeviceSupported(se::StreamExecutor* executor) {
   const auto& description = executor->GetDeviceDescription();
   if (executor->platform()->id() == se::cuda::kCudaPlatformId) {
     // CUDA devices must have a minimum compute capability.
-    se::CudaComputeCapability cc = description.cuda_compute_capability();
-    if (!cc.IsAtLeast(kMinCudaComputeCapabilityMajor,
-                      kMinCudaComputeCapabilityMinor)) {
-      LOG(INFO) << "StreamExecutor cuda device (" << executor->device_ordinal()
-                << ") is of "
-                << "insufficient compute capability: "
-                << kMinCudaComputeCapabilityMajor << "."
-                << kMinCudaComputeCapabilityMinor << " required, "
-                << "device is " << cc.ToString();
-      return false;
-    }
-  } else if (executor->platform()->id() == se::rocm::kROCmPlatformId) {
-    auto rocm_compute_capability = description.rocm_compute_capability();
-    if (!rocm_compute_capability.is_supported_gfx_version()) {
-      LOG(INFO) << "StreamExecutor ROCM device (" << executor->device_ordinal()
-                << ") is of unsupported "
-                << "AMDGPU version : " << rocm_compute_capability.gfx_version()
-                << ". The supported AMDGPU versions are "
-                << rocm_compute_capability.supported_gfx_versions_str() << ".";
-      return false;
+    int major_version, minor_version;
+    if (description.cuda_compute_capability(&major_version, &minor_version)) {
+      if (major_version < kMinCudaComputeCapabilityMajor ||
+          (major_version == kMinCudaComputeCapabilityMajor &&
+           minor_version < kMinCudaComputeCapabilityMinor)) {
+        LOG(INFO) << "StreamExecutor cuda device ("
+                  << executor->device_ordinal() << ") is of "
+                  << "insufficient compute capability: "
+                  << kMinCudaComputeCapabilityMajor << "."
+                  << kMinCudaComputeCapabilityMinor << " required, "
+                  << "device is " << major_version << "." << minor_version;
+        return false;
+      }
     }
   }
   return true;
@@ -164,7 +210,7 @@ static bool IsDeviceSupported(se::StreamExecutor* executor) {
 /* static */ StatusOr<std::vector<se::StreamExecutor*>>
 PlatformUtil::GetStreamExecutors(
     se::Platform* platform,
-    const std::optional<std::set<int>>& allowed_devices) {
+    const absl::optional<std::set<int>>& allowed_devices) {
   int device_count = platform->VisibleDeviceCount();
   if (device_count <= 0) {
     return NotFound("no %s devices found", platform->Name());
@@ -182,49 +228,37 @@ PlatformUtil::GetStreamExecutors(
   std::vector<se::StreamExecutor*> stream_executors(device_count, nullptr);
   VLOG(1) << "Initializing devices";
   {
-    tsl::thread::ThreadPool thread_pool(tsl::Env::Default(),
-                                        "device_initialization", device_count);
-    auto create_fn = [](se::Platform* platform,
-                        std::vector<se::StreamExecutor*>& stream_executors,
-                        int device_ordinal, int count) {
-      VLOG(1) << "Started device init " << device_ordinal;
-      auto executor_status = platform->ExecutorForDevice(device_ordinal);
-      if (executor_status.ok()) {
-        se::StreamExecutor* executor = executor_status.value();
-        if (IsDeviceSupported(executor)) {
-          stream_executors[count] = executor;
+    tensorflow::thread::ThreadPool thread_pool(
+        tensorflow::Env::Default(), "device_initialization", device_count);
+    for (int i = 0; i < device_count; ++i) {
+      // Once a stream executor is instantiated it will cause allocations on
+      // the device, for example for GPUs cuda context, cudnn handles etc. will
+      // be constructed. By constructing stream executors only on the
+      // allowed_devices, we don't make any allocations on other devices.
+      // This helps in multi-process executions on the same host like horovod or
+      // shared hosts.
+      if (allowed_devices && allowed_devices->count(i) == 0) {
+        VLOG(1) << "Not initializing StreamExecutor for device " << i
+                << " since it is not in the visible device list";
+        continue;
+      }
+      thread_pool.Schedule([platform, i, &stream_executors]() {
+        VLOG(1) << "Started device init " << i;
+        se::StreamExecutorConfig config;
+        config.ordinal = i;
+        auto executor_status = platform->GetExecutor(config);
+        if (executor_status.ok()) {
+          se::StreamExecutor* executor = executor_status.ValueOrDie();
+          if (IsDeviceSupported(executor)) {
+            stream_executors[i] = executor;
+          }
+        } else {
+          LOG(WARNING) << "unable to create StreamExecutor for "
+                       << platform->Name() << ":" << i << ": "
+                       << executor_status.status().error_message();
         }
-      } else {
-        LOG(WARNING) << "unable to create StreamExecutor for "
-                     << platform->Name() << ":" << device_ordinal << ": "
-                     << executor_status.status().message();
-      }
-      VLOG(1) << "Finished device init " << device_ordinal;
-    };
-    // Once a stream executor is instantiated it will cause allocations on
-    // the device, for example for GPUs cuda context, cudnn handles etc. will
-    // be constructed. By constructing stream executors only on the
-    // allowed_devices, we don't make any allocations on other devices.
-    // This helps in multi-process executions on the same host like horovod or
-    // shared hosts.
-    if (allowed_devices) {
-      int count = 0;
-      for (const auto& i : *allowed_devices) {
-        if (count >= device_count) {
-          break;
-        }
-        thread_pool.Schedule(
-            [platform, &stream_executors, i, count, &create_fn]() {
-              create_fn(platform, stream_executors, i, count);
-            });
-        count++;
-      }
-    } else {
-      for (int i = 0; i < device_count; ++i) {
-        thread_pool.Schedule([platform, &stream_executors, i, &create_fn]() {
-          create_fn(platform, stream_executors, i, i);
-        });
-      }
+        VLOG(1) << "Finished device init " << i;
+      });
     }
     // Block here in thread_pool destructor until all devices are initialized.
   }

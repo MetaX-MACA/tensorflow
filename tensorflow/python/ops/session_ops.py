@@ -16,10 +16,14 @@
 """Tensor Handle Operations."""
 
 # pylint: disable=g-bad-name
+from __future__ import absolute_import
+from __future__ import division
+from __future__ import print_function
+
 import numpy as np
 
 from tensorflow.core.framework import resource_handle_pb2
-from tensorflow.python.client import pywrap_tf_session
+from tensorflow.python import pywrap_tensorflow_internal
 from tensorflow.python.framework import device as pydev
 from tensorflow.python.framework import dtypes
 from tensorflow.python.framework import ops
@@ -35,7 +39,7 @@ def encode_resource_handle(resource_handle):
                     dtype=dtypes.np_resource)
 
 
-class TensorHandle:
+class TensorHandle(object):
   """Represents a handle for a live tensor in a session."""
 
   def __init__(self, handle, dtype, session):
@@ -67,7 +71,8 @@ class TensorHandle:
     if not self._resource_handle:
       self._resource_handle = resource_handle_pb2.ResourceHandleProto()
       self._resource_handle.device = self._handle.split(";")[-1]
-      self._resource_handle.container = (pywrap_tf_session.TENSOR_HANDLE_KEY)
+      self._resource_handle.container = (
+          pywrap_tensorflow_internal.TENSOR_HANDLE_KEY)
       self._resource_handle.name = self._handle
     return self._resource_handle
 

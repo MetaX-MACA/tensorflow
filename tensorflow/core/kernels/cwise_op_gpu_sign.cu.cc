@@ -1,5 +1,3 @@
-// 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
-
 /* Copyright 2015 The TensorFlow Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -21,12 +19,7 @@ limitations under the License.
 
 namespace tensorflow {
 namespace functor {
-#if !defined(MLIR_GENERATED_GPU_KERNELS_ENABLED)
-//DEFINE_UNARY6(sign, Eigen::half, float, double, int64, complex64, complex128);
-DEFINE_UNARY4(sign, Eigen::half, float, double, int64);
-#endif
-
-DEFINE_UNARY1(sign, bfloat16);
+DEFINE_UNARY6(sign, Eigen::half, float, double, int64, complex64, complex128);
 }  // namespace functor
 }  // namespace tensorflow
 

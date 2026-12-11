@@ -37,17 +37,13 @@ limitations under the License.
 #include "tensorflow/core/protobuf/debug.pb.h"
 #include "tensorflow/core/protobuf/worker.pb.h"
 
-namespace tsl {
-class CoordinationServiceAgent;
-}
-
 namespace tensorflow {
 
 class ExecutorOpts;
 class StepStatsCollector;
 class RendezvousMgrInterface;
 class DeviceMgr;
-class WorkerSession;
+struct WorkerSession;
 
 // GraphMgr keeps track of a set of graphs that are registered with a
 // TensorFlow worker. Each registered graph is identified by a handle
@@ -73,16 +69,14 @@ class WorkerSession;
 //   EXPECT_EQ(out["c"], Tensor({4, 6}));
 class GraphMgr {
  public:
-  explicit GraphMgr(const WorkerEnv* worker_env, const DeviceMgr* device_mgr);
+  explicit GraphMgr(const WorkerEnv* worker_env, DeviceMgr* device_mgr);
   ~GraphMgr();
 
   // Registers a graph. Fills in "handle". The registered graph retains a
   // reference to cluster_flr to do cross process function calls.
   Status Register(const string& handle, const GraphDef& gdef,
-                  const GraphOptions& graph_options,
-                  const DebugOptions& debug_options,
-                  const ConfigProto& config_proto, int64_t collective_graph_key,
-                  WorkerSession* session,
+                  WorkerSession* session, const GraphOptions& graph_options,
+                  const DebugOptions& debug_options, int64 collective_graph_key,
                   DistributedFunctionLibraryRuntime* cluster_flr,
                   string* graph_handle);
 
@@ -92,17 +86,16 @@ class GraphMgr {
   // should receive upon finish.
   typedef std::map<string, Tensor> NamedTensors;
   typedef std::function<void(const Status&)> StatusCallback;
-  void ExecuteAsync(const string& handle, const int64_t step_id,
-                    const ExecutorOpts& opts, const NamedTensors& in,
-                    WorkerSession* session, StepStatsCollector* collector,
+  void ExecuteAsync(const string& handle, const int64 step_id,
+                    WorkerSession* session, const ExecutorOpts& opts,
+                    StepStatsCollector* collector,
                     MutableRunGraphResponseWrapper* response,
                     CancellationManager* cancellation_manager,
-                    tsl::CoordinationServiceAgent* coordination_service_agent,
-                    StatusCallback done);
+                    const NamedTensors& in, StatusCallback done);
 
-  Status SendInputs(const int64_t step_id, const NamedTensors& in);
-  Status RecvOutputs(const int64_t step_id, NamedTensors* out);
-  void RecvOutputsAsync(const int64_t step_id, NamedTensors* out,
+  Status SendInputs(const int64 step_id, const NamedTensors& in);
+  Status RecvOutputs(const int64 step_id, NamedTensors* out);
+  void RecvOutputsAsync(const int64 step_id, NamedTensors* out,
                         StatusCallback done);
 
   // Deregisters a graph.
@@ -115,12 +108,12 @@ class GraphMgr {
   typedef GraphMgr ME;
 
   struct ExecutionUnit {
-    std::unique_ptr<Graph> graph = nullptr;
+    Graph* graph = nullptr;                 // not owned.
     Device* device = nullptr;               // not owned.
     Executor* root = nullptr;               // not owned.
     FunctionLibraryRuntime* lib = nullptr;  // not owned.
     // Build the cost model if this value is strictly positive.
-    int64_t build_cost_model = 0;
+    int64 build_cost_model = 0;
   };
 
   struct Item : public core::RefCounted {
@@ -147,17 +140,17 @@ class GraphMgr {
     // manager.
     GraphMgr* graph_mgr;
 
-    int64_t collective_graph_key;
+    int64 collective_graph_key;
   };
 
   const WorkerEnv* worker_env_;  // Not owned.
-  const DeviceMgr* device_mgr_;
+  DeviceMgr* device_mgr_;
 
   CostModelManager cost_model_manager_;
 
   // Owned.
   mutex mu_;
-  int64_t next_id_ TF_GUARDED_BY(mu_) = 0;
+  int64 next_id_ GUARDED_BY(mu_) = 0;
 
   // If true, blocks until device has finished all queued operations in a step.
   bool sync_on_finish_ = true;
@@ -169,13 +162,13 @@ class GraphMgr {
   // mechanism to gc these graphs.
   std::unordered_map<string, Item*> table_;
 
-  void StartParallelExecutors(
-      const string& handle, int64_t step_id, Item* item, Rendezvous* rendezvous,
-      CollectiveExecutor::Handle* ce_handle, StepStatsCollector* collector,
-      CostGraphDef* cost_graph, CancellationManager* cancellation_manager,
-      WorkerSession* session, int64_t start_time_usecs,
-      tsl::CoordinationServiceAgent* coordination_service_agent,
-      StatusCallback done);
+  void StartParallelExecutors(const string& handle, int64 step_id, Item* item,
+                              Rendezvous* rendezvous,
+                              CollectiveExecutor::Handle* ce_handle,
+                              StepStatsCollector* collector,
+                              CostGraphDef* cost_graph,
+                              CancellationManager* cancellation_manager,
+                              WorkerSession* session, StatusCallback done);
 
   // Don't attempt to process cost models unless explicitly requested for at
   // least one of the items.
@@ -185,10 +178,8 @@ class GraphMgr {
                       CostGraphDef* cost_graph);
 
   Status InitItem(const string& handle, const GraphDef& gdef,
-                  const GraphOptions& graph_options,
-                  const DebugOptions& debug_options,
-                  const ConfigProto& config_proto, int64_t collective_graph_key,
-                  WorkerSession* session,
+                  WorkerSession* session, const GraphOptions& graph_options,
+                  const DebugOptions& debug_options, int64 collective_graph_key,
                   DistributedFunctionLibraryRuntime* cluster_flr, Item* item);
 
   Status DecorateAndPublishGraphForDebug(const DebugOptions& debug_options,

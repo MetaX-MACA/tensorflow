@@ -14,10 +14,15 @@
 # ==============================================================================
 """Tests for tensorflow.ops.data_flow_ops.Queue."""
 
+from __future__ import absolute_import
+from __future__ import division
+from __future__ import print_function
+
 import random
 import time
 
 import numpy as np
+from six.moves import xrange  # pylint: disable=redefined-builtin
 
 from tensorflow.python.framework import constant_op
 from tensorflow.python.framework import dtypes as dtypes_lib
@@ -50,9 +55,9 @@ class RandomShuffleQueueTest(test.TestCase):
     with self.cached_session():
       q = data_flow_ops.RandomShuffleQueue(10, 5, dtypes_lib.float32)
       enqueue_op = q.enqueue((10.0,))
-      self.assertAllEqual(0, q.size())
+      self.assertAllEqual(0, q.size().eval())
       enqueue_op.run()
-      self.assertAllEqual(1, q.size())
+      self.assertAllEqual(1, q.size().eval())
 
   def testEnqueueWithShape(self):
     with self.cached_session():
@@ -60,7 +65,7 @@ class RandomShuffleQueueTest(test.TestCase):
           10, 5, dtypes_lib.float32, shapes=tensor_shape.TensorShape([3, 2]))
       enqueue_correct_op = q.enqueue(([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]],))
       enqueue_correct_op.run()
-      self.assertAllEqual(1, q.size())
+      self.assertAllEqual(1, q.size().eval())
       with self.assertRaises(ValueError):
         q.enqueue(([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]],))
 
@@ -69,7 +74,7 @@ class RandomShuffleQueueTest(test.TestCase):
       q = data_flow_ops.RandomShuffleQueue(
           10, 5, [dtypes_lib.int32, dtypes_lib.int32], shapes=[(), (2,)])
       q.enqueue_many([[1, 2, 3, 4], [[1, 1], [2, 2], [3, 3], [4, 4]]]).run()
-      self.assertAllEqual(4, q.size())
+      self.assertAllEqual(4, q.size().eval())
 
       q2 = data_flow_ops.RandomShuffleQueue(
           10, 5, dtypes_lib.int32, shapes=tensor_shape.TensorShape([3]))
@@ -115,7 +120,7 @@ class RandomShuffleQueueTest(test.TestCase):
 
       # Dequeue every element using a single thread.
       results = []
-      for _ in range(len(elems)):
+      for _ in xrange(len(elems)):
         results.append(dequeued_t.eval())
       self.assertItemsEqual(elems, results)
 
@@ -153,7 +158,7 @@ class RandomShuffleQueueTest(test.TestCase):
       for enqueue_op in enqueue_ops:
         enqueue_op.run()
 
-      vals = [dequeued_t.eval() for _ in range(len(elems))]
+      vals = [dequeued_t.eval() for _ in xrange(len(elems))]
       self.assertItemsEqual(elems, vals)
 
   def testEnqueueAndBlockingDequeue(self):
@@ -173,7 +178,7 @@ class RandomShuffleQueueTest(test.TestCase):
       results = []
 
       def dequeue():
-        for _ in range(len(elems)):
+        for _ in xrange(len(elems)):
           results.append(self.evaluate(dequeued_t))
 
       enqueue_thread = self.checkedThread(target=enqueue)
@@ -197,7 +202,7 @@ class RandomShuffleQueueTest(test.TestCase):
         enqueue_op.run()
 
       results = []
-      for _ in range(len(elems)):
+      for _ in xrange(len(elems)):
         x, y = self.evaluate(dequeued_t)
         results.append((x, y))
       self.assertItemsEqual(elems, results)
@@ -501,12 +506,12 @@ class RandomShuffleQueueTest(test.TestCase):
 
   def testParallelDequeueUpToRandomPartition(self):
     with self.cached_session() as sess:
-      dequeue_sizes = [random.randint(50, 150) for _ in range(10)]
+      dequeue_sizes = [random.randint(50, 150) for _ in xrange(10)]
       total_elements = sum(dequeue_sizes)
       q = data_flow_ops.RandomShuffleQueue(
           total_elements, 0, dtypes_lib.float32, shapes=())
 
-      elems = [10.0 * x for x in range(total_elements)]
+      elems = [10.0 * x for x in xrange(total_elements)]
       enqueue_op = q.enqueue_many((elems,))
       dequeue_ops = [q.dequeue_up_to(size) for size in dequeue_sizes]
 
@@ -648,8 +653,8 @@ class RandomShuffleQueueTest(test.TestCase):
       self.assertItemsEqual(expected, results)
 
       # Expect the operation to fail due to the queue being closed.
-      with self.assertRaisesRegex(errors_impl.OutOfRangeError,
-                                  "is closed and has insufficient"):
+      with self.assertRaisesRegexp(errors_impl.OutOfRangeError,
+                                   "is closed and has insufficient"):
         self.evaluate(dequeued_t)
 
   def testBlockingDequeueFromClosedQueue(self):
@@ -675,8 +680,8 @@ class RandomShuffleQueueTest(test.TestCase):
 
         self.assertItemsEqual(elems, results)
         # Expect the operation to fail due to the queue being closed.
-        with self.assertRaisesRegex(errors_impl.OutOfRangeError,
-                                    "is closed and has insufficient"):
+        with self.assertRaisesRegexp(errors_impl.OutOfRangeError,
+                                     "is closed and has insufficient"):
           self.evaluate(dequeued_t)
 
       dequeue_thread = self.checkedThread(target=blocking_dequeue)
@@ -700,8 +705,8 @@ class RandomShuffleQueueTest(test.TestCase):
 
       def dequeue():
         # Expect the operation to fail due to the queue being closed.
-        with self.assertRaisesRegex(errors_impl.OutOfRangeError,
-                                    "is closed and has insufficient"):
+        with self.assertRaisesRegexp(errors_impl.OutOfRangeError,
+                                     "is closed and has insufficient"):
           self.evaluate(dequeued_t)
         finished.append(True)
 
@@ -731,8 +736,8 @@ class RandomShuffleQueueTest(test.TestCase):
         self.assertItemsEqual(elems, self.evaluate(dequeued_t))
         progress.append(1)
         # Expect the operation to fail due to the queue being closed.
-        with self.assertRaisesRegex(errors_impl.OutOfRangeError,
-                                    "is closed and has insufficient"):
+        with self.assertRaisesRegexp(errors_impl.OutOfRangeError,
+                                     "is closed and has insufficient"):
           self.evaluate(dequeued_t)
         progress.append(2)
 
@@ -765,9 +770,9 @@ class RandomShuffleQueueTest(test.TestCase):
 
       def dequeue():
         results.extend(self.evaluate(dequeued_t))
-        self.assertEqual(3, len(results))
+        self.assertEquals(3, len(results))
         results.extend(self.evaluate(dequeued_t))
-        self.assertEqual(4, len(results))
+        self.assertEquals(4, len(results))
 
       dequeue_thread = self.checkedThread(target=dequeue)
       dequeue_thread.start()
@@ -796,11 +801,11 @@ class RandomShuffleQueueTest(test.TestCase):
 
       def dequeue():
         results.extend(self.evaluate(dequeued_t))
-        self.assertEqual(3, len(results))
+        self.assertEquals(3, len(results))
         # min_after_dequeue is 2, we ask for 3 elements, and we end up only
         # getting the remaining 1.
         results.extend(self.evaluate(dequeued_t))
-        self.assertEqual(4, len(results))
+        self.assertEquals(4, len(results))
 
       dequeue_thread = self.checkedThread(target=dequeue)
       dequeue_thread.start()
@@ -828,8 +833,8 @@ class RandomShuffleQueueTest(test.TestCase):
         results.extend(self.evaluate(dequeued_t))
         self.assertEqual(len(results), 3)
         # Expect the operation to fail due to the queue being closed.
-        with self.assertRaisesRegex(errors_impl.OutOfRangeError,
-                                    "is closed and has insufficient"):
+        with self.assertRaisesRegexp(errors_impl.OutOfRangeError,
+                                     "is closed and has insufficient"):
           self.evaluate(dequeued_t)
         # While the last dequeue failed, we want to insure that it returns
         # any elements that it potentially reserved to dequeue. Thus the
@@ -853,8 +858,8 @@ class RandomShuffleQueueTest(test.TestCase):
 
       def dequeue():
         # Expect the operation to fail due to the queue being closed.
-        with self.assertRaisesRegex(errors_impl.OutOfRangeError,
-                                    "is closed and has insufficient"):
+        with self.assertRaisesRegexp(errors_impl.OutOfRangeError,
+                                     "is closed and has insufficient"):
           self.evaluate(dequeued_t)
 
       dequeue_thread = self.checkedThread(target=dequeue)
@@ -873,8 +878,8 @@ class RandomShuffleQueueTest(test.TestCase):
 
       def dequeue():
         # Expect the operation to fail due to the queue being closed.
-        with self.assertRaisesRegex(errors_impl.OutOfRangeError,
-                                    "is closed and has insufficient"):
+        with self.assertRaisesRegexp(errors_impl.OutOfRangeError,
+                                     "is closed and has insufficient"):
           self.evaluate(dequeued_t)
 
       dequeue_thread = self.checkedThread(target=dequeue)
@@ -895,7 +900,7 @@ class RandomShuffleQueueTest(test.TestCase):
       close_op.run()
 
       # Expect the operation to fail due to the queue being closed.
-      with self.assertRaisesRegex(errors_impl.CancelledError, "is closed"):
+      with self.assertRaisesRegexp(errors_impl.CancelledError, "is closed"):
         enqueue_op.run()
 
   def testEnqueueManyToClosedQueue(self):
@@ -909,7 +914,7 @@ class RandomShuffleQueueTest(test.TestCase):
       close_op.run()
 
       # Expect the operation to fail due to the queue being closed.
-      with self.assertRaisesRegex(errors_impl.CancelledError, "is closed"):
+      with self.assertRaisesRegexp(errors_impl.CancelledError, "is closed"):
         enqueue_op.run()
 
   def testBlockingEnqueueToFullQueue(self):
@@ -991,7 +996,7 @@ class RandomShuffleQueueTest(test.TestCase):
         self.evaluate(blocking_enqueue_op)
 
         # Expect the operation to fail due to the queue being closed.
-        with self.assertRaisesRegex(errors_impl.CancelledError, "closed"):
+        with self.assertRaisesRegexp(errors_impl.CancelledError, "closed"):
           self.evaluate(blocking_enqueue_op)
 
       thread1 = self.checkedThread(target=blocking_enqueue)
@@ -1064,7 +1069,7 @@ class RandomShuffleQueueTest(test.TestCase):
 
       # At this point the close operation will complete, so the next enqueue
       # will fail.
-      with self.assertRaisesRegex(errors_impl.CancelledError, "closed"):
+      with self.assertRaisesRegexp(errors_impl.CancelledError, "closed"):
         self.evaluate(blocking_enqueue_op)
 
   def testSharedQueueSameSession(self):
@@ -1197,11 +1202,11 @@ class RandomShuffleQueueTest(test.TestCase):
     with self.cached_session():
       num_queues = 10
       qlist = []
-      for _ in range(num_queues):
+      for _ in xrange(num_queues):
         qlist.append(
             data_flow_ops.RandomShuffleQueue(10, 0, dtypes_lib.float32))
       # Enqueue/Dequeue into a dynamically selected queue
-      for _ in range(20):
+      for _ in xrange(20):
         index = np.random.randint(num_queues)
         q = data_flow_ops.RandomShuffleQueue.from_list(index, qlist)
         q.enqueue((10.,)).run()

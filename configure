@@ -6,37 +6,27 @@ set -e
 set -o pipefail
 
 if [ -z "$PYTHON_BIN_PATH" ]; then
-  PYTHON_BIN_PATH=$(which python3 || which python || true)
+  PYTHON_BIN_PATH=$(which python || which python3 || true)
 fi
 
 # Set all env variables
-# MACA_PATH='/localhome/sw/tmp/maca'
 CONFIGURE_DIR=$(dirname "$0")
 if [ "X"${MACA_PATH} != "X" ];then
   if [ ! -f /tmp/maca.tar.gz ];then
     echo "/tmp/maca.tar.gz not exist"
     tar cfz /tmp/maca.tar.gz -C ${MACA_PATH} .
   fi
-  if [ ! -f /tmp/eigen.tar.gz ];then
-    echo "/tmp/eigen.tar.gz not exist"
-    tar cfz /tmp/eigen.tar.gz -C ${MACA_PATH}/include/eigen3 .
-    cp /tmp/eigen.tar.gz /workspace/distdir/
-  fi
   SHA_VAL=`sha256sum /tmp/maca.tar.gz | awk '{print $1}'`
   echo $SHA_VAL
-  EIGEN_SHA_VAL=`sha256sum /tmp/eigen.tar.gz | awk '{print $1}'`
-  echo $EIGEN_SHA_VAL
-  sed 's/fakesha/'"${SHA_VAL}"'/g' ${CONFIGURE_DIR}/WORKSPACE.tpl > WORKSPACE
-  sed 's/fakesha/'"${EIGEN_SHA_VAL}"'/g' ${CONFIGURE_DIR}/third_party/eigen3/workspace.bzl.tpl > third_party/eigen3/workspace.bzl
+  sed -i 's/fakesha/'"${SHA_VAL}"'/g' ${CONFIGURE_DIR}/WORKSPACE
+fi
 
-
+if [ ! -f "/root/cu-bridge/CUDA_DIR/lib64/libwcuda_runtime.so" ]; then
+    ln -s ${MACA_PATH}/lib/libruntime_cu.so /root/cu-bridge/CUDA_DIR/lib64/libwcuda_runtime.so
 fi
 
 echo "MACA_PATH replacement for WORKSPACE/workspace.bzl done"
 
-# Set all env variables
-CONFIGURE_DIR=$(dirname "$0")
 "$PYTHON_BIN_PATH" "${CONFIGURE_DIR}/configure.py" "$@"
 
 echo "Configuration finished"
-

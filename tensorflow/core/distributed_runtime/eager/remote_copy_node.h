@@ -16,14 +16,13 @@ limitations under the License.
 #ifndef TENSORFLOW_CORE_DISTRIBUTED_RUNTIME_EAGER_REMOTE_COPY_NODE_H_
 #define TENSORFLOW_CORE_DISTRIBUTED_RUNTIME_EAGER_REMOTE_COPY_NODE_H_
 
-#include <memory>
-#include <vector>
-
+#include "tensorflow/core/common_runtime/device.h"
 #include "tensorflow/core/common_runtime/eager/eager_executor.h"
 #include "tensorflow/core/common_runtime/eager/eager_operation.h"
 #include "tensorflow/core/common_runtime/eager/tensor_handle.h"
 #include "tensorflow/core/framework/cancellation.h"
 #include "tensorflow/core/framework/tensor.h"
+#include "tensorflow/core/lib/core/status.h"
 
 namespace tensorflow {
 namespace eager {
@@ -59,35 +58,26 @@ namespace eager {
 //   current partially synchronous approach seems fine.
 //
 // To copy a tensor within a host, please use copy_to_device_node instead.
-class RemoteCopyNode : public AsyncEagerNode {
+class RemoteCopyNode : public EagerNode {
  public:
   RemoteCopyNode(EagerContext* ctx, EagerExecutor* executor, TensorHandle* src,
                  TensorHandle* dst, Device* recv_device, uint64 recv_op_id);
 
-  ~RemoteCopyNode() override;
+  ~RemoteCopyNode() override {}
 
-  Status Prepare() override;
-
-  void RunAsync(StatusCallback done) override;
+  Status Run() override;
 
   void Abort(Status status) override;
 
-  string DebugString() const override {
-    string out = "[RemoteCopyNode]";
-    strings::StrAppend(&out, " send_device: ", send_device_->name());
-    strings::StrAppend(&out, ", recv_device: ", recv_device_->name());
-    strings::StrAppend(&out, ", send_tensor: ", src_->DebugString());
-    strings::StrAppend(
-        &out, ", recv_tensor: ", captured_state_->dst()->DebugString());
-    return out;
-  }
-
  private:
   // Runs the _Send operation locally or remotely.
+  // An error return value indicates that _Send did not run successfully.
+  // An OK return value does NOT necessarily indicate that _Send has completed
+  // successfully. It might still fail after this method returns.
   // StartSend() makes sure that captured_state_->send_status_ is set to the
   // final _Send status after captured_state->send_done_.WaitForNotification()
   // returns.
-  void StartSend();
+  Status StartSend();
 
   // Synchronously runs local send `op` and returns its status.
   Status RunLocalSend(EagerOperation* op);
@@ -102,7 +92,7 @@ class RemoteCopyNode : public AsyncEagerNode {
   // (potentially after this methods returns); a tensor is set in the local
   // case, a remote shape is set in the remote case, the dst_ handle is
   // poisoned in either case if there is an error.
-  void StartRecv(StatusCallback done);
+  Status StartRecv();
 
   // Synchronously runs local receive `op` and returns its status.
   // Does not wait for the send to complete before running receive.
@@ -110,7 +100,7 @@ class RemoteCopyNode : public AsyncEagerNode {
 
   // Waits for send to complete, then issues remote receive `op` and
   // returns its status.
-  void RunRemoteRecv(EagerOperation* op, StatusCallback done);
+  Status RunRemoteRecv(EagerOperation* op);
 
   // When !ctx->UseSendTensorRPC(), then tensors are shipped between remote
   // devices by the receiver invoking the WorkerService.RecvTensor RPC *on the
@@ -120,10 +110,7 @@ class RemoteCopyNode : public AsyncEagerNode {
   // isn't running a server (WorkerService RPC interface). For such cases,
   // this function enables sending tensors using the EagerService.Enqueue
   // SendTensor RPC *on the receiver*.
-  void StartRemoteSendTensor(StatusCallback done);
-
-  // Send a local packed TensorHandle to a remote device.
-  void StartSendPackedHandle(StatusCallback done);
+  Status StartRemoteSendTensor();
 
   // State that is captured by Send and/or Recv callbacks (depending on which
   // one(s) is remote) and outlives this node in the case of remote->remote
@@ -170,7 +157,6 @@ class RemoteCopyNode : public AsyncEagerNode {
   const uint64 recv_op_id_;
 
   std::shared_ptr<CapturedSharedState> captured_state_;
-  bool started_;
 };
 
 }  // namespace eager

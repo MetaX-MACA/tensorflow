@@ -29,11 +29,9 @@ RpcCollectiveExecutorMgr::RpcCollectiveExecutorMgr(
     const ConfigProto& config, const DeviceMgr* dev_mgr,
     std::unique_ptr<DeviceResolverDistributed> dev_resolver,
     std::unique_ptr<CollectiveParamResolverDistributed> param_resolver,
-    std::unique_ptr<NcclCommunicatorInterface> nccl_communicator,
     WorkerCacheInterface* worker_cache, const string& task_name)
     : CollectiveExecutorMgr(config, dev_mgr, std::move(dev_resolver),
-                            std::move(param_resolver),
-                            std::move(nccl_communicator)),
+                            std::move(param_resolver)),
       worker_cache_(worker_cache),
       task_name_(task_name) {
   group_leader_ = (task_name == config.experimental().collective_group_leader())
@@ -47,20 +45,20 @@ RpcCollectiveExecutorMgr::~RpcCollectiveExecutorMgr() {
   }
 }
 
-CollectiveExecutor* RpcCollectiveExecutorMgr::Create(int64_t step_id) {
+CollectiveExecutor* RpcCollectiveExecutorMgr::Create(int64 step_id) {
   CollectiveRemoteAccessDistributed* rma =
-      new CollectiveRemoteAccessDistributed(dev_mgr_, dev_resolver_.get(),
-                                            work_queue_, worker_cache_, step_id,
-                                            task_name_);
-  return new BaseCollectiveExecutor(this, rma, step_id, dev_mgr_, work_queue_);
+      new CollectiveRemoteAccessDistributed(
+          dev_mgr_, dev_resolver_.get(), work_queue_, worker_cache_, step_id);
+  return new BaseCollectiveExecutor(this, rma, step_id, dev_mgr_,
+                                    &gpu_ring_order_);
 }
 
 namespace {
 // StepId must leave the most-significant 7 bits empty for future use.
-static const int64_t kStepIdMask = (((1uLL << 56) - 1) | (1uLL << 56));
+static const int64 kStepIdMask = (((1uLL << 56) - 1) | (1uLL << 56));
 
-int64_t NewRandomStepId() {
-  int64_t step_id = random::New64();
+int64 NewRandomStepId() {
+  int64 step_id = random::New64();
   // Leave MS 8 bits clear for future use.
   step_id &= kStepIdMask;
   return step_id;
@@ -68,7 +66,7 @@ int64_t NewRandomStepId() {
 }  // namespace
 
 void RpcCollectiveExecutorMgr::RefreshStepIdSequenceAsync(
-    int64_t graph_key, const StatusCallback& done) {
+    int64 graph_key, const StatusCallback& done) {
   if (group_leader_.empty()) {
     mutex_lock l(sequence_mu_);
     GraphKeySequence* gks = nullptr;
@@ -80,7 +78,7 @@ void RpcCollectiveExecutorMgr::RefreshStepIdSequenceAsync(
       gks = it->second;
     }
     gks->next_step_id_ = NewRandomStepId();
-    done(OkStatus());
+    done(Status::OK());
   } else {
     WorkerInterface* wi = worker_cache_->GetOrCreateWorker(group_leader_);
     GetStepSequenceRequest* req = new GetStepSequenceRequest;
@@ -110,7 +108,7 @@ void RpcCollectiveExecutorMgr::GetStepSequenceAsync(
     done(errors::Internal("GetStepSequenceAsync called at non-group-leader"));
   } else {
     mutex_lock l(sequence_mu_);
-    for (int64_t graph_key : request->graph_key()) {
+    for (int64 graph_key : request->graph_key()) {
       auto it = sequence_table_.find(graph_key);
       GraphKeySequence* gks = nullptr;
       if (it == sequence_table_.end()) {
@@ -124,7 +122,7 @@ void RpcCollectiveExecutorMgr::GetStepSequenceAsync(
       ss->set_graph_key(graph_key);
       ss->set_next_step_id(gks->next_step_id_);
     }
-    done(OkStatus());
+    done(Status::OK());
   }
 }
 
@@ -142,10 +140,10 @@ Status RpcCollectiveExecutorMgr::UpdateStepSequences(
     }
     gks->next_step_id_ = ss.next_step_id();
   }
-  return OkStatus();
+  return Status::OK();
 }
 
-int64_t RpcCollectiveExecutorMgr::NextStepId(int64_t graph_key) {
+int64 RpcCollectiveExecutorMgr::NextStepId(int64 graph_key) {
   mutex_lock l(sequence_mu_);
   auto it = sequence_table_.find(graph_key);
   if (it != sequence_table_.end()) {
@@ -154,8 +152,7 @@ int64_t RpcCollectiveExecutorMgr::NextStepId(int64_t graph_key) {
   return CollectiveExecutor::kInvalidId;
 }
 
-void RpcCollectiveExecutorMgr::RetireStepId(int64_t graph_key,
-                                            int64_t step_id) {
+void RpcCollectiveExecutorMgr::RetireStepId(int64 graph_key, int64 step_id) {
   mutex_lock l(sequence_mu_);
   auto it = sequence_table_.find(graph_key);
   if (it != sequence_table_.end()) {
@@ -167,19 +164,6 @@ void RpcCollectiveExecutorMgr::RetireStepId(int64_t graph_key,
   } else {
     LOG(ERROR) << "Failed to find graph_key " << graph_key << " to retire.";
   }
-}
-
-std::unique_ptr<RpcCollectiveExecutorMgr> CreateProdRpcCollectiveExecutorMgr(
-    const ConfigProto& config, const DeviceMgr* device_mgr,
-    std::unique_ptr<NcclCommunicatorInterface> nccl_communicator,
-    WorkerCacheInterface* worker_cache, const string& default_worker_name) {
-  auto dev_resolver = std::make_unique<DeviceResolverDistributed>(device_mgr);
-  auto param_resolver = std::make_unique<CollectiveParamResolverDistributed>(
-      config, device_mgr, dev_resolver.get(), nccl_communicator.get(),
-      worker_cache, default_worker_name);
-  return std::make_unique<RpcCollectiveExecutorMgr>(
-      config, device_mgr, std::move(dev_resolver), std::move(param_resolver),
-      std::move(nccl_communicator), worker_cache, default_worker_name);
 }
 
 }  // namespace tensorflow

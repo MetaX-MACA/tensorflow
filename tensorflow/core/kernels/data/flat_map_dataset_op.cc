@@ -14,21 +14,12 @@ limitations under the License.
 ==============================================================================*/
 #include "tensorflow/core/kernels/data/flat_map_dataset_op.h"
 
-#include <string>
-#include <utility>
-
 #include "tensorflow/core/common_runtime/function.h"
-#include "tensorflow/core/common_runtime/graph_constructor.h"
-#include "tensorflow/core/common_runtime/graph_runner.h"
 #include "tensorflow/core/common_runtime/input_colocation_exemption_registry.h"
-#include "tensorflow/core/data/captured_function.h"
-#include "tensorflow/core/data/dataset_utils.h"
-#include "tensorflow/core/data/name_utils.h"
-#include "tensorflow/core/data/serialization_utils.h"
-#include "tensorflow/core/framework/dataset.h"
-#include "tensorflow/core/framework/graph.pb.h"
 #include "tensorflow/core/framework/partial_tensor_shape.h"
 #include "tensorflow/core/framework/tensor.h"
+#include "tensorflow/core/kernels/data/dataset_utils.h"
+#include "tensorflow/core/kernels/data/name_utils.h"
 #include "tensorflow/core/lib/random/random.h"
 
 namespace tensorflow {
@@ -45,10 +36,9 @@ namespace data {
 /* static */ constexpr const char* const FlatMapDatasetOp::kOutputTypes;
 /* static */ constexpr const char* const FlatMapDatasetOp::kOutputShapes;
 
-constexpr char kCycleLength[] = "cycle_length";
 constexpr char kElementIndex[] = "element_index";
-constexpr char kInputsSize[] = "inputs_size";
-constexpr char kInputs[] = "inputs";
+constexpr char kCapturedFuncInputsSize[] = "captured_func_inputs_size";
+constexpr char kCapturedFuncInputs[] = "captured_func_inputs";
 constexpr char kCurrentElementIteratorUninitialized[] =
     "current_element_iterator_uninitialized";
 constexpr char kExhausted[] = "exhausted";
@@ -71,7 +61,7 @@ class FlatMapDatasetOp::Dataset : public DatasetBase {
 
   std::unique_ptr<IteratorBase> MakeIteratorInternal(
       const string& prefix) const override {
-    return std::make_unique<Iterator>(Iterator::Params{
+    return absl::make_unique<Iterator>(Iterator::Params{
         this, name_utils::IteratorPrefix(kDatasetType, prefix)});
   }
 
@@ -83,11 +73,6 @@ class FlatMapDatasetOp::Dataset : public DatasetBase {
 
   string DebugString() const override {
     return name_utils::DatasetDebugString(kDatasetType);
-  }
-
-  Status InputDatasets(std::vector<const DatasetBase*>* inputs) const override {
-    inputs->push_back(input_);
-    return OkStatus();
   }
 
   Status CheckExternalState() const override {
@@ -116,7 +101,7 @@ class FlatMapDatasetOp::Dataset : public DatasetBase {
         {std::make_pair(kFunc, f),
          std::make_pair(kTarguments, other_arguments_types_attr)},  // Attrs
         output));
-    return OkStatus();
+    return Status::OK();
   }
 
  private:
@@ -125,11 +110,9 @@ class FlatMapDatasetOp::Dataset : public DatasetBase {
     explicit Iterator(const Params& params)
         : DatasetIterator<Dataset>(params) {}
 
-    bool SymbolicCheckpointCompatible() const override { return true; }
-
     Status Initialize(IteratorContext* ctx) override {
       TF_RETURN_IF_ERROR(
-          dataset()->input_->MakeIterator(ctx, this, prefix(), &input_impl_));
+          dataset()->input_->MakeIterator(ctx, prefix(), &input_impl_));
       return dataset()->captured_func_->Instantiate(
           ctx, &instantiated_captured_func_);
     }
@@ -141,113 +124,68 @@ class FlatMapDatasetOp::Dataset : public DatasetBase {
       do {
         if (!input_impl_) {
           *end_of_sequence = true;
-          return OkStatus();
+          return Status::OK();
         }
         if (current_element_iterator_) {
-          // We are currently processing a mapped element, so try to get the
+          // We are currently precessing a mapped element, so try to get the
           // next subelement.
           bool end_of_element;
-          auto nested_ctx = MakeNestedIteratorContext(ctx);
           TF_RETURN_IF_ERROR(current_element_iterator_->GetNext(
-              &nested_ctx, out_tensors, &end_of_element));
-          ctx->MergeCheckpoint(nested_ctx.checkpoint());
+              ctx, out_tensors, &end_of_element));
           if (!end_of_element) {
             // Produce the subelement as output.
             *end_of_sequence = false;
-            return OkStatus();
+            return Status::OK();
           }
 
           // We have reached the end of the current element, so maybe move on
           // to the next element.
-          ctx->PurgeCheckpoint(current_element_iterator_->prefix());
           current_element_iterator_.reset();
         }
 
         // Get the next element from the input dataset.
-        inputs_.clear();
+        captured_func_inputs_.clear();
         TF_RETURN_IF_ERROR(
-            input_impl_->GetNext(ctx, &inputs_, end_of_sequence));
+            input_impl_->GetNext(ctx, &captured_func_inputs_, end_of_sequence));
         if (*end_of_sequence) {
           input_impl_.reset();
-          return OkStatus();
+          return Status::OK();
         }
 
-        TF_RETURN_IF_ERROR(
-            BuildCurrentElementIteratorLocked(ctx, /*is_get_next=*/true));
+        TF_RETURN_IF_ERROR(BuildCurrentElementIteratorLocked(ctx));
       } while (true);
-    }
-
-    Status SkipInternal(IteratorContext* ctx, int num_to_skip,
-                        bool* end_of_sequence, int* num_skipped) override {
-      mutex_lock l(mu_);
-      *num_skipped = 0;
-      while (*num_skipped < num_to_skip) {
-        if (!input_impl_) {
-          *end_of_sequence = true;
-          return OkStatus();
-        }
-        if (!current_element_iterator_) {
-          // Get the next element from the input dataset.
-          inputs_.clear();
-          TF_RETURN_IF_ERROR(
-              input_impl_->GetNext(ctx, &inputs_, end_of_sequence));
-          if (*end_of_sequence) {
-            input_impl_.reset();
-            *end_of_sequence = true;
-            return OkStatus();
-          }
-          TF_RETURN_IF_ERROR(
-              BuildCurrentElementIteratorLocked(ctx, /*is_get_next=*/false));
-        }
-        bool end_of_element;
-        int last_num_skipped;
-        TF_RETURN_IF_ERROR(current_element_iterator_->Skip(
-            MakeNestedIteratorContext(ctx), num_to_skip - *num_skipped,
-            &end_of_element, &last_num_skipped));
-        *num_skipped += last_num_skipped;
-        if (end_of_element) {
-          // We have reached the end of the current element, so maybe move on
-          // to the next element.
-          current_element_iterator_.reset();
-        }
-      }
-      *end_of_sequence = false;
-      return OkStatus();
     }
 
    protected:
     std::shared_ptr<model::Node> CreateNode(
         IteratorContext* ctx, model::Node::Args args) const override {
-      return model::MakeInterleaveManyNode(
-          std::move(args),
-          {model::MakeNonTunableParameter(kCycleLength, /*value=*/1)});
+      return model::MakeInterleaveManyNode(std::move(args));
     }
 
-    Status SaveInternal(SerializationContext* ctx,
-                        IteratorStateWriter* writer) override {
-      TF_RETURN_IF_ERROR(ctx->HandleCheckExternalStateStatus(
-          dataset()->captured_func_->CheckExternalState()));
+    Status SaveInternal(IteratorStateWriter* writer) override {
       mutex_lock l(mu_);
-      TF_RETURN_IF_ERROR(writer->WriteScalar(
-          full_name(kExhausted), static_cast<int64_t>(!input_impl_)));
       if (input_impl_) {
-        TF_RETURN_IF_ERROR(SaveInput(ctx, writer, input_impl_));
+        TF_RETURN_IF_ERROR(SaveInput(writer, input_impl_));
         TF_RETURN_IF_ERROR(
             writer->WriteScalar(full_name(kElementIndex), element_index_));
-        TF_RETURN_IF_ERROR(writer->WriteScalar(
-            full_name(kCurrentElementIteratorUninitialized),
-            static_cast<int64_t>(!current_element_iterator_)));
         if (current_element_iterator_) {
           TF_RETURN_IF_ERROR(
-              writer->WriteScalar(full_name(kInputsSize), inputs_.size()));
-          for (int i = 0; i < inputs_.size(); i++) {
+              writer->WriteScalar(full_name(kCapturedFuncInputsSize),
+                                  captured_func_inputs_.size()));
+          for (int i = 0; i < captured_func_inputs_.size(); i++) {
             TF_RETURN_IF_ERROR(writer->WriteTensor(
-                full_name(strings::StrCat(kInputs, "[", i, "]")), inputs_[i]));
+                full_name(strings::StrCat(kCapturedFuncInputs, "[", i, "]")),
+                captured_func_inputs_[i]));
           }
-          TF_RETURN_IF_ERROR(SaveInput(ctx, writer, current_element_iterator_));
+          TF_RETURN_IF_ERROR(SaveInput(writer, current_element_iterator_));
+        } else {
+          TF_RETURN_IF_ERROR(writer->WriteScalar(
+              full_name(kCurrentElementIteratorUninitialized), ""));
         }
+      } else {
+        TF_RETURN_IF_ERROR(writer->WriteScalar(full_name(kExhausted), ""));
       }
-      return OkStatus();
+      return Status::OK();
     }
 
     Status RestoreInternal(IteratorContext* ctx,
@@ -256,66 +194,55 @@ class FlatMapDatasetOp::Dataset : public DatasetBase {
       input_impl_.reset();
       element_index_ = 0;
       current_element_iterator_.reset();
-      inputs_.clear();
-      int64_t input_exhausted;
-      TF_RETURN_IF_ERROR(
-          reader->ReadScalar(full_name(kExhausted), &input_exhausted));
-      if (!static_cast<bool>(input_exhausted)) {
+      captured_func_inputs_.clear();
+      if (!reader->Contains(full_name(kExhausted))) {
         TF_RETURN_IF_ERROR(
-            dataset()->input_->MakeIterator(ctx, this, prefix(), &input_impl_));
+            dataset()->input_->MakeIterator(ctx, prefix(), &input_impl_));
         TF_RETURN_IF_ERROR(RestoreInput(ctx, reader, input_impl_));
         {
-          int64_t temp;
+          int64 temp;
           TF_RETURN_IF_ERROR(
               reader->ReadScalar(full_name(kElementIndex), &temp));
           element_index_ = temp;
         }
-        int64_t current_element_iterator_uninitialized;
-        TF_RETURN_IF_ERROR(
-            reader->ReadScalar(full_name(kCurrentElementIteratorUninitialized),
-                               &current_element_iterator_uninitialized));
-        if (!static_cast<bool>(current_element_iterator_uninitialized)) {
-          size_t inputs_size;
+        if (!reader->Contains(
+                full_name(kCurrentElementIteratorUninitialized))) {
+          size_t captured_func_inputs_size;
           {
-            int64_t temp;
+            int64 temp;
             TF_RETURN_IF_ERROR(
-                reader->ReadScalar(full_name(kInputsSize), &temp));
-            inputs_size = static_cast<size_t>(temp);
+                reader->ReadScalar(full_name(kCapturedFuncInputsSize), &temp));
+            captured_func_inputs_size = static_cast<size_t>(temp);
           }
-          inputs_.reserve(inputs_size);
-          for (int i = 0; i < inputs_size; i++) {
-            inputs_.emplace_back();
+          captured_func_inputs_.reserve(captured_func_inputs_size);
+          for (int i = 0; i < captured_func_inputs_size; i++) {
+            captured_func_inputs_.emplace_back();
             TF_RETURN_IF_ERROR(reader->ReadTensor(
-                ctx->flr(), full_name(strings::StrCat(kInputs, "[", i, "]")),
-                &inputs_.back()));
+                full_name(strings::StrCat(kCapturedFuncInputs, "[", i, "]")),
+                &captured_func_inputs_.back()));
           }
-
           element_index_--;
-          TF_RETURN_IF_ERROR(
-              BuildCurrentElementIteratorLocked(ctx, /*is_get_next=*/false));
+          TF_RETURN_IF_ERROR(BuildCurrentElementIteratorLocked(ctx));
           TF_RETURN_IF_ERROR(
               RestoreInput(ctx, reader, current_element_iterator_));
         }
       }
-      return OkStatus();
+      return Status::OK();
     }
 
    private:
-    Status BuildCurrentElementIteratorLocked(IteratorContext* ctx,
-                                             bool is_get_next)
-        TF_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
-      // NOTE: We intentionally ignore resource modeling outside GetNext().
-      std::shared_ptr<model::Node> node = is_get_next ? model_node() : nullptr;
+    Status BuildCurrentElementIteratorLocked(IteratorContext* ctx)
+        EXCLUSIVE_LOCKS_REQUIRED(mu_) {
       return MakeIteratorFromInputElement(
-          ctx, this, inputs_, element_index_++, *instantiated_captured_func_,
-          prefix(), &current_element_iterator_, node);
+          ctx, captured_func_inputs_, element_index_++,
+          *instantiated_captured_func_, prefix(), &current_element_iterator_);
     }
 
     mutex mu_;
-    size_t element_index_ TF_GUARDED_BY(mu_) = 0;
-    std::unique_ptr<IteratorBase> input_impl_ TF_GUARDED_BY(mu_);
-    std::unique_ptr<IteratorBase> current_element_iterator_ TF_GUARDED_BY(mu_);
-    std::vector<Tensor> inputs_ TF_GUARDED_BY(mu_);
+    size_t element_index_ GUARDED_BY(mu_) = 0;
+    std::unique_ptr<IteratorBase> input_impl_ GUARDED_BY(mu_);
+    std::unique_ptr<IteratorBase> current_element_iterator_ GUARDED_BY(mu_);
+    std::vector<Tensor> captured_func_inputs_ GUARDED_BY(mu_);
     std::unique_ptr<InstantiatedCapturedFunction> instantiated_captured_func_;
   };
 
@@ -327,8 +254,10 @@ class FlatMapDatasetOp::Dataset : public DatasetBase {
 
 FlatMapDatasetOp::FlatMapDatasetOp(OpKernelConstruction* ctx)
     : UnaryDatasetOpKernel(ctx), graph_def_version_(ctx->graph_def_version()) {
-  OP_REQUIRES_OK(ctx, FunctionMetadata::Create(ctx, kFunc, /*params=*/{},
-                                               &func_metadata_));
+  FunctionMetadata::Params params;
+  params.is_multi_device_function = true;
+  OP_REQUIRES_OK(ctx,
+                 FunctionMetadata::Create(ctx, kFunc, params, &func_metadata_));
   OP_REQUIRES_OK(ctx, ctx->GetAttr(kOutputTypes, &output_types_));
   OP_REQUIRES_OK(ctx, ctx->GetAttr(kOutputShapes, &output_shapes_));
 }

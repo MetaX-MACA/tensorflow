@@ -52,7 +52,7 @@ TEST(PresizedCuckooMapTest, Basic) {
 }
 
 TEST(PresizedCuckooMapTest, Prefetch) {
-  PresizedCuckooMap<int64_t> pscm(2);
+  PresizedCuckooMap<int64> pscm(2);
   EXPECT_TRUE(pscm.InsertUnique(1, 2));
   // Works for both present and absent keys.
   pscm.PrefetchKey(1);
@@ -64,7 +64,7 @@ TEST(PresizedCuckooMapTest, TooManyItems) {
   PresizedCuckooMap<int> pscm(kTableSize);
   for (uint64 i = 0; i < kTableSize; i++) {
     uint64 key =
-        Fingerprint64(string(reinterpret_cast<char *>(&i), sizeof(int64_t)));
+        Fingerprint64(string(reinterpret_cast<char *>(&i), sizeof(int64)));
     ASSERT_TRUE(pscm.InsertUnique(key, i));
   }
   // Try to over-fill the table.  A few of these
@@ -72,7 +72,7 @@ TEST(PresizedCuckooMapTest, TooManyItems) {
   uint64 failed_at = 0;
   for (uint64 i = kTableSize; i < (2 * kTableSize); i++) {
     uint64 key =
-        Fingerprint64(string(reinterpret_cast<char *>(&i), sizeof(int64_t)));
+        Fingerprint64(string(reinterpret_cast<char *>(&i), sizeof(int64)));
     if (!pscm.InsertUnique(key, i)) {
       failed_at = i;
       break;
@@ -86,7 +86,7 @@ TEST(PresizedCuckooMapTest, TooManyItems) {
   for (uint64 i = 0; i < failed_at; i++) {
     int out;
     uint64 key =
-        Fingerprint64(string(reinterpret_cast<char *>(&i), sizeof(int64_t)));
+        Fingerprint64(string(reinterpret_cast<char *>(&i), sizeof(int64)));
     EXPECT_TRUE(pscm.Find(key, &out));
     EXPECT_EQ(out, i);
   }
@@ -116,16 +116,16 @@ TEST(PresizedCuckooMapTest, RepeatedClear) {
   }
 }
 
-void RunFill(int64_t table_size) {
+void RunFill(int64 table_size) {
   PresizedCuckooMap<int> pscm(table_size);
-  for (int64_t i = 0; i < table_size; i++) {
+  for (int64 i = 0; i < table_size; i++) {
     uint64 key =
-        Fingerprint64(string(reinterpret_cast<char *>(&i), sizeof(int64_t)));
+        Fingerprint64(string(reinterpret_cast<char *>(&i), sizeof(int64)));
     EXPECT_TRUE(pscm.InsertUnique(key, i));
   }
-  for (int64_t i = 0; i < table_size; i++) {
+  for (int64 i = 0; i < table_size; i++) {
     uint64 key =
-        Fingerprint64(string(reinterpret_cast<char *>(&i), sizeof(int64_t)));
+        Fingerprint64(string(reinterpret_cast<char *>(&i), sizeof(int64)));
     int out;
     EXPECT_TRUE(pscm.Find(key, &out));
     EXPECT_EQ(out, i);
@@ -133,7 +133,7 @@ void RunFill(int64_t table_size) {
 }
 
 TEST(PresizedCuckooMapTest, Fill) {
-  for (int64_t table_size = 10; table_size <= 5000000; table_size *= 71) {
+  for (int64 table_size = 10; table_size <= 5000000; table_size *= 71) {
     RunFill(table_size);
   }
 }
@@ -164,13 +164,13 @@ static void CalculateKeys(uint64 num, std::vector<uint64> *dst) {
   }
 }
 
-void BM_CuckooFill(::testing::benchmark::State &state) {
-  const int arg = state.range(0);
-
+static void BM_CuckooFill(int iters, int arg) {
   uint64 table_size = arg;
+  testing::StopTiming();
   std::vector<uint64> calculated_keys;
   CalculateKeys(table_size, &calculated_keys);
-  for (auto s : state) {
+  testing::StartTiming();
+  for (int iter = 0; iter < iters; iter++) {
     PresizedCuckooMap<int> pscm(table_size);
     for (uint64 i = 0; i < table_size; i++) {
       pscm.InsertUnique(calculated_keys[i], i);
@@ -180,27 +180,25 @@ void BM_CuckooFill(::testing::benchmark::State &state) {
 
 BENCHMARK(BM_CuckooFill)->Arg(1000)->Arg(10000000);
 
-void BM_CuckooRead(::testing::benchmark::State &state) {
-  const int arg = state.range(0);
-
+static void BM_CuckooRead(int iters, int arg) {
   uint64 table_size = arg;
+  testing::StopTiming();
   std::vector<uint64> calculated_keys;
   CalculateKeys(table_size, &calculated_keys);
   PresizedCuckooMap<int> pscm(table_size);
   for (uint64 i = 0; i < table_size; i++) {
     pscm.InsertUnique(calculated_keys[i], i);
   }
-
-  int i = 0;
-  for (auto s : state) {
-    // Avoid using '%', which is expensive.
-    uint64 key_index = i;
-    ++i;
-    if (i == table_size) i = 0;
-
+  testing::StartTiming();
+  uint64_t defeat_optimization = 0;
+  for (int i = 0; i < iters; i++) {
+    uint64 key_index = i % table_size;  // May slow down bench!
     int out = 0;
     pscm.Find(calculated_keys[key_index], &out);
-    tensorflow::testing::DoNotOptimize(out);
+    defeat_optimization += out;
+  }
+  if (defeat_optimization == 0) {
+    printf("Preventing the compiler from eliding the inner loop\n");
   }
 }
 

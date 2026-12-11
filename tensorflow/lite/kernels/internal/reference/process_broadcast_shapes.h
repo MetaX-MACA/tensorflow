@@ -15,28 +15,13 @@ limitations under the License.
 #ifndef TENSORFLOW_LITE_KERNELS_INTERNAL_REFERENCE_PROCESS_BROADCAST_SHAPES_H_
 #define TENSORFLOW_LITE_KERNELS_INTERNAL_REFERENCE_PROCESS_BROADCAST_SHAPES_H_
 
-#include <algorithm>
-
 #include "tensorflow/lite/kernels/internal/types.h"
 
 namespace tflite {
 
 namespace reference_ops {
 
-// Consolidates dimensions in broadcast inputs, checks for five-fold pattern.
-//
-// For example, if sequence of dimensions of one input is
-// ..., 1, 3, 1, 7, 9, 5,... and the other is ..., 2, 3, 1, 7, 1, 1, ...
-// we can consolidate these as
-// ..., 1, 3*7, 9*5, ... and 2, 3*7, 1.
-//
-// The category is updated in the less-frequent case of shapes that are
-// not suited to a fivefold-loop broadcast.
-//
-// Falls back to generic pattern when it does not know how to process properly.
-//
-// Returns true iff there is some sort of broadcast, which includes five-fold
-// patterns and falling back to generic broadcast.
+// Return true for broadcast case, false otherwise.
 inline bool ProcessBroadcastShapes(const RuntimeShape& shape0,
                                    const RuntimeShape& shape1,
                                    tflite::ArithmeticParams* params) {
@@ -67,10 +52,8 @@ inline bool ProcessBroadcastShapes(const RuntimeShape& shape0,
           BroadcastableOpCategory::kSecondInputBroadcastsFast;
       break;
     } else {
-      // This case is erroneous: there is a dimension that does not match and
-      // is not a broadcast from one shape to the other.
       params->broadcast_category = BroadcastableOpCategory::kGenericBroadcast;
-      return true;
+      break;
     }
   }
 
@@ -78,10 +61,6 @@ inline bool ProcessBroadcastShapes(const RuntimeShape& shape0,
           BroadcastableOpCategory::kFirstInputBroadcastsFast &&
       params->broadcast_category !=
           BroadcastableOpCategory::kSecondInputBroadcastsFast) {
-    // This is unreachable because at least one else clause in the above loop
-    // must be reached.
-    TFLITE_DCHECK(false);
-    params->broadcast_category = BroadcastableOpCategory::kNonBroadcast;
     return false;
   }
 

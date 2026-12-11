@@ -22,7 +22,6 @@ limitations under the License.
 
 #include "absl/strings/string_view.h"
 #include "llvm/IR/Module.h"
-#include "llvm/Target/TargetMachine.h"
 #include "tensorflow/compiler/xla/service/gpu/gpu_types.h"
 #include "tensorflow/compiler/xla/service/hlo_module_config.h"
 #include "tensorflow/compiler/xla/statusor.h"
@@ -32,10 +31,6 @@ namespace xla {
 namespace gpu {
 
 namespace nvptx {
-
-std::string CantFindCudaMessage(absl::string_view msg,
-                                absl::string_view xla_gpu_cuda_data_dir);
-
 // Compiles the argument module and returns it. libdevice_dir_path is the parent
 // directory of the libdevice bitcode libraries. The contents of the module may
 // be changed.
@@ -43,20 +38,18 @@ std::string CantFindCudaMessage(absl::string_view msg,
 // The Compile.* interfaces each create their own llvm::LLVMContext objects for
 // thread safety, but note that LLVM's multithreaded support is very
 // preliminary; multithreaded use is not recommended at this time.
-StatusOr<std::string> CompileToPtx(
-    llvm::Module* module, GpuVersion gpu_version,
-    const HloModuleConfig& hlo_module_config,
-    std::function<void(llvm::TargetMachine*)> configure_target = nullptr);
+StatusOr<string> CompileToPtx(llvm::Module* module, GpuVersion gpu_version,
+                              const HloModuleConfig& hlo_module_config,
+                              const string& libdevice_dir_path);
 }  // namespace nvptx
 
 namespace amdgpu {
 // Compiles the argument module and returns it with LLVM AMDGPU backend.
 // rocdl_dir_path is the parent directory of ROCm-Device-Libs bitcode libraries.
 // The contents of the module may be changed.
-StatusOr<std::vector<uint8_t>> CompileToHsaco(
+StatusOr<std::vector<uint8>> CompileToHsaco(
     llvm::Module* module, GpuVersion gpu_version,
-    const HloModuleConfig& hlo_module_config,
-    const std::string& rocdl_dir_path);
+    const HloModuleConfig& hlo_module_config, const string& rocdl_dir_path);
 }  // namespace amdgpu
 
 }  // namespace gpu

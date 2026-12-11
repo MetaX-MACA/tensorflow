@@ -15,20 +15,15 @@ limitations under the License.
 
 #include "tensorflow/compiler/xla/service/indexed_array_analysis.h"
 
-#include <algorithm>
-#include <numeric>
-#include <optional>
-#include <string>
-#include <utility>
-
 #include "absl/algorithm/container.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
-#include "tensorflow/compiler/xla/hlo/evaluator/hlo_evaluator.h"
+#include "absl/types/optional.h"
 #include "tensorflow/compiler/xla/map_util.h"
+#include "tensorflow/compiler/xla/service/hlo_evaluator.h"
 #include "tensorflow/compiler/xla/util.h"
 
 namespace xla {
@@ -42,7 +37,7 @@ using ScalarIndexedArray = Analysis::ScalarIndexedArray;
 using absl::StrJoin;
 }  // namespace
 
-std::string IndexedArrayAnalysis::ToString(Array* root, bool print_constants) {
+string IndexedArrayAnalysis::ToString(Array* root, bool print_constants) {
   switch (root->kind()) {
     case Array::kUnknown: {
       auto* unknown_tensor = root->as<UnknownArray>();
@@ -51,7 +46,7 @@ std::string IndexedArrayAnalysis::ToString(Array* root, bool print_constants) {
 
     case Array::kConstant: {
       if (print_constants) {
-        std::string contents = root->as<ConstantArray>()->literal()->ToString();
+        string contents = root->as<ConstantArray>()->literal()->ToString();
         return absl::StrCat("(constant ", ShapeUtil::HumanString(root->shape()),
                             " ", contents, ")");
       }
@@ -69,9 +64,9 @@ std::string IndexedArrayAnalysis::ToString(Array* root, bool print_constants) {
     case Array::kScalarIndexedConstant:
     case Array::kScalarIndexed: {
       auto* indexed_array = root->as<ScalarIndexedArray>();
-      std::string name = root->kind() == Array::kScalarIndexedConstant
-                             ? "scalar-indexed-const"
-                             : "scalar-indexed";
+      string name = root->kind() == Array::kScalarIndexedConstant
+                        ? "scalar-indexed-const"
+                        : "scalar-indexed";
       return absl::StrCat(
           "(", name, " ", ToString(indexed_array->source(), print_constants),
           " ", ToString(indexed_array->indices(), print_constants), " ",
@@ -134,7 +129,7 @@ Status IndexedArrayAnalysis::TraverseAndPopulateCache(
     }
   } while (!stack.empty());
 
-  return OkStatus();
+  return Status::OK();
 }
 
 StatusOr<Analysis::Array*> IndexedArrayAnalysis::ComputeArrayFor(
@@ -190,8 +185,8 @@ StatusOr<Analysis::Array*> IndexedArrayAnalysis::ComputeArrayForConstant(
 }
 
 StatusOr<ScalarIndexedArray*> IndexedArrayAnalysis::FoldGatherOfGather(
-    ScalarIndexedArray* source, Array* indices, int64_t source_dim,
-    absl::Span<const int64_t> output_dims, Shape shape) {
+    ScalarIndexedArray* source, Array* indices, int64 source_dim,
+    absl::Span<const int64> output_dims, Shape shape) {
   // We want to transform Gather(Gather(A, X), Y) => Gather(A, Gather(X, Y)).
   // `source` is the inner Gather(A, X).
 
@@ -210,24 +205,24 @@ StatusOr<ScalarIndexedArray*> IndexedArrayAnalysis::FoldGatherOfGather(
 
   // Simulate the first gather.
   EraseAt(&simulated_index, source->source_dim());
-  for (int64_t gather_dim : source->output_dims()) {
+  for (int64 gather_dim : source->output_dims()) {
     simulated_index.insert(simulated_index.begin() + gather_dim,
                            IndexComponent::GatheredFirst);
   }
 
   // Simulate the second gather.
   EraseAt(&simulated_index, source_dim);
-  for (int64_t output_dim : output_dims) {
+  for (int64 output_dim : output_dims) {
     simulated_index.insert(simulated_index.begin() + output_dim,
                            IndexComponent::GatheredSecond);
   }
 
-  int64_t source_dim_for_index_array =
+  int64 source_dim_for_index_array =
       FindIndex(source->output_dims(), source_dim);
   CHECK_NE(source_dim_for_index_array, source->output_dims().size());
 
-  std::vector<int64_t> output_dims_for_index_array;
-  int64_t gathered_index_components_seen = 0;
+  std::vector<int64> output_dims_for_index_array;
+  int64 gathered_index_components_seen = 0;
   for (IndexComponent simulation_dim : simulated_index) {
     if (simulation_dim == IndexComponent::GatheredSecond) {
       output_dims_for_index_array.push_back(gathered_index_components_seen);
@@ -237,9 +232,9 @@ StatusOr<ScalarIndexedArray*> IndexedArrayAnalysis::FoldGatherOfGather(
     }
   }
 
-  std::vector<int64_t> dim_sizes_for_composed_index;
-  std::vector<int64_t> output_dims_for_new_gather;
-  for (int64_t i = 0, e = simulated_index.size(); i < e; i++) {
+  std::vector<int64> dim_sizes_for_composed_index;
+  std::vector<int64> output_dims_for_new_gather;
+  for (int64 i = 0, e = simulated_index.size(); i < e; i++) {
     if (simulated_index[i] != IndexComponent::Ungathered) {
       dim_sizes_for_composed_index.push_back(shape.dimensions(i));
       output_dims_for_new_gather.push_back(i);
@@ -257,7 +252,7 @@ StatusOr<ScalarIndexedArray*> IndexedArrayAnalysis::FoldGatherOfGather(
 
 StatusOr<Analysis::Array*> IndexedArrayAnalysis::ComputeArrayForGather(
     const Shape& shape, const GatherDimensionNumbers& dim_numbers,
-    absl::Span<const int64_t> slice_sizes, Array* source, Array* indices) {
+    absl::Span<const int64> slice_sizes, Array* source, Array* indices) {
   if (dim_numbers.index_vector_dim() != indices->shape().dimensions_size()) {
     VLOG(3) << "ComputeArrayForGather: indices are not scalar";
     return nullptr;
@@ -280,7 +275,7 @@ StatusOr<Analysis::Array*> IndexedArrayAnalysis::ComputeArrayForGather(
   // dimensions -- for instance it cannot represent a gather that picks 5 [2,3]
   // arrays from an array of size [7,4,6].  We check that condition down below:
 
-  for (int64_t i = 0, e = source->shape().dimensions_size(); i < e; i++) {
+  for (int64 i = 0, e = source->shape().dimensions_size(); i < e; i++) {
     if (i != dim_numbers.collapsed_slice_dims(0) &&
         source->shape().dimensions(i) != slice_sizes[i]) {
       VLOG(3) << "ComputeArrayForGather: slice_sizes[" << i
@@ -292,9 +287,9 @@ StatusOr<Analysis::Array*> IndexedArrayAnalysis::ComputeArrayForGather(
     }
   }
 
-  int64_t source_dim = dim_numbers.start_index_map(0);
-  std::vector<int64_t> output_dims;
-  for (int64_t i = 0, e = shape.dimensions_size(); i < e; i++) {
+  int64 source_dim = dim_numbers.start_index_map(0);
+  std::vector<int64> output_dims;
+  for (int64 i = 0, e = shape.dimensions_size(); i < e; i++) {
     if (!absl::c_binary_search(dim_numbers.offset_dims(), i)) {
       output_dims.push_back(i);
     }
@@ -318,12 +313,11 @@ namespace {
 // Returns an index into `values` such that the product of the range
 // [values.begin()+index, values.end()) is equal to `product`.  If there is no
 // such index, return -1.  All integers in `values` must be positive.
-int64_t FindSuffixWithProduct(absl::Span<const int64_t> values,
-                              int64_t product) {
-  DCHECK(absl::c_all_of(values, [](int64_t value) { return value > 0; }));
+int64 FindSuffixWithProduct(absl::Span<const int64> values, int64 product) {
+  DCHECK(absl::c_all_of(values, [](int64 value) { return value > 0; }));
 
-  int64_t current_product = 1;
-  int64_t i;
+  int64 current_product = 1;
+  int64 i;
   for (i = values.size() - 1; i >= 0 && product > current_product; --i) {
     current_product *= values[i];
   }
@@ -336,8 +330,8 @@ int64_t FindSuffixWithProduct(absl::Span<const int64_t> values,
 }
 
 struct ReshapePassthroughDimPair {
-  int64_t result_dim;
-  int64_t operand_dim;
+  int64 result_dim;
+  int64 operand_dim;
 };
 
 // Returns a set of dimension pairs such for all (result_dim, operand_dim) in
@@ -348,8 +342,8 @@ struct ReshapePassthroughDimPair {
 // The returned vector of pairs is sorted in both the result_dim and the
 // operand_dim components.
 std::vector<ReshapePassthroughDimPair> ComputeReshapePassthroughDimPairs(
-    absl::Span<const int64_t> operand_shape,
-    absl::Span<const int64_t> result_shape) {
+    absl::Span<const int64> operand_shape,
+    absl::Span<const int64> result_shape) {
   // A reshape can be seen as an index mapping from output index to input index:
   //
   // (i_0, ..., i_n) = f(o_0, ..., o_m)
@@ -372,10 +366,10 @@ std::vector<ReshapePassthroughDimPair> ComputeReshapePassthroughDimPairs(
   // operation.
 
   std::vector<ReshapePassthroughDimPair> result;
-  int64_t result_subarray_size = 1;
-  for (int64_t result_dim = result_shape.size() - 1; result_dim >= 0;
+  int64 result_subarray_size = 1;
+  for (int64 result_dim = result_shape.size() - 1; result_dim >= 0;
        --result_dim) {
-    int64_t candidate_operand_dim =
+    int64 candidate_operand_dim =
         FindSuffixWithProduct(operand_shape, result_subarray_size);
 
     // result_subarray_size does not include the elements in the current
@@ -398,7 +392,7 @@ std::vector<ReshapePassthroughDimPair> ComputeReshapePassthroughDimPairs(
   absl::c_reverse(result);
 
   if (VLOG_IS_ON(3)) {
-    std::vector<std::string> result_strings;
+    std::vector<string> result_strings;
     absl::c_transform(result, std::back_inserter(result_strings),
                       [](ReshapePassthroughDimPair value) {
                         return absl::StrCat(value.result_dim, "->",
@@ -426,7 +420,7 @@ std::vector<ReshapePassthroughDimPair> ComputeReshapePassthroughDimPairs(
 // Return true if `dim` is stated as an passthrough operand dim in
 // `passthrough_dims`.
 bool IsReshapePassthroughOperandDim(
-    absl::Span<const ReshapePassthroughDimPair> passthrough_dims, int64_t dim) {
+    absl::Span<const ReshapePassthroughDimPair> passthrough_dims, int64 dim) {
   return absl::c_any_of(passthrough_dims,
                         [&](ReshapePassthroughDimPair passthrough_dim_pair) {
                           return passthrough_dim_pair.operand_dim == dim;
@@ -435,9 +429,9 @@ bool IsReshapePassthroughOperandDim(
 
 // Maps `operand_dim` which must be an passthrough operand dimension to its
 // corresponding passthrough result dimension based on `passthrough_dims`.
-int64_t MapPassthroughOperandDimToResultDim(
+int64 MapPassthroughOperandDimToResultDim(
     absl::Span<const ReshapePassthroughDimPair> passthrough_dims,
-    int64_t operand_dim) {
+    int64 operand_dim) {
   auto it = absl::c_find_if(
       passthrough_dims, [&](ReshapePassthroughDimPair passthrough_dim_pair) {
         return passthrough_dim_pair.operand_dim == operand_dim;
@@ -446,16 +440,16 @@ int64_t MapPassthroughOperandDimToResultDim(
   return it->result_dim;
 }
 
-int64_t FindSourcePositionForPassthroughResultDim(
-    absl::Span<const int64_t> operand_shape,
-    absl::Span<const int64_t> result_shape, int64_t source_passthrough_dim) {
+int64 FindSourcePositionForPassthroughResultDim(
+    absl::Span<const int64> operand_shape, absl::Span<const int64> result_shape,
+    int64 source_passthrough_dim) {
   VLOG(3) << "FindSourcePositionForPassthroughResultDim(["
           << StrJoin(operand_shape, ",") << "], [" << StrJoin(result_shape, ",")
           << "], " << source_passthrough_dim << ")";
 
-  int64_t indexed_source_subarray_size =
+  int64 indexed_source_subarray_size =
       std::accumulate(operand_shape.begin() + source_passthrough_dim + 1,
-                      operand_shape.end(), 1LL, std::multiplies<int64_t>());
+                      operand_shape.end(), 1LL, std::multiplies<int64>());
 
   return FindSuffixWithProduct(result_shape, indexed_source_subarray_size);
 }
@@ -463,7 +457,7 @@ int64_t FindSourcePositionForPassthroughResultDim(
 Shape StripDegenerateDimensions(const Shape& shape) {
   DimensionVector new_dims;
   absl::c_copy_if(shape.dimensions(), std::back_inserter(new_dims),
-                  [](int64_t dim) { return dim != 1; });
+                  [](int64 dim) { return dim != 1; });
   return ShapeUtil::MakeShape(shape.element_type(), new_dims);
 }
 };  // namespace
@@ -481,7 +475,7 @@ IndexedArrayAnalysis::ReshapeToRemoveDegenerateDims(
 
   const Shape& source_shape = operand->source()->shape();
   DimensionVector new_source_shape_dims;
-  for (int64_t i = 0, e = source_shape.dimensions_size(); i < e; i++) {
+  for (int64 i = 0, e = source_shape.dimensions_size(); i < e; i++) {
     if (i == operand->source_dim() || source_shape.dimensions(i) != 1) {
       new_source_shape_dims.push_back(source_shape.dimensions(i));
     }
@@ -502,8 +496,8 @@ IndexedArrayAnalysis::ReshapeToRemoveDegenerateDims(
   // Build the new output dims while keeping track of the degenerate dims that
   // will no longer be present.
   DimensionVector new_output_dims;
-  int64_t degenerate_dims_seen = 0;
-  for (int64_t i = 0, e = shape.dimensions_size(); i < e; i++) {
+  int64 degenerate_dims_seen = 0;
+  for (int64 i = 0, e = shape.dimensions_size(); i < e; i++) {
     if (shape.dimensions(i) == 1) {
       degenerate_dims_seen++;
     } else if (absl::c_linear_search(operand->output_dims(), i)) {
@@ -513,10 +507,10 @@ IndexedArrayAnalysis::ReshapeToRemoveDegenerateDims(
 
   // Similarly, build the new source dim while keeping track of the degenerate
   // dims that will no longer be present.
-  int64_t degenerate_dims_before_source_dim =
+  int64 degenerate_dims_before_source_dim =
       std::count(source_shape.dimensions().begin(),
                  source_shape.dimensions().begin() + operand->source_dim(), 1);
-  int64_t new_source_dim =
+  int64 new_source_dim =
       operand->source_dim() - degenerate_dims_before_source_dim;
 
   return ConstructScalarIndexedArray(
@@ -526,7 +520,7 @@ IndexedArrayAnalysis::ReshapeToRemoveDegenerateDims(
 }
 
 StatusOr<ScalarIndexedArray*> IndexedArrayAnalysis::ReshapeToAddDegenerateDims(
-    ScalarIndexedArray* operand, absl::Span<const int64_t> degenerate_dims) {
+    ScalarIndexedArray* operand, absl::Span<const int64> degenerate_dims) {
   if (degenerate_dims.empty()) {
     return operand;
   }
@@ -540,17 +534,17 @@ StatusOr<ScalarIndexedArray*> IndexedArrayAnalysis::ReshapeToAddDegenerateDims(
 
     absl::InlinedVector<bool, 6> output_dims_bitvector(
         operand->shape().dimensions_size());
-    for (int64_t output_dim : operand->output_dims()) {
+    for (int64 output_dim : operand->output_dims()) {
       output_dims_bitvector[output_dim] = true;
     }
 
-    for (int64_t degenerate_dim : degenerate_dims) {
+    for (int64 degenerate_dim : degenerate_dims) {
       InsertAt(&output_dims_bitvector, degenerate_dim, false);
     }
 
     DimensionVector result;
     result.reserve(operand->output_dims().size());
-    for (int64_t i = 0, e = output_dims_bitvector.size(); i < e; i++) {
+    for (int64 i = 0, e = output_dims_bitvector.size(); i < e; i++) {
       if (output_dims_bitvector[i]) {
         result.push_back(i);
       }
@@ -562,18 +556,18 @@ StatusOr<ScalarIndexedArray*> IndexedArrayAnalysis::ReshapeToAddDegenerateDims(
   DimensionVector new_result_shape_dims;
   absl::c_copy(operand->shape().dimensions(),
                std::back_inserter(new_result_shape_dims));
-  for (int64_t degenerate_dim : degenerate_dims) {
+  for (int64 degenerate_dim : degenerate_dims) {
     InsertAt(&new_result_shape_dims, degenerate_dim, 1);
   }
 
   DimensionVector new_source_shape_dims = new_result_shape_dims;
-  for (int64_t output_dim : new_output_dims) {
+  for (int64 output_dim : new_output_dims) {
     EraseAt(&new_source_shape_dims, output_dim);
   }
 
-  int64_t new_source_dim = [&]() {
+  int64 new_source_dim = [&]() {
     for (int i = 0, e = new_source_shape_dims.size(); i < e; i++) {
-      int64_t non_degenerate_dims_seen = 0;
+      int64 non_degenerate_dims_seen = 0;
       if (non_degenerate_dims_seen == operand->source_dim()) {
         return i;
       }
@@ -584,7 +578,7 @@ StatusOr<ScalarIndexedArray*> IndexedArrayAnalysis::ReshapeToAddDegenerateDims(
     LOG(FATAL) << "Did not find source dim in " << ToString(operand);
   }();
 
-  int64_t source_dim_size =
+  int64 source_dim_size =
       operand->source()->shape().dimensions(operand->source_dim());
   InsertAt(&new_source_shape_dims, /*index=*/new_source_dim,
            /*value=*/source_dim_size);
@@ -626,7 +620,7 @@ StatusOr<ScalarIndexedArray*> IndexedArrayAnalysis::FoldReshapeOfGather(
   }
 
   DimensionVector degenerate_result_dims;
-  for (int64_t i = 0, e = shape.dimensions_size(); i < e; i++) {
+  for (int64 i = 0, e = shape.dimensions_size(); i < e; i++) {
     if (shape.dimensions(i) == 1) {
       degenerate_result_dims.push_back(i);
     }
@@ -694,10 +688,10 @@ IndexedArrayAnalysis::FoldReshapeOfGatherNoDegenerateDims(
 
   std::vector<ReshapePassthroughDimPair> reshape_passthrough_dims =
       ComputeReshapePassthroughDimPairs(
-          /*operand_shape=*/scalar_indexed->shape().dimensions(),
-          /*result_shape=*/shape.dimensions());
+          /*operand_shape=*/AsInt64Slice(scalar_indexed->shape().dimensions()),
+          /*result_shape=*/AsInt64Slice(shape.dimensions()));
 
-  auto is_reshape_passthrough_operand_dim = [&](int64_t operand_dim) {
+  auto is_reshape_passthrough_operand_dim = [&](int64 operand_dim) {
     return IsReshapePassthroughOperandDim(reshape_passthrough_dims,
                                           operand_dim);
   };
@@ -711,11 +705,11 @@ IndexedArrayAnalysis::FoldReshapeOfGatherNoDegenerateDims(
 
   // To compute the shape of the source for the new scalar-indexed node we're
   // going to create, we first "undo" the scalar-indexed operation.
-  std::vector<int64_t> new_scalar_indexed_source_shape(
-      shape.dimensions().begin(), shape.dimensions().end());
-  for (int64_t i = scalar_indexed->output_dims().size() - 1; i >= 0; i--) {
-    int64_t output_dim = scalar_indexed->output_dims()[i];
-    int64_t output_dim_after_reshape = MapPassthroughOperandDimToResultDim(
+  std::vector<int64> new_scalar_indexed_source_shape(shape.dimensions().begin(),
+                                                     shape.dimensions().end());
+  for (int64 i = scalar_indexed->output_dims().size() - 1; i >= 0; i--) {
+    int64 output_dim = scalar_indexed->output_dims()[i];
+    int64 output_dim_after_reshape = MapPassthroughOperandDimToResultDim(
         reshape_passthrough_dims, output_dim);
     EraseAt(&new_scalar_indexed_source_shape, output_dim_after_reshape);
   }
@@ -729,9 +723,10 @@ IndexedArrayAnalysis::FoldReshapeOfGatherNoDegenerateDims(
 
   const Shape& scalar_indexed_source_shape = scalar_indexed->source()->shape();
 
-  int64_t source_dim_for_new_scalar_indexed_node =
+  int64 source_dim_for_new_scalar_indexed_node =
       FindSourcePositionForPassthroughResultDim(
-          /*operand_shape=*/scalar_indexed_source_shape.dimensions(),
+          /*operand_shape=*/AsInt64Slice(
+              scalar_indexed_source_shape.dimensions()),
           /*result_shape=*/new_scalar_indexed_source_shape,
           scalar_indexed->source_dim());
 
@@ -771,21 +766,22 @@ IndexedArrayAnalysis::FoldReshapeOfGatherNoDegenerateDims(
       scalar_indexed_source_shape.dimensions(scalar_indexed->source_dim()));
 
   CHECK_EQ(absl::c_accumulate(new_scalar_indexed_source_shape, 1LL,
-                              std::multiplies<int64_t>()),
+                              std::multiplies<int64>()),
            ShapeUtil::ElementsIn(scalar_indexed_source_shape));
 
   CHECK(IsReshapePassthroughOperandDim(
       ComputeReshapePassthroughDimPairs(
-          /*operand_shape=*/scalar_indexed_source_shape.dimensions(),
+          /*operand_shape=*/AsInt64Slice(
+              scalar_indexed_source_shape.dimensions()),
           /*result_shape=*/new_scalar_indexed_source_shape),
       scalar_indexed->source_dim()));
 
-  auto map_passthrough_operand_dim_to_result_dim = [&](int64_t result_dim) {
+  auto map_passthrough_operand_dim_to_result_dim = [&](int64 result_dim) {
     return MapPassthroughOperandDimToResultDim(reshape_passthrough_dims,
                                                result_dim);
   };
 
-  std::vector<int64_t> output_dims_for_new_scalar_indexed_node;
+  std::vector<int64> output_dims_for_new_scalar_indexed_node;
   absl::c_transform(scalar_indexed->output_dims(),
                     std::back_inserter(output_dims_for_new_scalar_indexed_node),
                     map_passthrough_operand_dim_to_result_dim);
@@ -819,9 +815,9 @@ StatusOr<Analysis::Array*> IndexedArrayAnalysis::ComputeArrayForReshape(
   }
 
   if (auto* constant_array = dynamic_cast<ConstantArray*>(operand)) {
-    TF_ASSIGN_OR_RETURN(
-        Literal* const new_literal,
-        TakeOwnership(constant_array->literal()->Reshape(shape.dimensions())));
+    TF_ASSIGN_OR_RETURN(Literal* const new_literal,
+                        TakeOwnership(constant_array->literal()->Reshape(
+                            AsInt64Slice(shape.dimensions()))));
     return Construct<ConstantArray>(new_literal);
   }
 
@@ -877,8 +873,8 @@ IndexedArrayAnalysis::ComputeArrayForElementwiseBinaryOp(HloOpcode opcode,
     return nullptr;
   }
 
-  absl::Span<const int64_t> broadcast_dims = broadcast_instr->dimensions();
-  auto is_broadcasted_dim = [&](int64_t output_dim) {
+  absl::Span<const int64> broadcast_dims = broadcast_instr->dimensions();
+  auto is_broadcasted_dim = [&](int64 output_dim) {
     return absl::c_find(broadcast_dims, output_dim) == broadcast_dims.end();
   };
 
@@ -890,18 +886,18 @@ IndexedArrayAnalysis::ComputeArrayForElementwiseBinaryOp(HloOpcode opcode,
 
   // To figure out the broadcast dimensions for the (constant) source for the
   // scalar-indexed node, we "simulate" the index transformation done by the
-  // existing broadcast:
+  // existing broadcsat:
   enum class IndexComponent { Broadcasted, NotBroadcasted };
   std::vector<IndexComponent> simulated_index(
       broadcast_instr->shape().dimensions_size(), IndexComponent::Broadcasted);
-  for (int64_t broadcast_dim : broadcast_dims) {
+  for (int64 broadcast_dim : broadcast_dims) {
     simulated_index[broadcast_dim] = IndexComponent::NotBroadcasted;
   }
 
   // The scalar-indexed node "removes" the source dim and "inserts" the output
   // dims.  We do the opposite here to undo the scalar-indexed operation.
-  absl::Span<const int64_t> output_dims = scalar_indexed_const->output_dims();
-  for (int64_t i = output_dims.size() - 1; i >= 0; --i) {
+  absl::Span<const int64> output_dims = scalar_indexed_const->output_dims();
+  for (int64 i = output_dims.size() - 1; i >= 0; --i) {
     CHECK(simulated_index[output_dims[i]] == IndexComponent::Broadcasted);
     EraseAt(&simulated_index, output_dims[i]);
   }
@@ -912,8 +908,8 @@ IndexedArrayAnalysis::ComputeArrayForElementwiseBinaryOp(HloOpcode opcode,
   // new_inner_broadcast_dims holds the broadcast dimensions for the inner
   // BinaryOp(Broadcast'(Const0), Const1).  We now translate simulated_index to
   // new_inner_broadcast_dims.
-  std::vector<int64_t> new_inner_broadcast_dims;
-  for (int64_t i = 0; i < simulated_index.size(); i++) {
+  std::vector<int64> new_inner_broadcast_dims;
+  for (int64 i = 0; i < simulated_index.size(); i++) {
     if (simulated_index[i] == IndexComponent::NotBroadcasted) {
       new_inner_broadcast_dims.push_back(i);
     }
@@ -944,8 +940,8 @@ IndexedArrayAnalysis::ComputeArrayForElementwiseBinaryOp(HloOpcode opcode,
   return Construct<ScalarIndexedConstantArray>(
       new_source, scalar_indexed_const->indices(),
       scalar_indexed_const->source_dim(),
-      std::vector<int64_t>(scalar_indexed_const->output_dims().begin(),
-                           scalar_indexed_const->output_dims().end()),
+      std::vector<int64>(scalar_indexed_const->output_dims().begin(),
+                         scalar_indexed_const->output_dims().end()),
       scalar_indexed_const->shape());
 }
 
@@ -968,7 +964,7 @@ IndexedArrayAnalysis::ComputeArrayForElementwiseUnaryOp(HloOpcode opcode,
   return Construct<ScalarIndexedConstantArray>(
       new_source, scalar_indexed_const->indices(),
       scalar_indexed_const->source_dim(),
-      SpanToVector(scalar_indexed_const->output_dims()),
+      ArraySliceToVector(scalar_indexed_const->output_dims()),
       scalar_indexed_const->shape());
 }
 
@@ -976,15 +972,15 @@ namespace {
 
 // Returns the non-contracting non-batch dimension (as per `contracting_dims`
 // and `batch_dims`) if there is exactly one, otherwise returns nullopt.
-std::optional<int64_t> GetOnlyNonContractingNonBatchDim(
-    int64_t rank, absl::Span<const int64_t> contracting_dims,
-    absl::Span<const int64_t> batch_dims) {
-  std::optional<int64_t> result;
-  for (int64_t dim = 0; dim < rank; dim++) {
+absl::optional<int64> GetOnlyNonContractingNonBatchDim(
+    int64 rank, absl::Span<const int64> contracting_dims,
+    absl::Span<const int64> batch_dims) {
+  absl::optional<int64> result;
+  for (int64 dim = 0; dim < rank; dim++) {
     if (!absl::c_linear_search(contracting_dims, dim) &&
         !absl::c_linear_search(batch_dims, dim)) {
       if (result.has_value()) {
-        return std::nullopt;
+        return absl::nullopt;
       }
       result = dim;
     }
@@ -1002,9 +998,9 @@ std::optional<int64_t> GetOnlyNonContractingNonBatchDim(
 // of whatever operand `indexed_array` is to the dot (LHS or RHS).
 bool CanFoldDotIntoIndexedArray(
     absl::string_view tag, Analysis::ScalarIndexedConstantArray* indexed_array,
-    absl::Span<const int64_t> contracting_dims,
-    absl::Span<const int64_t> batch_dims) {
-  std::optional<int64_t> non_contracting_non_batch_dim =
+    absl::Span<const int64> contracting_dims,
+    absl::Span<const int64> batch_dims) {
+  absl::optional<int64> non_contracting_non_batch_dim =
       GetOnlyNonContractingNonBatchDim(indexed_array->shape().rank(),
                                        contracting_dims, batch_dims);
   if (!non_contracting_non_batch_dim.has_value()) {
@@ -1018,7 +1014,7 @@ bool CanFoldDotIntoIndexedArray(
     return false;
   }
 
-  int64_t indexed_array_rank = indexed_array->shape().rank();
+  int64 indexed_array_rank = indexed_array->shape().rank();
   if (indexed_array->source_dim() < (indexed_array_rank - 2)) {
     // This restriction can be lifted by inserting reshape nodes.
     VLOG(3) << tag
@@ -1041,12 +1037,12 @@ IndexedArrayAnalysis::ComputeArrayForDotWithIndexedLhs(
           << ToString(rhs);
   if (!CanFoldDotIntoIndexedArray(
           "ComputeArrayForDotWithIndexedLhs", lhs, /*contracting_dims=*/
-          dim_numbers.lhs_contracting_dimensions(),
-          /*batch_dims=*/dim_numbers.lhs_batch_dimensions())) {
+          AsInt64Slice(dim_numbers.lhs_contracting_dimensions()),
+          /*batch_dims=*/AsInt64Slice(dim_numbers.lhs_batch_dimensions()))) {
     return nullptr;
   }
 
-  int64_t lhs_rank = lhs->shape().rank();
+  int64 lhs_rank = lhs->shape().rank();
   DotDimensionNumbers new_dim_numbers = dim_numbers;
   new_dim_numbers.set_lhs_contracting_dimensions(
       0, lhs->source_dim() == (lhs_rank - 1) ? (lhs_rank - 2) : (lhs_rank - 1));
@@ -1058,13 +1054,13 @@ IndexedArrayAnalysis::ComputeArrayForDotWithIndexedLhs(
 
   // The new source dimension is wherever the non-batch non-contracting LHS
   // dimension "went".
-  int64_t new_source_dim = dim_numbers.lhs_batch_dimensions_size() +
-                           dim_numbers.rhs_batch_dimensions_size();
+  int64 new_source_dim = dim_numbers.lhs_batch_dimensions_size() +
+                         dim_numbers.rhs_batch_dimensions_size();
 
   ConstantArray* new_source = Construct<ConstantArray>(literal_for_new_source);
   return Construct<ScalarIndexedConstantArray>(
       new_source, lhs->indices(), new_source_dim,
-      SpanToVector(lhs->output_dims()), shape);
+      ArraySliceToVector(lhs->output_dims()), shape);
 }
 
 StatusOr<Analysis::Array*>
@@ -1076,12 +1072,12 @@ IndexedArrayAnalysis::ComputeArrayForDotWithIndexedRhs(
           << ToString(rhs);
   if (!CanFoldDotIntoIndexedArray(
           "ComputeArrayForDotWithIndexedRhs", rhs, /*contracting_dims=*/
-          dim_numbers.rhs_contracting_dimensions(),
-          /*batch_dims=*/dim_numbers.rhs_batch_dimensions())) {
+          AsInt64Slice(dim_numbers.rhs_contracting_dimensions()),
+          /*batch_dims=*/AsInt64Slice(dim_numbers.rhs_batch_dimensions()))) {
     return nullptr;
   }
 
-  int64_t rhs_rank = rhs->shape().rank();
+  int64 rhs_rank = rhs->shape().rank();
 
   DotDimensionNumbers new_dim_numbers = dim_numbers;
   new_dim_numbers.set_rhs_contracting_dimensions(
@@ -1094,13 +1090,13 @@ IndexedArrayAnalysis::ComputeArrayForDotWithIndexedRhs(
 
   // The new source dimension is wherever the non-batch non-contracting RHS
   // dimension "went".
-  int64_t new_source_dim = dim_numbers.lhs_batch_dimensions_size() +
-                           dim_numbers.rhs_batch_dimensions_size() + 1;
+  int64 new_source_dim = dim_numbers.lhs_batch_dimensions_size() +
+                         dim_numbers.rhs_batch_dimensions_size() + 1;
 
   ConstantArray* new_source = Construct<ConstantArray>(literal_for_new_source);
   return Construct<ScalarIndexedConstantArray>(
       new_source, rhs->indices(), new_source_dim,
-      SpanToVector(rhs->output_dims()), shape);
+      ArraySliceToVector(rhs->output_dims()), shape);
 }
 
 StatusOr<Analysis::Array*> IndexedArrayAnalysis::ComputeArrayForDot(
@@ -1149,16 +1145,13 @@ absl::string_view IndexedArrayAnalysisPrinterPass::name() const {
   return "indexed-array-analysis-printer-pass";
 }
 
-StatusOr<bool> IndexedArrayAnalysisPrinterPass::Run(
-    HloModule* module,
-    const absl::flat_hash_set<absl::string_view>& execution_threads) {
+StatusOr<bool> IndexedArrayAnalysisPrinterPass::Run(HloModule* module) {
   if (!VLOG_IS_ON(2)) {
     return false;
   }
 
   IndexedArrayAnalysis analysis;
-  for (auto* computation :
-       module->MakeNonfusionComputations(execution_threads)) {
+  for (auto* computation : module->MakeNonfusionComputations()) {
     for (auto* instr : computation->instructions()) {
       TF_ASSIGN_OR_RETURN(Analysis::Array * t, analysis.GetArrayFor(instr));
       if (!dynamic_cast<UnknownArray*>(t) && !dynamic_cast<ConstantArray*>(t)) {

@@ -14,36 +14,27 @@ limitations under the License.
 ==============================================================================*/
 
 #include "tensorflow/compiler/xla/service/maybe_owning_device_memory.h"
-
 #include "absl/types/variant.h"
-
 namespace xla {
 
-tensorflow::se::DeviceMemoryBase MaybeOwningDeviceMemory::AsDeviceMemoryBase()
-    const {
+tensorflow::se::DeviceMemoryBase MaybeOwningDeviceMemory::AsDeviceMemoryBase() {
   if (HasOwnership()) {
-    return *std::get<tensorflow::se::OwningDeviceMemory>(mem_);
+    return *absl::get<tensorflow::se::OwningDeviceMemory>(mem_);
   } else {
-    return std::get<tensorflow::se::DeviceMemoryBase>(mem_);
+    return absl::get<tensorflow::se::DeviceMemoryBase>(mem_);
   }
 }
 
 bool MaybeOwningDeviceMemory::HasOwnership() const {
-  return std::holds_alternative<tensorflow::se::OwningDeviceMemory>(mem_);
+  return absl::holds_alternative<tensorflow::se::OwningDeviceMemory>(mem_);
 }
 
-std::optional<tensorflow::se::OwningDeviceMemory>
+absl::optional<tensorflow::se::OwningDeviceMemory>
 MaybeOwningDeviceMemory::Release() {
   if (!HasOwnership()) {
     return {};
   }
-  return std::move(std::get<tensorflow::se::OwningDeviceMemory>(mem_));
-}
-
-const tensorflow::se::OwningDeviceMemory*
-MaybeOwningDeviceMemory::AsOwningDeviceMemory() const {
-  return HasOwnership() ? &std::get<tensorflow::se::OwningDeviceMemory>(mem_)
-                        : nullptr;
+  return std::move(absl::get<tensorflow::se::OwningDeviceMemory>(mem_));
 }
 
 }  // namespace xla

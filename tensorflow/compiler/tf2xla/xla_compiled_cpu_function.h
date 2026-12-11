@@ -18,12 +18,9 @@ limitations under the License.
 
 #include <cassert>
 #include <string>
-#include <vector>
 
 #include "tensorflow/compiler/xla/cpu_function_runtime.h"
 #include "tensorflow/compiler/xla/executable_run_options.h"
-#include "tensorflow/compiler/xla/service/cpu/buffer_desc.h"
-#include "tensorflow/compiler/xla/service/custom_call_status_internal.h"
 #include "tensorflow/core/platform/types.h"
 
 // Forward-declare, rather than include, to reduce code size for users that
@@ -31,11 +28,7 @@ limitations under the License.
 namespace xla {
 class ProgramShapeProto;
 class HloProfilePrinterData;
-
-namespace cpu {
-class CpuExecutable;
-}  // namespace cpu
-}  // namespace xla
+}
 
 namespace tensorflow {
 
@@ -59,11 +52,7 @@ class XlaCompiledCpuFunction {
   using RawFunction = void (*)(void* result,
                                const xla::ExecutableRunOptions* run_options,
                                const void** args, void** temps,
-                               XlaCustomCallStatus*, int64_t* profile_counters);
-  using RunFunction =
-      bool (*)(const xla::cpu::CpuExecutable* cpu_executable,
-               const std::vector<xla::cpu::BufferDesc>& descriptor_table,
-               const xla::ExecutableRunOptions* run_options);
+                               int64* profile_counters);
 
   // StaticData represents the state necessary to run an XLA-compiled
   // function. For JIT this is backed by data in XlaJitCompiledCpuFunction; for
@@ -76,22 +65,16 @@ class XlaCompiledCpuFunction {
     // The raw function to call.
     RawFunction raw_function_;
 
-    RunFunction run_function_ = nullptr;
-    const xla::cpu::CpuExecutable* cpu_executable_ = nullptr;
-
     // Contains information about the buffers used by the XLA computation.
     const xla::cpu_function_runtime::BufferInfo* buffer_infos_ = nullptr;
-    int32_t num_buffers_ = 0;
+    size_t num_buffers_ = 0;
 
     // Entry parameter i is described by
     // buffer_infos[arg_index_table[i]].
     const int32* arg_index_table_ = nullptr;
 
     // There are num_args entry parameters.
-    int64_t num_args_ = 0;
-
-    // There are num_variables variables.
-    int64_t num_variables_ = 0;
+    int64 num_args_ = 0;
 
     // The 0-based index of the result tuple, in the temp buffers.
     size_t result_index_ = 0;
@@ -99,7 +82,6 @@ class XlaCompiledCpuFunction {
     // [Optional] Arrays of arg and result names. These are arrays of C-style
     // strings, where the array is terminated by nullptr.
     const char** arg_names_ = nullptr;
-    const char** variable_names_ = nullptr;
     const char** result_names_ = nullptr;
 
     // [Optional] Arg and result shapes.
@@ -113,7 +95,7 @@ class XlaCompiledCpuFunction {
     // disabled.  This information is already present in
     // hlo_profile_printer_data but xla::HloProfilePrinterData is forward
     // declared so we don't have access to that information here.
-    int64_t profile_counters_size_ = 0;
+    int64 profile_counters_size_ = 0;
 
     // Only XlaCompiledCpuFunction is allowed to read and write the above
     // fields.
@@ -168,8 +150,6 @@ class XlaCompiledCpuFunction {
 
   int num_args() const { return num_args_; }
 
-  int num_variables() const { return num_variables_; }
-
   // Returns the size of entry parameter `idx`.
   //
   // There is a static version of this method on tfcompile generated subclasses
@@ -186,16 +166,13 @@ class XlaCompiledCpuFunction {
   // called for each positional argument, in order to set the argument buffers.
   //
   // Allocated memory must be aligned to the size specified by
-  // xla::cpu_function_runtime::MinAlign(). If possible, use the functions in
+  // tensorflow::tfcompile::runtime::kAlign. If possible, use the functions in
   // tensorflow/compiler/tf2xla/cpu_function_runtime.h to ensure correct
   // alignment.
   //
   // Aliasing of argument and result buffers is not allowed, and results in
   // undefined behavior.
   void set_arg_data(size_t index, const void* data) {
-    assert((arg_size(index) < xla::cpu_function_runtime::MinAlign() ||
-            (uintptr_t)data % xla::cpu_function_runtime::MinAlign() == 0) &&
-           "Underaligned pointer!");
     // The const_cast is safe because the generated code does not write to arg
     // buffers.
     //
@@ -226,7 +203,7 @@ class XlaCompiledCpuFunction {
   // `hlo_profile_printer()`.
   //
   // When Hlo profiling is disabled, this accessor returns null.
-  const int64_t* profile_counters() const { return profile_counters_; }
+  const int64* profile_counters() const { return profile_counters_; }
 
   // Returns the buffer for the positional result at the given `index`.
   void* result_data(size_t index) { return results()[index]; }
@@ -235,11 +212,10 @@ class XlaCompiledCpuFunction {
   // ------------------------------
   // Methods for extracting optional metadata.
 
-  // Returns true iff data is available for the Lookup{Arg,Variable,Result}Index
-  // methods. E.g. the data might not be compiled into the binary for AOT.
+  // Returns true iff data is available for the Lookup{Arg,Result}Index methods.
+  // E.g. the data might not be compiled into the binary for AOT.
   bool HasNameIndices() const {
-    return arg_names_ != nullptr && variable_names_ != nullptr &&
-           result_names_ != nullptr;
+    return arg_names_ != nullptr && result_names_ != nullptr;
   }
 
   // Returns the 0-based index for the argument with the given `name`.
@@ -249,14 +225,6 @@ class XlaCompiledCpuFunction {
   // generated from the same static data, and might not be cheap to determine.
   // Recommended usage is to capture this in a variable for re-use.
   int LookupArgIndex(const string& name) const;
-
-  // Returns the 0-based index for the variable with the given `name`.
-  // Returns -1 if the name wasn't found, or data isn't available.
-  //
-  // The index remains constant for every instance of XlaCompiledCpuFunction
-  // generated from the same static data, and might not be cheap to determine.
-  // Recommended usage is to capture this in a variable for re-use.
-  int LookupVariableIndex(const string& name) const;
 
   // Returns the 0-based index for the result with the given `name`.
   // Returns -1 if the name wasn't found, or data isn't available.
@@ -291,16 +259,6 @@ class XlaCompiledCpuFunction {
     static_data->raw_function_ = raw_function;
   }
 
-  static void set_static_data_run_function(StaticData* static_data,
-                                           RunFunction run_function) {
-    static_data->run_function_ = run_function;
-  }
-
-  static void set_static_data_cpu_executable(
-      StaticData* static_data, const xla::cpu::CpuExecutable* cpu_executable) {
-    static_data->cpu_executable_ = cpu_executable;
-  }
-
   static void set_static_data_buffer_infos(
       StaticData* static_data,
       const xla::cpu_function_runtime::BufferInfo* buffer_infos) {
@@ -318,13 +276,8 @@ class XlaCompiledCpuFunction {
   }
 
   static void set_static_data_num_args(StaticData* static_data,
-                                       int64_t num_args) {
+                                       int64 num_args) {
     static_data->num_args_ = num_args;
-  }
-
-  static void set_static_data_num_variables(StaticData* static_data,
-                                            int64_t num_variables) {
-    static_data->num_variables_ = num_variables;
   }
 
   static void set_static_data_result_index(StaticData* static_data,
@@ -335,11 +288,6 @@ class XlaCompiledCpuFunction {
   static void set_static_data_arg_names(StaticData* static_data,
                                         const char** arg_names) {
     static_data->arg_names_ = arg_names;
-  }
-
-  static void set_static_data_variable_names(StaticData* static_data,
-                                             const char** variable_names) {
-    static_data->variable_names_ = variable_names;
   }
 
   static void set_static_data_result_names(StaticData* static_data,
@@ -364,18 +312,12 @@ class XlaCompiledCpuFunction {
   }
 
   static void set_static_data_profile_counters_size(
-      StaticData* static_data, int64_t profile_counters_size) {
+      StaticData* static_data, int64 profile_counters_size) {
     static_data->profile_counters_size_ = profile_counters_size;
   }
 
  private:
   const RawFunction raw_function_;
-  // TODO(ecg): RunFunction and CpuExecutable should go away. Instead, we should
-  // have a pointer or reference to a minimal wrapper around CpuExecutable's
-  // Execute(), without CpuExecutable's dependences. We could call this wrapper
-  // "XlaRuntimeRunner".
-  const RunFunction run_function_;
-  const xla::cpu::CpuExecutable* cpu_executable_;
   const size_t result_index_;
 
   // Array containing pointers to argument and temp buffers (slots corresponding
@@ -384,7 +326,6 @@ class XlaCompiledCpuFunction {
 
   // Describes the buffers used by the XLA computation.
   const xla::cpu_function_runtime::BufferInfo* const buffer_infos_;
-  const int32 num_buffers_;
 
   // Argument i needs to be placed in buffer_table_[arg_index_to_temp_index_[i]]
   // for XLA generated code to be able to find it.
@@ -393,28 +334,21 @@ class XlaCompiledCpuFunction {
   // The number of incoming arguments.
   const int32 num_args_;
 
-  // The number of incoming variables.
-  const int32 num_variables_;
-
   // Backing memory for buffer_table_ and args_, the latter depending on
   // AllocMode.
   void* alloc_buffer_table_ = nullptr;
 
   // Backing memory for profiling counters.
-  int64_t* profile_counters_ = nullptr;
+  int64* profile_counters_ = nullptr;
 
   // Options and context passed to the compiled function.
   xla::ExecutableRunOptions run_options_;
 
   // Optional metadata.
   const char** arg_names_ = nullptr;
-  const char** variable_names_ = nullptr;
   const char** result_names_ = nullptr;
   const xla::ProgramShapeProto* program_shape_ = nullptr;
   const xla::HloProfilePrinterData* hlo_profile_printer_data_ = nullptr;
-
-  // Creates a descriptor table for XLA Runtime.
-  std::vector<xla::cpu::BufferDesc> MakeXlaRuntimeDescriptorTable();
 
   // Add `XlaJitCompiledCpuFunction` as a friend so that it can access the
   // `set_static_data_*` static methods above.

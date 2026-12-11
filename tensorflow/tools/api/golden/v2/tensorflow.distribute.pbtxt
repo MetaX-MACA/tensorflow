@@ -5,27 +5,11 @@ tf_module {
     mtype: "<type \'type\'>"
   }
   member {
-    name: "DistributedDataset"
-    mtype: "<type \'type\'>"
-  }
-  member {
-    name: "DistributedIterator"
-    mtype: "<type \'type\'>"
-  }
-  member {
-    name: "DistributedValues"
-    mtype: "<type \'type\'>"
-  }
-  member {
     name: "HierarchicalCopyAllReduce"
     mtype: "<type \'type\'>"
   }
   member {
     name: "InputContext"
-    mtype: "<type \'type\'>"
-  }
-  member {
-    name: "InputOptions"
     mtype: "<type \'type\'>"
   }
   member {
@@ -37,19 +21,11 @@ tf_module {
     mtype: "<type \'type\'>"
   }
   member {
-    name: "MultiWorkerMirroredStrategy"
-    mtype: "<type \'type\'>"
-  }
-  member {
     name: "NcclAllReduce"
     mtype: "<type \'type\'>"
   }
   member {
     name: "OneDeviceStrategy"
-    mtype: "<type \'type\'>"
-  }
-  member {
-    name: "ParameterServerStrategy"
     mtype: "<type \'type\'>"
   }
   member {
@@ -65,10 +41,6 @@ tf_module {
     mtype: "<type \'type\'>"
   }
   member {
-    name: "RunOptions"
-    mtype: "<type \'type\'>"
-  }
-  member {
     name: "Server"
     mtype: "<type \'type\'>"
   }
@@ -81,15 +53,7 @@ tf_module {
     mtype: "<type \'type\'>"
   }
   member {
-    name: "TPUStrategy"
-    mtype: "<type \'type\'>"
-  }
-  member {
     name: "cluster_resolver"
-    mtype: "<type \'module\'>"
-  }
-  member {
-    name: "coordinator"
     mtype: "<type \'module\'>"
   }
   member {

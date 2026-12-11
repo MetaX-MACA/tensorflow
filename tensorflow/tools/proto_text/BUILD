@@ -17,17 +17,19 @@ load(
 
 # For platform specific build config
 load(
-    "//tensorflow/core/platform:build_config.bzl",
-    "tf_proto_library",
+    "//tensorflow/core/platform:default/build_config.bzl",
+    "tf_proto_library_cc",
 )
 
 package(
-    # copybara:uncomment default_applicable_licenses = ["//tensorflow:license"],
     default_visibility = ["//visibility:private"],
-    licenses = ["notice"],
+    licenses = ["notice"],  # Apache 2.0
 )
 
-exports_files(["placeholder.txt"])
+exports_files([
+    "LICENSE",
+    "placeholder.txt",
+])
 
 cc_binary(
     name = "gen_proto_text_functions",
@@ -36,10 +38,10 @@ cc_binary(
     visibility = ["//tensorflow:internal"],
     deps = [
         ":gen_proto_text_functions_lib",
-        "//tensorflow/core:lib_proto_parsing",
-        "//tensorflow/tsl/platform:protobuf_compiler",
         "@com_google_protobuf//:protobuf",
-    ] + if_ios(["//tensorflow/core/platform:logging"]),
+        "//tensorflow/core:lib_proto_parsing",
+        "//tensorflow/core:lib_proto_compiler",
+    ] + if_ios(["//tensorflow/core/platform/default/build_config:logging"]),
 )
 
 cc_library(
@@ -65,13 +67,12 @@ cc_library(
     }),
     deps = [
         "//tensorflow/core:lib_proto_parsing",
-    ] + if_ios(["//tensorflow/core/platform:logging"]),
+    ] + if_ios(["//tensorflow/core/platform/default/build_config:logging"]),
 )
 
-tf_proto_library(
+tf_proto_library_cc(
     name = "test_proto",
     srcs = ["test.proto"],
-    cc_api_version = 2,
 )
 
 tf_generate_proto_text_sources(

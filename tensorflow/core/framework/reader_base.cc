@@ -30,12 +30,12 @@ namespace tensorflow {
 
 ReaderBase::ReaderBase(const string& name) : name_(name) {}
 
-int64_t ReaderBase::NumRecordsProduced() {
+int64 ReaderBase::NumRecordsProduced() {
   mutex_lock lock(mu_);
   return num_records_produced_;
 }
 
-int64_t ReaderBase::NumWorkUnitsCompleted() {
+int64 ReaderBase::NumWorkUnitsCompleted() {
   mutex_lock lock(mu_);
   return work_finished_;
 }
@@ -50,19 +50,19 @@ Status ReaderBase::ResetLocked() {
   work_finished_ = 0;
   num_records_produced_ = 0;
   work_.clear();
-  return OkStatus();
+  return Status::OK();
 }
 
-Status ReaderBase::SerializeState(tstring* state) {
+Status ReaderBase::SerializeState(string* state) {
   mutex_lock lock(mu_);
   return SerializeStateLocked(state);
 }
 
-Status ReaderBase::SerializeStateLocked(tstring* state) {
+Status ReaderBase::SerializeStateLocked(string* state) {
   return errors::Unimplemented("Reader SerializeState");
 }
 
-Status ReaderBase::RestoreState(const tstring& state) {
+Status ReaderBase::RestoreState(const string& state) {
   mutex_lock lock(mu_);
   Status status = RestoreStateLocked(state);
   if (!status.ok()) {
@@ -71,20 +71,20 @@ Status ReaderBase::RestoreState(const tstring& state) {
   return status;
 }
 
-Status ReaderBase::RestoreStateLocked(const tstring& state) {
+Status ReaderBase::RestoreStateLocked(const string& state) {
   return errors::Unimplemented("Reader RestoreState");
 }
 
-int64_t ReaderBase::ReadUpTo(const int64_t num_records, QueueInterface* queue,
-                             std::vector<tstring>* keys,
-                             std::vector<tstring>* values,
-                             OpKernelContext* context) {
+int64 ReaderBase::ReadUpTo(const int64 num_records, QueueInterface* queue,
+                           std::vector<string>* keys,
+                           std::vector<string>* values,
+                           OpKernelContext* context) {
   mutex_lock lock(mu_);
-  int64_t records_produced_this_call = 0;
+  int64 records_produced_this_call = 0;
   while (true) {
     // Records produced by this iteration of the ReadUpToLocked call.
-    int64_t num_records_produced = 0;
-    int64_t remaining = num_records - records_produced_this_call;
+    int64 num_records_produced = 0;
+    int64 remaining = num_records - records_produced_this_call;
     if (remaining == 0) {
       return records_produced_this_call;
     }
@@ -133,17 +133,16 @@ int64_t ReaderBase::ReadUpTo(const int64_t num_records, QueueInterface* queue,
 }
 
 // Default implementation just reads one record at a time.
-Status ReaderBase::ReadUpToLocked(int64_t num_records,
-                                  std::vector<tstring>* keys,
-                                  std::vector<tstring>* values,
-                                  int64_t* num_read, bool* at_end) {
+Status ReaderBase::ReadUpToLocked(int64 num_records, std::vector<string>* keys,
+                                  std::vector<string>* values, int64* num_read,
+                                  bool* at_end) {
   bool produced = false;
-  tstring key;
-  tstring value;
+  string key;
+  string value;
   Status status = ReadLocked(&key, &value, &produced, at_end);
   if (produced) {
-    keys->push_back(std::move(key));
-    values->push_back(std::move(value));
+    keys->emplace_back(key);
+    values->emplace_back(value);
     *num_read = 1;
   } else {
     *num_read = 0;
@@ -151,7 +150,7 @@ Status ReaderBase::ReadUpToLocked(int64_t num_records,
   return status;
 }
 
-void ReaderBase::Read(QueueInterface* queue, tstring* key, tstring* value,
+void ReaderBase::Read(QueueInterface* queue, string* key, string* value,
                       OpKernelContext* context) {
   mutex_lock lock(mu_);
   while (true) {
@@ -181,7 +180,7 @@ void ReaderBase::Read(QueueInterface* queue, tstring* key, tstring* value,
     if (!status.ok() && produced) {
       status = errors::Internal(
           "ReadLocked() for ", name(),
-          " set *produced=true *and* returned an error: ", status.message());
+          " set *produced=true *and* returned an error: ", status.ToString());
     }
     if (status.ok() && at_end) {
       status = OnWorkFinishedLocked();
@@ -229,10 +228,10 @@ void ReaderBase::SaveBaseState(ReaderBaseState* state) const {
   state->set_work_started(work_started_);
   state->set_work_finished(work_finished_);
   state->set_num_records_produced(num_records_produced_);
-  state->set_current_work(work_.data(), work_.size());
+  state->set_current_work(work_);
 }
 
-tstring ReaderBase::KeyName(const tstring& key) const {
+string ReaderBase::KeyName(const string& key) const {
   return strings::StrCat(current_work(), ":", key);
 }
 
@@ -261,7 +260,7 @@ Status ReaderBase::RestoreBaseState(const ReaderBaseState& state) {
         "Inconsistent work started vs. finished when restoring in ", name(),
         ": ", debug_string);
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 }  // namespace tensorflow

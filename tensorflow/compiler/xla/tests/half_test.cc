@@ -34,7 +34,7 @@ class HalfTestBase : public ClientLibraryTestBase {
  protected:
   const ErrorSpec error_spec_{0.001, 0.001};
   // Number of elements in the input buffers.
-  static constexpr int kNumElements = 4;
+  static const int kNumElements = 4;
 };
 
 using UnaryBuildFuncTy = std::function<void(const xla::XlaOp& src)>;
@@ -57,9 +57,7 @@ XLA_TEST_P(UnaryOpTest, Ops) {
 
   std::function<half(half)> compute_func = GetParam().compute_func;
   std::vector<half> expected;
-  const int64_t n = x.size();
-  expected.reserve(n);
-  for (int64_t i = 0; i < n; ++i) {
+  for (int64 i = 0; i < x.size(); ++i) {
     expected.push_back(compute_func(x[i]));
   }
 
@@ -114,7 +112,7 @@ XLA_TEST_P(UnaryPredTest, Ops) {
   std::function<bool(half)> compute_func = GetParam().compute_func;
   CHECK_EQ(kNumElements, x.size());
   bool expected[kNumElements];
-  for (int64_t i = 0; i < x.size(); ++i) {
+  for (int64 i = 0; i < x.size(); ++i) {
     expected[i] = compute_func(x[i]);
   }
 
@@ -129,7 +127,7 @@ INSTANTIATE_TEST_CASE_P(half, UnaryPredTest,
                             [](half x) { return isfinite(x); }, &IsFinite}));
 
 using BinaryBuildFuncTy = std::function<void(
-    const xla::XlaOp& x, const xla::XlaOp& y, absl::Span<const int64_t>)>;
+    const xla::XlaOp& x, const xla::XlaOp& y, absl::Span<const int64>)>;
 
 struct BinaryOpTestParam {
   std::function<half(half, half)> compute_func;
@@ -153,9 +151,7 @@ XLA_TEST_P(BinaryOpTest, Ops) {
 
   std::function<half(half, half)> compute_func = GetParam().compute_func;
   std::vector<half> expected;
-  const int64_t n = x.size();
-  expected.reserve(n);
-  for (int64_t i = 0; i < n; ++i) {
+  for (int64 i = 0; i < x.size(); ++i) {
     expected.push_back(compute_func(x[i], y[i]));
   }
 
@@ -210,7 +206,7 @@ XLA_TEST_P(BinaryPredTest, Ops) {
   std::function<bool(half, half)> compute_func = GetParam().compute_func;
   CHECK_EQ(kNumElements, x.size());
   bool expected[kNumElements];
-  for (int64_t i = 0; i < x.size(); ++i) {
+  for (int64 i = 0; i < x.size(); ++i) {
     expected[i] = compute_func(x[i], y[i]);
   }
 

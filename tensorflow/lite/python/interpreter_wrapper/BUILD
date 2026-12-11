@@ -1,48 +1,36 @@
-load("//tensorflow:tensorflow.default.bzl", "get_compatible_with_portable", "pybind_extension")
+load("//tensorflow:tensorflow.bzl", "tf_py_wrap_cc")
 
 package(
-    # copybara:uncomment default_applicable_licenses = ["//tensorflow:license"],
     default_visibility = ["//visibility:public"],
-    licenses = ["notice"],
+    licenses = ["notice"],  # Apache 2.0
 )
 
 cc_library(
     name = "numpy",
     srcs = ["numpy.cc"],
     hdrs = ["numpy.h"],
-    compatible_with = get_compatible_with_portable(),
     deps = [
         "//tensorflow/lite:string_util",
-        "//tensorflow/lite/core/c:common",
+        "//tensorflow/lite/c:c_api_internal",
         "//third_party/py/numpy:headers",
-        "//third_party/python_runtime:headers",  # buildcleaner: keep
+        "//third_party/python_runtime:headers",
     ],
 )
 
 cc_library(
     name = "interpreter_wrapper_lib",
     srcs = ["interpreter_wrapper.cc"],
-    hdrs = [
-        "interpreter_wrapper.h",
-    ],
-    compatible_with = get_compatible_with_portable(),
+    hdrs = ["interpreter_wrapper.h"],
     deps = [
         ":numpy",
         ":python_error_reporter",
         ":python_utils",
         "//tensorflow/lite:framework",
-        "//tensorflow/lite:shared_library",
         "//tensorflow/lite:string_util",
-        "//tensorflow/lite:util",
-        "//tensorflow/lite/core:framework",
-        "//tensorflow/lite/core/api",
-        "//tensorflow/lite/core/c:common",
-        "//tensorflow/lite/core/kernels:builtin_ops",
-        "//tensorflow/lite/kernels:reference_ops",
-        "//tensorflow/lite/kernels/internal:compatibility",
-        "//third_party/python_runtime:headers",  # buildcleaner: keep
+        "//tensorflow/lite/c:c_api_internal",
+        "//tensorflow/lite/kernels:builtin_ops",
+        "//third_party/python_runtime:headers",
         "@com_google_absl//absl/memory",
-        "@com_google_absl//absl/strings:str_format",
     ],
 )
 
@@ -50,10 +38,9 @@ cc_library(
     name = "python_error_reporter",
     srcs = ["python_error_reporter.cc"],
     hdrs = ["python_error_reporter.h"],
-    compatible_with = get_compatible_with_portable(),
     deps = [
-        "//tensorflow/lite:stateful_error_reporter",
-        "//third_party/python_runtime:headers",  # buildcleaner: keep
+        "//tensorflow/lite/core/api",
+        "//third_party/python_runtime:headers",
     ],
 )
 
@@ -61,38 +48,20 @@ cc_library(
     name = "python_utils",
     srcs = ["python_utils.cc"],
     hdrs = ["python_utils.h"],
-    compatible_with = get_compatible_with_portable(),
     deps = [
         "//tensorflow/lite:framework",
         "//tensorflow/lite:string_util",
-        "//third_party/python_runtime:headers",  # buildcleaner: keep
+        "//third_party/python_runtime:headers",
     ],
 )
 
-config_setting(
-    name = "tflite_pip_with_flex",
-    define_values = {
-        "tflite_pip_with_flex": "true",
-    },
-)
-
-pybind_extension(
-    name = "_pywrap_tensorflow_interpreter_wrapper",
+tf_py_wrap_cc(
+    name = "tensorflow_wrap_interpreter_wrapper",
     srcs = [
-        "interpreter_wrapper_pybind11.cc",
+        "interpreter_wrapper.i",
     ],
-    hdrs = ["interpreter_wrapper.h"],
-    compatible_with = get_compatible_with_portable(),
-    link_in_framework = True,
     deps = [
         ":interpreter_wrapper_lib",
-        "//tensorflow/lite:framework",
-        "//tensorflow/lite/core:framework_stable",
-        "//tensorflow/python:pybind11_lib",
         "//third_party/python_runtime:headers",
-        "@pybind11",
-    ] + select({
-        ":tflite_pip_with_flex": ["//tensorflow/lite/delegates/flex:delegate"],
-        "//conditions:default": [],
-    }),
+    ],
 )

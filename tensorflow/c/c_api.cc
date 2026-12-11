@@ -16,12 +16,8 @@ limitations under the License.
 #include "tensorflow/c/c_api.h"
 
 #include <algorithm>
-#include <cstring>
 #include <limits>
 #include <memory>
-#include <optional>
-#include <unordered_set>
-#include <utility>
 #include <vector>
 
 #include "absl/strings/match.h"
@@ -29,7 +25,6 @@ limitations under the License.
 #include "tensorflow/core/platform/platform.h"  // NOLINT
 
 #if !defined(IS_MOBILE_PLATFORM) && !defined(IS_SLIM_BUILD)
-#include "tensorflow/c/experimental/filesystem/modular_filesystem.h"
 #include "tensorflow/cc/framework/gradients.h"
 #include "tensorflow/cc/framework/ops.h"
 #include "tensorflow/cc/framework/scope_internal.h"
@@ -40,12 +35,10 @@ limitations under the License.
 #include "tensorflow/core/framework/op_gen_lib.h"
 #endif  // !defined(IS_MOBILE_PLATFORM) && !defined(IS_SLIM_BUILD)
 #include "tensorflow/c/c_api_internal.h"
-#include "tensorflow/c/tf_buffer_internal.h"
 #include "tensorflow/c/tf_status_internal.h"
 #include "tensorflow/c/tf_tensor.h"
 #include "tensorflow/core/common_runtime/device_mgr.h"
 #include "tensorflow/core/common_runtime/eval_const_tensor.h"
-#include "tensorflow/core/common_runtime/graph_constructor.h"
 #include "tensorflow/core/common_runtime/shape_refiner.h"
 #include "tensorflow/core/framework/allocation_description.pb.h"
 #include "tensorflow/core/framework/kernel_def.pb.h"
@@ -60,18 +53,19 @@ limitations under the License.
 #include "tensorflow/core/framework/types.h"
 #include "tensorflow/core/framework/versions.pb.h"
 #include "tensorflow/core/graph/graph.h"
+#include "tensorflow/core/graph/graph_constructor.h"
 #include "tensorflow/core/graph/node_builder.h"
 #include "tensorflow/core/graph/validate.h"
+#include "tensorflow/core/lib/core/coding.h"
+#include "tensorflow/core/lib/core/errors.h"
+#include "tensorflow/core/lib/core/status.h"
+#include "tensorflow/core/lib/core/stringpiece.h"
 #include "tensorflow/core/lib/gtl/array_slice.h"
-#include "tensorflow/core/platform/coding.h"
-#include "tensorflow/core/platform/errors.h"
+#include "tensorflow/core/lib/strings/str_util.h"
+#include "tensorflow/core/lib/strings/strcat.h"
 #include "tensorflow/core/platform/mem.h"
 #include "tensorflow/core/platform/mutex.h"
 #include "tensorflow/core/platform/protobuf.h"
-#include "tensorflow/core/platform/status.h"
-#include "tensorflow/core/platform/str_util.h"
-#include "tensorflow/core/platform/strcat.h"
-#include "tensorflow/core/platform/stringpiece.h"
 #include "tensorflow/core/platform/thread_annotations.h"
 #include "tensorflow/core/platform/types.h"
 #include "tensorflow/core/public/session.h"
@@ -80,7 +74,6 @@ limitations under the License.
 // The implementation below is at the top level instead of the
 // brain namespace because we are defining 'extern "C"' functions.
 using tensorflow::AllocationDescription;
-using tensorflow::AttrValueMap;
 using tensorflow::DataType;
 using tensorflow::ExtendSessionGraphHelper;
 using tensorflow::Graph;
@@ -109,7 +102,6 @@ using tensorflow::TensorShapeProto;
 using tensorflow::VersionDef;
 using tensorflow::errors::FailedPrecondition;
 using tensorflow::errors::InvalidArgument;
-using tensorflow::errors::OutOfRange;
 using tensorflow::gtl::ArraySlice;
 using tensorflow::strings::StrCat;
 
@@ -121,13 +113,7 @@ const char* TF_Version() { return TF_VERSION_STRING; }
 // --------------------------------------------------------------------------
 
 // --------------------------------------------------------------------------
-TF_SessionOptions* TF_NewSessionOptions() {
-  TF_SessionOptions* out = new TF_SessionOptions;
-  // Disable optimizations for static graph to allow calls to Session::Extend.
-  out->options.config.mutable_experimental()
-      ->set_disable_optimize_for_static_graph(true);
-  return out;
-}
+TF_SessionOptions* TF_NewSessionOptions() { return new TF_SessionOptions; }
 void TF_DeleteSessionOptions(TF_SessionOptions* opt) { delete opt; }
 
 void TF_SetTarget(TF_SessionOptions* options, const char* target) {
@@ -139,30 +125,41 @@ void TF_SetConfig(TF_SessionOptions* options, const void* proto,
   if (!options->options.config.ParseFromArray(proto, proto_len)) {
     status->status = InvalidArgument("Unparseable ConfigProto");
   }
-  // Disable optimizations for static graph to allow calls to Session::Extend.
-  options->options.config.mutable_experimental()
-      ->set_disable_optimize_for_static_graph(true);
+}
+// --------------------------------------------------------------------------
+TF_Buffer* TF_NewBuffer() { return new TF_Buffer{nullptr, 0, nullptr}; }
+
+TF_Buffer* TF_NewBufferFromString(const void* proto, size_t proto_len) {
+  void* copy = tensorflow::port::Malloc(proto_len);
+  memcpy(copy, proto, proto_len);
+
+  TF_Buffer* buf = new TF_Buffer;
+  buf->data = copy;
+  buf->length = proto_len;
+  buf->data_deallocator = [](void* data, size_t length) {
+    tensorflow::port::Free(data);
+  };
+  return buf;
 }
 
-void TF_TensorFromProto(const TF_Buffer* from, TF_Tensor* to,
-                        TF_Status* status) {
-  TF_SetStatus(status, TF_OK, "");
-  tensorflow::TensorProto from_tensor_proto;
-  status->status = BufferToMessage(from, &from_tensor_proto);
-  if (!status->status.ok()) {
-    return;
+void TF_DeleteBuffer(TF_Buffer* buffer) {
+  if (buffer == nullptr) return;
+  if (buffer->data_deallocator != nullptr) {
+    (*buffer->data_deallocator)(const_cast<void*>(buffer->data),
+                                buffer->length);
   }
-  status->status =
-      tensorflow::down_cast<tensorflow::TensorInterface*>(to->tensor)
-          ->FromProto(from_tensor_proto);
+  delete buffer;
 }
+
+TF_Buffer TF_GetBuffer(TF_Buffer* buffer) { return *buffer; }
+
 // --------------------------------------------------------------------------
 
 TF_DeprecatedSession* TF_NewDeprecatedSession(const TF_SessionOptions* opt,
                                               TF_Status* status) {
   Session* session;
   status->status = NewSession(opt->options, &session);
-  if (status->status.ok()) {
+  if (TF_GetCode(status) == TF_OK) {
     return new TF_DeprecatedSession({session});
   } else {
     DCHECK_EQ(nullptr, session);
@@ -175,7 +172,7 @@ void TF_CloseDeprecatedSession(TF_DeprecatedSession* s, TF_Status* status) {
 }
 
 void TF_DeleteDeprecatedSession(TF_DeprecatedSession* s, TF_Status* status) {
-  status->status = ::tensorflow::OkStatus();
+  status->status = Status::OK();
   if (s == nullptr) return;
   delete s->session;
   delete s;
@@ -215,6 +212,31 @@ void TF_Reset(const TF_SessionOptions* opt, const char** containers,
 }  // end extern "C"
 
 namespace tensorflow {
+
+
+Status MessageToBuffer(const tensorflow::protobuf::MessageLite& in,
+                       TF_Buffer* out) {
+  if (out->data != nullptr) {
+    return InvalidArgument("Passing non-empty TF_Buffer is invalid.");
+  }
+  const size_t proto_size = in.ByteSizeLong();
+  void* buf = port::Malloc(proto_size);
+  if (buf == nullptr) {
+    return tensorflow::errors::ResourceExhausted(
+        "Failed to allocate memory to serialize message of type '",
+        in.GetTypeName(), "' and size ", proto_size);
+  }
+  if (!in.SerializeWithCachedSizesToArray(static_cast<uint8*>(buf))) {
+    port::Free(buf);
+    return InvalidArgument("Unable to serialize ", in.GetTypeName(),
+                           " protocol buffer, perhaps the serialized size (",
+                           proto_size, " bytes) is too large?");
+  }
+  out->data = buf;
+  out->length = proto_size;
+  out->data_deallocator = [](void* data, size_t length) { port::Free(data); };
+  return Status::OK();
+}
 
 void RecordMutation(TF_Graph* graph, const TF_Operation& op,
                     const char* mutation_type) {
@@ -284,8 +306,8 @@ void TF_GraphSetOutputHandleShapesAndTypes(TF_Graph* graph, TF_Output output,
 }
 
 // Helpers for loading a TensorFlow plugin (a .so file).
-Status LoadDynamicLibrary(const char* library_filename, void** result,
-                          const void** buf, size_t* len);
+Status LoadLibrary(const char* library_filename, void** result,
+                   const void** buf, size_t* len);
 
 // TODO(josh11b,mrry): Change Session to be able to use a Graph*
 // directly, instead of requiring us to serialize to a GraphDef and
@@ -310,7 +332,7 @@ bool ExtendSessionGraphHelper(TF_Session* session, TF_Status* status) {
       // TODO(nolivia): check this on a subset of the graph instead of all of
       // it.
       status->status = graph::ValidateGraphHasNoCycle(session->graph->graph);
-      if (!status->status.ok()) {
+      if (TF_GetCode(status) != TF_OK) {
         session->graph->mu.unlock();
         return false;
       }
@@ -330,7 +352,7 @@ bool ExtendSessionGraphHelper(TF_Session* session, TF_Status* status) {
       *graph_def.mutable_library() = graph.flib_def().ToProto();
       session->graph->mu.unlock();
       status->status = session->session->Extend(std::move(graph_def));
-      if (!status->status.ok()) {
+      if (TF_GetCode(status) != TF_OK) {
         // Contract is we always delete input_values[i].
         return false;
       }
@@ -348,45 +370,10 @@ bool ExtendSessionGraphHelper(TF_Session* session, TF_Status* status) {
 
 static void TF_Run_Setup(int noutputs, TF_Tensor** c_outputs,
                          TF_Status* status) {
-  status->status = ::tensorflow::OkStatus();
+  status->status = Status::OK();
   for (int i = 0; i < noutputs; ++i) {
     c_outputs[i] = nullptr;
   }
-}
-
-// TF_TensorToTensorV1 decodes a string serialization to DT_RESOURCE.
-// In the TFv1 convention, TF_Tensor can hold a string serialization of
-// DT_RESOURCE. The string serialization is converted back to a
-// ResourceHandle during Session run where the TF_Tensor is converted to a
-// Tensor.
-// TFv2 does not depend on this conversion. There is no matching
-// TF_TensorFromTensorV1 because the conversion to string is performed by the
-// python side of Session.
-static Status TF_TensorToTensorV1(const TF_Tensor* src, Tensor* dst) {
-  Status status = TF_TensorToTensor(src, dst);
-  if (!status.ok()) {
-    return status;
-  }
-  if (dst->dtype() == tensorflow::DT_RESOURCE) {
-    const auto tensor_interface =
-        tensorflow::down_cast<const tensorflow::TensorInterface*>(src->tensor);
-
-    if (dst->dims() != 0) {
-      return InvalidArgument(
-          "Malformed TF_RESOURCE tensor: expected a scalar, got a tensor with "
-          "shape ",
-          dst->shape().DebugString());
-    }
-    *dst = tensorflow::Tensor(tensorflow::DT_RESOURCE, dst->shape());
-    if (!dst->scalar<tensorflow::ResourceHandle>()().ParseFromString(
-            string(static_cast<const char*>(tensor_interface->Data()),
-                   tensor_interface->ByteSize()))) {
-      return InvalidArgument(
-          "Malformed TF_RESOURCE tensor: unable to parse resource handle");
-    }
-    return ::tensorflow::OkStatus();
-  }
-  return ::tensorflow::OkStatus();
 }
 
 static bool TF_Run_Inputs(TF_Tensor* const* c_inputs,
@@ -394,9 +381,8 @@ static bool TF_Run_Inputs(TF_Tensor* const* c_inputs,
                           TF_Status* status) {
   const int ninputs = input_pairs->size();
   for (int i = 0; i < ninputs; ++i) {
-    status->status =
-        TF_TensorToTensorV1(c_inputs[i], &(*input_pairs)[i].second);
-    if (!status->status.ok()) return false;
+    status->status = TF_TensorToTensor(c_inputs[i], &(*input_pairs)[i].second);
+    if (TF_GetCode(status) != TF_OK) return false;
   }
   return true;
 }
@@ -406,14 +392,15 @@ static bool TF_Run_Inputs(TF_Tensor* const* c_inputs,
 static TF_Tensor* EmptyTensor(TF_DataType dtype,
                               const tensorflow::TensorShape& shape) {
   static char empty;
-  int64_t nelems = 1;
-  std::vector<int64_t> dims;
-  dims.reserve(shape.dims());
+  tensorflow::int64 nelems = 1;
+  std::vector<tensorflow::int64> dims;
   for (int i = 0; i < shape.dims(); ++i) {
     dims.push_back(shape.dim_size(i));
     nelems *= shape.dim_size(i);
   }
   CHECK_EQ(nelems, 0);
+  static_assert(sizeof(int64_t) == sizeof(tensorflow::int64),
+                "64-bit int types should match in size");
   return TF_NewTensor(
       dtype, reinterpret_cast<const int64_t*>(dims.data()), shape.dims(),
       reinterpret_cast<void*>(&empty), 0, [](void*, size_t, void*) {}, nullptr);
@@ -452,7 +439,7 @@ static void TF_Run_Helper(
     // Serialize back to upstream client, who now owns the new buffer
     if (run_metadata != nullptr) {
       status->status = MessageToBuffer(run_metadata_proto, run_metadata);
-      if (!status->status.ok()) return;
+      if (TF_GetCode(status) != TF_OK) return;
     }
   } else {
     // NOTE(zongheng): PRun does not support RunOptions yet.
@@ -471,8 +458,8 @@ static void TF_Run_Helper(
           EmptyTensor(static_cast<TF_DataType>(src.dtype()), src.shape());
       continue;
     }
-    c_outputs[i] = TF_TensorFromTensor(src, &status->status);
-    if (!status->status.ok()) return;
+    c_outputs[i] = TF_TensorFromTensor(src, status);
+    if (TF_GetCode(status) != TF_OK) return;
   }
 }
 
@@ -529,7 +516,7 @@ void TF_PRunSetup(TF_DeprecatedSession* s,
   string new_handle;
   status->status = s->session->PRunSetup(input_names, output_names,
                                          target_oper_names, &new_handle);
-  if (status->status.ok()) {
+  if (TF_GetCode(status) == TF_OK) {
     char* buf = new char[new_handle.size() + 1];
     memcpy(buf, new_handle.c_str(), new_handle.size() + 1);
     *handle = buf;
@@ -565,10 +552,10 @@ void TF_PRun(TF_DeprecatedSession* s, const char* handle,
 
 TF_Library* TF_LoadLibrary(const char* library_filename, TF_Status* status) {
   TF_Library* lib_handle = new TF_Library;
-  status->status = tensorflow::LoadDynamicLibrary(
+  status->status = tensorflow::LoadLibrary(
       library_filename, &lib_handle->lib_handle, &lib_handle->op_list.data,
       &lib_handle->op_list.length);
-  if (!status->status.ok()) {
+  if (TF_GetCode(status) != TF_OK) {
     delete lib_handle;
     return nullptr;
   }
@@ -602,16 +589,14 @@ void TF_DeleteDeviceList(TF_DeviceList* list) { delete list; }
 
 TF_DeviceList* TF_SessionListDevices(TF_Session* session, TF_Status* status) {
   TF_DeviceList* response = new TF_DeviceList;
-  if (session && session->session)
-    status->status = session->session->ListDevices(&response->response);
+  status->status = session->session->ListDevices(&response->response);
   return response;
 }
 
 TF_DeviceList* TF_DeprecatedSessionListDevices(TF_DeprecatedSession* session,
                                                TF_Status* status) {
   TF_DeviceList* response = new TF_DeviceList;
-  if (session && session->session)
-    status->status = session->session->ListDevices(&response->response);
+  status->status = session->session->ListDevices(&response->response);
   return response;
 }
 
@@ -630,7 +615,7 @@ int TF_DeviceListCount(const TF_DeviceList* list) {
       status->status = InvalidArgument("index out of bounds");            \
       return err_val;                                                     \
     }                                                                     \
-    status->status = ::tensorflow::OkStatus();                            \
+    status->status = Status::OK();                                        \
     return list->response[index].accessor;                                \
   }
 
@@ -774,7 +759,7 @@ void TF_GraphGetTensorShape(TF_Graph* graph, TF_Output output, int64_t* dims,
   // -1 for unknown values.
   for (int i = 0; i < num_dims; ++i) {
     auto dim = ic->Dim(shape, i);
-    int64_t value = -1;
+    tensorflow::int64 value = -1;
     if (ic->ValueKnown(dim)) {
       value = ic->Value(dim);
     }
@@ -786,10 +771,10 @@ void TF_GraphGetTensorShape(TF_Graph* graph, TF_Output output, int64_t* dims,
 
 extern "C" {
 
-TF_OperationDescription* TF_NewOperationLocked(TF_Graph* graph,
-                                               const char* op_type,
-                                               const char* oper_name)
-    TF_EXCLUSIVE_LOCKS_REQUIRED(graph->mu) {
+static TF_OperationDescription* TF_NewOperationLocked(TF_Graph* graph,
+                                                      const char* op_type,
+                                                      const char* oper_name)
+    EXCLUSIVE_LOCKS_REQUIRED(graph->mu) {
   return new TF_OperationDescription(graph, op_type, oper_name);
 }
 
@@ -853,14 +838,19 @@ void TF_SetAttrStringList(TF_OperationDescription* desc, const char* attr_name,
 
 void TF_SetAttrInt(TF_OperationDescription* desc, const char* attr_name,
                    int64_t value) {
-  desc->node_builder.Attr(attr_name, static_cast<int64_t>(value));
+  static_assert(sizeof(int64_t) == sizeof(tensorflow::int64),
+                "64-bit int types should match in size");
+  desc->node_builder.Attr(attr_name, static_cast<tensorflow::int64>(value));
 }
 
 void TF_SetAttrIntList(TF_OperationDescription* desc, const char* attr_name,
                        const int64_t* values, int num_values) {
+  static_assert(sizeof(int64_t) == sizeof(tensorflow::int64),
+                "64-bit int types should match in size");
   desc->node_builder.Attr(
-      attr_name, ArraySlice<const int64_t>(
-                     reinterpret_cast<const int64_t*>(values), num_values));
+      attr_name,
+      ArraySlice<const tensorflow::int64>(
+          reinterpret_cast<const tensorflow::int64*>(values), num_values));
 }
 
 void TF_SetAttrFloat(TF_OperationDescription* desc, const char* attr_name,
@@ -919,8 +909,10 @@ void TF_SetAttrShape(TF_OperationDescription* desc, const char* attr_name,
                      const int64_t* dims, int num_dims) {
   PartialTensorShape shape;
   if (num_dims >= 0) {
-    shape = PartialTensorShape(
-        ArraySlice<int64_t>(reinterpret_cast<const int64_t*>(dims), num_dims));
+    static_assert(sizeof(int64_t) == sizeof(tensorflow::int64),
+                  "64-bit int types should match in size");
+    shape = PartialTensorShape(ArraySlice<tensorflow::int64>(
+        reinterpret_cast<const tensorflow::int64*>(dims), num_dims));
   }
   desc->node_builder.Attr(attr_name, shape);
 }
@@ -934,8 +926,10 @@ void TF_SetAttrShapeList(TF_OperationDescription* desc, const char* attr_name,
     if (num_dims[i] < 0) {
       shapes.emplace_back();
     } else {
-      shapes.emplace_back(ArraySlice<int64_t>(
-          reinterpret_cast<const int64_t*>(dims[i]), num_dims[i]));
+      static_assert(sizeof(int64_t) == sizeof(tensorflow::int64),
+                    "64-bit int types should match in size");
+      shapes.emplace_back(ArraySlice<tensorflow::int64>(
+          reinterpret_cast<const tensorflow::int64*>(dims[i]), num_dims[i]));
     }
   }
   desc->node_builder.Attr(attr_name, shapes);
@@ -955,7 +949,7 @@ void TF_SetAttrTensorShapeProto(TF_OperationDescription* desc,
   TensorShapeProto shape;
   if (shape.ParseFromArray(proto, static_cast<int>(proto_len))) {
     desc->node_builder.Attr(attr_name, shape);
-    status->status = ::tensorflow::OkStatus();
+    status->status = Status::OK();
   } else {
     status->status = InvalidArgument("Unparseable TensorShapeProto");
   }
@@ -982,30 +976,30 @@ void TF_SetAttrTensorShapeProtoList(TF_OperationDescription* desc,
     }
   }
   desc->node_builder.Attr(attr_name, shapes);
-  status->status = ::tensorflow::OkStatus();
+  status->status = Status::OK();
 }
 
 void TF_SetAttrTensor(TF_OperationDescription* desc, const char* attr_name,
                       TF_Tensor* value, TF_Status* status) {
   Tensor t;
   status->status = TF_TensorToTensor(value, &t);
-  if (status->status.ok()) desc->node_builder.Attr(attr_name, t);
+  if (TF_GetCode(status) == TF_OK) desc->node_builder.Attr(attr_name, t);
 }
 
 void TF_SetAttrTensorList(TF_OperationDescription* desc, const char* attr_name,
                           TF_Tensor* const* values, int num_values,
                           TF_Status* status) {
-  status->status = ::tensorflow::OkStatus();
+  status->status = Status::OK();
   std::vector<Tensor> t;
   t.reserve(num_values);
 
-  for (int i = 0; i < num_values && status->status.ok(); ++i) {
+  for (int i = 0; i < num_values && TF_GetCode(status) == TF_OK; ++i) {
     Tensor v;
     status->status = TF_TensorToTensor(values[i], &v);
     t.emplace_back(v);
   }
 
-  if (status->status.ok()) desc->node_builder.Attr(attr_name, t);
+  if (TF_GetCode(status) == TF_OK) desc->node_builder.Attr(attr_name, t);
 }
 
 void TF_SetAttrValueProto(TF_OperationDescription* desc, const char* attr_name,
@@ -1033,12 +1027,12 @@ void TF_SetAttrValueProto(TF_OperationDescription* desc, const char* attr_name,
     desc->node_builder.Attr(attr_name, std::move(attr_value));
   }
 
-  status->status = ::tensorflow::OkStatus();
+  status->status = Status::OK();
 }
 
-TF_Operation* TF_FinishOperationLocked(TF_OperationDescription* desc,
-                                       TF_Status* status)
-    TF_EXCLUSIVE_LOCKS_REQUIRED(desc->graph->mu) {
+static TF_Operation* TF_FinishOperationLocked(TF_OperationDescription* desc,
+                                              TF_Status* status)
+    EXCLUSIVE_LOCKS_REQUIRED(desc->graph->mu) {
   Node* ret = nullptr;
 
   if (desc->graph->name_map.count(desc->node_builder.node_name())) {
@@ -1054,11 +1048,11 @@ TF_Operation* TF_FinishOperationLocked(TF_OperationDescription* desc,
     status->status = desc->node_builder.Finalize(&desc->graph->graph, &ret,
                                                  /*consume=*/true);
 
-    if (status->status.ok()) {
+    if (TF_GetCode(status) == TF_OK) {
       // Run shape inference function for newly added node.
       status->status = desc->graph->refiner.AddNode(ret);
     }
-    if (status->status.ok()) {
+    if (TF_GetCode(status) == TF_OK) {
       // Add the node to the name-to-node mapping.
       desc->graph->name_map[ret->name()] = ret;
     } else if (ret != nullptr) {
@@ -1107,7 +1101,7 @@ int TF_OperationOutputListLength(TF_Operation* oper, const char* arg_name,
   NameRangeMap name_ranges;
   status->status =
       NameRangesForNode(oper->node, oper->node.op_def(), nullptr, &name_ranges);
-  if (!status->status.ok()) return -1;
+  if (TF_GetCode(status) != TF_OK) return -1;
   auto iter = name_ranges.find(arg_name);
   if (iter == name_ranges.end()) {
     status->status = InvalidArgument("Output arg '", arg_name, "' not found");
@@ -1129,7 +1123,7 @@ int TF_OperationInputListLength(TF_Operation* oper, const char* arg_name,
   NameRangeMap name_ranges;
   status->status =
       NameRangesForNode(oper->node, oper->node.op_def(), &name_ranges, nullptr);
-  if (!status->status.ok()) return -1;
+  if (TF_GetCode(status) != TF_OK) return -1;
   auto iter = name_ranges.find(arg_name);
   if (iter == name_ranges.end()) {
     status->status = InvalidArgument("Input arg '", arg_name, "' not found");
@@ -1146,16 +1140,6 @@ TF_Output TF_OperationInput(TF_Input oper_in) {
   }
 
   return {ToOperation(edge->src()), edge->src_output()};
-}
-
-void TF_OperationAllInputs(TF_Operation* oper, TF_Output* inputs,
-                           int max_inputs) {
-  for (auto* edge : oper->node.in_edges()) {
-    if (edge->dst_input() >= 0 && edge->dst_input() < max_inputs) {
-      inputs[edge->dst_input()] = {ToOperation(edge->src()),
-                                   edge->src_output()};
-    }
-  }
 }
 
 int TF_OperationOutputNumConsumers(TF_Output oper_out) {
@@ -1237,7 +1221,7 @@ TF_AttrMetadata TF_OperationGetAttrMetadata(TF_Operation* oper,
                                             TF_Status* status) {
   TF_AttrMetadata metadata;
   const auto* attr = GetAttrValue(oper, attr_name, status);
-  if (!status->status.ok()) return metadata;
+  if (TF_GetCode(status) != TF_OK) return metadata;
   switch (attr->value_case()) {
 #define SINGLE_CASE(kK, attr_type, size_expr) \
   case tensorflow::AttrValue::kK:             \
@@ -1344,7 +1328,7 @@ void TF_OperationGetAttrString(TF_Operation* oper, const char* attr_name,
                                void* value, size_t max_length,
                                TF_Status* status) {
   const auto* attr = GetAttrValue(oper, attr_name, status);
-  if (!status->status.ok()) return;
+  if (TF_GetCode(status) != TF_OK) return;
   if (attr->value_case() != tensorflow::AttrValue::kS) {
     status->status =
         InvalidArgument("Attribute '", attr_name, "' is not a string");
@@ -1362,7 +1346,7 @@ void TF_OperationGetAttrStringList(TF_Operation* oper, const char* attr_name,
                                    int max_values, void* storage,
                                    size_t storage_size, TF_Status* status) {
   const auto* attr = GetAttrValue(oper, attr_name, status);
-  if (!status->status.ok()) return;
+  if (TF_GetCode(status) != TF_OK) return;
   if (attr->value_case() != tensorflow::AttrValue::kList) {
     status->status =
         InvalidArgument("Value for '", attr_name, "' is not a list");
@@ -1390,13 +1374,12 @@ void TF_OperationGetAttrStringList(TF_Operation* oper, const char* attr_name,
     cpp_type v;                                                              \
     status->status =                                                         \
         tensorflow::GetNodeAttr(oper->node.attrs(), attr_name, &v);          \
-    if (!status->status.ok()) return;                                        \
     *value = static_cast<c_type>(v);                                         \
   }                                                                          \
   void func##List(TF_Operation* oper, const char* attr_name, c_type* values, \
                   int max_values, TF_Status* status) {                       \
     const auto* attr = GetAttrValue(oper, attr_name, status);                \
-    if (!status->status.ok()) return;                                        \
+    if (TF_GetCode(status) != TF_OK) return;                                 \
     if (attr->value_case() != tensorflow::AttrValue::kList) {                \
       status->status =                                                       \
           InvalidArgument("Value for '", attr_name, "' is not a list.");     \
@@ -1407,7 +1390,7 @@ void TF_OperationGetAttrStringList(TF_Operation* oper, const char* attr_name,
       values[i] = static_cast<c_type>(attr->list().list_field(i));           \
     }                                                                        \
   }
-DEFINE_GETATTR(TF_OperationGetAttrInt, int64_t, int64_t, i);
+DEFINE_GETATTR(TF_OperationGetAttrInt, int64_t, tensorflow::int64, i);
 DEFINE_GETATTR(TF_OperationGetAttrFloat, float, float, f);
 DEFINE_GETATTR(TF_OperationGetAttrBool, unsigned char, bool, b);
 DEFINE_GETATTR(TF_OperationGetAttrType, TF_DataType, DataType, type);
@@ -1418,7 +1401,7 @@ void TF_OperationGetAttrShape(TF_Operation* oper, const char* attr_name,
   PartialTensorShape shape;
   status->status =
       tensorflow::GetNodeAttr(oper->node.attrs(), attr_name, &shape);
-  if (!status->status.ok()) return;
+  if (TF_GetCode(status) != TF_OK) return;
   auto len = std::min(shape.dims(), num_dims);
   for (int i = 0; i < len; ++i) {
     value[i] = shape.dim_size(i);
@@ -1432,7 +1415,7 @@ void TF_OperationGetAttrShapeList(TF_Operation* oper, const char* attr_name,
   std::vector<PartialTensorShape> shapes;
   status->status =
       tensorflow::GetNodeAttr(oper->node.attrs(), attr_name, &shapes);
-  if (!status->status.ok()) return;
+  if (TF_GetCode(status) != TF_OK) return;
   auto len = std::min(static_cast<int>(shapes.size()), num_shapes);
   int64_t* p = storage;
   int storage_left = storage_size;
@@ -1460,7 +1443,7 @@ void TF_OperationGetAttrTensorShapeProto(TF_Operation* oper,
                                          const char* attr_name,
                                          TF_Buffer* value, TF_Status* status) {
   const auto* attr = GetAttrValue(oper, attr_name, status);
-  if (!status->status.ok()) return;
+  if (TF_GetCode(status) != TF_OK) return;
   if (attr->value_case() != tensorflow::AttrValue::kShape) {
     status->status =
         InvalidArgument("Value for '", attr_name, "' is not a shape.");
@@ -1474,7 +1457,7 @@ void TF_OperationGetAttrTensorShapeProtoList(TF_Operation* oper,
                                              TF_Buffer** values, int max_values,
                                              TF_Status* status) {
   const auto* attr = GetAttrValue(oper, attr_name, status);
-  if (!status->status.ok()) return;
+  if (TF_GetCode(status) != TF_OK) return;
   if (attr->value_case() != tensorflow::AttrValue::kList) {
     status->status =
         InvalidArgument("Value for '", attr_name, "' is not a list");
@@ -1484,7 +1467,7 @@ void TF_OperationGetAttrTensorShapeProtoList(TF_Operation* oper,
   for (int i = 0; i < len; ++i) {
     values[i] = TF_NewBuffer();
     status->status = MessageToBuffer(attr->list().shape(i), values[i]);
-    if (!status->status.ok()) {
+    if (TF_GetCode(status) != TF_OK) {
       // Delete everything allocated to far, the operation has failed.
       for (int j = 0; j <= i; ++j) {
         TF_DeleteBuffer(values[j]);
@@ -1499,8 +1482,8 @@ void TF_OperationGetAttrTensor(TF_Operation* oper, const char* attr_name,
   *value = nullptr;
   Tensor t;
   status->status = tensorflow::GetNodeAttr(oper->node.attrs(), attr_name, &t);
-  if (!status->status.ok()) return;
-  *value = TF_TensorFromTensor(t, &status->status);
+  if (TF_GetCode(status) != TF_OK) return;
+  *value = TF_TensorFromTensor(t, status);
 }
 
 void TF_OperationGetAttrTensorList(TF_Operation* oper, const char* attr_name,
@@ -1508,10 +1491,10 @@ void TF_OperationGetAttrTensorList(TF_Operation* oper, const char* attr_name,
                                    TF_Status* status) {
   std::vector<Tensor> ts;
   status->status = tensorflow::GetNodeAttr(oper->node.attrs(), attr_name, &ts);
-  if (!status->status.ok()) return;
+  if (TF_GetCode(status) != TF_OK) return;
   const auto len = std::min(max_values, static_cast<int>(ts.size()));
   for (int i = 0; i < len; ++i) {
-    values[i] = TF_TensorFromTensor(ts[i], &status->status);
+    values[i] = TF_TensorFromTensor(ts[i], status);
   }
 }
 
@@ -1519,42 +1502,8 @@ void TF_OperationGetAttrValueProto(TF_Operation* oper, const char* attr_name,
                                    TF_Buffer* output_attr_value,
                                    TF_Status* status) {
   const auto* attr = GetAttrValue(oper, attr_name, status);
-  if (!status->status.ok()) return;
+  if (TF_GetCode(status) != TF_OK) return;
   status->status = MessageToBuffer(*attr, output_attr_value);
-}
-
-int TF_OperationGetNumAttrs(TF_Operation* oper) {
-  return oper->node.attrs().size();
-}
-
-int TF_OperationGetAttrNameLength(TF_Operation* oper, int i) {
-  auto attrs = oper->node.attrs();
-  int count = 0;
-  AttrValueMap::const_iterator it;
-  for (it = attrs.begin(); it != attrs.end(); it++) {
-    if (count == i) {
-      return it->first.length();
-    }
-    count++;
-  }
-  return -1;
-}
-
-void TF_OperationGetAttrName(TF_Operation* oper, int i, char* output,
-                             TF_Status* status) {
-  auto attrs = oper->node.attrs();
-  int count = 0;
-  AttrValueMap::const_iterator it;
-  for (it = attrs.begin(); it != attrs.end(); it++) {
-    if (count == i) {
-      strncpy(output, it->first.c_str(), it->first.length());
-      status->status = ::tensorflow::OkStatus();
-      return;
-    }
-    count++;
-  }
-  status->status = OutOfRange("Operation only has ", count,
-                              " attributes, can't get the ", i, "th");
 }
 
 void TF_OperationToNodeDef(TF_Operation* oper, TF_Buffer* output_node_def,
@@ -1634,7 +1583,7 @@ void TF_GraphGetOpDef(TF_Graph* graph, const char* op_name,
   {
     mutex_lock l(graph->mu);
     status->status = graph->graph.op_registry()->LookUpOpDef(op_name, &op_def);
-    if (!status->status.ok()) return;
+    if (TF_GetCode(status) != TF_OK) return;
   }
   status->status = MessageToBuffer(*op_def, output_op_def);
 }
@@ -1747,12 +1696,12 @@ static void GraphImportGraphDefLocked(TF_Graph* graph, const GraphDef& def,
                                       const TF_ImportGraphDefOptions* opts,
                                       TF_ImportGraphDefResults* tf_results,
                                       TF_Status* status)
-    TF_EXCLUSIVE_LOCKS_REQUIRED(graph->mu) {
+    EXCLUSIVE_LOCKS_REQUIRED(graph->mu) {
   const int last_node_id = graph->graph.num_node_ids();
   tensorflow::ImportGraphDefResults results;
   status->status = tensorflow::ImportGraphDef(opts->opts, def, &graph->graph,
                                               &graph->refiner, &results);
-  if (!status->status.ok()) return;
+  if (TF_GetCode(status) != TF_OK) return;
 
   // Add new nodes to name_map
   for (int i = last_node_id; i < graph->graph.num_node_ids(); ++i) {
@@ -1806,7 +1755,7 @@ TF_ImportGraphDefResults* TF_GraphImportGraphDefWithResults(
   auto results = new TF_ImportGraphDefResults();
   mutex_lock l(graph->mu);
   GraphImportGraphDefLocked(graph, def, options, results, status);
-  if (!status->status.ok()) {
+  if (TF_GetCode(status) != TF_OK) {
     delete results;
     return nullptr;
   }
@@ -1864,7 +1813,7 @@ bool CreateInput(const TF_Output& parent_input, TF_Graph* g, const char* name,
   TF_SetAttrType(desc, "dtype", TF_OperationOutputType(parent_input));
   // TODO(skyewm): set placeholder shape
   TF_Operation* oper = TF_FinishOperation(desc, status);
-  if (!status->status.ok()) return false;
+  if (TF_GetCode(status) != TF_OK) return false;
   *input = {oper, 0};
   return true;
 }
@@ -1912,7 +1861,7 @@ Status CopyGraph(Graph* src_graph, Graph* dst_graph,
   for (const auto& pair : results.return_tensors) {
     return_nodes->emplace_back(pair.first, pair.second);
   }
-  return ::tensorflow::OkStatus();
+  return Status::OK();
 }
 
 bool ValidateConstWhileParams(const TF_WhileParams& params, TF_Status* s) {
@@ -2009,7 +1958,7 @@ TF_WhileParams TF_NewWhile(TF_Graph* g, TF_Output* inputs, int ninputs,
   TF_WhileParams params = {ninputs,    cond_graph,  cond_inputs,  cond_output,
                            body_graph, body_inputs, body_outputs, name};
 
-  if (!status->status.ok()) {
+  if (TF_GetCode(status) != TF_OK) {
     FreeWhileResources(&params);
     return EmptyWhileParams();
   }
@@ -2044,7 +1993,7 @@ void TF_FinishWhileHelper(const TF_WhileParams* params, TF_Status* status,
             scope.impl()->control_deps(), &params->cond_output,
             /* nreturn_nodes */ 1, &cond_output));
         *output = cond_output[0];
-        return ::tensorflow::OkStatus();
+        return Status::OK();
       };
 
   // 'body_fn' copies the body graph into the parent graph.
@@ -2059,7 +2008,7 @@ void TF_FinishWhileHelper(const TF_WhileParams* params, TF_Status* status,
                       &parent->refiner, params->body_inputs, inputs,
                       scope.impl()->name(), scope.impl()->control_deps(),
                       params->body_outputs, num_loop_vars, outputs));
-        return ::tensorflow::OkStatus();
+        return Status::OK();
       };
 
   // Create the while loop using an internal scope.
@@ -2211,7 +2160,7 @@ TF_Session* TF_NewSession(TF_Graph* graph, const TF_SessionOptions* opt,
                           TF_Status* status) {
   Session* session;
   status->status = NewSession(opt->options, &session);
-  if (status->status.ok()) {
+  if (TF_GetCode(status) == TF_OK) {
     TF_Session* new_session = new TF_Session(session, graph);
     if (graph != nullptr) {
       mutex_lock l(graph->mu);
@@ -2219,7 +2168,6 @@ TF_Session* TF_NewSession(TF_Graph* graph, const TF_SessionOptions* opt,
     }
     return new_session;
   } else {
-    LOG(ERROR) << status->status;
     DCHECK_EQ(nullptr, session);
     return nullptr;
   }
@@ -2260,7 +2208,7 @@ TF_Session* TF_LoadSessionFromSavedModel(
   status->status =
       tensorflow::LoadSavedModel(session_options->options, run_options_proto,
                                  export_dir, tag_set, &bundle);
-  if (!status->status.ok()) return nullptr;
+  if (TF_GetCode(status) != TF_OK) return nullptr;
 
   // Create a TF_Graph from the MetaGraphDef. This is safe as long as Session
   // extends using GraphDefs. The Graph instance is different, but equivalent
@@ -2273,11 +2221,11 @@ TF_Session* TF_LoadSessionFromSavedModel(
   GraphImportGraphDefLocked(graph, bundle.meta_graph_def.graph_def(),
                             import_opts, &results, status);
   TF_DeleteImportGraphDefOptions(import_opts);
-  if (!status->status.ok()) return nullptr;
+  if (TF_GetCode(status) != TF_OK) return nullptr;
 
   if (meta_graph_def != nullptr) {
     status->status = MessageToBuffer(bundle.meta_graph_def, meta_graph_def);
-    if (!status->status.ok()) return nullptr;
+    if (TF_GetCode(status) != TF_OK) return nullptr;
   }
 
   TF_Session* session = new TF_Session(bundle.session.release(), graph);
@@ -2293,7 +2241,7 @@ void TF_CloseSession(TF_Session* s, TF_Status* status) {
 }
 
 void TF_DeleteSession(TF_Session* s, TF_Status* status) {
-  status->status = ::tensorflow::OkStatus();
+  status->status = Status::OK();
   if (s == nullptr) return;
   TF_Graph* const graph = s->graph;
   if (graph != nullptr) {
@@ -2377,7 +2325,7 @@ void TF_SessionPRunSetup(TF_Session* session, const TF_Output* inputs,
   string new_handle;
   status->status = session->session->PRunSetup(input_names, output_names,
                                                target_names, &new_handle);
-  if (status->status.ok()) {
+  if (TF_GetCode(status) == TF_OK) {
     char* buf = new char[new_handle.size() + 1];
     memcpy(buf, new_handle.c_str(), new_handle.size() + 1);
     *handle = buf;
@@ -2430,21 +2378,20 @@ void TF_SessionPRun(TF_Session* session, const char* handle,
 
 unsigned char TF_TryEvaluateConstant(TF_Graph* graph, TF_Output output,
                                      TF_Tensor** result, TF_Status* status) {
+  *result = nullptr;
   mutex_lock l(graph->mu);
-  auto status_or = EvaluateConstantTensor(
-      output.oper->node, output.index, graph->refiner,
-      [](const Node&, int) { return std::optional<Tensor>(); },
-      tensorflow::EvaluateConstantTensorRunner{
-          graph->graph.op_registry(),
-          graph->graph.versions().producer(),
-      });
-  if (!status_or.ok() || !status_or->has_value()) {
-    *result = nullptr;
-    status->status = std::move(status_or).status();
-    return false;
+  OutputTensor tensor(&output.oper->node, output.index);
+  bool evaluated;
+  Tensor result_tensor;
+  status->status = EvaluateConstantTensor(
+      tensor, graph->refiner, *graph->graph.op_registry(),
+      graph->graph.versions().producer(), &evaluated, &result_tensor);
+  if (evaluated) {
+    DCHECK(TF_GetCode(status) == TF_OK);
+    *result = TF_TensorFromTensor(result_tensor, status);
+    if (TF_GetCode(status) != TF_OK) evaluated = false;
   }
-  *result = TF_TensorFromTensor(**status_or, &status->status);
-  return status->status.ok();
+  return evaluated;
 }
 
 TF_ApiDefMap* TF_NewApiDefMap(TF_Buffer* op_list_buffer, TF_Status* status) {
@@ -2453,7 +2400,7 @@ TF_ApiDefMap* TF_NewApiDefMap(TF_Buffer* op_list_buffer, TF_Status* status) {
     status->status = InvalidArgument("Unparseable OpList");
     return nullptr;
   }
-  status->status = ::tensorflow::OkStatus();
+  status->status = Status::OK();
   return new TF_ApiDefMap(op_list);
 }
 
@@ -2497,7 +2444,7 @@ TF_Buffer* TF_ApiDefMapGet(TF_ApiDefMap* api_def_map, const char* name,
 
   TF_Buffer* ret = TF_NewBuffer();
   status->status = MessageToBuffer(*api_def, ret);
-  if (!status->status.ok()) {
+  if (TF_GetCode(status) != TF_OK) {
     TF_DeleteBuffer(ret);
     return nullptr;
   }
@@ -2509,7 +2456,7 @@ TF_Buffer* TF_GetAllRegisteredKernels(TF_Status* status) {
   tensorflow::KernelList kernel_list = tensorflow::GetAllRegisteredKernels();
   TF_Buffer* ret = TF_NewBuffer();
   status->status = MessageToBuffer(kernel_list, ret);
-  if (!status->status.ok()) {
+  if (TF_GetCode(status) != TF_OK) {
     TF_DeleteBuffer(ret);
     return nullptr;
   }
@@ -2521,53 +2468,11 @@ TF_Buffer* TF_GetRegisteredKernelsForOp(const char* name, TF_Status* status) {
       tensorflow::GetRegisteredKernelsForOp(name);
   TF_Buffer* ret = TF_NewBuffer();
   status->status = MessageToBuffer(kernel_list, ret);
-  if (!status->status.ok()) {
+  if (TF_GetCode(status) != TF_OK) {
     TF_DeleteBuffer(ret);
     return nullptr;
   }
   return ret;
-}
-
-void TF_UpdateEdge(TF_Graph* graph, TF_Output new_src, TF_Input dst,
-                   TF_Status* status) {
-  using tensorflow::RecordMutation;
-  mutex_lock l(graph->mu);
-  tensorflow::shape_inference::InferenceContext* ic =
-      graph->refiner.GetContext(&new_src.oper->node);
-
-  if (ic->num_outputs() <= new_src.index) {
-    status->status = tensorflow::errors::OutOfRange(
-        "Cannot update edge. Output index [", new_src.index,
-        "] is greater than the number of total outputs [", ic->num_outputs(),
-        "].");
-    return;
-  }
-  tensorflow::shape_inference::ShapeHandle shape = ic->output(new_src.index);
-
-  tensorflow::shape_inference::InferenceContext* ic_dst =
-      graph->refiner.GetContext(&dst.oper->node);
-  if (ic_dst->num_inputs() <= dst.index) {
-    status->status = tensorflow::errors::OutOfRange(
-        "Cannot update edge. Input index [", dst.index,
-        "] is greater than the number of total inputs [", ic_dst->num_inputs(),
-        "].");
-    return;
-  }
-  if (!ic_dst->MergeInput(dst.index, shape)) {
-    status->status = tensorflow::errors::InvalidArgument(
-        "Cannot update edge, incompatible shapes: ", ic_dst->DebugString(shape),
-        " and ", ic_dst->DebugString(ic_dst->input(dst.index)), ".");
-    return;
-  }
-  status->status = graph->graph.UpdateEdge(&new_src.oper->node, new_src.index,
-                                           &dst.oper->node, dst.index);
-
-  if (TF_GetCode(status) == TF_OK) {
-    // This modification only updates the destination node for
-    // the purposes of running this graph in a session. Thus, we don't
-    // record the source node as being modified.
-    RecordMutation(graph, *dst.oper, "updating input tensor");
-  }
 }
 
 // TF_Server functions ----------------------------------------------
@@ -2593,7 +2498,7 @@ TF_Server* TF_NewServer(const void* proto, size_t proto_len,
 
   std::unique_ptr<tensorflow::ServerInterface> out_server;
   status->status = tensorflow::NewServer(server_def, &out_server);
-  if (!status->status.ok()) return nullptr;
+  if (TF_GetCode(status) != TF_OK) return nullptr;
 
   return new TF_Server(std::move(out_server));
 #endif  // defined(IS_MOBILE_PLATFORM) || defined(IS_SLIM_BUILD)
@@ -2644,16 +2549,6 @@ void TF_RegisterLogListener(void (*listener)(const char*)) {
 #if !defined(IS_MOBILE_PLATFORM) && !defined(IS_SLIM_BUILD)
   tensorflow::logging::RegisterListener(listener);
 #endif  // !defined(IS_MOBILE_PLATFORM) && !defined(IS_SLIM_BUILD)
-}
-
-void TF_RegisterFilesystemPlugin(const char* plugin_filename,
-                                 TF_Status* status) {
-#if defined(IS_MOBILE_PLATFORM) || defined(IS_SLIM_BUILD)
-  status->status = tensorflow::errors::Unimplemented(
-      "FileSystem plugin functionality is not supported on mobile");
-#else
-  status->status = tensorflow::RegisterFilesystemPlugin(plugin_filename);
-#endif  // defined(IS_MOBILE_PLATFORM) || defined(IS_SLIM_BUILD)
 }
 
 }  // end extern "C"

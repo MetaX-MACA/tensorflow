@@ -16,7 +16,6 @@ limitations under the License.
 #include "tensorflow/compiler/tf2xla/functionalize_control_flow_util.h"
 
 #include "tensorflow/core/framework/node_def.pb.h"
-#include "tensorflow/core/graph/graph_node_util.h"
 
 namespace tensorflow {
 
@@ -30,20 +29,28 @@ bool NodeCmpByNameResourcesLast::operator()(const Node* lhs,
          std::tie(rhs_is_resource, rhs->name());
 }
 
-StatusOr<Node*> BuildRetvalNode(Graph* graph, DataType type, int index) {
+xla::StatusOr<Node*> AddNodeDefToGraph(const NodeDef& node_def, Graph* graph) {
+  Status status;
+  Node* inserted_node = graph->AddNode(node_def, &status);
+  if (!status.ok()) {
+    return status;
+  }
+  return inserted_node;
+}
+
+xla::StatusOr<Node*> BuildRetvalNode(Graph* graph, DataType type, int index) {
   const char* const kRetValOp = "_Retval";
   NodeDef ret_def;
   ret_def.set_op(kRetValOp);
   ret_def.set_name(absl::StrCat(kRetValOp, index));
   AddNodeAttr("T", type, &ret_def);
   AddNodeAttr("index", index, &ret_def);
-  return graph->AddNode(ret_def);
+  return AddNodeDefToGraph(ret_def, graph);
 }
 
 Status ExtractWhileLoopFrames(
     const std::vector<ControlFlowInfo>& cf_info, const Graph* graph,
-    std::unordered_map<string, WhileLoopFrame>* frames,
-    const NodeFilter& node_filter) {
+    std::unordered_map<string, WhileLoopFrame>* frames) {
   for (Node* node : graph->op_nodes()) {
     const ControlFlowInfo& cf = cf_info[node->id()];
 
@@ -73,12 +80,9 @@ Status ExtractWhileLoopFrames(
       frame.loop_cond = node;
     }
     frame.nodes.insert(node);
-    if (node->IsControlFlow() && node_filter && !node_filter(node)) {
-      frame.should_be_functionalized = false;
-    }
   }
 
-  return OkStatus();
+  return Status::OK();
 }
 
 // Check that the graph has no cycle containing the given node.
@@ -99,7 +103,7 @@ Status CheckNodeNotInCycle(const Node* node, const int num_nodes) {
       }
     }
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 }  // namespace tensorflow

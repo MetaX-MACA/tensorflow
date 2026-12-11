@@ -34,19 +34,20 @@ typedef Eigen::GpuDevice GPUDevice;
   template struct functor::SpatialAvgPooling<GPUDevice, T>;
 
 DEFINE_GPU_KERNELS(Eigen::half)
-DEFINE_GPU_KERNELS(Eigen::bfloat16)
 DEFINE_GPU_KERNELS(float)
 DEFINE_GPU_KERNELS(double)
 
 #undef DEFINE_GPU_KERNELS
 
 template <typename dtype>
-__global__ void AvePoolBackwardNHWC(
-    const int nthreads, const dtype* const __restrict__ top_diff, const int num,
-    const int height, const int width, const int channels,
-    const int pooled_height, const int pooled_width, const int kernel_h,
-    const int kernel_w, const int stride_h, const int stride_w, const int pad_t,
-    const int pad_l, dtype* const __restrict__ bottom_diff) {
+__global__ void AvePoolBackwardNHWC(const int nthreads,
+                                    const dtype* const top_diff, const int num,
+                                    const int height, const int width,
+                                    const int channels, const int pooled_height,
+                                    const int pooled_width, const int kernel_h,
+                                    const int kernel_w, const int stride_h,
+                                    const int stride_w, const int pad_t,
+                                    const int pad_l, dtype* const bottom_diff) {
   GPU_1D_KERNEL_LOOP(index, nthreads) {
     // find out the local index
     // find out the local offset
@@ -99,19 +100,24 @@ bool RunAvePoolBackwardNHWC(const T* const top_diff, const int num,
   return d.ok();
 }
 
-#define DECLARE_GPU_SPEC(T)                                           \
-  template bool RunAvePoolBackwardNHWC(                               \
-      const T* const top_diff, const int num, const int height,       \
-      const int width, const int channels, const int pooled_height,   \
-      const int pooled_width, const int kernel_h, const int kernel_w, \
-      const int stride_h, const int stride_w, const int pad_t,        \
-      const int pad_l, T* const bottom_diff, const GPUDevice& d);
-
-DECLARE_GPU_SPEC(Eigen::half);
-DECLARE_GPU_SPEC(Eigen::bfloat16);
-DECLARE_GPU_SPEC(float);
-DECLARE_GPU_SPEC(double);
-#undef DECLARE_GPU_SPEC
+template bool RunAvePoolBackwardNHWC(
+    const double* const top_diff, const int num, const int height,
+    const int width, const int channels, const int pooled_height,
+    const int pooled_width, const int kernel_h, const int kernel_w,
+    const int stride_h, const int stride_w, const int pad_t, const int pad_l,
+    double* const bottom_diff, const GPUDevice& d);
+template bool RunAvePoolBackwardNHWC(
+    const float* const top_diff, const int num, const int height,
+    const int width, const int channels, const int pooled_height,
+    const int pooled_width, const int kernel_h, const int kernel_w,
+    const int stride_h, const int stride_w, const int pad_t, const int pad_l,
+    float* const bottom_diff, const GPUDevice& d);
+template bool RunAvePoolBackwardNHWC(
+    const Eigen::half* const top_diff, const int num, const int height,
+    const int width, const int channels, const int pooled_height,
+    const int pooled_width, const int kernel_h, const int kernel_w,
+    const int stride_h, const int stride_w, const int pad_t, const int pad_l,
+    Eigen::half* const bottom_diff, const GPUDevice& d);
 
 }  // end namespace tensorflow
 

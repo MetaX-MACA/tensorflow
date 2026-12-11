@@ -14,7 +14,6 @@ limitations under the License.
 ==============================================================================*/
 
 #include "tensorflow/core/grappler/graph_view.h"
-
 #include "absl/container/flat_hash_set.h"
 #include "absl/strings/str_cat.h"
 #include "tensorflow/cc/ops/parsing_ops.h"
@@ -69,7 +68,7 @@ TEST_F(GraphViewTest, OpPortIdToArgIdShapeN) {
 TEST_F(GraphViewTest, OpPortIdToArgIdSparseSplit) {
   for (int num_splits : {1, 2}) {
     tensorflow::Scope s = tensorflow::Scope::NewRootScope();
-    Output a = ops::Const<int64_t>(s.WithOpName("a"), 1, {10, 10});
+    Output a = ops::Const<int64>(s.WithOpName("a"), 1, {10, 10});
     ops::SparseSplit b(s.WithOpName("b"), a, a, a, a, num_splits);
 
     GraphDef graph_def;
@@ -100,7 +99,7 @@ TEST_F(GraphViewTest, OpPortIdToArgIdSparseSplit) {
 TEST_F(GraphViewTest, ParseSingleExample) {
   tensorflow::Scope s = tensorflow::Scope::NewRootScope();
   Output a = ops::Const<tstring>(s.WithOpName("a"), "", {});
-  Output b = ops::Const<int64_t>(s.WithOpName("b"), 1, {1, 1});
+  Output b = ops::Const<int64>(s.WithOpName("b"), 1, {1, 1});
   ops::ParseSingleExample c(s.WithOpName("c"), a, {b, b}, 2, {"w", "x"},
                             {"y", "z"}, {DT_INT64, DT_INT64}, {{1}, {1}});
 
@@ -135,14 +134,14 @@ TEST_F(GraphViewTest, BasicGraph) {
   EXPECT_EQ(input.node->name(), "AddN");
   EXPECT_EQ(input.port_id, 0);
   GraphView::OutputPort fanin = graph.GetRegularFanin(input);
-  EXPECT_EQ(fanin.node->name(), "Sign");
+  EXPECT_EQ(fanin.node->name(), "Square");
   EXPECT_EQ(fanin.port_id, 0);
 
   input = graph.GetInputPort("AddN", 1);
   EXPECT_EQ(input.node->name(), "AddN");
   EXPECT_EQ(input.port_id, 1);
   fanin = graph.GetRegularFanin(input);
-  EXPECT_EQ(fanin.node->name(), "Sign_1");
+  EXPECT_EQ(fanin.node->name(), "Square_1");
   EXPECT_EQ(fanin.port_id, 0);
 
   GraphView::OutputPort output = graph.GetOutputPort("AddN", 0);
@@ -170,7 +169,7 @@ TEST_F(GraphViewTest, BasicGraph) {
   EXPECT_EQ(fanouts, expected_fanouts);
 
   absl::flat_hash_set<string> fanins;
-  absl::flat_hash_set<string> expected_fanins = {"Sign_1:0", "Sign:0"};
+  absl::flat_hash_set<string> expected_fanins = {"Square_1:0", "Square:0"};
   for (const auto& fi : graph.GetFanins(*add_node, false)) {
     fanins.insert(absl::StrCat(fi.node->name(), ":", fi.port_id));
   }
@@ -292,16 +291,17 @@ TEST_F(GraphViewTest, GetRegularFaninPortOutOfBounds) {
   EXPECT_EQ(d_output_control, GraphView::OutputPort());
 }
 
-void BM_GraphViewConstruction(::testing::benchmark::State& state) {
-  const int num_nodes = state.range(0);
-  const int num_edges_per_node = state.range(1);
-
+static void BM_GraphViewConstruction(int iters, int num_nodes,
+                                     int num_edges_per_node) {
+  testing::StopTiming();
   const GraphDef graph_def =
       test::CreateGraphDef(num_nodes, num_edges_per_node);
 
-  for (auto s : state) {
+  testing::StartTiming();
+  for (int i = 0; i < iters; ++i) {
     GraphView graph_view(&graph_def);
   }
+  testing::StopTiming();
 }
 
 BENCHMARK(BM_GraphViewConstruction)
@@ -334,16 +334,17 @@ BENCHMARK(BM_GraphViewConstruction)
     ->ArgPair(50000, 16)
     ->ArgPair(100000, 16);
 
-void BM_GraphViewGetNode(::testing::benchmark::State& state) {
-  const int num_nodes = state.range(0);
-
+static void BM_GraphViewGetNode(int iters, int num_nodes) {
+  testing::StopTiming();
   const GraphDef graph_def =
       test::CreateGraphDef(num_nodes, /*num_edges_per_node=*/16);
   GraphView graph_view(&graph_def);
 
-  for (auto s : state) {
+  testing::StartTiming();
+  for (int i = 0; i < iters; ++i) {
     graph_view.GetNode("out");
   }
+  testing::StopTiming();
 }
 
 BENCHMARK(BM_GraphViewGetNode)
@@ -383,121 +384,124 @@ BENCHMARK(BM_GraphViewGetNode)
       ->ArgPair(100000, 10000)           \
       ->ArgPair(100000, 100000);
 
-void BM_GraphViewGetFanout(::testing::benchmark::State& state) {
-  const int num_fanins = state.range(0);
-  const int num_fanouts = state.range(1);
-
+static void BM_GraphViewGetFanout(int iters, int num_fanins, int num_fanouts) {
+  testing::StopTiming();
   const GraphDef graph_def = test::CreateFaninFanoutNodeGraph(
       num_fanins, num_fanouts, num_fanins, num_fanouts,
       /*fanout_unique_index=*/true);
   GraphView graph_view(&graph_def);
 
-  for (auto s : state) {
+  testing::StartTiming();
+  for (int i = 0; i < iters; ++i) {
     const NodeDef* node = graph_view.GetNode("node");
     graph_view.GetFanout({node, 0});
   }
+  testing::StopTiming();
 }
 
 RUN_FANIN_FANOUT_BENCHMARK(BM_GraphViewGetFanout);
 
-void BM_GraphViewGetFanin(::testing::benchmark::State& state) {
-  const int num_fanins = state.range(0);
-  const int num_fanouts = state.range(1);
-
+static void BM_GraphViewGetFanin(int iters, int num_fanins, int num_fanouts) {
+  testing::StopTiming();
   const GraphDef graph_def = test::CreateFaninFanoutNodeGraph(
       num_fanins, num_fanouts, num_fanins, num_fanouts,
       /*fanout_unique_index=*/true);
   GraphView graph_view(&graph_def);
 
-  for (auto s : state) {
+  testing::StartTiming();
+  for (int i = 0; i < iters; ++i) {
     const NodeDef* node = graph_view.GetNode("node");
     graph_view.GetFanin({node, 0});
   }
+  testing::StopTiming();
 }
 
 RUN_FANIN_FANOUT_BENCHMARK(BM_GraphViewGetFanin);
 
-void BM_GraphViewGetRegularFanin(::testing::benchmark::State& state) {
-  const int num_fanins = state.range(0);
-  const int num_fanouts = state.range(1);
-
+static void BM_GraphViewGetRegularFanin(int iters, int num_fanins,
+                                        int num_fanouts) {
+  testing::StopTiming();
   const GraphDef graph_def = test::CreateFaninFanoutNodeGraph(
       num_fanins, num_fanouts, num_fanins, num_fanouts,
       /*fanout_unique_index=*/true);
   GraphView graph_view(&graph_def);
 
-  for (auto s : state) {
+  testing::StartTiming();
+  for (int i = 0; i < iters; ++i) {
     const NodeDef* node = graph_view.GetNode("node");
     graph_view.GetRegularFanin({node, 0});
   }
+  testing::StopTiming();
 }
 
 RUN_FANIN_FANOUT_BENCHMARK(BM_GraphViewGetRegularFanin);
 
-void BM_GraphViewGetFanouts(::testing::benchmark::State& state) {
-  const int num_fanins = state.range(0);
-  const int num_fanouts = state.range(1);
-
+static void BM_GraphViewGetFanouts(int iters, int num_fanins, int num_fanouts) {
+  testing::StopTiming();
   const GraphDef graph_def = test::CreateFaninFanoutNodeGraph(
       num_fanins, num_fanouts, num_fanins, num_fanouts,
       /*fanout_unique_index=*/true);
   GraphView graph_view(&graph_def);
 
-  for (auto s : state) {
+  testing::StartTiming();
+  for (int i = 0; i < iters; ++i) {
     const NodeDef* node = graph_view.GetNode("node");
     graph_view.GetFanouts(*node, /*include_controlled_nodes=*/false);
   }
+  testing::StopTiming();
 }
 
 RUN_FANIN_FANOUT_BENCHMARK(BM_GraphViewGetFanouts);
 
-void BM_GraphViewGetFanins(::testing::benchmark::State& state) {
-  const int num_fanins = state.range(0);
-  const int num_fanouts = state.range(1);
-
+static void BM_GraphViewGetFanins(int iters, int num_fanins, int num_fanouts) {
+  testing::StopTiming();
   const GraphDef graph_def = test::CreateFaninFanoutNodeGraph(
       num_fanins, num_fanouts, num_fanins, num_fanouts,
       /*fanout_unique_index=*/true);
   GraphView graph_view(&graph_def);
 
-  for (auto s : state) {
+  testing::StartTiming();
+  for (int i = 0; i < iters; ++i) {
     const NodeDef* node = graph_view.GetNode("node");
     graph_view.GetFanins(*node, /*include_controlling_nodes=*/false);
   }
+  testing::StopTiming();
 }
 
 RUN_FANIN_FANOUT_BENCHMARK(BM_GraphViewGetFanins);
 
-void BM_GraphViewGetFanoutEdges(::testing::benchmark::State& state) {
-  const int num_fanins = state.range(0);
-  const int num_fanouts = state.range(1);
-
+static void BM_GraphViewGetFanoutEdges(int iters, int num_fanins,
+                                       int num_fanouts) {
+  testing::StopTiming();
   const GraphDef graph_def = test::CreateFaninFanoutNodeGraph(
       num_fanins, num_fanouts, num_fanins, num_fanouts,
       /*fanout_unique_index=*/true);
   GraphView graph_view(&graph_def);
 
-  for (auto s : state) {
+  testing::StartTiming();
+  for (int i = 0; i < iters; ++i) {
     const NodeDef* node = graph_view.GetNode("node");
     graph_view.GetFanoutEdges(*node, /*include_controlled_edges=*/false);
   }
+  testing::StopTiming();
 }
 
 RUN_FANIN_FANOUT_BENCHMARK(BM_GraphViewGetFanoutEdges);
 
-void BM_GraphViewGetFaninEdges(::testing::benchmark::State& state) {
-  const int num_fanins = state.range(0);
-  const int num_fanouts = state.range(1);
-
+static void BM_GraphViewGetFaninEdges(int iters, int num_fanins,
+                                      int num_fanouts) {
+  testing::StopTiming();
   const GraphDef graph_def = test::CreateFaninFanoutNodeGraph(
       num_fanins, num_fanouts, num_fanins, num_fanouts,
       /*fanout_unique_index=*/true);
   GraphView graph_view(&graph_def);
 
-  for (auto s : state) {
+  testing::StartTiming();
+  for (int i = 0; i < iters; ++i) {
     const NodeDef* node = graph_view.GetNode("node");
     graph_view.GetFaninEdges(*node, /*include_controlling_edges=*/false);
   }
+  testing::StopTiming();
 }
 
 RUN_FANIN_FANOUT_BENCHMARK(BM_GraphViewGetFaninEdges);

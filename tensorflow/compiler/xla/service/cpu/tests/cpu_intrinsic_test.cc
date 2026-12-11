@@ -18,11 +18,10 @@ limitations under the License.
 
 #include "absl/strings/ascii.h"
 #include "absl/strings/str_cat.h"
-#include "llvm-c/Target.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_computation.h"
 #include "tensorflow/compiler/xla/service/cpu/cpu_compiler.h"
 #include "tensorflow/compiler/xla/service/cpu/tests/cpu_codegen_test.h"
-#include "tensorflow/tsl/platform/test.h"
+#include "tensorflow/compiler/xla/service/hlo_computation.h"
+#include "tensorflow/core/platform/test.h"
 
 namespace xla {
 namespace cpu {
@@ -43,14 +42,13 @@ class CpuUnaryIntrinsicTest
     : public CpuCodegenTest,
       public ::testing::WithParamInterface<IntrinsicTestSpec> {
  public:
-  static std::string Name(
-      const ::testing::TestParamInfo<IntrinsicTestSpec>& info) {
+  static string Name(const ::testing::TestParamInfo<IntrinsicTestSpec>& info) {
     auto spec = info.param;
 
-    std::string opcode(HloOpcodeString(spec.opcode));
+    string opcode = HloOpcodeString(spec.opcode);
     opcode[0] = toupper(opcode[0]);
 
-    std::string triple{spec.triple.data(), spec.triple.size()};
+    string triple{spec.triple.data(), spec.triple.size()};
     if (triple == kTriple_x86_64) {
       triple = "x86_64";
     } else if (triple == kTriple_android_arm) {
@@ -59,7 +57,7 @@ class CpuUnaryIntrinsicTest
       triple = "Unknown";
     }
 
-    std::string features{spec.features.data(), spec.features.size()};
+    string features{spec.features.data(), spec.features.size()};
     if (!features.empty()) {
       std::replace_if(
           features.begin(), features.end(),
@@ -71,13 +69,6 @@ class CpuUnaryIntrinsicTest
     return absl::StrCat(opcode, "_On_", triple,
                         (features.empty() ? "" : "_With"), features);
   }
-
- private:
-  DebugOptions GetDebugOptionsForTest() override {
-    DebugOptions debug_options = HloTestBase::GetDebugOptionsForTest();
-    HloTestBase::SetAotFastMathDebugOptions(&debug_options);
-    return debug_options;
-  }
 };
 
 // Creates a module with a call to the unary op, and tests if the
@@ -86,13 +77,6 @@ TEST_P(CpuUnaryIntrinsicTest, DoIt) {
   HloComputation::Builder builder(TestName());
   IntrinsicTestSpec spec = GetParam();
 
-  LLVMInitializeX86Target();
-  LLVMInitializeX86TargetInfo();
-  LLVMInitializeX86TargetMC();
-  LLVMInitializeARMTarget();
-  LLVMInitializeARMTargetInfo();
-  LLVMInitializeARMTargetMC();
-
   auto param_shape = ShapeUtil::MakeShape(F32, {1024});
   HloInstruction* param = builder.AddInstruction(
       HloInstruction::CreateParameter(0, param_shape, "input"));
@@ -100,8 +84,8 @@ TEST_P(CpuUnaryIntrinsicTest, DoIt) {
       HloInstruction::CreateUnary(param_shape, spec.opcode, param));
   std::unique_ptr<HloComputation> computation = builder.Build();
 
-  std::string triple{spec.triple.data(), spec.triple.size()};
-  std::string features{spec.features.data(), spec.features.size()};
+  string triple{spec.triple.data(), spec.triple.size()};
+  string features{spec.features.data(), spec.features.size()};
 
   CpuAotCompilationOptions options{
       /*triple=*/triple, /*cpu_name=*/"", /*features=*/features,
@@ -111,7 +95,7 @@ TEST_P(CpuUnaryIntrinsicTest, DoIt) {
   auto hlo_module = CreateNewVerifiedModule();
   hlo_module->AddEntryComputation(std::move(computation));
 
-  std::string check_lines{spec.check_lines.data(), spec.check_lines.size()};
+  string check_lines{spec.check_lines.data(), spec.check_lines.size()};
 
   CompileAheadOfTimeAndVerifyIr(std::move(hlo_module), options, check_lines,
                                 /*match_optimized_ir=*/true);

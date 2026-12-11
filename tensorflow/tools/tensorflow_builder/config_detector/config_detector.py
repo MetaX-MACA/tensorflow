@@ -59,12 +59,15 @@ Output:
       that were detected.
 """
 # pylint: disable=broad-except
+from __future__ import absolute_import
+from __future__ import division
+from __future__ import print_function
+
 import collections
 import json
 import re
 import subprocess
 import sys
-
 from absl import app
 from absl import flags
 
@@ -179,7 +182,7 @@ def get_cpu_type():
   """
   key = "cpu_type"
   out, err = run_shell_cmd(cmds_all[PLATFORM][key])
-  cpu_detected = out.split(b":")[1].strip()
+  cpu_detected = out.split(":")[1].strip()
   if err and FLAGS.debug:
     print("Error in detecting CPU type:\n %s" % str(err))
 
@@ -198,7 +201,7 @@ def get_cpu_arch():
   if err and FLAGS.debug:
     print("Error in detecting CPU arch:\n %s" % str(err))
 
-  return out.strip(b"\n")
+  return out.strip("\n")
 
 
 def get_distrib():
@@ -213,7 +216,7 @@ def get_distrib():
   if err and FLAGS.debug:
     print("Error in detecting distribution:\n %s" % str(err))
 
-  return out.strip(b"\n")
+  return out.strip("\n")
 
 
 def get_distrib_version():
@@ -230,7 +233,7 @@ def get_distrib_version():
         "Error in detecting distribution version:\n %s" % str(err)
     )
 
-  return out.strip(b"\n")
+  return out.strip("\n")
 
 
 def get_gpu_type():
@@ -248,7 +251,7 @@ def get_gpu_type():
   key = "gpu_type_no_sudo"
   gpu_dict = cuda_compute_capability.retrieve_from_golden()
   out, err = run_shell_cmd(cmds_all[PLATFORM][key])
-  ret_val = out.split(b" ")
+  ret_val = out.split(" ")
   gpu_id = ret_val[0]
   if err and FLAGS.debug:
     print("Error in detecting GPU type:\n %s" % str(err))
@@ -258,8 +261,8 @@ def get_gpu_type():
     return gpu_id, GPU_TYPE
   else:
     if "[" or "]" in ret_val[1]:
-      gpu_release = ret_val[1].replace(b"[", b"") + b" "
-      gpu_release += ret_val[2].replace(b"]", b"").strip(b"\n")
+      gpu_release = ret_val[1].replace("[", "") + " "
+      gpu_release += ret_val[2].replace("]", "").strip("\n")
     else:
       gpu_release = ret_val[1].replace("\n", " ")
 
@@ -282,7 +285,7 @@ def get_gpu_count():
   if err and FLAGS.debug:
     print("Error in detecting GPU count:\n %s" % str(err))
 
-  return out.strip(b"\n")
+  return out.strip("\n")
 
 
 def get_cuda_version_all():
@@ -300,7 +303,7 @@ def get_cuda_version_all():
   """
   key = "cuda_ver_all"
   out, err = run_shell_cmd(cmds_all[PLATFORM.lower()][key])
-  ret_val = out.split(b"\n")
+  ret_val = out.split("\n")
   filtered = []
   for item in ret_val:
     if item not in ["\n", ""]:
@@ -308,7 +311,7 @@ def get_cuda_version_all():
 
   all_vers = []
   for item in filtered:
-    ver_re = re.search(r".*/cuda(\-[\d]+\.[\d]+)?", item.decode("utf-8"))
+    ver_re = re.search(r".*/cuda(\-[\d]+\.[\d]+)?", item)
     if ver_re.group(1):
       all_vers.append(ver_re.group(1).strip("-"))
 
@@ -321,7 +324,7 @@ def get_cuda_version_all():
 def get_cuda_version_default():
   """Retrieves default CUDA version.
 
-  Default version is the version found in `/usr/local/cuda/` installation.
+  Default verion is the version found in `/usr/local/cuda/` installation.
 
   stderr is silenced by default. Setting FLAGS.debug mode will not enable it.
   Remove `2> /dev/null` command from `cmds_linux['cuda_ver_dflt']` to enable
@@ -406,13 +409,13 @@ def get_cudnn_version():
   if err and FLAGS.debug:
     print("Error in finding `cudnn.h`:\n %s" % str(err))
 
-  if len(out.split(b" ")) > 1:
+  if len(out.split(" ")) > 1:
     cmd = cmds[0] + " | " + cmds[1]
     out_re, err_re = run_shell_cmd(cmd)
     if err_re and FLAGS.debug:
       print("Error in detecting cuDNN version:\n %s" % str(err_re))
 
-    return out_re.strip(b"\n")
+    return out_re.strip("\n")
   else:
     return
 
@@ -429,7 +432,7 @@ def get_gcc_version():
   if err and FLAGS.debug:
     print("Error in detecting GCC version:\n %s" % str(err))
 
-  return out.strip(b"\n")
+  return out.strip("\n")
 
 
 def get_glibc_version():
@@ -444,7 +447,7 @@ def get_glibc_version():
   if err and FLAGS.debug:
     print("Error in detecting GCC version:\n %s" % str(err))
 
-  return out.strip(b"\n")
+  return out.strip("\n")
 
 
 def get_libstdcpp_version():
@@ -459,7 +462,7 @@ def get_libstdcpp_version():
   if err and FLAGS.debug:
     print("Error in detecting libstdc++ version:\n %s" % str(err))
 
-  ver = out.split(b"_")[-1].replace(b"\n", b"")
+  ver = out.split("_")[-1].replace("\n", "")
   return ver
 
 
@@ -482,7 +485,7 @@ def get_cpu_isa_version():
   found = []
   missing = []
   for isa in required_isa:
-    for sys_isa in ret_val.split(b" "):
+    for sys_isa in ret_val.split(" "):
       if isa == sys_isa:
         if isa not in found:
           found.append(isa)
@@ -536,7 +539,7 @@ def get_all_configs():
   json_data = {}
   missing = []
   warning = []
-  for config, call_func in all_functions.items():
+  for config, call_func in all_functions.iteritems():
     ret_val = call_func
     if not ret_val:
       configs_found.append([config, "\033[91m\033[1mMissing\033[0m"])
@@ -554,10 +557,10 @@ def get_all_configs():
           configs_found.append([config, ret_val[0]])
           json_data[config] = ret_val[0]
         else:
-          configs_found.append([
-              config,
-              "\033[91m\033[1mMissing " + str(ret_val[1][1:-1]) + "\033[0m"
-          ])
+          configs_found.append(
+              [config,
+               "\033[91m\033[1mMissing " + str(ret_val[1])[1:-1] + "\033[0m"]
+          )
           missing.append(
               [config,
                "\n\t=> Found %s but missing %s"
@@ -584,7 +587,7 @@ def print_all_configs(configs, missing, warning):
   llen = 65  # line length
   for i, row in enumerate(configs):
     if i != 0:
-      print_text += "-" * llen + "\n"
+      print_text += "-"*llen + "\n"
 
     if isinstance(row[1], list):
       val = ", ".join(row[1])

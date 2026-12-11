@@ -1,5 +1,3 @@
-// 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
-
 /* Copyright 2018 The TensorFlow Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -31,10 +29,7 @@ template struct SwapDimension1And2InTensor3<Eigen::GpuDevice, double2,
 
 template struct SwapDimension0And2InTensor3<Eigen::GpuDevice, double2,
                                             /*conjugate=*/true>;
-template struct Shuffle4Test0213<Eigen::GpuDevice, double2,
-                                            /*conjugate=*/true>;
-template struct Shuffle4Test0321<Eigen::GpuDevice, double2,
-                                            /*conjugate=*/true>;
+
 // For 2d ops.
 template struct TransformFilter<Eigen::GpuDevice, double, int, 4>;
 template struct ReverseTransformFilter<Eigen::GpuDevice, double, 4>;

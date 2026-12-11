@@ -14,17 +14,21 @@
 # ======================================
 """Utilities for XLA-specific Python types."""
 
+from __future__ import absolute_import
+from __future__ import division
+from __future__ import print_function
+
 import collections
 
 import numpy as _np  # Avoids becoming a part of public Tensorflow API.
 
 from tensorflow.compiler.xla import xla_data_pb2
-from tensorflow.tsl.python.lib.core import pywrap_bfloat16
+from tensorflow.python.framework import dtypes
 
-# Records correspondence between a XLA primitive type and Python/Numpy types.
+# Records corresponsence between a XLA primitive type and Python/Numpy types.
 #
 # primitive_type: value of type xla_data_pb2.PrimitiveType
-# numpy_dtype: corresponding Numpy "dtype" (like np.float32)
+# numpy_dtype: corresponsing Numpy "dtype" (like np.float32)
 # literal_field_name: name of the field in the LiteralProto message elements
 # of this type go into.
 # literal_field_type: type of the field named 'literal_field_name'.
@@ -40,7 +44,7 @@ MAP_XLA_TYPE_TO_RECORD = {
     xla_data_pb2.BF16:
         TypeConversionRecord(
             primitive_type=xla_data_pb2.BF16,
-            numpy_dtype=pywrap_bfloat16.bfloat16_type(),
+            numpy_dtype=dtypes.bfloat16.as_numpy_dtype,
             literal_field_name='bf16s',
             literal_field_type=float),
     xla_data_pb2.F16:
@@ -112,7 +116,7 @@ MAP_XLA_TYPE_TO_RECORD = {
     xla_data_pb2.PRED:
         TypeConversionRecord(
             primitive_type=xla_data_pb2.PRED,
-            numpy_dtype=_np.bool_,
+            numpy_dtype=_np.bool,
             literal_field_name='preds',
             literal_field_type=bool)
 }

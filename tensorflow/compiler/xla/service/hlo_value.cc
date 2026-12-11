@@ -16,27 +16,24 @@ limitations under the License.
 #include "tensorflow/compiler/xla/service/hlo_value.h"
 
 #include <algorithm>
-#include <memory>
 #include <utility>
-#include <vector>
 
-#include "absl/algorithm/container.h"
 #include "absl/container/flat_hash_set.h"
-#include "absl/container/inlined_vector.h"
+#include "absl/memory/memory.h"
 #include "absl/strings/str_cat.h"
-#include "absl/strings/str_format.h"
 #include "absl/strings/str_join.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_computation.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_instruction.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_module.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_opcode.h"
 #include "tensorflow/compiler/xla/map_util.h"
+#include "tensorflow/compiler/xla/service/hlo_computation.h"
+#include "tensorflow/compiler/xla/service/hlo_instruction.h"
+#include "tensorflow/compiler/xla/service/hlo_module.h"
+#include "tensorflow/compiler/xla/service/hlo_opcode.h"
 #include "tensorflow/compiler/xla/shape_util.h"
 #include "tensorflow/compiler/xla/status.h"
 #include "tensorflow/compiler/xla/types.h"
 #include "tensorflow/compiler/xla/util.h"
-#include "tensorflow/tsl/platform/errors.h"
-#include "tensorflow/tsl/platform/logging.h"
+#include "tensorflow/core/lib/core/errors.h"
+#include "tensorflow/core/platform/logging.h"
+#include "tensorflow/core/platform/types.h"
 
 namespace xla {
 
@@ -47,8 +44,8 @@ const Shape& HloPosition::shape() const {
   return ShapeUtil::GetSubshape(instruction->shape(), index);
 }
 
-std::string HloPosition::ToString() const {
-  std::string index_str =
+string HloPosition::ToString() const {
+  string index_str =
       instruction->shape().IsTuple() ? (" " + index.ToString()) : "";
   return StrCat(instruction->name(), index_str);
 }
@@ -58,11 +55,10 @@ std::ostream& operator<<(std::ostream& out, const HloPosition& position) {
   return out;
 }
 
-std::string HloUse::ToString() const {
-  std::string index_str =
-      instruction->operand(operand_number)->shape().IsTuple()
-          ? (" " + operand_index.ToString())
-          : "";
+string HloUse::ToString() const {
+  string index_str = instruction->operand(operand_number)->shape().IsTuple()
+                         ? (" " + operand_index.ToString())
+                         : "";
   return StrCat(instruction->name(), ", operand ", operand_number, index_str);
 }
 
@@ -73,33 +69,42 @@ std::ostream& operator<<(std::ostream& out, const HloUse& use) {
 
 HloValue::HloValue(HloValue::Id id, HloInstruction* instruction,
                    const ShapeIndex& index, bool is_phi)
-    : BufferValue(instruction, index, id),
-      uses_([this] { return ComputeUses(); }),
-      is_phi_(is_phi) {
+    : BufferValue(instruction, index, id), is_phi_(is_phi) {
   // The defining position is always the first element in the positions_ vector.
   positions_.push_back(HloPosition{instruction, index});
 }
 
-std::string HloValue::ToShortString() const {
-  return absl::StrFormat(
-      "<%d %s%s%s%s>", id(), instruction()->name(),
-      instruction()->shape().IsTuple() ? index().ToString() : "",
-      is_phi() ? " (phi)" : "", has_color() ? StrCat(" @", color()) : "");
+bool HloValue::operator==(const HloValue& other) const {
+  bool equal = defining_instruction() == other.defining_instruction() &&
+               defining_index() == other.defining_index();
+  // If the values are equal they most both be phi (or non phi).
+  CHECK(!(equal && is_phi() != other.is_phi()));
+  return equal;
 }
 
-std::string HloValue::ToString(int indent) const {
-  std::string indentation(indent, ' ');
-  std::string out =
-      StrCat(indentation, ToShortString(), "\n", indentation, " positions:\n");
+bool HloValue::operator!=(const HloValue& other) const {
+  return !(*this == other);
+}
+
+string HloValue::ToShortString() const {
+  string index_str = defining_instruction()->shape().IsTuple()
+                         ? defining_index().ToString()
+                         : "";
+  return StrCat(id(), " ", is_phi_ ? "PHI " : "",
+                defining_instruction()->name(), index_str, " @",
+                (has_color() ? color().value() : -1));
+}
+
+string HloValue::ToString(int indent) const {
+  string indentation(indent, ' ');
+  string out = StrCat(indentation, ToShortString(), ", positions:\n");
   for (const HloPosition& position : positions()) {
     StrAppend(&out, indentation, "  ", position.ToString(), "\n");
   }
   StrAppend(&out, indentation, " uses:\n");
-  for (const HloUse& use : GetUses()) {
+  for (const HloUse& use : uses()) {
     StrAppend(&out, indentation, "  ", use.ToString(), "\n");
   }
-  StrAppend(&out, indentation, " from instruction:", instruction()->ToString(),
-            "\n");
   return out;
 }
 
@@ -109,7 +114,7 @@ namespace {
 // ShapeIndex in the given operand. Generally, instruction which pass through
 // values transparently without reading the value are not considered to use the
 // value.
-bool MayUseOperandValue(int64_t operand_number, const ShapeIndex& index,
+bool MayUseOperandValue(int64 operand_number, const ShapeIndex& index,
                         const HloInstruction* user) {
   switch (user->opcode()) {
     case HloOpcode::kGetTupleElement:
@@ -119,6 +124,13 @@ bool MayUseOperandValue(int64_t operand_number, const ShapeIndex& index,
       // transparently.
       CHECK_EQ(operand_number, 0);
       return index.empty();
+    case HloOpcode::kTupleSelect:
+      // Select does not use any nested elements of its selected-from operands
+      // (operand 1 and 2)
+      CHECK_GE(operand_number, 0);
+      CHECK_LE(operand_number, 2);
+      return operand_number == 0 || index.empty();
+
     case HloOpcode::kDomain:
     case HloOpcode::kTuple:
       // These instructions always pass through their operands transparently.
@@ -137,7 +149,8 @@ bool MayUseOperandValue(int64_t operand_number, const ShapeIndex& index,
 
 }  // namespace
 
-void HloValue::SetPositions(absl::Span<const HloPosition> positions) {
+void HloValue::SetPositionsAndComputeUses(
+    absl::Span<const HloPosition> positions) {
   CHECK_EQ(positions_.size(), 1) << "SetPositions should only be called once.";
 
   // The positions must be unique and should not contain the defining position
@@ -152,25 +165,20 @@ void HloValue::SetPositions(absl::Span<const HloPosition> positions) {
   }
 
   positions_.insert(positions_.end(), positions.begin(), positions.end());
-  // Update liveout status of this HloValue.
-  live_out_of_module_ |=
-      IsRootOf(defining_instruction()->GetModule()->entry_computation());
-}
 
-HloValue::Uses HloValue::ComputeUses() const {
   // Gather the computation roots at which this value appears.
   absl::flat_hash_set<HloInstruction*> root_positions;
   for (const HloPosition& position : positions_) {
-    if (position.instruction->IsRoot()) {
+    if (position.instruction ==
+        position.instruction->parent()->root_instruction()) {
       root_positions.insert(position.instruction);
     }
   }
 
-  Uses uses;
   // Build vector of HloUses for the value.
   for (const HloPosition& position : positions_) {
     for (HloInstruction* user : position.instruction->users()) {
-      for (int64_t i = 0; i < user->operand_count(); ++i) {
+      for (int64 i = 0; i < user->operand_count(); ++i) {
         if (user->operand(i) != position.instruction) {
           continue;
         }
@@ -178,27 +186,26 @@ HloValue::Uses HloValue::ComputeUses() const {
         // Root instructions of computations are considered to be uses whether
         // or not the root instruction itself actually uses the value.
         if (MayUseOperandValue(i, position.index, user) ||
-            root_positions.contains(user)) {
+            ContainsKey(root_positions, user)) {
           HloUse new_use{user, i, position.index};
 
-          // The new use must not already exist in uses.
-          for (const HloUse& use : uses) {
+          // The new use must not already exist in uses_.
+          for (const HloUse& use : uses_) {
             DCHECK_NE(use, new_use);
           }
 
-          uses.push_back(std::move(new_use));
+          uses_.push_back(std::move(new_use));
         }
       }
     }
-  }
-  return uses;
-}
 
-bool HloValue::IsRootOf(const HloComputation* computation) const {
-  return absl::c_any_of(positions_, [&](const HloPosition& position) {
-    return position.instruction->IsRoot() &&
-           position.instruction->parent() == computation;
-  });
+    // Update liveout status of this HloValue.
+    const HloModule& module = *position.instruction->parent()->parent();
+    if (position.instruction ==
+        module.entry_computation()->root_instruction()) {
+      live_out_of_module_ = true;
+    }
+  }
 }
 
 std::ostream& operator<<(std::ostream& out, const HloValue& value) {
@@ -206,28 +213,18 @@ std::ostream& operator<<(std::ostream& out, const HloValue& value) {
   return out;
 }
 
-HloValueSet::HloValueSet(absl::Span<const HloValue* const> values)
-    : values_(values.begin(), values.end()) {
-  SortAndUniquifyValues();
-}
-
-HloValueSet::HloValueSet(const absl::flat_hash_set<const HloValue*>& values)
-    : values_(values.begin(), values.end()) {
-  // Values are already unique, so only need to sort.
-  absl::c_sort(values_, HloValue::IdLessThan);
-}
-
 void HloValueSet::SortAndUniquifyValues() {
   absl::c_sort(values_, HloValue::IdLessThan);
-  values_.erase(std::unique(values_.begin(), values_.end()), values_.end());
+  values_.erase(std::unique(values_.begin(), values_.end(), HloValue::IdEqual),
+                values_.end());
 }
 
-std::string HloValueSet::ToString() const {
-  return StrCat("HloValueSet: ",
-                absl::StrJoin(values_, ", ",
-                              [](std::string* result, const HloValue* value) {
-                                result->append(value->ToShortString());
-                              }));
+string HloValueSet::ToString() const {
+  return StrCat(
+      "HloValueSet: ",
+      absl::StrJoin(values_, ", ", [](string* result, const HloValue* value) {
+        result->append(value->ToShortString());
+      }));
 }
 
 bool HloValueSet::AssignUnionOf(absl::Span<const HloValueSet* const> inputs) {
@@ -289,28 +286,14 @@ bool InstructionValueSet::AssignUnionOf(
   return changed;
 }
 
-bool InstructionValueSet::AssignUnionOf(const InstructionValueSet& input,
-                                        ShapeIndexView input_index) {
-  bool changed = false;
-  for (auto& [index, value_set] : *this) {
-    ShapeIndex source_index(input_index);
-    for (auto i : index) {
-      source_index.push_back(i);
-    }
-    changed |= value_set.AssignUnionOf({&input.element(source_index)});
-  }
-
-  return changed;
-}
-
 std::ostream& operator<<(std::ostream& out,
                          const InstructionValueSet& instruction_value_set) {
   out << instruction_value_set.ToString();
   return out;
 }
 
-std::string InstructionValueSet::ToString() const {
-  std::string out =
+string InstructionValueSet::ToString() const {
+  string out =
       StrCat("InstructionValueSet(", ShapeUtil::HumanString(shape()), ")\n");
   ForEachElement([&out](const ShapeIndex& index, const HloValueSet& value_set) {
     StrAppend(&out, "  ", index.ToString(), " : ", value_set.ToString(), "\n");

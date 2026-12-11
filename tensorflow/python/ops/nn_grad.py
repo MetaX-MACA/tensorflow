@@ -1,5 +1,3 @@
-# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
-
 # Copyright 2015 The TensorFlow Authors. All Rights Reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -16,15 +14,16 @@
 # ==============================================================================
 """Gradients for operators defined in nn_ops.py."""
 
-import functools
-import itertools
-import operator
+from __future__ import absolute_import
+from __future__ import division
+from __future__ import print_function
 
 from tensorflow.python.eager import backprop
+from tensorflow.python.eager import context
 from tensorflow.python.framework import dtypes
 from tensorflow.python.framework import ops
+from tensorflow.python.framework import tensor_util
 from tensorflow.python.ops import array_ops
-from tensorflow.python.ops import array_ops_stack
 from tensorflow.python.ops import gen_nn_ops
 from tensorflow.python.ops import math_ops
 from tensorflow.python.ops import nn_ops
@@ -107,22 +106,20 @@ def _DepthwiseConv2dNativeBackpropInputGrad(op, grad):
   """
   return [
       None,
-      gen_nn_ops.depthwise_conv2d_native_backprop_filter(
+      nn_ops.depthwise_conv2d_native_backprop_filter(
           grad,
           array_ops.shape(op.inputs[1]),
           op.inputs[2],
           dilations=op.get_attr("dilations"),
           strides=op.get_attr("strides"),
           padding=op.get_attr("padding"),
-          explicit_paddings=op.get_attr("explicit_paddings"),
           data_format=op.get_attr("data_format")),
-      gen_nn_ops.depthwise_conv2d_native(
+      nn_ops.depthwise_conv2d_native(
           grad,
           op.inputs[1],
           dilations=op.get_attr("dilations"),
           strides=op.get_attr("strides"),
           padding=op.get_attr("padding"),
-          explicit_paddings=op.get_attr("explicit_paddings"),
           data_format=op.get_attr("data_format"))
   ]
 
@@ -130,22 +127,20 @@ def _DepthwiseConv2dNativeBackpropInputGrad(op, grad):
 @ops.RegisterGradient("DepthwiseConv2dNativeBackpropFilter")
 def _DepthwiseConv2dNativeBackpropFilterGrad(op, grad):
   return [
-      gen_nn_ops.depthwise_conv2d_native_backprop_input(
+      nn_ops.depthwise_conv2d_native_backprop_input(
           array_ops.shape(op.inputs[0]),
           grad,
           op.inputs[2],
           dilations=op.get_attr("dilations"),
           strides=op.get_attr("strides"),
           padding=op.get_attr("padding"),
-          explicit_paddings=op.get_attr("explicit_paddings"),
           data_format=op.get_attr("data_format")), None,
-      gen_nn_ops.depthwise_conv2d_native(
+      nn_ops.depthwise_conv2d_native(
           op.inputs[0],
           grad,
           dilations=op.get_attr("dilations"),
           strides=op.get_attr("strides"),
           padding=op.get_attr("padding"),
-          explicit_paddings=op.get_attr("explicit_paddings"),
           data_format=op.get_attr("data_format"))
   ]
 
@@ -153,10 +148,9 @@ def _DepthwiseConv2dNativeBackpropFilterGrad(op, grad):
 @ops.RegisterGradient("Conv3D")
 def _Conv3DGrad(op, grad):
   data_format = op.get_attr("data_format").decode()
-  shape_0, shape_1 = array_ops.shape_n([op.inputs[0], op.inputs[1]])
   return [
       nn_ops.conv3d_backprop_input_v2(
-          shape_0,
+          array_ops.shape(op.inputs[0]),
           op.inputs[1],
           grad,
           dilations=op.get_attr("dilations"),
@@ -165,7 +159,7 @@ def _Conv3DGrad(op, grad):
           data_format=data_format),
       nn_ops.conv3d_backprop_filter_v2(
           op.inputs[0],
-          shape_1,
+          array_ops.shape(op.inputs[1]),
           grad,
           dilations=op.get_attr("dilations"),
           strides=op.get_attr("strides"),
@@ -255,8 +249,10 @@ def _MaxPool3DGrad(op, grad):
 
 @ops.RegisterGradient("MaxPool3DGrad")
 def _MaxPool3DGradGrad(op, grad):
-  return (array_ops.zeros_like(op.inputs[0]),
-          array_ops.zeros_like(op.inputs[1]),
+  return (array_ops.zeros(
+      shape=array_ops.shape(op.inputs[0]), dtype=op.inputs[0].dtype),
+          array_ops.zeros(
+              shape=array_ops.shape(op.inputs[1]), dtype=op.inputs[1].dtype),
           gen_nn_ops.max_pool3d_grad_grad(
               op.inputs[0],
               op.inputs[1],
@@ -269,8 +265,10 @@ def _MaxPool3DGradGrad(op, grad):
 
 @ops.RegisterGradient("MaxPool3DGradGrad")
 def _MaxPool3DGradGradGrad(op, grad):
-  return (array_ops.zeros_like(op.inputs[0]),
-          array_ops.zeros_like(op.inputs[1]),
+  return (array_ops.zeros(
+      shape=array_ops.shape(op.inputs[0]), dtype=op.inputs[0].dtype),
+          array_ops.zeros(
+              shape=array_ops.shape(op.inputs[1]), dtype=op.inputs[1].dtype),
           gen_nn_ops.max_pool3d_grad(
               op.inputs[0],
               op.inputs[1],
@@ -441,7 +439,8 @@ def _Relu6Grad(op, grad):
 @ops.RegisterGradient("Relu6Grad")
 def _Relu6GradGrad(op, grad):
   x = op.inputs[1]
-  return (gen_nn_ops.relu6_grad(grad, x), array_ops.zeros_like(x))
+  return (gen_nn_ops.relu6_grad(grad, x),
+          array_ops.zeros(shape=array_ops.shape(x), dtype=x.dtype))
 
 
 @ops.RegisterGradient("LeakyRelu")
@@ -455,8 +454,8 @@ def _LeakyReluGrad(op, grad):
 def _LeakyReluGradGrad(op, grad):
   x = op.inputs[1]
   alpha = op.get_attr("alpha")
-  return (gen_nn_ops.leaky_relu_grad(grad, x,
-                                     alpha=alpha), array_ops.zeros_like(x))
+  return (gen_nn_ops.leaky_relu_grad(grad, x, alpha=alpha),
+          array_ops.zeros(shape=array_ops.shape(x), dtype=x.dtype))
 
 
 @ops.RegisterGradient("Elu")
@@ -495,7 +494,8 @@ def _SoftsignGrad(op, grad):
 @ops.RegisterGradient("ReluGrad")
 def _ReluGradGrad(op, grad):
   x = op.inputs[1]
-  return (gen_nn_ops.relu_grad(grad, x), array_ops.zeros_like(x))
+  return (gen_nn_ops.relu_grad(grad, x),
+          array_ops.zeros(shape=array_ops.shape(x), dtype=x.dtype))
 
 
 def _BroadcastMul(vec, mat):
@@ -524,9 +524,18 @@ def _SoftmaxCrossEntropyWithLogitsGrad(op, grad_loss, grad_grad):
   softmax_grad = op.outputs[1]
   grad = _BroadcastMul(grad_loss, softmax_grad)
 
+  def IsZero(g):
+    # Some introspection to check if the gradient is feeding zeros
+    if context.executing_eagerly():
+      # TODO(apassos) add an efficient way to detect eager zeros here.
+      return False
+    if g.op.type in ("ZerosLike", "Zeros"):
+      return True
+    const_fill_value = tensor_util.constant_value(g)
+    return const_fill_value is not None and (const_fill_value == 0).all()
+
   logits = op.inputs[0]
-  if (grad_grad is not None and
-      not getattr(grad_grad, "_is_zeros_tensor", False)):
+  if grad_grad is not None and not IsZero(grad_grad):
     softmax = nn_ops.softmax(logits)
 
     grad += ((grad_grad - array_ops.squeeze(
@@ -535,33 +544,26 @@ def _SoftmaxCrossEntropyWithLogitsGrad(op, grad_loss, grad_grad):
             array_ops.expand_dims(softmax, 2)),
         axis=1)) * softmax)
 
-  return grad, _BroadcastMul(grad_loss, -nn_ops.log_softmax(logits))  # pylint: disable=invalid-unary-operand-type
+  return grad, _BroadcastMul(grad_loss, -nn_ops.log_softmax(logits))
 
 
 @ops.RegisterGradient("SparseSoftmaxCrossEntropyWithLogits")
-def _SparseSoftmaxCrossEntropyWithLogitsGrad(op, grad_loss, grad_grad):
+def _SparseSoftmaxCrossEntropyWithLogitsGrad(op, grad_0, _):
   """Gradient function for SparseSoftmaxCrossEntropyWithLogits."""
-  # grad_loss is the backprop for cost, and we multiply it with the gradients
+  # grad_0 is the backprop for cost, and we multiply it with the gradients
   # (which is output[1])
-  # grad_grad is the backprop for softmax gradient.
   # There is no gradient for the labels
   #
-  # Second derivative is just softmax derivative w.r.t. logits.
-  softmax_grad = op.outputs[1]
-  grad = _BroadcastMul(grad_loss, softmax_grad)
-
-  logits = op.inputs[0]
-  if (grad_grad is not None and
-      not getattr(grad_grad, "_is_zeros_tensor", False)):
-    softmax = nn_ops.softmax(logits)
-
-    grad += ((grad_grad - array_ops.squeeze(
-        math_ops.matmul(
-            array_ops.expand_dims(grad_grad, 1),
-            array_ops.expand_dims(softmax, 2)),
-        axis=1)) * softmax)
-
-  return grad, None
+  # Currently there is no way to take the second derivative of this op
+  # due to the fused implementation's interaction with tf.gradients(),
+  # so we make sure we prevent silently incorrect results by raising
+  # an error if the second derivative is requested via prevent_gradient.
+  sparse_softmax_grad_without_gradient = array_ops.prevent_gradient(
+      op.outputs[1],
+      message="Currently there is no way to take the second "
+      "derivative of sparse_softmax_cross_entropy_with_logits due to the fused "
+      "implementation's interaction with tf.gradients()")
+  return _BroadcastMul(grad_0, sparse_softmax_grad_without_gradient), None
 
 
 @ops.RegisterGradient("Conv2D")
@@ -577,7 +579,7 @@ def _Conv2DGrad(op, grad):
 
   # We call the gen_nn_ops backprop functions instead of nn_ops backprop
   # functions for performance reasons in Eager mode. gen_nn_ops functions take a
-  # `explicit_paddings` parameter, but nn_ops functions do not. So if we were
+  # `explicit_paddings` parameter, but nn_ops functions do not. So if were were
   # to use the nn_ops functions, we would have to convert `padding` and
   # `explicit_paddings` into a single `padding` parameter, increasing overhead
   # in Eager mode.
@@ -608,23 +610,21 @@ def _Conv2DGrad(op, grad):
 @ops.RegisterGradient("DepthwiseConv2dNative")
 def _DepthwiseConv2dNativeGrad(op, grad):
   return [
-      gen_nn_ops.depthwise_conv2d_native_backprop_input(
+      nn_ops.depthwise_conv2d_native_backprop_input(
           array_ops.shape(op.inputs[0]),
           op.inputs[1],
           grad,
           dilations=op.get_attr("dilations"),
           strides=op.get_attr("strides"),
           padding=op.get_attr("padding"),
-          explicit_paddings=op.get_attr("explicit_paddings"),
           data_format=op.get_attr("data_format")),
-      gen_nn_ops.depthwise_conv2d_native_backprop_filter(
+      nn_ops.depthwise_conv2d_native_backprop_filter(
           op.inputs[0],
           array_ops.shape(op.inputs[1]),
           grad,
           dilations=op.get_attr("dilations"),
           strides=op.get_attr("strides"),
           padding=op.get_attr("padding"),
-          explicit_paddings=op.get_attr("explicit_paddings"),
           data_format=op.get_attr("data_format"))
   ]
 
@@ -686,7 +686,6 @@ def _MaxPoolGrad(op, grad):
       op.get_attr("ksize"),
       op.get_attr("strides"),
       padding=op.get_attr("padding"),
-      explicit_paddings=op.get_attr("explicit_paddings"),
       data_format=op.get_attr("data_format"))
 
 
@@ -719,8 +718,10 @@ def _MaxPoolGradWithArgmax(op, grad, unused_argmax_grad):
 
 @ops.RegisterGradient("MaxPoolGrad")
 def _MaxPoolGradGrad(op, grad):
-  return (array_ops.zeros_like(op.inputs[0]),
-          array_ops.zeros_like(op.inputs[1]),
+  return (array_ops.zeros(
+      shape=array_ops.shape(op.inputs[0]), dtype=op.inputs[0].dtype),
+          array_ops.zeros(
+              shape=array_ops.shape(op.inputs[1]), dtype=op.inputs[1].dtype),
           gen_nn_ops.max_pool_grad_grad(
               op.inputs[0],
               op.inputs[1],
@@ -735,8 +736,10 @@ def _MaxPoolGradGrad(op, grad):
 def _MaxPoolGradGradV2(op, grad):
   ksize = op.inputs[3]
   strides = op.inputs[4]
-  return (array_ops.zeros_like(op.inputs[0]),
-          array_ops.zeros_like(op.inputs[1]),
+  return (array_ops.zeros(
+      shape=array_ops.shape(op.inputs[0]), dtype=op.inputs[0].dtype),
+          array_ops.zeros(
+              shape=array_ops.shape(op.inputs[1]), dtype=op.inputs[1].dtype),
           gen_nn_ops.max_pool_grad_grad_v2(
               op.inputs[0],
               op.inputs[1],
@@ -749,8 +752,10 @@ def _MaxPoolGradGradV2(op, grad):
 
 @ops.RegisterGradient("MaxPoolGradGrad")
 def _MaxPoolGradGradGrad(op, grad):
-  return (array_ops.zeros_like(op.inputs[0]),
-          array_ops.zeros_like(op.inputs[1]),
+  return (array_ops.zeros(
+      shape=array_ops.shape(op.inputs[0]), dtype=op.inputs[0].dtype),
+          array_ops.zeros(
+              shape=array_ops.shape(op.inputs[1]), dtype=op.inputs[1].dtype),
           gen_nn_ops.max_pool_grad(
               op.inputs[0],
               op.inputs[1],
@@ -882,18 +887,13 @@ def _BaseFusedBatchNormGrad(op, version, *grad):
     }
     if version == 2:
       args["reserve_space_3"] = op.outputs[5]
-    dx, dscale, doffset, _, _ = grad_fun(**args)
+    return grad_fun(**args)
   else:
     pop_mean = op.inputs[3]
     pop_var = op.inputs[4]
     if data_format == b"NCHW":
       x = array_ops.transpose(x, [0, 2, 3, 1])
       grad_y = array_ops.transpose(grad_y, [0, 2, 3, 1])
-    elif data_format == b"NCDHW":
-      x = array_ops.transpose(x, [0, 2, 3, 4, 1])
-      grad_y = array_ops.transpose(grad_y, [0, 2, 3, 4, 1])
-    target_data_format = ("NHWC" if data_format in (b"NCHW",
-                                                    b"NHWC") else "NDHWC")
     args = {
         "y_backprop": grad_y,
         "x": x,
@@ -901,7 +901,7 @@ def _BaseFusedBatchNormGrad(op, version, *grad):
         "reserve_space_1": pop_mean,
         "reserve_space_2": pop_var,
         "epsilon": epsilon,
-        "data_format": target_data_format,
+        "data_format": "NHWC",
         "is_training": is_training
     }
     if version == 2:
@@ -909,10 +909,7 @@ def _BaseFusedBatchNormGrad(op, version, *grad):
     dx, dscale, doffset, _, _ = grad_fun(**args)
     if data_format == b"NCHW":
       dx = array_ops.transpose(dx, [0, 3, 1, 2])
-    elif data_format == b"NCDHW":
-      dx = array_ops.transpose(dx, [0, 4, 1, 2, 3])
-  return dx, dscale, doffset, None, None
-
+    return dx, dscale, doffset, None, None
 
 @ops.RegisterGradient("FusedBatchNorm")
 def _FusedBatchNormGrad(op, *grad):
@@ -940,8 +937,8 @@ def _BatchNormGrad(grad_y,
   """Returns the gradients for the 3 inputs of BatchNorm.
 
   Args:
-    grad_y: A `Tensor` of 4 or 5 dimensions for gradient for y.
-    x: A `Tensor` of 4 or 5 dimensions for x.
+    grad_y: A `Tensor` of 4 dimensions for gradient for y.
+    x: A `Tensor` of 4 dimensions for x.
     scale: A `Tensor` of 1 dimension for scaling.
     pop_mean: A `Tensor` of 1 dimension for the population mean. Only used when
       is_training=False.
@@ -958,7 +955,7 @@ def _BatchNormGrad(grad_y,
     for offset.
   """
   x_dtype = x.dtype.base_dtype
-  if x_dtype == dtypes.float16 or x_dtype == dtypes.bfloat16:
+  if x_dtype == dtypes.float16:
     # float16 math is too imprecise, so we do the batch norm gradient
     # computations in float32.
     x = math_ops.cast(x, dtypes.float32)
@@ -967,18 +964,10 @@ def _BatchNormGrad(grad_y,
     if data_format == b"NHWC":
       keepdims = False
       reduce_axis = [0, 1, 2]
-    elif data_format == b"NDHWC":
-      keepdims = False
-      reduce_axis = [0, 1, 2, 3]
-    elif data_format == b"NCHW":
+    else:
       keepdims = True
       reduce_axis = [0, 2, 3]
       shape = [1, array_ops.size(scale), 1, 1]
-      scale = array_ops.reshape(scale, shape)
-    else:
-      keepdims = True
-      reduce_axis = [0, 2, 3, 4]
-      shape = [1, array_ops.size(scale), 1, 1, 1]
       scale = array_ops.reshape(scale, shape)
     mean_grad_y = math_ops.reduce_mean(grad_y, reduce_axis, keepdims=keepdims)
     mean_x = math_ops.reduce_mean(x, reduce_axis, keepdims=keepdims)
@@ -994,24 +983,16 @@ def _BatchNormGrad(grad_y,
         grad_y_offset - math_ops.reciprocal(var_x + epsilon) * mean * x_offset)
     grad_scale = math_ops.rsqrt(var_x + epsilon) * math_ops.reduce_sum(
         grad_y * x_offset, axis=reduce_axis, keepdims=keepdims)
-    if data_format == b"NCHW" or data_format == b"NCDHW":
+    if data_format == b"NCHW":
       grad_scale = array_ops.squeeze(grad_scale)
     grad_offset = math_ops.reduce_sum(grad_y, axis=reduce_axis)
     return math_ops.cast(grad_x, x_dtype), grad_scale, grad_offset
   else:
     if data_format == b"NHWC":
       reduce_axis = [0, 1, 2]
-    elif data_format == b"NDHWC":
-      reduce_axis = [0, 1, 2, 3]
-    elif data_format == b"NCHW":
+    else:
       reduce_axis = [0, 2, 3]
       shape = [1, array_ops.size(pop_mean), 1, 1]
-      pop_mean = array_ops.reshape(pop_mean, shape)
-      pop_var = array_ops.reshape(pop_var, shape)
-      scale = array_ops.reshape(scale, shape)
-    else:
-      reduce_axis = [0, 2, 3, 4]
-      shape = [1, array_ops.size(pop_mean), 1, 1, 1]
       pop_mean = array_ops.reshape(pop_mean, shape)
       pop_var = array_ops.reshape(pop_var, shape)
       scale = array_ops.reshape(scale, shape)
@@ -1108,8 +1089,7 @@ def _TopKGrad(op, grad, _):
       math_ops.cast(ind_shape, dtypes.int64),
       array_ops.size(ind_shape) - 1)
   # Flatten indices to 2D.
-  ind_2d = array_ops.reshape(
-      op.outputs[1], array_ops_stack.stack([-1, ind_lastdim]))
+  ind_2d = array_ops.reshape(op.outputs[1], array_ops.stack([-1, ind_lastdim]))
 
   in_lastdim = array_ops.gather(
       math_ops.cast(in_shape, dtypes.int64),
@@ -1132,47 +1112,6 @@ def _TopKGrad(op, grad, _):
               [math_ops.reduce_prod(in_shape)]), in_shape),
       array_ops.zeros([], dtype=dtypes.int32)
   ]
-
-
-@ops.RegisterGradient("ApproxTopK")
-def _ApproxTopKGradient(op, grad, _):
-  """Return the gradients for ApproxTopK.
-
-  Args:
-    op: The ApproxTopK for which we need to generate gradients.
-    grad: The gradients for backprop.
-
-  Returns:
-    Scattered gradient based on the top-k indices.
-  """
-  # The code below is to generate the correct index and value mapping for
-  # scatter_nd to work properly.
-  #
-  # We use static evaluations as much as possible to reduce the runtime cost.
-  # That's said, use operation.shape instead of array_ops.shape;
-  # and use functools.reduce(operator.mul, ...) instead of math_ops.reduce_prod
-  idx_shape = op.outputs[1].shape
-  lifted_idx_shape = idx_shape + [1]
-  flat_shape_len = functools.reduce(operator.mul, idx_shape)
-  rank = idx_shape.rank
-  reduction_dim = op.get_attr("reduction_dimension")
-  if reduction_dim < 0:
-    reduction_dim = rank + reduction_dim
-
-  def GetLiftedIdx(d):
-    if d == reduction_dim:
-      return array_ops.reshape(op.outputs[1], lifted_idx_shape)
-    iota_len = idx_shape[d]
-    iota_shape = list(itertools.repeat(1, rank + 1))
-    iota_shape[d] = iota_len
-    iota = array_ops.reshape(math_ops.range(iota_len), iota_shape)
-    return array_ops.broadcast_to(iota, lifted_idx_shape)
-
-  lifted_idx = array_ops.concat(
-      list(GetLiftedIdx(d) for d in range(rank)), axis=rank)
-  flat_idx = array_ops.reshape(lifted_idx, [flat_shape_len, rank])
-  flat_grad = array_ops.reshape(grad, [flat_shape_len])
-  return array_ops.scatter_nd(flat_idx, flat_grad, op.inputs[0].shape)
 
 
 @ops.RegisterGradient("NthElement")
@@ -1199,102 +1138,4 @@ def _NthElementGrad(op, grad):
   grad = array_ops.expand_dims(grad, -1)
   num_selected = array_ops.expand_dims(math_ops.reduce_sum(indicators, -1), -1)
 
-  return [math_ops.divide(indicators, num_selected) * grad, None]
-
-
-def _MeanAggregator(inputs, segments):
-  """Replaces each segment with its mean along the last axis.
-
-  Specifically, each value in the `inputs` tensor gets replaced by the mean
-  value computed from the values that belong to the same segment.
-
-  Args:
-   inputs: A 2-tensor. Aggregation is done over dimension 1.
-   segments: A 2-tensor, same shape as `input`.
-
-  Returns:
-    The result, same shape and type as `inputs`.
-  """
-  result = []
-  for inputs_i, segments_i in zip(
-      array_ops.split(inputs, inputs.shape[0]),
-      array_ops.split(segments, segments.shape[0])):
-    # Note that we do not use tf.math.segment_mean, as it has no TPU support.
-    means_i = math_ops.unsorted_segment_mean(
-        inputs_i, segments_i, num_segments=math_ops.reduce_max(segments_i) + 1)
-    result.append(
-        array_ops.reshape(array_ops.gather(means_i, segments_i), [-1]))
-  return array_ops_stack.stack(result, axis=0)
-
-
-# We have to register the gradients for these ops so that tensorflow will know
-# how to differentiate them.
-@ops.RegisterGradient("IsotonicRegression")
-def _IsotonicRegressionGrad(op, grad_output, grad_segments):
-  """Gradient for the isotonic regression function.
-
-  Args:
-    op: The IsotonicRegression tensorflow op.
-    grad_output: Tensor of incoming gradients with respect to the output.
-    grad_segments: Tensor of incoming gradients with respect to the segments.
-
-  Returns:
-    A tensor, same size as `grad_output` with the gradient with respect to
-    the input.
-  """
-  del grad_segments  # Discrete, non-differentiable.
-  segments = op.outputs[1]
-  return _MeanAggregator(grad_output, segments)
-
-
-@ops.RegisterGradient("FlashAttn")
-def _FlashAttnGrad(op, grad, d_soft, d_seed):
-  q = op.inputs[0]
-  k = op.inputs[1]
-  v = op.inputs[2]
-  cu_seqlens_q = op.inputs[3]
-  cu_seqlens_k = op.inputs[4]
-  max_seqlen_q_in = op.inputs[5]
-  max_seqlen_k_in = op.inputs[6]
-  fixed_seed_offset = op.inputs[7]
-  attn_mask = op.inputs[8]
-  dropout_in = op.inputs[9]
-  causal_in = op.inputs[10]
-  out = op.outputs[0]
-  softmax_lse = op.outputs[1]
-  seed_offset = op.outputs[2]
-  dq,dk,dv = gen_nn_ops.flash_attn_grad(
-    q,k,v,cu_seqlens_q,cu_seqlens_k,max_seqlen_q_in,max_seqlen_k_in,fixed_seed_offset,
-    attn_mask,dropout_in,causal_in,out,softmax_lse,seed_offset,grad
-    )
-  d_cu_q = array_ops.zeros_like(cu_seqlens_q)
-  d_cu_k = array_ops.zeros_like(cu_seqlens_k)
-  d_max_seq_q = 0
-  d_max_seq_k = 0
-  d_fixed_seed_offset = array_ops.zeros_like(fixed_seed_offset)
-  d_attn_mask = array_ops.zeros_like(attn_mask)
-  d_dropout = 0
-  d_causal = 0
-  return dq,dk,dv,d_cu_q,d_cu_k,d_max_seq_q,d_max_seq_k,d_fixed_seed_offset,d_attn_mask,d_dropout,d_causal
-
-@ops.RegisterGradient("FlashAttnFixed")
-def _FlashAttnGrad(op, grad, d_soft, d_seed):
-  q = op.inputs[0]
-  k = op.inputs[1]
-  v = op.inputs[2]
-  fixed_seed_offset = op.inputs[3]
-  attn_mask = op.inputs[4]
-  dropout_in = op.inputs[5]
-  causal_in = op.inputs[6]
-  out = op.outputs[0]
-  softmax_lse = op.outputs[1]
-  seed_offset = op.outputs[2]
-  dq,dk,dv = gen_nn_ops.flash_attn_fixed_grad(
-    q,k,v,fixed_seed_offset,attn_mask,
-    dropout_in,causal_in,out,softmax_lse,seed_offset,grad
-    )
-  d_fixed_seed_offset = array_ops.zeros_like(fixed_seed_offset)
-  d_attn_mask = array_ops.zeros_like(attn_mask)
-  d_dropout = 0
-  d_causal = 0
-  return dq,dk,dv,d_fixed_seed_offset,d_attn_mask,d_dropout,d_causal
+  return [math_ops.div(indicators, num_selected) * grad, None]

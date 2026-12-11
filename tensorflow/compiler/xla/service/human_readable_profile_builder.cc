@@ -14,12 +14,11 @@ limitations under the License.
 ==============================================================================*/
 
 #include "tensorflow/compiler/xla/service/human_readable_profile_builder.h"
-
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "tensorflow/compiler/xla/metric_table_report.h"
 #include "tensorflow/compiler/xla/util.h"
-#include "tensorflow/tsl/platform/numbers.h"
+#include "tensorflow/core/lib/strings/numbers.h"
 
 namespace xla {
 
@@ -27,17 +26,17 @@ using absl::StrAppend;
 using absl::StrAppendFormat;
 using absl::StrCat;
 using absl::StrFormat;
-using tsl::strings::HumanReadableElapsedTime;
-using tsl::strings::HumanReadableNumBytes;
+using tensorflow::strings::HumanReadableElapsedTime;
+using tensorflow::strings::HumanReadableNumBytes;
 
-std::string HumanReadableProfileBuilder::ToString() const {
-  std::string s;
+string HumanReadableProfileBuilder::ToString() const {
+  string s;
 
   StrAppendFormat(&s, "Execution profile for %s: (%s @ f_nom)\n",
                   computation_name_,
                   HumanReadableElapsedTime(CyclesToSeconds(total_cycles_)));
 
-  int64_t cumulative_cycles = 0;
+  int64 cumulative_cycles = 0;
   auto print_op = [&](const OpInfo& op, bool is_total = false) {
     // Skip ops with 0 optimal seconds and 0 actual cycles.  These are ops that
     // were expected to be free and are actually free -- things like (on most
@@ -47,8 +46,8 @@ std::string HumanReadableProfileBuilder::ToString() const {
       return;
     }
 
-    std::string bytes_per_sec;
-    std::string bytes_per_cycle;
+    string bytes_per_sec;
+    string bytes_per_cycle;
     if (op.cycles > 0 && op.bytes_accessed >= 0) {
       bytes_per_sec = StrCat(
           HumanReadableNumBytes(op.bytes_accessed / CyclesToSeconds(op.cycles)),
@@ -72,7 +71,7 @@ std::string HumanReadableProfileBuilder::ToString() const {
           cumulative_cycles / static_cast<double>(total_cycles_) * 100;
     }
 
-    std::string cycles_percent_str;
+    string cycles_percent_str;
     if (is_total) {
       // Leaving off the two trailing decimal points of "100.%" lets us save two
       // columns in the output.
@@ -101,9 +100,9 @@ std::string HumanReadableProfileBuilder::ToString() const {
   };
 
   double optimal_seconds_sum = 0;
-  int64_t total_flops = 0.;
-  int64_t total_transcendentals = 0.;
-  int64_t total_bytes = 0;
+  int64 total_flops = 0.;
+  int64 total_transcendentals = 0.;
+  int64 total_bytes = 0;
   for (const auto& op : op_infos_) {
     if (op.optimal_seconds > 0) {
       // An op can run faster than the estimated optimum. For example, we might
@@ -115,9 +114,9 @@ std::string HumanReadableProfileBuilder::ToString() const {
       optimal_seconds_sum +=
           std::min(double{op.optimal_seconds}, CyclesToSeconds(op.cycles));
     }
-    total_flops += std::max(op.flop_count, int64_t{0});
-    total_transcendentals += std::max(op.transcendental_count, int64_t{0});
-    total_bytes += std::max(op.bytes_accessed, int64_t{0});
+    total_flops += std::max(op.flop_count, int64{0});
+    total_transcendentals += std::max(op.transcendental_count, int64{0});
+    total_bytes += std::max(op.bytes_accessed, int64{0});
   }
 
   VLOG(1) << "Total floating point ops: " << total_flops;

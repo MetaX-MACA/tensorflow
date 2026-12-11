@@ -14,7 +14,13 @@
 # ==============================================================================
 """Add one or more `LinearOperators` efficiently."""
 
+from __future__ import absolute_import
+from __future__ import division
+from __future__ import print_function
+
 import abc
+
+import six
 
 from tensorflow.python.framework import ops
 from tensorflow.python.framework import tensor_shape
@@ -98,17 +104,21 @@ def add_operators(operators,
   operators = list(reversed(operators))
   if len(operators) < 1:
     raise ValueError(
-        f"Argument `operators` must contain at least one operator. "
-        f"Received: {operators}.")
+        "Argument 'operators' must contain at least one operator.  "
+        "Found: %s" % operators)
   if not all(
       isinstance(op, linear_operator.LinearOperator) for op in operators):
     raise TypeError(
-        f"Argument `operators` must contain only LinearOperator instances. "
-        f"Received: {operators}.")
+        "Argument 'operators' must contain only LinearOperator instances.  "
+        "Found: %s" % operators)
   _static_check_for_same_dimensions(operators)
   _static_check_for_broadcastable_batch_shape(operators)
 
-  with ops.name_scope(name or "add_operators"):
+  graph_parents = []
+  for operator in operators:
+    graph_parents.extend(operator.graph_parents)
+
+  with ops.name_scope(name or "add_operators", values=graph_parents):
 
     # Additions done in one of the tiers.  Try tier 0, 1,...
     ops_to_try_at_next_tier = list(operators)
@@ -190,16 +200,16 @@ def _static_check_for_same_dimensions(operators):
       for op in operators
       if tensor_shape.dimension_value(op.domain_dimension) is not None]
   if len(set(value for name, value in domain_dimensions)) > 1:
-    raise ValueError(f"All `operators` must have the same `domain_dimension`. "
-                     f"Received: {domain_dimensions}.")
+    raise ValueError("Operators must have the same domain dimension. Found: %s"
+                     % domain_dimensions)
 
   range_dimensions = [
       (op.name, tensor_shape.dimension_value(op.range_dimension))
       for op in operators
       if tensor_shape.dimension_value(op.range_dimension) is not None]
   if len(set(value for name, value in range_dimensions)) > 1:
-    raise ValueError(f"All operators must have the same `range_dimension`. "
-                     f"Received: {range_dimensions}.")
+    raise ValueError("Operators must have the same range dimension. Found: %s" %
+                     range_dimensions)
 
 
 def _static_check_for_broadcastable_batch_shape(operators):
@@ -213,7 +223,7 @@ def _static_check_for_broadcastable_batch_shape(operators):
     batch_shape = array_ops.broadcast_static_shape(batch_shape, op.batch_shape)
 
 
-class _Hints:
+class _Hints(object):
   """Holds 'is_X' flags that every LinearOperator is initialized with."""
 
   def __init__(self,
@@ -230,7 +240,8 @@ class _Hints:
 ################################################################################
 
 
-class _Adder(metaclass=abc.ABCMeta):
+@six.add_metaclass(abc.ABCMeta)
+class _Adder(object):
   """Abstract base class to add two operators.
 
   Each `Adder` acts independently, adding everything it can, paying no attention
@@ -271,10 +282,11 @@ class _Adder(metaclass=abc.ABCMeta):
     if operator_name is None:
       operator_name = "Add/" + op1.name + "__" + op2.name + "/"
 
+    values = op1.graph_parents + op2.graph_parents
     scope_name = self.name
     if scope_name.startswith("_"):
       scope_name = scope_name[1:]
-    with ops.name_scope(scope_name):
+    with ops.name_scope(scope_name, values=values):
       return self._add(op1, op2, operator_name, updated_hints)
 
 
@@ -385,15 +397,6 @@ _IDENTITY_FAMILY = {_IDENTITY, _SCALED_IDENTITY}
 # operators with an efficient .add_to_tensor() method.
 _EFFICIENT_ADD_TO_TENSOR = _DIAG_LIKE
 
-# Supported LinearOperator classes.
-SUPPORTED_OPERATORS = [
-    linear_operator_diag.LinearOperatorDiag,
-    linear_operator_lower_triangular.LinearOperatorLowerTriangular,
-    linear_operator_full_matrix.LinearOperatorFullMatrix,
-    linear_operator_identity.LinearOperatorIdentity,
-    linear_operator_identity.LinearOperatorScaledIdentity
-]
-
 
 def _type(operator):
   """Returns the type name constant (e.g. _TRIL) for operator."""
@@ -409,10 +412,7 @@ def _type(operator):
   if isinstance(operator,
                 linear_operator_identity.LinearOperatorScaledIdentity):
     return _SCALED_IDENTITY
-  raise TypeError(f"Expected operator to be one of [LinearOperatorDiag, "
-                  f"LinearOperatorLowerTriangular, LinearOperatorFullMatrix, "
-                  f"LinearOperatorIdentity, LinearOperatorScaledIdentity]. "
-                  f"Received: {operator}")
+  raise TypeError("Operator type unknown: %s" % operator)
 
 
 ################################################################################

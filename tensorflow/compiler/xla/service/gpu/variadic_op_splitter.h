@@ -1,5 +1,3 @@
-// 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
-
 /* Copyright 2018 The TensorFlow Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -29,17 +27,9 @@ namespace gpu {
 // the parameter space on the GPU. Currently only concatenate ops are split up.
 class VariadicOpSplitter : public HloModulePass {
  public:
-  VariadicOpSplitter();
-
   absl::string_view name() const override { return "variadic-op-splitter"; }
 
-  using HloPassInterface::Run;
-  StatusOr<bool> Run(
-      HloModule* module,
-      const absl::flat_hash_set<absl::string_view>& execution_threads) override;
-
- private:
-    int concatSplitMaxParameters;
+  StatusOr<bool> Run(HloModule* module) override;
 };
 
 }  // namespace gpu

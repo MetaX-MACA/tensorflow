@@ -14,27 +14,26 @@
 # ==============================================================================
 """Tests for `tf.data.experimental.parse_example_dataset()."""
 
+from __future__ import absolute_import
+from __future__ import division
+from __future__ import print_function
+
 import copy
 
-from absl.testing import parameterized
 import numpy as np
 
 from tensorflow.core.example import example_pb2
 from tensorflow.core.example import feature_pb2
 from tensorflow.python.data.experimental.ops import parsing_ops as contrib_parsing_ops
-from tensorflow.python.data.kernel_tests import checkpoint_test_base
 from tensorflow.python.data.kernel_tests import test_base
-from tensorflow.python.data.kernel_tests import tf_record_test_base
 from tensorflow.python.data.ops import dataset_ops
-from tensorflow.python.data.ops import options as options_lib
 from tensorflow.python.eager import context
-from tensorflow.python.framework import combinations
 from tensorflow.python.framework import dtypes
 from tensorflow.python.framework import errors_impl
 from tensorflow.python.framework import ops
 from tensorflow.python.framework import sparse_tensor
+from tensorflow.python.framework import test_util
 from tensorflow.python.ops import parsing_ops
-from tensorflow.python.ops.ragged import ragged_factory_ops
 from tensorflow.python.platform import test
 
 # Helpers for creating Example objects
@@ -50,8 +49,8 @@ feature_lists = lambda d: feature_pb2.FeatureLists(feature_list=d)
 sequence_example = example_pb2.SequenceExample
 
 
-class ParseExampleDatasetTest(test_base.DatasetTestBase,
-                              parameterized.TestCase):
+@test_util.run_all_in_graph_and_eager_modes
+class ParseExampleDatasetTest(test_base.DatasetTestBase):
 
   def _compare_output_to_expected(self, dict_tensors, expected_tensors):
     self.assertEqual(set(dict_tensors.keys()), set(expected_tensors.keys()))
@@ -107,7 +106,6 @@ class ParseExampleDatasetTest(test_base.DatasetTestBase,
         self.assertEqual(
             dataset_ops.get_legacy_output_shapes(dataset)[k].as_list()[1], None)
 
-  @combinations.generate(test_base.default_test_combinations())
   def testEmptySerializedWithAllDefaults(self):
     sparse_name = "st_a"
     a_name = "a"
@@ -146,7 +144,7 @@ class ParseExampleDatasetTest(test_base.DatasetTestBase,
         expected_values=expected_output,
         create_iterator_twice=True)
 
-  @combinations.generate(test_base.graph_only_combinations())
+  @test_util.run_deprecated_v1
   def testEmptySerializedWithoutDefaultsShouldFail(self):
     input_features = {
         "st_a":
@@ -180,7 +178,7 @@ class ParseExampleDatasetTest(test_base.DatasetTestBase,
         expected_err=(errors_impl.InvalidArgumentError,
                       "Feature: c \\(data type: float\\) is required"))
 
-  @combinations.generate(test_base.graph_only_combinations())
+  @test_util.run_deprecated_v1
   def testDenseNotMatchingShapeShouldFail(self):
     original = [
         example(features=features({
@@ -198,7 +196,6 @@ class ParseExampleDatasetTest(test_base.DatasetTestBase,
         expected_err=(errors_impl.InvalidArgumentError,
                       "Key: a, Index: 1.  Number of float values"))
 
-  @combinations.generate(test_base.default_test_combinations())
   def testDenseDefaultNoShapeShouldFail(self):
     original = [example(features=features({"a": float_feature([1, 1, 3]),})),]
 
@@ -209,7 +206,6 @@ class ParseExampleDatasetTest(test_base.DatasetTestBase,
         {"a": parsing_ops.FixedLenFeature(None, dtypes.float32)},
         expected_err=(ValueError, "Missing shape for feature a"))
 
-  @combinations.generate(test_base.default_test_combinations())
   def testSerializedContainingSparse(self):
     original = [
         example(features=features({
@@ -251,7 +247,6 @@ class ParseExampleDatasetTest(test_base.DatasetTestBase,
         expected_values=expected_output,
         create_iterator_twice=True)
 
-  @combinations.generate(test_base.default_test_combinations())
   def testSerializedContainingSparseFeature(self):
     original = [
         example(features=features({
@@ -288,7 +283,6 @@ class ParseExampleDatasetTest(test_base.DatasetTestBase,
         expected_values=expected_output,
         create_iterator_twice=True)
 
-  @combinations.generate(test_base.default_test_combinations())
   def testSerializedContainingSparseFeatureReuse(self):
     original = [
         example(features=features({
@@ -330,7 +324,6 @@ class ParseExampleDatasetTest(test_base.DatasetTestBase,
         expected_values=expected_output,
         create_iterator_twice=True)
 
-  @combinations.generate(test_base.default_test_combinations())
   def testSerializedContaining3DSparseFeature(self):
     original = [
         example(features=features({
@@ -376,7 +369,6 @@ class ParseExampleDatasetTest(test_base.DatasetTestBase,
         expected_values=expected_output,
         create_iterator_twice=True)
 
-  @combinations.generate(test_base.default_test_combinations())
   def testSerializedContainingDense(self):
     aname = "a"
     bname = "b*has+a:tricky_name"
@@ -394,13 +386,11 @@ class ParseExampleDatasetTest(test_base.DatasetTestBase,
 
     expected_output = {
         aname:
-            np.array(  # pylint: disable=too-many-function-args
-                [[1, 1], [-1, -1]],
-                dtype=np.float32).reshape(2, 1, 2, 1),
+            np.array(
+                [[1, 1], [-1, -1]], dtype=np.float32).reshape(2, 1, 2, 1),
         bname:
-            np.array(  # pylint: disable=too-many-function-args
-                ["b0_str", ""],
-                dtype=bytes).reshape(2, 1, 1, 1, 1),
+            np.array(
+                ["b0_str", ""], dtype=bytes).reshape(2, 1, 1, 1, 1),
     }
 
     # No defaults, values required
@@ -416,7 +406,6 @@ class ParseExampleDatasetTest(test_base.DatasetTestBase,
 
   # This test is identical as the previous one except
   # for the creation of 'serialized'.
-  @combinations.generate(test_base.default_test_combinations())
   def testSerializedContainingDenseWithConcat(self):
     aname = "a"
     bname = "b*has+a:tricky_name"
@@ -444,13 +433,11 @@ class ParseExampleDatasetTest(test_base.DatasetTestBase,
 
     expected_output = {
         aname:
-            np.array(  # pylint: disable=too-many-function-args
-                [[1, 1], [-1, -1]],
-                dtype=np.float32).reshape(2, 1, 2, 1),
+            np.array(
+                [[1, 1], [-1, -1]], dtype=np.float32).reshape(2, 1, 2, 1),
         bname:
-            np.array(  # pylint: disable=too-many-function-args
-                ["b0_str", "b1"],
-                dtype=bytes).reshape(2, 1, 1, 1, 1),
+            np.array(
+                ["b0_str", "b1"], dtype=bytes).reshape(2, 1, 1, 1, 1),
     }
 
     # No defaults, values required
@@ -464,7 +451,6 @@ class ParseExampleDatasetTest(test_base.DatasetTestBase,
         expected_values=expected_output,
         create_iterator_twice=True)
 
-  @combinations.generate(test_base.default_test_combinations())
   def testSerializedContainingDenseScalar(self):
     original = [
         example(features=features({
@@ -489,7 +475,6 @@ class ParseExampleDatasetTest(test_base.DatasetTestBase,
         expected_values=expected_output,
         create_iterator_twice=True)
 
-  @combinations.generate(test_base.default_test_combinations())
   def testSerializedContainingDenseWithDefaults(self):
     original = [
         example(features=features({
@@ -507,13 +492,13 @@ class ParseExampleDatasetTest(test_base.DatasetTestBase,
 
     expected_output = {
         "a":
-            np.array(  # pylint: disable=too-many-function-args
-                [[1, 1], [3, -3], [3, -3]],
-                dtype=np.float32).reshape(3, 1, 2, 1),
+            np.array(
+                [[1, 1], [3, -3], [3, -3]], dtype=np.float32).reshape(3, 1, 2,
+                                                                      1),
         "b":
-            np.array(  # pylint: disable=too-many-function-args
-                ["tmp_str", "b1", "tmp_str"],
-                dtype=bytes).reshape(3, 1, 1, 1, 1),
+            np.array(
+                ["tmp_str", "b1", "tmp_str"], dtype=bytes).reshape(3, 1, 1, 1,
+                                                                   1),
     }
 
     self._test(
@@ -528,7 +513,6 @@ class ParseExampleDatasetTest(test_base.DatasetTestBase,
         expected_values=expected_output,
         create_iterator_twice=True)
 
-  @combinations.generate(test_base.default_test_combinations())
   def testSerializedSparseAndSparseFeatureAndDenseWithNoDefault(self):
     expected_st_a = sparse_tensor.SparseTensorValue(  # indices, values, shape
         np.empty((0, 2), dtype=np.int64),  # indices
@@ -584,8 +568,7 @@ class ParseExampleDatasetTest(test_base.DatasetTestBase,
         expected_values=expected_output,
         create_iterator_twice=True)
 
-  @combinations.generate(test_base.default_test_combinations())
-  def testSerializedContainingSparseAndSparseFeatureWithReuse(self):
+  def testerializedContainingSparseAndSparseFeatureWithReuse(self):
     expected_idx = sparse_tensor.SparseTensorValue(  # indices, values, shape
         np.array([[0, 0], [0, 1], [1, 0], [1, 1]], dtype=np.int64),
         np.array([0, 3, 7, 1]),
@@ -623,12 +606,7 @@ class ParseExampleDatasetTest(test_base.DatasetTestBase,
         expected_values=expected_output,
         create_iterator_twice=True)
 
-  @combinations.generate(
-      combinations.times(test_base.default_test_combinations(),
-                         combinations.combine(batch_size=[1, 10, 20, 100, 256]))
-  )
-  def testSerializedContainingVarLenDenseLargerBatch(self, batch_size):
-    np.random.seed(3456)
+  def _testSerializedContainingVarLenDenseLargerBatch(self, batch_size):
     # During parsing, data read from the serialized proto is stored in buffers.
     # For small batch sizes, a buffer will contain one minibatch entry.
     # For larger batch sizes, a buffer may contain several minibatch
@@ -688,7 +666,11 @@ class ParseExampleDatasetTest(test_base.DatasetTestBase,
         expected_values=expected_output,
         create_iterator_twice=True)
 
-  @combinations.generate(test_base.default_test_combinations())
+  def testSerializedContainingVarLenDenseLargerBatch(self):
+    np.random.seed(3456)
+    for batch_size in (1, 10, 20, 100, 256):
+      self._testSerializedContainingVarLenDenseLargerBatch(batch_size)
+
   def testSerializedShapeMismatch(self):
     aname = "a"
     bname = "b"
@@ -741,7 +723,7 @@ class ParseExampleDatasetTest(test_base.DatasetTestBase,
           expected_err=(ValueError,
                         "Cannot reshape a tensor with 0 elements to shape"))
 
-  @combinations.generate(test_base.graph_only_combinations())
+  @test_util.run_deprecated_v1
   def testSerializedContainingVarLenDense(self):
     aname = "a"
     bname = "b"
@@ -772,7 +754,7 @@ class ParseExampleDatasetTest(test_base.DatasetTestBase,
 
     expected_output = {
         aname:
-            np.array(  # pylint: disable=too-many-function-args
+            np.array(
                 [
                     [0, 0, 0, 0],
                     [1, 1, 0, 0],
@@ -781,7 +763,7 @@ class ParseExampleDatasetTest(test_base.DatasetTestBase,
                 ],
                 dtype=np.float32).reshape(4, 2, 2, 1),
         bname:
-            np.array(  # pylint: disable=too-many-function-args
+            np.array(
                 [["", ""], ["b0_str", "b1_str"], ["b1", ""], ["", ""]],
                 dtype=bytes).reshape(4, 2, 1, 1, 1),
         cname:
@@ -810,7 +792,7 @@ class ParseExampleDatasetTest(test_base.DatasetTestBase,
 
     # Test with padding values.
     expected_output_custom_padding = dict(expected_output)
-    expected_output_custom_padding[aname] = np.array(  # pylint: disable=too-many-function-args
+    expected_output_custom_padding[aname] = np.array(
         [
             [-2, -2, -2, -2],
             [1, 1, -2, -2],
@@ -893,295 +875,6 @@ class ParseExampleDatasetTest(test_base.DatasetTestBase,
         expected_err=(ValueError,
                       "Unsupported: FixedLenSequenceFeature requires "
                       "allow_missing to be True."))
-
-  @combinations.generate(test_base.default_test_combinations())
-  def testSerializedContainingRaggedFeatureWithNoPartitions(self):
-    original = [
-        example(
-            features=features({
-                "rt_c": float_feature([3, 4, 5, 6, 7, 8]),
-                "rt_f_values": float_feature([0, 1, 2, 3, 4]),
-            })),
-        example(
-            features=features({
-                "rt_c": float_feature([]),  # empty float list
-            })),
-        example(
-            features=features({
-                "rt_d": feature(),  # feature with nothing in it
-            })),
-        example(
-            features=features({
-                "rt_c": float_feature([1, 2, -1]),
-                "rt_d": bytes_feature([b"hi"]),
-                "rt_f_values": float_feature([0, 1, 2]),
-            }))
-    ]
-
-    serialized = [m.SerializeToString() for m in original]
-
-    expected_rt_c = ragged_factory_ops.constant_value(
-        [[3.0, 4.0, 5.0, 6.0, 7.0, 8.0], [], [], [1.0, 2.0, -1.0]],
-        row_splits_dtype=dtypes.int32)
-    expected_rt_d = ragged_factory_ops.constant_value(
-        [[], [], [], [b"hi"]], row_splits_dtype=dtypes.int64)
-    expected_rt_f = ragged_factory_ops.constant_value(
-        [[0.0, 1.0, 2.0, 3.0, 4.0], [], [], [0.0, 1.0, 2.0]],
-        row_splits_dtype=dtypes.int32)
-
-    expected_output = {
-        "rt_c": expected_rt_c,
-        "rt_d": expected_rt_d,
-        "rt_f": expected_rt_f,
-    }
-
-    self._test(
-        ops.convert_to_tensor(serialized), {
-            "rt_c":
-                parsing_ops.RaggedFeature(dtypes.float32),
-            "rt_d":
-                parsing_ops.RaggedFeature(
-                    dtypes.string, row_splits_dtype=dtypes.int64),
-            "rt_f":
-                parsing_ops.RaggedFeature(
-                    dtypes.float32, value_key="rt_f_values"),
-        },
-        expected_values=expected_output,
-        create_iterator_twice=True)
-
-  @combinations.generate(test_base.default_test_combinations())
-  def testSerializedContainingRaggedFeatureWithOnePartition(self):
-    original = [
-        example(
-            features=features({
-                # rt = [[3], [4, 5, 6]]
-                "rt_values": float_feature([3, 4, 5, 6]),
-                "rt_splits": int64_feature([0, 1, 4]),
-                "rt_lengths": int64_feature([1, 3]),
-                "rt_starts": int64_feature([0, 1]),
-                "rt_limits": int64_feature([1, 4]),
-                "rt_rowids": int64_feature([0, 1, 1, 1]),
-            })),
-        example(
-            features=features({
-                # rt = []
-                "rt_values": float_feature([]),
-                "rt_splits": int64_feature([0]),
-                "rt_lengths": int64_feature([]),
-                "rt_starts": int64_feature([]),
-                "rt_limits": int64_feature([]),
-                "rt_rowids": int64_feature([]),
-            })),
-        example(
-            features=features({
-                # rt = []
-                "rt_values": feature(),  # feature with nothing in it
-                "rt_splits": int64_feature([0]),
-                "rt_lengths": feature(),
-                "rt_starts": feature(),
-                "rt_limits": feature(),
-                "rt_rowids": feature(),
-            })),
-        example(
-            features=features({
-                # rt = [[1.0, 2.0, -1.0], [], [8.0, 9.0], [5.0]]
-                "rt_values": float_feature([1, 2, -1, 8, 9, 5]),
-                "rt_splits": int64_feature([0, 3, 3, 5, 6]),
-                "rt_lengths": int64_feature([3, 0, 2, 1]),
-                "rt_starts": int64_feature([0, 3, 3, 5]),
-                "rt_limits": int64_feature([3, 3, 5, 6]),
-                "rt_rowids": int64_feature([0, 0, 0, 2, 2, 3]),
-            }))
-    ]
-    serialized = [m.SerializeToString() for m in original]
-
-    test_features = {
-        "rt1":
-            parsing_ops.RaggedFeature(
-                value_key="rt_values",
-                partitions=[parsing_ops.RaggedFeature.RowSplits("rt_splits")],
-                dtype=dtypes.float32),
-        "rt2":
-            parsing_ops.RaggedFeature(
-                value_key="rt_values",
-                partitions=[parsing_ops.RaggedFeature.RowLengths("rt_lengths")],
-                dtype=dtypes.float32),
-        "rt3":
-            parsing_ops.RaggedFeature(
-                value_key="rt_values",
-                partitions=[parsing_ops.RaggedFeature.RowStarts("rt_starts")],
-                dtype=dtypes.float32),
-        "rt4":
-            parsing_ops.RaggedFeature(
-                value_key="rt_values",
-                partitions=[parsing_ops.RaggedFeature.RowLimits("rt_limits")],
-                dtype=dtypes.float32),
-        "rt5":
-            parsing_ops.RaggedFeature(
-                value_key="rt_values",
-                partitions=[parsing_ops.RaggedFeature.ValueRowIds("rt_rowids")],
-                dtype=dtypes.float32),
-        "uniform1":
-            parsing_ops.RaggedFeature(
-                value_key="rt_values",
-                partitions=[parsing_ops.RaggedFeature.UniformRowLength(2)],
-                dtype=dtypes.float32),
-        "uniform2":
-            parsing_ops.RaggedFeature(
-                value_key="rt_values",
-                partitions=[
-                    parsing_ops.RaggedFeature.UniformRowLength(2),
-                    parsing_ops.RaggedFeature.RowSplits("rt_splits")
-                ],
-                dtype=dtypes.float32),
-    }
-
-    expected_rt = ragged_factory_ops.constant(
-        [[[3], [4, 5, 6]], [], [], [[1, 2, -1], [], [8, 9], [5]]],
-        dtype=dtypes.float32,
-        row_splits_dtype=dtypes.int32)
-
-    expected_uniform1 = ragged_factory_ops.constant(
-        [[[3, 4], [5, 6]], [], [], [[1, 2], [-1, 8], [9, 5]]],
-        ragged_rank=1,
-        dtype=dtypes.float32,
-        row_splits_dtype=dtypes.int32)
-
-    expected_uniform2 = ragged_factory_ops.constant(
-        [[[[3], [4, 5, 6]]], [], [], [[[1, 2, -1], []], [[8, 9], [5]]]],
-        dtype=dtypes.float32,
-        row_splits_dtype=dtypes.int32)
-
-    expected_output = {
-        "rt1": expected_rt,
-        "rt2": expected_rt,
-        "rt3": expected_rt,
-        "rt4": expected_rt,
-        "rt5": expected_rt,
-        "uniform1": expected_uniform1,
-        "uniform2": expected_uniform2,
-    }
-
-    self._test(
-        ops.convert_to_tensor(serialized),
-        test_features,
-        expected_values=expected_output,
-        create_iterator_twice=True)
-
-  @combinations.generate(test_base.default_test_combinations())
-  def testSerializedContainingRaggedFeatureWithMultiplePartitions(self):
-    original = [
-        # rt shape: [(batch), 2, None, None]
-        example(
-            features=features({
-                # rt = [[[[1]], [[2, 3], [4]]], [[], [[5, 6, 7]]]]
-                "rt_values": float_feature([1, 2, 3, 4, 5, 6, 7]),
-                "lengths_axis2": int64_feature([1, 2, 0, 1]),
-                "lengths_axis3": int64_feature([1, 2, 1, 3]),
-                "splits_axis3": int64_feature([0, 1, 3, 4, 7]),
-            })),
-        example(
-            features=features({
-                # rt = [[[[1, 2, 3], [4]], [[5], [6], [7, 8]]]]
-                "rt_values": float_feature([1, 2, 3, 4, 5, 6, 7, 8]),
-                "lengths_axis2": int64_feature([2, 3]),
-                "lengths_axis3": int64_feature([3, 1, 1, 1, 2]),
-                "splits_axis3": int64_feature([0, 3, 4, 5, 6, 8]),
-            }))
-    ]
-    serialized = [m.SerializeToString() for m in original]
-
-    test_features = {
-        "rt1":
-            parsing_ops.RaggedFeature(
-                value_key="rt_values",
-                partitions=[
-                    parsing_ops.RaggedFeature.UniformRowLength(2),
-                    parsing_ops.RaggedFeature.RowLengths("lengths_axis2"),
-                    parsing_ops.RaggedFeature.RowSplits("splits_axis3"),
-                ],
-                dtype=dtypes.float32,
-                row_splits_dtype=dtypes.int64,
-            ),
-    }
-
-    expected_rt = ragged_factory_ops.constant(
-        [[[[[1]], [[2, 3], [4]]], [[], [[5, 6, 7]]]],
-         [[[[1, 2, 3], [4]], [[5], [6], [7, 8]]]]],
-        dtype=dtypes.float32,
-        row_splits_dtype=dtypes.int64)
-
-    expected_output = {
-        "rt1": expected_rt,
-    }
-
-    self._test(
-        ops.convert_to_tensor(serialized),
-        test_features,
-        expected_values=expected_output,
-        create_iterator_twice=True)
-
-  @combinations.generate(
-      combinations.times(
-          test_base.default_test_combinations(),
-          combinations.combine(
-              local_determinism=[None, True, False],
-              global_determinism=[True, False])))
-  def testDeterminism(self, local_determinism, global_determinism):
-    num_elements = 1000
-    batches = []
-    for i in range(num_elements):
-      example_i = example(features=features({
-          "a": int64_feature([i]),
-      }))
-      batches.append([example_i.SerializeToString()])
-
-    test_features = {"a": parsing_ops.FixedLenFeature((), dtype=dtypes.int64)}
-    dataset = dataset_ops.Dataset.from_tensor_slices(batches)
-    dataset = dataset.apply(
-        contrib_parsing_ops.parse_example_dataset(
-            test_features,
-            num_parallel_calls=10,
-            deterministic=local_determinism))
-
-    opts = options_lib.Options()
-    opts.deterministic = global_determinism
-    dataset = dataset.with_options(opts)
-
-    expected = list(range(num_elements))
-    actual = [elem["a"][0] for elem in self.getDatasetOutput(dataset)]
-
-    require_order = local_determinism or (local_determinism is None and
-                                          global_determinism)
-    if require_order:
-      self.assertAllEqual(expected, actual)
-    else:
-      self.assertCountEqual(expected, actual)
-
-
-class ParseExampleDatasetCheckpointTest(tf_record_test_base.FeaturesTestBase,
-                                        checkpoint_test_base.CheckpointTestBase,
-                                        parameterized.TestCase):
-
-  def _parse_example_dataset(self, num_repeat, batch_size):
-    return self.make_batch_feature(
-        filenames=self._filenames,
-        num_epochs=num_repeat,
-        batch_size=batch_size,
-        reader_num_threads=5,
-        parser_num_threads=10)
-
-  @combinations.generate(
-      combinations.times(test_base.default_test_combinations(),
-                         checkpoint_test_base.default_test_combinations()))
-  def test(self, verify_fn):
-    num_repeat = 5
-    batch_size = 2
-    num_outputs = self._num_records * self._num_files * num_repeat // batch_size
-    # pylint: disable=g-long-lambda
-    verify_fn(
-        self, lambda: self._parse_example_dataset(
-            num_repeat=num_repeat, batch_size=batch_size), num_outputs)
 
 
 if __name__ == "__main__":

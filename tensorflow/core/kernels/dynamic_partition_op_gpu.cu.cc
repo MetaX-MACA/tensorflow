@@ -1,3 +1,5 @@
+// 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
+
 /* Copyright 2017 The TensorFlow Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -35,26 +37,30 @@ limitations under the License.
 
 #define EIGEN_USE_GPU
 
+#if GOOGLE_CUDA
+#include "device/device_radix_sort.cuh"
+#include "device/device_reduce.cuh"
+#include "iterator/constant_input_iterator.cuh"
+#include "thread/thread_operators.cuh"
+#elif TENSORFLOW_USE_ROCM
+#include "external/rocprim_archive/hipcub/include/hipcub/hipcub.hpp"
+#endif
 #include "tensorflow/core/common_runtime/gpu/gpu_event_mgr.h"
 #include "tensorflow/core/framework/bounds_check.h"
 #include "tensorflow/core/framework/op_kernel.h"
 #include "tensorflow/core/framework/register_types.h"
 #include "tensorflow/core/framework/tensor.h"
-#include "tensorflow/core/framework/tensor_reference.h"
 #include "tensorflow/core/framework/types.h"
 #include "tensorflow/core/kernels/fill_functor.h"
 #include "tensorflow/core/kernels/gather_functor_gpu.cu.h"
-#include "tensorflow/core/kernels/gpu_prim.h"
 #include "tensorflow/core/util/gpu_kernel_helper.h"
 #include "tensorflow/core/util/transform_output_iterator.h"
 
 #if GOOGLE_CUDA
-#include "tensorflow/compiler/xla/stream_executor/cuda/cuda_activation.h"
-using stream_executor::cuda::ScopedActivateExecutorContext;
+namespace gpuprim = ::cub;
 #elif TENSORFLOW_USE_ROCM
-#include "tensorflow/core/platform/rocm.h"
-using stream_executor::rocm::ScopedActivateExecutorContext;
-#endif  // GOOGLE_CUDA
+namespace gpuprim = ::hipcub;
+#endif
 
 namespace tensorflow {
 
@@ -105,6 +111,17 @@ void MoveValues(const GPUDevice& d, int32* keys, int32* values, int32* num_runs,
                               values, num_runs, out_size, out));
 }
 
+template <typename T>
+void CallGatherKernel(const GPUDevice& d, const T* params, const int32* indices,
+                      T* out, int64 gather_dim_size, int64 indices_size,
+                      int64 slice_size, int64 out_size) {
+  GpuLaunchConfig config = GetGpuLaunchConfig(out_size, d);
+  TF_CHECK_OK(GpuLaunchKernel(GatherOpKernel<T, int32, true>,
+                              config.block_count, config.thread_per_block, 0,
+                              d.stream(), params, indices, out, gather_dim_size,
+                              indices_size, slice_size, out_size));
+}
+
 struct IdentityOp {
   __device__ int32 __forceinline__ operator()(const int32& a) const {
     return a;
@@ -124,8 +141,7 @@ class BoundedOutputIterator
     int32* base;
     // Constructor
     __host__ __device__ __forceinline__
-    BoundedReference(int32* __restrict__ ptr, int32* __restrict__ base,
-                     IdentityOp op, int32 limit)
+    BoundedReference(int32* ptr, int32* base, IdentityOp op, int32 limit)
         : Reference(ptr, op), limit(limit), base(base) {}
 
     // Assignment
@@ -139,13 +155,13 @@ class BoundedOutputIterator
   typedef BoundedOutputIterator self_type;
   typedef BoundedReference reference;
 
-  __host__ __device__ __forceinline__
-  BoundedOutputIterator(int32* __restrict__ ptr, IdentityOp op, int32 size)
+  __host__ __device__ __forceinline__ BoundedOutputIterator(int32* ptr,
+                                                            IdentityOp op,
+                                                            int32 size)
       : TransformOutputIterator(ptr, op), limit(size), base(ptr) {}
 
   __host__ __device__ __forceinline__
-  BoundedOutputIterator(int32* __restrict__ ptr, int32* __restrict__ base,
-                        IdentityOp op, int32 size)
+  BoundedOutputIterator(int32* ptr, int32* base, IdentityOp op, int32 size)
       : TransformOutputIterator(ptr, op), limit(size), base(base) {}
 
   // Indirection
@@ -299,9 +315,6 @@ class DynamicPartitionOpGPU : public AsyncOpKernel {
     TensorReference partition_ref(partition_count);
     auto wrapped_callback = [this, c, &data, &partitions, indices_out,
                              partition_ref, cpu_tensor, done]() {
-      auto stream = c->op_device_context()->stream();
-      ScopedActivateExecutorContext scoped_activation{stream->parent()};
-
       OpOutputList outputs;
       this->AllocateOutputs(c, &data, &partitions, &cpu_tensor, &outputs, done);
       if (!c->status().ok()) {
@@ -315,7 +328,7 @@ class DynamicPartitionOpGPU : public AsyncOpKernel {
       done();
     };
 
-    c->device()->tensorflow_accelerator_device_info()->event_mgr->ThenExecute(
+    c->device()->tensorflow_gpu_device_info()->event_mgr->ThenExecute(
         stream, wrapped_callback);
   }
 
@@ -337,35 +350,21 @@ class DynamicPartitionOpGPU : public AsyncOpKernel {
     // Determine temporary device storage requirements.
     Tensor cub_temp_storage;
     size_t temp_storage_bytes = 0;
-    auto gpuResult = gpuprim::DeviceRadixSort::SortPairs(
+    gpuprim::DeviceRadixSort::SortPairs(
         NULL, temp_storage_bytes, partitions_ptr, partitions_out_ptr,
         indices_in_ptr, indices_out_ptr, N, 0, sizeof(int32) * 8, cu_stream);
-
-    OP_REQUIRES(
-        c, gpuResult == gpuSuccess,
-        errors::Internal(
-            "Failed to launch gpuprim::DeviceRadixSort::SortPairs to calculate",
-            "temp_storage_bytes, status: ", GpuGetErrorString(gpuResult)));
-
     // Allocate temporary storage.
     OP_REQUIRES_OK_ASYNC(
         c,
-        c->allocate_temp(
-            DT_INT8, TensorShape({static_cast<int64_t>(temp_storage_bytes)}),
-            &cub_temp_storage),
+        c->allocate_temp(DT_INT8,
+                         TensorShape({static_cast<int64>(temp_storage_bytes)}),
+                         &cub_temp_storage),
         done);
     // Radix-sort the partition information.
-    gpuResult = gpuprim::DeviceRadixSort::SortPairs(
+    gpuprim::DeviceRadixSort::SortPairs(
         cub_temp_storage.flat<int8>().data(), temp_storage_bytes,
         partitions_ptr, partitions_out_ptr, indices_in_ptr, indices_out_ptr, N,
         0, sizeof(int32) * 8, cu_stream);
-
-    OP_REQUIRES(
-        c, gpuResult == gpuSuccess,
-        errors::Internal("Failed to launch gpuprim::DeviceRadixSort::SortPairs"
-                         "temp_storage_bytes: ",
-                         temp_storage_bytes,
-                         "status: ", GpuGetErrorString(gpuResult)));
   }  // At this point cub_temp_storage will be marked for deallocation.
 
   void CountAndSortParts(OpKernelContext* c, const Tensor* partitions,
@@ -427,38 +426,24 @@ class DynamicPartitionOpGPU : public AsyncOpKernel {
     // Determine temporary device storage requirements
     Tensor cub_temp_storage;
     size_t temp_storage_bytes = 0;
-    auto gpuResult = gpuprim::DeviceReduce::ReduceByKey(
+    gpuprim::DeviceReduce::ReduceByKey(
         NULL, temp_storage_bytes, keys_in_ptr, unique_out_it, values_in,
         aggregates_out_it, num_runs_ptr, reduction_op, N, cu_stream);
-
-    OP_REQUIRES(
-        c, gpuResult == gpuSuccess,
-        errors::Internal(
-            "Failed to launch gpuprim::DeviceReduce::ReduceByKey ",
-            "temp_storage_bytes, status: ", GpuGetErrorString(gpuResult)));
-
     // Allocate temporary storage.
     OP_REQUIRES_OK_ASYNC(
         c,
-        c->allocate_temp(
-            DT_INT8, TensorShape({static_cast<int64_t>(temp_storage_bytes)}),
-            &cub_temp_storage),
+        c->allocate_temp(DT_INT8,
+                         TensorShape({static_cast<int64>(temp_storage_bytes)}),
+                         &cub_temp_storage),
         done);
     // Run reduce-by-key. The effect is that we count how many times
     // each index appears in partitions. The distinct indices are stored
     // in unique_out, while the count is stored in aggregates_out.
     // The total number of distinct indices is stored in num_runs.
-    gpuResult = gpuprim::DeviceReduce::ReduceByKey(
+    gpuprim::DeviceReduce::ReduceByKey(
         cub_temp_storage.flat<int8>().data(), temp_storage_bytes, keys_in_ptr,
         unique_out_it, values_in, aggregates_out_it, num_runs_ptr, reduction_op,
         N, cu_stream);
-
-    OP_REQUIRES(
-        c, gpuResult == gpuSuccess,
-        errors::Internal("Failed to launch gpuprim::DeviceReduce::ReduceByKey ",
-                         "temp_storage_bytes: ", temp_storage_bytes,
-                         ", status: ", GpuGetErrorString(gpuResult)));
-
     // We are not done yet. unique_out only contains the indices that appeared
     // at least once in partitions. We move each value from aggregates_out
     // to the corresponding position in partition_count. This will handle
@@ -480,9 +465,8 @@ class DynamicPartitionOpGPU : public AsyncOpKernel {
       int64 out_size = outs[p]->NumElements();
       T* out_base = outs[p]->flat<T>().data();
       if (out_size > 0)
-        TF_CHECK_OK(LaunchGatherKernel</*is_axis_zero = */ true>(
-            device, data_base, ind_base, out_base, N, indices_size, slice_size,
-            out_size));
+        CallGatherKernel<T>(device, data_base, ind_base, out_base, N,
+                            indices_size, slice_size, out_size);
       ind_base += indices_size;
     }
   }
@@ -495,10 +479,9 @@ class DynamicPartitionOpGPU : public AsyncOpKernel {
       Name("DynamicPartition").Device(DEVICE_GPU).TypeConstraint<T>("T"), \
       DynamicPartitionOpGPU<T>)
 
-TF_CALL_int32(REGISTER_DYNAMIC_PARTITION_GPU);
-TF_CALL_int64(REGISTER_DYNAMIC_PARTITION_GPU);
 TF_CALL_GPU_NUMBER_TYPES(REGISTER_DYNAMIC_PARTITION_GPU);
-TF_CALL_COMPLEX_TYPES(REGISTER_DYNAMIC_PARTITION_GPU);
+TF_CALL_complex64(REGISTER_DYNAMIC_PARTITION_GPU);
+TF_CALL_complex128(REGISTER_DYNAMIC_PARTITION_GPU);
 #undef REGISTER_DYNAMIC_PARTITION_GPU
 
 }  // namespace tensorflow

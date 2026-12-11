@@ -14,21 +14,22 @@ limitations under the License.
 ==============================================================================*/
 // Unit test for TFLite Micro Frontend op.
 
-#include "tensorflow/lite/experimental/microfrontend/audio_microfrontend.h"
-
 #include <memory>
 #include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
-#include "flatbuffers/flexbuffers.h"  // from @flatbuffers
-#include "tensorflow/lite/core/interpreter.h"
-#include "tensorflow/lite/core/model.h"
+#include "flatbuffers/flexbuffers.h"  // TF:flatbuffers
+#include "tensorflow/lite/interpreter.h"
 #include "tensorflow/lite/kernels/test_util.h"
+#include "tensorflow/lite/model.h"
 
 namespace tflite {
 namespace ops {
 namespace custom {
+
+TfLiteRegistration* Register_AUDIO_MICROFRONTEND();
+
 namespace {
 
 using ::testing::ElementsAreArray;
@@ -135,7 +136,7 @@ class BaseMicroFrontendTest : public ::testing::Test {
     micro_frontend->SetInput(input);
 
     // Call Invoke.
-    ASSERT_EQ(micro_frontend->Invoke(), kTfLiteOk);
+    micro_frontend->Invoke();
 
     // Mimic padding behaviour with zero_padding = true.
     std::vector<int> output_flattened;
@@ -197,3 +198,9 @@ TEST_F(TwoConsecutive36InputsMicroFrontendTest, MicroFrontendBlackBoxTest) {
 }  // namespace custom
 }  // namespace ops
 }  // namespace tflite
+
+int main(int argc, char** argv) {
+  ::tflite::LogToStderr();
+  ::testing::InitGoogleTest(&argc, argv);
+  return RUN_ALL_TESTS();
+}

@@ -20,16 +20,17 @@ limitations under the License.
 #include <string>
 #include <vector>
 
-#include "absl/container/flat_hash_map.h"
 #include "absl/types/span.h"
-#include "mlir/IR/Value.h"  // from @llvm-project
-#include "tensorflow/compiler/xla/hlo/ir/hlo_instruction.h"
 #include "tensorflow/compiler/xla/service/buffer_assignment.h"
 #include "tensorflow/compiler/xla/service/gpu/buffer_allocations.h"
-#include "tensorflow/compiler/xla/service/gpu/launch_dimensions.h"
+#include "tensorflow/compiler/xla/service/gpu/hlo_execution_profiler.h"
+#include "tensorflow/compiler/xla/service/gpu/partition_assignment.h"
 #include "tensorflow/compiler/xla/service/gpu/thunk.h"
-#include "tensorflow/compiler/xla/stream_executor/stream_executor.h"
+#include "tensorflow/compiler/xla/service/hlo_instruction.h"
 #include "tensorflow/compiler/xla/types.h"
+#include "tensorflow/core/platform/mutex.h"
+#include "tensorflow/core/platform/stream_executor_no_cuda.h"
+#include "tensorflow/core/platform/thread_annotations.h"
 
 namespace xla {
 namespace gpu {
@@ -45,59 +46,45 @@ class KernelThunk : public Thunk {
  public:
   // Constructs a thunk for the given kernel.
   //
-  // KernelThunk takes args as BufferAllocation::Slice's. Each slice directly
-  // corresponds to an argument or output of the computation. Also, the values
-  // must correspond to each arg directly, not to their base allocation (e.g.
-  // they can be the result of an mlir::memref::ViewOp).
-  KernelThunk(ThunkInfo thunk_info, std::vector<BufferAllocation::Slice> args,
-              const std::string& kernel_name,
-              const LaunchDimensions& launch_dimensions,
-              std::vector<mlir::Value> values);
+  // `hlo_instruction` is as in Thunk. Other arguments are as the class members.
+  KernelThunk(absl::Span<const BufferAllocation* const> args,
+              const string& kernel_name, const HloInstruction* hlo_instruction,
+              int unroll_factor);
   KernelThunk(const KernelThunk&) = delete;
   KernelThunk& operator=(const KernelThunk&) = delete;
   ~KernelThunk() override = default;
 
-  std::string ToStringExtra(int indent) const override;
+  const string& kernel_name() const { return kernel_name_; }
+  int unroll_factor() const { return unroll_factor_; }
+  void SetLaunchDimensions(const LaunchDimensions& launch_dims);
 
   Status Initialize(const GpuExecutable& executable,
                     se::StreamExecutor* executor) override;
   Status ExecuteOnStream(const ExecuteParams& params) override;
 
-  void ClearCompileTimeInfo() override {
-    Thunk::ClearCompileTimeInfo();
-    for (auto& value : values_) {
-      value = nullptr;
-    }
-  }
-
-  const std::vector<BufferAllocation::Slice>& arguments() const {
-    return args_;
-  }
-  const std::string& kernel_name() const { return kernel_name_; }
-  const LaunchDimensions& launch_dimensions() const {
-    return launch_dimensions_;
-  }
-  absl::Span<const mlir::Value> values() const { return values_; }
-
  private:
-  // Buffer slices passed to the kernel as arguments.
-  const std::vector<BufferAllocation::Slice> args_;
+  // Buffers passed to the kernel as arguments.
+  const std::vector<const BufferAllocation*> args_;
 
   // Entry kernel name for the computation.
-  const std::string kernel_name_;
+  const string kernel_name_;
+
+  // The number of times this kernel should be unrolled. This works as a
+  // multiplier on the number of elements produced by a GPU thread.
+  const int unroll_factor_;
 
   // The thread and block dimension used to launch the kernel.
-  const LaunchDimensions launch_dimensions_;
+  // Will be set by IrEmitterUnnested.
+  LaunchDimensions launch_dimensions_;
 
-  // mlir::Value(s) corresponding to the buffer slice arguments.
-  std::vector<mlir::Value> values_;
-
-  mutable absl::Mutex mutex_;
+  // Describes how to load this kernel. ExecuteOnStream reuses this loader
+  // specification for all executions.
+  mutable tensorflow::mutex mutex_;
 
   // Loaded kernels for each `StreamExecutor`.  Requires pointer stability of
   // values.
-  absl::flat_hash_map<se::StreamExecutor*, std::unique_ptr<se::KernelBase>>
-      kernel_cache_ ABSL_GUARDED_BY(mutex_);
+  std::unordered_map<se::StreamExecutor*, std::unique_ptr<se::KernelBase>>
+      kernel_cache_ GUARDED_BY(mutex_);
 };
 
 }  // namespace gpu

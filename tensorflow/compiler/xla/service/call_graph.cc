@@ -15,32 +15,33 @@ limitations under the License.
 
 #include "tensorflow/compiler/xla/service/call_graph.h"
 
-#include <memory>
 #include <queue>
 
 #include "absl/container/flat_hash_set.h"
+#include "absl/memory/memory.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/str_join.h"
 #include "tensorflow/compiler/xla/map_util.h"
 #include "tensorflow/compiler/xla/status_macros.h"
 #include "tensorflow/compiler/xla/util.h"
-#include "tensorflow/tsl/platform/errors.h"
-#include "tensorflow/tsl/platform/status.h"
+#include "tensorflow/core/lib/core/errors.h"
+#include "tensorflow/core/lib/core/status.h"
+#include "tensorflow/core/platform/types.h"
 
 namespace xla {
 
 using absl::StrAppendFormat;
 using absl::StrCat;
 
-std::string CallContextToString(CallContext context) {
+string CallContextToString(CallContext context) {
   switch (context) {
     case CallContext::kNone:
       return "kNone";
-    case CallContext::kControlFlow:
-      return "kControlFlow";
-    case CallContext::kEmbedded:
-      return "kEmbedded";
+    case CallContext::kSequential:
+      return "kSequential";
+    case CallContext::kParallel:
+      return "kParallel";
     case CallContext::kBoth:
       return "kBoth";
   }
@@ -56,13 +57,8 @@ CallContext GetInstructionCallContext(HloOpcode opcode) {
     case HloOpcode::kCall:
     case HloOpcode::kConditional:
     case HloOpcode::kWhile:
-    case HloOpcode::kAsyncStart:
-    case HloOpcode::kAsyncUpdate:
-    case HloOpcode::kAsyncDone:
-      return CallContext::kControlFlow;
+      return CallContext::kSequential;
     case HloOpcode::kAllReduce:
-    case HloOpcode::kReduceScatter:
-    case HloOpcode::kAllReduceStart:
     case HloOpcode::kMap:
     case HloOpcode::kReduce:
     case HloOpcode::kReduceWindow:
@@ -70,20 +66,19 @@ CallContext GetInstructionCallContext(HloOpcode opcode) {
     case HloOpcode::kSelectAndScatter:
     case HloOpcode::kSort:
     case HloOpcode::kFusion:
-    case HloOpcode::kCustomCall:
-      return CallContext::kEmbedded;
+      return CallContext::kParallel;
     default:
       return CallContext::kNone;
   }
 }
 
-std::string CallSite::ToString() const {
+string CallSite::ToString() const {
   return StrCat(
       instruction()->name(), " calls in context ",
       CallContextToString(context()), ": ",
       absl::StrJoin(called_computations(), ", ",
-                    [](std::string* out, const HloComputation* computation) {
-                      absl::StrAppend(out, computation->name());
+                    [](string* out, const HloComputation* computation) {
+                      out->append(computation->name());
                     }));
 }
 
@@ -99,10 +94,6 @@ const CallSite* CallGraphNode::GetCallSite(
   return &callsites_[it->second];
 }
 
-absl::string_view CallGraphNode::ToString() const {
-  return computation_->name();
-}
-
 void CallGraphNode::AddCallerCallSite(const CallSite& caller_callsite) {
   caller_callsites_.push_back(caller_callsite);
   HloComputation* caller = caller_callsite.instruction()->parent();
@@ -116,8 +107,8 @@ void CallGraphNode::AddCallSiteForInstruction(HloInstruction* instruction) {
   CHECK_EQ(instruction->parent(), computation());
   const CallContext context = GetInstructionCallContext(instruction->opcode());
   if (!instruction->called_computations().empty()) {
-    CHECK(context == CallContext::kControlFlow ||
-          context == CallContext::kEmbedded);
+    CHECK(context == CallContext::kSequential ||
+          context == CallContext::kParallel);
     callsite_instructions_.insert({instruction, callsites_.size()});
     callsites_.push_back(
         CallSite(instruction, instruction->called_computations(), context));
@@ -206,7 +197,7 @@ void CallGraph::SetCallContexts() {
   for (const HloComputation* computation : module_->computations()) {
     CallGraphNode& node = GetNode(computation);
     if (node.callers().empty()) {
-      node.set_context(CallContext::kControlFlow);
+      node.set_context(CallContext::kSequential);
       worklist.push(&node);
     }
   }
@@ -222,10 +213,10 @@ void CallGraph::SetCallContexts() {
         // Update context of callee computation based on the callsite and its
         // current context.
         CallContext context_to_add;
-        if (callsite.context() == CallContext::kEmbedded) {
-          context_to_add = CallContext::kEmbedded;
+        if (callsite.context() == CallContext::kParallel) {
+          context_to_add = CallContext::kParallel;
         } else {
-          CHECK_EQ(callsite.context(), CallContext::kControlFlow);
+          CHECK_EQ(callsite.context(), CallContext::kSequential);
           context_to_add = node->context();
         }
         CallContext new_context =
@@ -283,7 +274,7 @@ void CallGraph::SetNodeDepths() {
 
 /* static */
 std::unique_ptr<CallGraph> CallGraph::Build(const HloModule* module) {
-  // Constructor for CallGraph is private so std::make_unique can't be used.
+  // Constructor for CallGraph is private so absl::make_unique can't be used.
   auto call_graph = absl::WrapUnique<CallGraph>(new CallGraph(module));
 
   VLOG(3) << "Building call graph for:";
@@ -324,12 +315,12 @@ std::unique_ptr<CallGraph> CallGraph::Build(const HloModule* module) {
 }
 
 Status CallGraph::VisitNodesInternal(
-    VisitorFunction visitor_func, const CallGraphNode& node,
+    const VisitorFunction& visitor_func, const CallGraphNode& node,
     absl::flat_hash_set<const CallGraphNode*>* visited) const {
   auto pair = visited->insert(&node);
   if (!pair.second) {
     // Node was not inserted. Node has already been visited.
-    return OkStatus();
+    return Status::OK();
   }
 
   for (const HloComputation* computation : node.callees()) {
@@ -340,7 +331,7 @@ Status CallGraph::VisitNodesInternal(
   return visitor_func(node);
 }
 
-Status CallGraph::VisitNodes(VisitorFunction visitor_func,
+Status CallGraph::VisitNodes(const VisitorFunction& visitor_func,
                              bool visit_unreachable_nodes) const {
   absl::flat_hash_set<const CallGraphNode*> visited;
   if (visit_unreachable_nodes) {
@@ -356,7 +347,7 @@ Status CallGraph::VisitNodes(VisitorFunction visitor_func,
         visitor_func, GetNode(module_->entry_computation()), &visited));
   }
 
-  return OkStatus();
+  return Status::OK();
 }
 
 bool CallGraph::IsFlattened() const {
@@ -364,8 +355,7 @@ bool CallGraph::IsFlattened() const {
     if (node.context() == CallContext::kBoth) {
       return false;
     }
-    if (node.context() == CallContext::kControlFlow &&
-        !node.computation()->IsAsyncComputation() &&
+    if (node.context() == CallContext::kSequential &&
         node.caller_callsites().size() > 1) {
       return false;
     }
@@ -374,9 +364,9 @@ bool CallGraph::IsFlattened() const {
 }
 
 std::vector<HloInstruction*> CallGraph::GetComputationCallers(
-    const HloComputation* c) const {
+    HloComputation* c) {
   std::vector<HloInstruction*> callers;
-  for (const auto& callsite : GetNode(c).caller_callsites()) {
+  for (auto callsite : GetNode(c).caller_callsites()) {
     callers.push_back(callsite.instruction());
   }
   return callers;
@@ -393,9 +383,6 @@ CallGraph::NearestAncestorsInSameComputation(HloInstruction* a,
   auto next_caller = [this](HloInstruction* instruction) -> HloInstruction* {
     const CallGraphNode& node = GetNode(instruction->parent());
     if (node.caller_callsites().size() != 1) {
-      if (instruction->parent()->IsAsyncComputation()) {
-        return node.caller_callsites()[0].instruction();
-      }
       return nullptr;
     }
     return node.caller_callsites()[0].instruction();
@@ -438,8 +425,8 @@ CallGraph::NearestAncestorsInSameComputation(HloInstruction* a,
   return {nullptr, nullptr};
 }
 
-std::string CallGraph::ToString() const {
-  std::string out;
+string CallGraph::ToString() const {
+  string out;
   StrAppendFormat(&out, "Call graph for module %s:\n", module_->name());
   for (const CallGraphNode& node : nodes()) {
     StrAppendFormat(&out, "Computation %s:\n", node.computation()->name());

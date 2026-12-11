@@ -17,12 +17,10 @@ limitations under the License.
 
 #include <utility>
 
-#include "tensorflow/compiler/xla/hlo/ir/hlo_casting_utils.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_instructions.h"
-#include "tensorflow/compiler/xla/service/logical_buffer.h"
+#include "absl/memory/memory.h"
 #include "tensorflow/compiler/xla/shape_util.h"
-#include "tensorflow/tsl/platform/errors.h"
-#include "tensorflow/tsl/platform/logging.h"
+#include "tensorflow/core/lib/core/errors.h"
+#include "tensorflow/core/platform/logging.h"
 
 namespace xla {
 
@@ -74,11 +72,13 @@ Status LogicalBufferAnalysis::Analyze() {
   for (auto* instruction : fusion_instructions) {
     TF_RETURN_IF_ERROR(instruction->fused_expression_root()->Accept(this));
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 LogicalBuffer& LogicalBufferAnalysis::GetBuffer(LogicalBuffer::Id id) const {
-  return *logical_buffers_.at(id);
+  CHECK_GE(id, 0);
+  CHECK_LT(id, logical_buffers_.size());
+  return *logical_buffers_[id];
 }
 
 LogicalBuffer& LogicalBufferAnalysis::GetBuffer(HloInstruction* instruction,
@@ -88,11 +88,13 @@ LogicalBuffer& LogicalBufferAnalysis::GetBuffer(HloInstruction* instruction,
 
 void LogicalBufferAnalysis::NewLogicalBuffer(HloInstruction* instruction,
                                              const ShapeIndex& index) {
-  LogicalBuffer::Id id = logical_buffers_.size();
-  auto buffer = std::make_unique<LogicalBuffer>(instruction, index, id);
-  auto position = std::make_pair(instruction, index);
-  CHECK(output_buffers_.insert({position, buffer.get()}).second);
-  logical_buffers_.push_back(std::move(buffer));
+  CHECK_EQ(logical_buffers_.size(), next_buffer_id_);
+  logical_buffers_.emplace_back(
+      absl::make_unique<LogicalBuffer>(instruction, index, next_buffer_id_));
+  output_buffers_[std::make_pair(instruction, index)] =
+      logical_buffers_.back().get();
+
+  ++next_buffer_id_;
 }
 
 Status LogicalBufferAnalysis::DefaultAction(HloInstruction* hlo_instruction) {
@@ -103,38 +105,38 @@ Status LogicalBufferAnalysis::DefaultAction(HloInstruction* hlo_instruction) {
         NewLogicalBuffer(hlo_instruction, index);
       });
 
-  return OkStatus();
+  return Status::OK();
 }
 
 Status LogicalBufferAnalysis::HandleGetTupleElement(HloInstruction*) {
   // GetTupleElement does not create buffers.
-  return OkStatus();
+  return Status::OK();
 }
 
 Status LogicalBufferAnalysis::HandleAddDependency(
     HloInstruction* add_dependency) {
   // AddDependency just forwards the value of its zero-th operand and does not
   // create buffers.
-  return OkStatus();
+  return Status::OK();
 }
 
 Status LogicalBufferAnalysis::HandleCopy(HloInstruction* copy) {
   // The top-level buffer (index={}) for kCopy is newly created, but all other
   // buffers (in the case of a tuple shape) come from the operand
   NewLogicalBuffer(copy, /*index=*/{});
-  return OkStatus();
+  return Status::OK();
 }
 
 Status LogicalBufferAnalysis::HandleBitcast(HloInstruction*) {
   // A kBitcast instruction aliases its operand. That is, the buffer of its
   // result *is* the buffer of its operand.
-  return OkStatus();
+  return Status::OK();
 }
 
 Status LogicalBufferAnalysis::HandleDomain(HloInstruction*) {
   // A kDomain instruction aliases its operand. That is, the buffer of its
   // result *is* the buffer of its operand.
-  return OkStatus();
+  return Status::OK();
 }
 
 Status LogicalBufferAnalysis::HandleRecvDone(HloInstruction* recv_done) {
@@ -143,7 +145,7 @@ Status LogicalBufferAnalysis::HandleRecvDone(HloInstruction* recv_done) {
   // the token are defined by the RecvDone.
   NewLogicalBuffer(recv_done, /*index=*/{});
   NewLogicalBuffer(recv_done, /*index=*/{1});
-  return OkStatus();
+  return Status::OK();
 }
 
 Status LogicalBufferAnalysis::HandleSend(HloInstruction* send) {
@@ -154,65 +156,26 @@ Status LogicalBufferAnalysis::HandleSend(HloInstruction* send) {
   NewLogicalBuffer(send, /*index=*/{});
   NewLogicalBuffer(send, /*index=*/{1});
   NewLogicalBuffer(send, /*index=*/{2});
-  return OkStatus();
-}
-
-Status LogicalBufferAnalysis::HandleCopyStart(HloInstruction* copy_start) {
-  // CopyStart defines the tuple, target buffer at index {0}, and context at
-  // index {2}.
-  NewLogicalBuffer(copy_start, /*index=*/{});
-  NewLogicalBuffer(copy_start, /*index=*/{0});
-  NewLogicalBuffer(copy_start, /*index=*/{2});
-  return OkStatus();
+  return Status::OK();
 }
 
 Status LogicalBufferAnalysis::HandleCopyDone(HloInstruction* copy_done) {
-  // The output of CopyDone aliases with operand {0}. CopyDone doesn't create
-  // any buffers.
-  return OkStatus();
+  // The top-level buffer (index={}) for kCopy is newly created, but all other
+  // buffers (in the case of a tuple shape) come from the operand.
+  return Status::OK();
 }
 
 Status LogicalBufferAnalysis::HandleTuple(HloInstruction* tuple) {
   // A Tuple instruction only creates the top-level buffer.
   NewLogicalBuffer(tuple, /*index=*/{});
-  return OkStatus();
+  return Status::OK();
 }
 
-Status LogicalBufferAnalysis::HandleCustomCall(HloInstruction* custom_call) {
-  auto ccall = Cast<HloCustomCallInstruction>(custom_call);
-  absl::flat_hash_set<ShapeIndex> aliased_outputs;
-  for (const auto& pair : ccall->output_to_operand_aliasing()) {
-    aliased_outputs.insert(pair.first);
-  }
-  ShapeUtil::ForEachSubshape(ccall->shape(),
-                             [&](const Shape& shape, const ShapeIndex& index) {
-                               if (!aliased_outputs.contains(index)) {
-                                 NewLogicalBuffer(custom_call, index);
-                               }
-                             });
-  return OkStatus();
-}
-
-// WARNING (b/259460539): output_to_operand_aliasing was moved from
-// HloCustomCallInstruction to HloCallableInstruction so that fusions can
-// also be annotated with this aliasing. This feature might not be complete.
-// Particular to this analysis, we added the HandleFusion function below to
-// accommodate the output-operand aliases (similar to HandleCustomCall).
-// TODO (sacer): We might want to consider the pairs discovered by
-// GetFusionInstructionInPlaceInputOutputPairs() here as well.
-Status LogicalBufferAnalysis::HandleFusion(HloInstruction* fusion) {
-  auto cfusion = Cast<HloFusionInstruction>(fusion);
-  absl::flat_hash_set<ShapeIndex> aliased_outputs;
-  for (const auto& pair : cfusion->output_to_operand_aliasing()) {
-    aliased_outputs.insert(pair.first);
-  }
-  ShapeUtil::ForEachSubshape(cfusion->shape(),
-                             [&](const Shape& shape, const ShapeIndex& index) {
-                               if (!aliased_outputs.contains(index)) {
-                                 NewLogicalBuffer(fusion, index);
-                               }
-                             });
-  return OkStatus();
+Status LogicalBufferAnalysis::HandleTupleSelect(HloInstruction* tuple_select) {
+  // Select allocates a new buffer and then shallow copies the on_true or
+  // on_false buffer into this new buffer.
+  NewLogicalBuffer(tuple_select, /*index=*/{});
+  return Status::OK();
 }
 
 }  // namespace xla

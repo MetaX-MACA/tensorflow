@@ -16,32 +16,33 @@ limitations under the License.
 #include "tensorflow/compiler/xla/service/batchnorm_expander.h"
 
 #include <memory>
-#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "absl/types/optional.h"
 #include "absl/types/span.h"
-#include "tensorflow/compiler/xla/hlo/ir/dfs_hlo_visitor_with_default.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_computation.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_instruction.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_opcode.h"
 #include "tensorflow/compiler/xla/literal.h"
 #include "tensorflow/compiler/xla/literal_util.h"
+#include "tensorflow/compiler/xla/service/dfs_hlo_visitor_with_default.h"
+#include "tensorflow/compiler/xla/service/hlo_computation.h"
+#include "tensorflow/compiler/xla/service/hlo_instruction.h"
+#include "tensorflow/compiler/xla/service/hlo_opcode.h"
 #include "tensorflow/compiler/xla/shape_util.h"
 #include "tensorflow/compiler/xla/status_macros.h"
 #include "tensorflow/compiler/xla/types.h"
 #include "tensorflow/compiler/xla/util.h"
 #include "tensorflow/compiler/xla/xla_data.pb.h"
-#include "tensorflow/tsl/platform/errors.h"
-#include "tensorflow/tsl/platform/logging.h"
-#include "tensorflow/tsl/platform/status.h"
+#include "tensorflow/core/lib/core/errors.h"
+#include "tensorflow/core/lib/core/status.h"
+#include "tensorflow/core/platform/logging.h"
+#include "tensorflow/core/platform/types.h"
 
 namespace xla {
 
 namespace {
 
-using std::optional;
+using absl::optional;
 
 // BatchNormExpanderVisitor traverses the HLO computation and rewrites BatchNorm
 // operations into smaller operations.
@@ -82,14 +83,17 @@ class BatchNormExpanderVisitor : public DfsHloRewriteVisitor {
     return computation_->parent()->AddEmbeddedComputation(b.Build(scalar_op));
   }
 
-  std::unique_ptr<HloInstruction> Rsqrt(HloInstruction* operand) {
+  std::unique_ptr<HloInstruction> Rsqrt(
+      HloInstruction* operand,
+      const std::function<HloInstruction*(std::unique_ptr<HloInstruction>)>&
+          add_instruction) {
     return HloInstruction::CreateUnary(operand->shape(), HloOpcode::kRsqrt,
                                        operand);
   }
 
   std::unique_ptr<HloInstruction> Mean(
       HloInstruction* element_count, HloInstruction* operand,
-      absl::FunctionRef<HloInstruction*(std::unique_ptr<HloInstruction>)>
+      const std::function<HloInstruction*(std::unique_ptr<HloInstruction>)>&
           add_instruction) {
     auto broadcast = add_instruction(
         HloInstruction::CreateBroadcast(operand->shape(), element_count, {}));
@@ -98,27 +102,27 @@ class BatchNormExpanderVisitor : public DfsHloRewriteVisitor {
   }
 
   std::unique_ptr<HloInstruction> DynamicElementCountPerFeature(
-      HloInstruction* operand, int64_t feature_index,
-      absl::FunctionRef<HloInstruction*(std::unique_ptr<HloInstruction>)>
+      HloInstruction* operand, int64 feature_index,
+      const std::function<HloInstruction*(std::unique_ptr<HloInstruction>)>&
           add_instruction) {
-    auto elements_per_feature_s32 = add_instruction(
-        HloInstruction::CreateConstant(LiteralUtil::CreateR0<int32_t>(1)));
+    auto elements_per_feature_u32 = add_instruction(
+        HloInstruction::CreateConstant(LiteralUtil::CreateR0<uint32>(1)));
 
-    for (int64_t i = 0; i < operand->shape().rank(); ++i) {
+    for (int64 i = 0; i < operand->shape().rank(); ++i) {
       if (i == feature_index) {
         continue;
       }
       auto dynamic_dimension_size =
           add_instruction(HloInstruction::CreateGetDimensionSize(
-              ShapeUtil::MakeShape(S32, {}), operand, i));
-      elements_per_feature_s32 = add_instruction(HloInstruction::CreateBinary(
-          ShapeUtil::MakeShape(S32, {}), HloOpcode::kMultiply,
-          dynamic_dimension_size, elements_per_feature_s32));
+              ShapeUtil::MakeShape(U32, {}), operand, i));
+      elements_per_feature_u32 = add_instruction(HloInstruction::CreateBinary(
+          ShapeUtil::MakeShape(U32, {}), HloOpcode::kMultiply,
+          dynamic_dimension_size, elements_per_feature_u32));
     }
 
     return HloInstruction::CreateConvert(
         ShapeUtil::MakeShape(operand->shape().element_type(), {}),
-        elements_per_feature_s32);
+        elements_per_feature_u32);
   }
 
   // Current HloComputation instance the BatchNormExpander is
@@ -148,7 +152,7 @@ bool BatchNormExpanderVisitor::Run(HloComputation* computation,
 Status BatchNormExpanderVisitor::HandleBatchNormTraining(
     HloInstruction* batch_norm) {
   if (!rewrite_training_op_) {
-    return OkStatus();
+    return Status::OK();
   }
 
   std::vector<HloInstruction*> added_instructions;
@@ -162,13 +166,13 @@ Status BatchNormExpanderVisitor::HandleBatchNormTraining(
                         HloInstruction* a, HloInstruction* b) {
     return add(HloInstruction::CreateBinary(shape, opcode, a, b));
   };
-  int64_t instruction_count_before = computation_->instruction_count();
+  int64 instruction_count_before = computation_->instruction_count();
 
   // Expand batch norm training into smaller HLO ops.
   HloInstruction* operand = batch_norm->mutable_operand(0);
   const Shape operand_shape = operand->shape();
   PrimitiveType ptype = operand_shape.element_type();
-  int64_t feature_index = batch_norm->feature_index();
+  int64 feature_index = batch_norm->feature_index();
 
   HloInstruction* scale = batch_norm->mutable_operand(1);
   HloInstruction* offset = batch_norm->mutable_operand(2);
@@ -183,11 +187,9 @@ Status BatchNormExpanderVisitor::HandleBatchNormTraining(
   auto epsilon = add(HloInstruction::CreateBroadcast(
       operand_shape,
       add(HloInstruction::CreateConstant(std::move(epsilon_literal))), {}));
-  std::vector<int64_t> dimensions_without_feature;
-  const int64_t rank = operand_shape.rank();
-  dimensions_without_feature.reserve(rank - 1);
+  std::vector<int64> dimensions_without_feature;
 
-  for (int64_t i = 0; i < rank; ++i) {
+  for (int64 i = 0; i < operand_shape.rank(); ++i) {
     if (i != feature_index) {
       dimensions_without_feature.push_back(i);
     }
@@ -243,7 +245,7 @@ Status BatchNormExpanderVisitor::HandleBatchNormTraining(
       add_binary(operand_shape, HloOpcode::kAdd, var_broadcasted, epsilon);
 
   // 1 / Sqrt[Var[X] + epsilon].
-  auto rsqrt_var_add_epsilon = add(Rsqrt(var_add_epsilon));
+  auto rsqrt_var_add_epsilon = add(Rsqrt(var_add_epsilon, add));
 
   // X - E[X].
   auto operand_minus_mean = add_binary(operand_shape, HloOpcode::kSubtract,
@@ -264,13 +266,13 @@ Status BatchNormExpanderVisitor::HandleBatchNormTraining(
   auto tuple = HloInstruction::CreateTuple({shifted_normalized, mean, var});
 
   if (batch_norm->has_sharding()) {
-    int64_t instruction_count_after = computation_->instruction_count();
+    int64 instruction_count_after = computation_->instruction_count();
     CHECK_EQ(instruction_count_after,
              instruction_count_before + added_instructions.size());
     const HloSharding& sharding = batch_norm->sharding();
     HloSharding operand_sharding =
         sharding.GetAsShapeTree(batch_norm->shape()).element({0});
-    optional<int64_t> unique_device = batch_norm->sharding_unique_device();
+    optional<int64> unique_device = batch_norm->sharding_unique_device();
     HloSharding default_sharding =
         unique_device.has_value()
             ? HloSharding::AssignDevice(unique_device.value())
@@ -285,18 +287,18 @@ Status BatchNormExpanderVisitor::HandleBatchNormTraining(
     tuple->set_sharding(sharding);
   }
   TF_CHECK_OK(ReplaceWithNewInstruction(batch_norm, std::move(tuple)));
-  return OkStatus();
+  return Status::OK();
 }
 
 Status BatchNormExpanderVisitor::HandleBatchNormInference(
     HloInstruction* batch_norm) {
   if (!rewrite_inference_op_) {
-    return OkStatus();
+    return Status::OK();
   }
   // Expand batch norm inference into smaller HLO ops.
   HloInstruction* operand = batch_norm->mutable_operand(0);
   const Shape operand_shape = operand->shape();
-  int64_t feature_index = batch_norm->feature_index();
+  int64 feature_index = batch_norm->feature_index();
   PrimitiveType ptype = operand_shape.element_type();
 
   HloInstruction* scale = batch_norm->mutable_operand(1);
@@ -308,16 +310,14 @@ Status BatchNormExpanderVisitor::HandleBatchNormInference(
   auto epsilon_literal = LiteralUtil::CreateR0(batch_norm->epsilon());
   TF_ASSIGN_OR_RETURN(epsilon_literal, epsilon_literal.Convert(ptype));
   auto epsilon = computation_->AddInstruction(HloInstruction::CreateBroadcast(
-      feature_shape,
+      operand_shape,
       computation_->AddInstruction(
           HloInstruction::CreateConstant(std::move(epsilon_literal))),
       {}));
 
-  std::vector<int64_t> dimensions_without_feature;
-  const int64_t rank = operand_shape.rank();
-  dimensions_without_feature.reserve(rank - 1);
+  std::vector<int64> dimensions_without_feature;
 
-  for (int64_t i = 0; i < rank; ++i) {
+  for (int64 i = 0; i < operand_shape.rank(); ++i) {
     if (i != feature_index) {
       dimensions_without_feature.push_back(i);
     }
@@ -334,31 +334,49 @@ Status BatchNormExpanderVisitor::HandleBatchNormInference(
                         HloInstruction* a, HloInstruction* b) {
     return add(HloInstruction::CreateBinary(shape, opcode, a, b));
   };
-  auto feature_broadcast = [&](HloInstruction* a) {
-    return add(
-        HloInstruction::CreateBroadcast(operand_shape, a, {feature_index}));
-  };
+  int64 instruction_count_before = computation_->instruction_count();
 
-  int64_t instruction_count_before = computation_->instruction_count();
-  auto true_scale = add_binary(
-      feature_shape, HloOpcode::kMultiply, scale,
-      add(Rsqrt(add_binary(feature_shape, HloOpcode::kAdd, var, epsilon))));
-  auto true_shift = add_binary(
-      feature_shape, HloOpcode::kSubtract, offset,
-      add_binary(feature_shape, HloOpcode::kMultiply, mean, true_scale));
+  auto scale_broadcasted = add(
+      HloInstruction::CreateBroadcast(operand_shape, scale, {feature_index}));
 
-  auto shifted_normalized =
-      add_binary(operand_shape, HloOpcode::kAdd,
-                 add_binary(operand_shape, HloOpcode::kMultiply, operand,
-                            feature_broadcast(true_scale)),
-                 feature_broadcast(true_shift));
+  auto offset_broadcasted = add(
+      HloInstruction::CreateBroadcast(operand_shape, offset, {feature_index}));
 
-  int64_t instruction_count_after = computation_->instruction_count();
+  auto mean_broadcasted = add(
+      HloInstruction::CreateBroadcast(operand_shape, mean, {feature_index}));
+
+  auto var_broadcasted =
+      add(HloInstruction::CreateBroadcast(operand_shape, var, {feature_index}));
+
+  // Var[X] + epsilon.
+  auto var_add_epsilon =
+      add_binary(operand_shape, HloOpcode::kAdd, var_broadcasted, epsilon);
+
+  // 1 / Sqrt[Var[X] + epsilon].
+  auto rsqrt_var_add_epsilon = add(Rsqrt(var_add_epsilon, add));
+
+  // X - E[X].
+  auto operand_minus_mean = add_binary(operand_shape, HloOpcode::kSubtract,
+                                       operand, mean_broadcasted);
+
+  // (X - E[X]) / Sqrt[Var[X] + epsilon].
+  auto normalized = add_binary(operand_shape, HloOpcode::kMultiply,
+                               operand_minus_mean, rsqrt_var_add_epsilon);
+
+  // (X - E[X]) / Sqrt[Var[X] + epsilon] * scale.
+  auto scaled_normalized = add_binary(operand_shape, HloOpcode::kMultiply,
+                                      normalized, scale_broadcasted);
+
+  // (X - E[X]) / Sqrt[Var[X] + epsilon] * scale + offset.
+  auto shifted_normalized = HloInstruction::CreateBinary(
+      operand_shape, HloOpcode::kAdd, scaled_normalized, offset_broadcasted);
+
+  int64 instruction_count_after = computation_->instruction_count();
   CHECK_EQ(instruction_count_after,
            instruction_count_before + added_instructions.size());
   if (batch_norm->has_sharding()) {
     const HloSharding& sharding = batch_norm->sharding();
-    optional<int64_t> unique_device = batch_norm->sharding_unique_device();
+    optional<int64> unique_device = batch_norm->sharding_unique_device();
     HloSharding default_sharding =
         unique_device.has_value()
             ? HloSharding::AssignDevice(unique_device.value())
@@ -372,8 +390,9 @@ Status BatchNormExpanderVisitor::HandleBatchNormInference(
     }
     shifted_normalized->set_sharding(sharding);
   }
-  TF_CHECK_OK(ReplaceInstruction(batch_norm, shifted_normalized));
-  return OkStatus();
+  TF_CHECK_OK(
+      ReplaceWithNewInstruction(batch_norm, std::move(shifted_normalized)));
+  return Status::OK();
 }
 
 Status BatchNormExpanderVisitor::HandleBatchNormGrad(
@@ -391,7 +410,7 @@ Status BatchNormExpanderVisitor::HandleBatchNormGrad(
   //   sum(output_grad * (activation - mean(activation))) / (variance +
   //   epsilon))
   if (!rewrite_grad_op_) {
-    return OkStatus();
+    return Status::OK();
   }
   std::vector<HloInstruction*> added_instructions;
   auto add = [&](std::unique_ptr<HloInstruction> inst) {
@@ -404,7 +423,7 @@ Status BatchNormExpanderVisitor::HandleBatchNormGrad(
                         HloInstruction* a, HloInstruction* b) {
     return add(HloInstruction::CreateBinary(shape, opcode, a, b));
   };
-  int64_t instruction_count_before = computation_->instruction_count();
+  int64 instruction_count_before = computation_->instruction_count();
 
   HloInstruction* activation = batch_norm->mutable_operand(0);
   const Shape activation_shape = activation->shape();
@@ -415,7 +434,7 @@ Status BatchNormExpanderVisitor::HandleBatchNormGrad(
   HloInstruction* variance = batch_norm->mutable_operand(3);
   HloInstruction* grad_output = batch_norm->mutable_operand(4);
 
-  int64_t feature_index = batch_norm->feature_index();
+  int64 feature_index = batch_norm->feature_index();
 
   auto elements_per_feature =
       add(DynamicElementCountPerFeature(activation, feature_index, add));
@@ -433,11 +452,9 @@ Status BatchNormExpanderVisitor::HandleBatchNormGrad(
   auto epsilon_feature =
       add(HloInstruction::CreateBroadcast(feature_shape, epsilon_scalar, {}));
 
-  std::vector<int64_t> dimensions_without_feature;
-  const int64_t rank = activation_shape.rank();
-  dimensions_without_feature.reserve(rank - 1);
+  std::vector<int64> dimensions_without_feature;
 
-  for (int64_t i = 0; i < rank; ++i) {
+  for (int64 i = 0; i < activation_shape.rank(); ++i) {
     if (i != feature_index) {
       dimensions_without_feature.push_back(i);
     }
@@ -455,10 +472,12 @@ Status BatchNormExpanderVisitor::HandleBatchNormGrad(
   // rsqrt[Var[X] + epsilon].
   auto rsqrt_var_add_epsilon_broadcasted =
       add(Rsqrt(add_binary(activation_shape, HloOpcode::kAdd,
-                           variance_broadcasted, epsilon_activation)));
+                           variance_broadcasted, epsilon_activation),
+                add));
 
   auto rsqrt_var_add_epsilon = add(Rsqrt(
-      add_binary(feature_shape, HloOpcode::kAdd, variance, epsilon_feature)));
+      add_binary(feature_shape, HloOpcode::kAdd, variance, epsilon_feature),
+      add));
 
   // X - E[X].
   auto activation_minus_mean = add_binary(
@@ -530,7 +549,7 @@ Status BatchNormExpanderVisitor::HandleBatchNormGrad(
       HloInstruction::CreateTuple({grad_activation, grad_scale, grad_beta});
   if (batch_norm->has_sharding()) {
     const HloSharding& sharding = batch_norm->sharding();
-    int64_t instruction_count_after = computation_->instruction_count();
+    int64 instruction_count_after = computation_->instruction_count();
     CHECK_EQ(instruction_count_after,
              instruction_count_before + added_instructions.size());
     HloSharding activation_sharding =
@@ -552,17 +571,14 @@ Status BatchNormExpanderVisitor::HandleBatchNormGrad(
 
   TF_CHECK_OK(ReplaceWithNewInstruction(batch_norm, std::move(tuple)));
 
-  return OkStatus();
+  return Status::OK();
 }
 
-StatusOr<bool> BatchNormExpander::Run(
-    HloModule* module,
-    const absl::flat_hash_set<absl::string_view>& execution_threads) {
+StatusOr<bool> BatchNormExpander::Run(HloModule* module) {
   XLA_VLOG_LINES(2, "BatchNormExpander::Run(), before:\n" + module->ToString());
   bool changed = false;
-  for (HloComputation* computation :
-       module->MakeNonfusionComputations(execution_threads)) {
-    if (BatchNormExpanderVisitor::Run(computation, rewrite_training_op_,
+  for (auto* comp : module->MakeNonfusionComputations()) {
+    if (BatchNormExpanderVisitor::Run(comp, rewrite_training_op_,
                                       rewrite_inference_op_,
                                       rewrite_grad_op_)) {
       changed = true;

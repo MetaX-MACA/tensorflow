@@ -23,38 +23,28 @@ limitations under the License.
 
 #include "tensorflow/core/framework/register_types.h"
 #include "tensorflow/core/framework/tensor.pb.h"
+#include "tensorflow/core/framework/tensor_shape.pb_text.h"
 #include "tensorflow/core/framework/tensor_shape.pb.h"
 #include "tensorflow/core/framework/types.h"
-#include "tensorflow/core/framework/types.pb.h"
+#include "tensorflow/core/framework/types.pb_text.h"
 #include "tensorflow/core/framework/variant.h"
 #include "tensorflow/core/framework/variant_op_registry.h"
 #include "tensorflow/core/framework/variant_tensor_data.h"
 #include "tensorflow/core/framework/versions.h"
 #include "tensorflow/core/framework/versions.pb.h"
+#include "tensorflow/core/lib/bfloat16/bfloat16.h"
 #include "tensorflow/core/lib/core/coding.h"
 #include "tensorflow/core/lib/core/errors.h"
-#include "tensorflow/core/lib/core/threadpool.h"
 #include "tensorflow/core/lib/gtl/map_util.h"
+#include "tensorflow/core/lib/gtl/stl_util.h"
 #include "tensorflow/core/lib/hash/crc32c.h"
 #include "tensorflow/core/lib/io/path.h"
 #include "tensorflow/core/lib/io/table_builder.h"
 #include "tensorflow/core/lib/random/random.h"
-#include "tensorflow/core/lib/strings/str_util.h"
 #include "tensorflow/core/lib/strings/stringprintf.h"
-#include "tensorflow/core/platform/bfloat16.h"
-#include "tensorflow/core/platform/cord.h"
-#include "tensorflow/core/platform/errors.h"
-#include "tensorflow/core/platform/mem.h"
-#include "tensorflow/core/platform/status.h"
-#include "tensorflow/core/util/env_var.h"
 #include "tensorflow/core/util/saved_tensor_slice_util.h"
-#include "tensorflow/core/util/tensor_bundle/byte_swap_tensor.h"
+#include "tensorflow/core/util/tensor_bundle/byte_swap.h"
 #include "tensorflow/core/util/tensor_slice_util.h"
-#include "tensorflow/tsl/lib/io/buffered_file.h"
-
-#ifdef PLATFORM_WINDOWS
-#undef DeleteFile
-#endif
 
 namespace tensorflow {
 
@@ -71,13 +61,6 @@ static const int kBufferSize = 1024 * 1024;
 // bundle.
 const char* const kHeaderEntryKey = "";
 
-// The size threshold for multi-threaded tensor loading.
-const int64_t kLargeTensorThreshold = static_cast<int64_t>(1) << 32;
-// Maximum number of threads to load the tensor from the file.
-const int kMaxFileReadThreads = 8;
-// Minimum size of a file section handled by each thread.
-const int64_t kMinSectionSize = static_cast<int64_t>(1) << 31;
-
 namespace {
 
 // Reads "num_elements" string elements from file[offset, offset+size) into the
@@ -88,12 +71,11 @@ namespace {
 Status ReadStringTensor(io::InputBuffer* buffered_file, size_t num_elements,
                         size_t offset, size_t size, tstring* destination,
                         uint32* actual_crc32c, bool need_to_swap_bytes) {
-  if (size == 0) return OkStatus();
+  if (size == 0) return Status::OK();
   CHECK_GT(size, 0);
 
   // Reads "num_elements" varint64's from "buffered_file".
   TF_RETURN_IF_ERROR(buffered_file->Seek(offset));
-  TF_RETURN_IF_ERROR(buffered_file->Hint(size));
   std::vector<uint64> string_lengths(num_elements);
   for (size_t i = 0; i < num_elements; ++i) {
     TF_RETURN_IF_ERROR(buffered_file->ReadVarint64(&string_lengths[i]));
@@ -153,7 +135,7 @@ Status ReadStringTensor(io::InputBuffer* buffered_file, size_t num_elements,
         buffered_file->ReadNBytes(string_length, &(*buffer)[0], &bytes_read));
     *actual_crc32c = crc32c::Extend(*actual_crc32c, buffer->data(), bytes_read);
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 Status ReadVariantTensor(io::InputBuffer* buffered_file, Tensor* ret,
@@ -164,12 +146,11 @@ Status ReadVariantTensor(io::InputBuffer* buffered_file, Tensor* ret,
   //   [varint64 lenN][bytes variantN][4 byte checksum]
   // Var "crc32c" checksums all the lens, variant bytes, individual variant
   // checksums (as uint32, not varint32 bytes).
-  if (size == 0) return OkStatus();
+  if (size == 0) return Status::OK();
   size_t num_elements = ret->NumElements();
 
   // Reads the actual string bytes.
   TF_RETURN_IF_ERROR(buffered_file->Seek(offset));
-  TF_RETURN_IF_ERROR(buffered_file->Hint(size));
   for (size_t i = 0; i < num_elements; ++i) {
     // Read the serialized variant length.
     uint64 string_length = 0;
@@ -216,7 +197,7 @@ Status ReadVariantTensor(io::InputBuffer* buffered_file, Tensor* ret,
     ret->flat<Variant>()(i) = std::move(v);
   }
 
-  return OkStatus();
+  return Status::OK();
 }
 
 char* GetBackingBuffer(const Tensor& val) {
@@ -234,14 +215,14 @@ Status ParseEntryProto(StringPiece key, StringPiece value,
   if (!out->ParseFromArray(value.data(), value.size())) {
     return errors::DataLoss("Entry for key ", key, " not parseable.");
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 // Serializes the data bytes of the non-string tensor "val".  Discards the
 // original content of "bytes_written", and on OK updates it with number of
 // bytes written.
 // REQUIRES: val.dtype() != DT_STRING
-Status WriteTensor(const Tensor& val, tsl::BufferedWritableFile* out,
+Status WriteTensor(const Tensor& val, FileOutputBuffer* out,
                    size_t* bytes_written) {
   DCHECK_NE(val.dtype(), DT_STRING);
   DCHECK_NE(val.dtype(), DT_VARIANT);
@@ -256,7 +237,7 @@ Status WriteTensor(const Tensor& val, tsl::BufferedWritableFile* out,
 //
 // Checksums all bytes written and stores it into "crc32c".
 // REQUIRES: val.dtype() == DT_STRING
-Status WriteStringTensor(const Tensor& val, tsl::BufferedWritableFile* out,
+Status WriteStringTensor(const Tensor& val, FileOutputBuffer* out,
                          size_t* bytes_written, uint32* crc32c) {
   // On-disk format:
   //   [varint64 len0]..[varint64 lenL][4 byte cksum on lengths][string bytes]
@@ -269,7 +250,7 @@ Status WriteStringTensor(const Tensor& val, tsl::BufferedWritableFile* out,
   string lengths;
   lengths.reserve(val.NumElements());  // At least 1 byte per element.
   *crc32c = 0;
-  for (int64_t i = 0; i < val.NumElements(); ++i) {
+  for (int64 i = 0; i < val.NumElements(); ++i) {
     const tstring* elem = &strings[i];
     DCHECK_EQ(elem->size(), static_cast<uint64>(elem->size()));
     const uint64 elem_size = static_cast<uint64>(elem->size());
@@ -299,16 +280,16 @@ Status WriteStringTensor(const Tensor& val, tsl::BufferedWritableFile* out,
   *bytes_written += sizeof(uint32);
 
   // Writes all the string bytes out.
-  for (int64_t i = 0; i < val.NumElements(); ++i) {
+  for (int64 i = 0; i < val.NumElements(); ++i) {
     const tstring* string = &strings[i];
     TF_RETURN_IF_ERROR(out->Append(*string));
     *bytes_written += string->size();
     *crc32c = crc32c::Extend(*crc32c, string->data(), string->size());
   }
-  return OkStatus();
+  return Status::OK();
 }
 
-Status WriteVariantTensor(const Tensor& val, tsl::BufferedWritableFile* out,
+Status WriteVariantTensor(const Tensor& val, FileOutputBuffer* out,
                           size_t* bytes_written, uint32* crc32c) {
   // On-disk format:
   //   [varint64 len1][bytes variant1][4 byte checksum]
@@ -320,17 +301,13 @@ Status WriteVariantTensor(const Tensor& val, tsl::BufferedWritableFile* out,
 
   *crc32c = 0;
   *bytes_written = 0;
-  for (int64_t i = 0; i < val.NumElements(); ++i) {
+  for (int64 i = 0; i < val.NumElements(); ++i) {
     VariantTensorData data;
     val.flat<Variant>()(i).Encode(&data);
     VariantTensorDataProto proto;
     data.ToProto(&proto);
     string elem;
-    if (!proto.SerializeToString(&elem)) {
-      return errors::Unknown(
-          "Failed to serialize tensor data of size ", proto.ByteSizeLong(),
-          ". Tensor: ", val.flat<Variant>()(i).DebugString());
-    }
+    proto.SerializeToString(&elem);
 
     // Write the length of the serialized variant.
     DCHECK_EQ(elem.size(), static_cast<uint64>(elem.size()));
@@ -357,7 +334,7 @@ Status WriteVariantTensor(const Tensor& val, tsl::BufferedWritableFile* out,
     *bytes_written += sizeof(uint32);
   }
 
-  return OkStatus();
+  return Status::OK();
 }
 
 // Returns whether "slice_spec" is a full slice, with respect to the full shape.
@@ -390,7 +367,7 @@ Status CorruptFileError(const Status& in_status, const string& filename,
       strings::StrCat("Unable to read file (", filename,
                       "). Perhaps the file is corrupt or was produced by a "
                       "newer version of TensorFlow with format changes (",
-                      detail, "): ", in_status.message()));
+                      detail, "): ", in_status.error_message()));
 }
 
 table::Options TableBuilderOptions() {
@@ -406,11 +383,10 @@ table::Options TableBuilderOptions() {
 // Writes zeros to output buffer to align the next write to the requested
 // alignment. "size" is the current size of the buffer and is updated to the
 // new size.
-Status PadAlignment(tsl::BufferedWritableFile* out, int alignment,
-                    int64_t* size) {
+Status PadAlignment(FileOutputBuffer* out, int alignment, int64* size) {
   int bytes_over = *size % alignment;
   if (bytes_over == 0) {
-    return OkStatus();
+    return Status::OK();
   }
   int bytes_to_write = alignment - bytes_over;
   Status status = out->Append(string(bytes_to_write, '\0'));
@@ -423,30 +399,27 @@ Status PadAlignment(tsl::BufferedWritableFile* out, int alignment,
 }  // namespace
 
 BundleWriter::BundleWriter(Env* env, StringPiece prefix, const Options& options)
-    : env_(env), options_(options), prefix_(prefix), out_(nullptr), size_(0) {
-  status_ = env_->HasAtomicMove(prefix_, &use_temp_file_);
-  if (!status_.ok()) return;
-
-  data_path_ = DataFilename(prefix_, 0, 1);
-  metadata_path_ = MetaFilename(prefix_);
-  if (use_temp_file_) {
-    data_path_ = strings::StrCat(data_path_, ".tempstate", random::New64());
-    metadata_path_ =
-        strings::StrCat(metadata_path_, ".tempstate", random::New64());
-  }
-
+    : env_(env),
+      options_(options),
+      prefix_(prefix),
+      tmp_metadata_path_(strings::StrCat(MetaFilename(prefix_), ".tempstate",
+                                         random::New64())),
+      tmp_data_path_(strings::StrCat(DataFilename(prefix_, 0, 1), ".tempstate",
+                                     random::New64())),
+      out_(nullptr),
+      size_(0) {
   status_ = env_->CreateDir(string(io::Dirname(prefix_)));
   if (!status_.ok() && !errors::IsAlreadyExists(status_)) {
     return;
   }
-
+  const string filename = DataFilename(prefix_, 0, 1);
   std::unique_ptr<WritableFile> wrapper;
-  status_ = env_->NewWritableFile(data_path_, &wrapper);
+  status_ = env_->NewWritableFile(tmp_data_path_, &wrapper);
   if (!status_.ok()) return;
-  out_ = std::make_unique<tsl::BufferedWritableFile>(
-      std::move(wrapper), 8 << 20 /* 8MB write buffer */);
+  out_ = std::unique_ptr<FileOutputBuffer>(
+      new FileOutputBuffer(wrapper.release(), 8 << 20 /* 8MB write buffer */));
 
-  VLOG(1) << "Writing to file " << data_path_;
+  VLOG(1) << "Writing to file " << tmp_data_path_;
 }
 
 Status BundleWriter::Add(StringPiece key, const Tensor& val) {
@@ -467,14 +440,14 @@ Status BundleWriter::Add(StringPiece key, const Tensor& val) {
   // Updates the data file.
   size_t data_bytes_written = 0;
   uint32 crc32c = 0;
-  out_->reset_crc32();
+  out_->clear_crc32c();
   if (val.dtype() == DT_STRING) {
     status_ = WriteStringTensor(val, out_.get(), &data_bytes_written, &crc32c);
   } else if (val.dtype() == DT_VARIANT) {
     status_ = WriteVariantTensor(val, out_.get(), &data_bytes_written, &crc32c);
   } else {
     status_ = WriteTensor(val, out_.get(), &data_bytes_written);
-    crc32c = out_->crc32();
+    crc32c = out_->crc32c();
   }
 
   if (status_.ok()) {
@@ -534,18 +507,16 @@ Status BundleWriter::Finish() {
     status_.Update(out_->Close());
     out_ = nullptr;
     if (status_.ok()) {
-      if (use_temp_file_) {
-        status_ =
-            Env::Default()->RenameFile(data_path_, DataFilename(prefix_, 0, 1));
-      }
+      status_ = Env::Default()->RenameFile(tmp_data_path_,
+                                           DataFilename(prefix_, 0, 1));
     } else {
-      Env::Default()->DeleteFile(data_path_).IgnoreError();
+      Env::Default()->DeleteFile(tmp_data_path_).IgnoreError();
     }
   }
   if (!status_.ok()) return status_;
   // Build key -> BundleEntryProto table.
   std::unique_ptr<WritableFile> file;
-  status_ = env_->NewWritableFile(metadata_path_, &file);
+  status_ = env_->NewWritableFile(tmp_metadata_path_, &file);
   if (!status_.ok()) return status_;
   {
     // N.B.: the default use of Snappy compression may not be supported on all
@@ -572,14 +543,15 @@ Status BundleWriter::Finish() {
   }
   status_.Update(file->Close());
   if (!status_.ok()) {
-    Env::Default()->DeleteFile(metadata_path_).IgnoreError();
+    Env::Default()->DeleteFile(tmp_metadata_path_).IgnoreError();
     return status_;
-  } else if (use_temp_file_) {
-    status_ = Env::Default()->RenameFile(metadata_path_, MetaFilename(prefix_));
+  } else {
+    status_ =
+        Env::Default()->RenameFile(tmp_metadata_path_, MetaFilename(prefix_));
     if (!status_.ok()) return status_;
   }
   status_ = errors::Internal("BundleWriter is closed");
-  return OkStatus();
+  return Status::OK();
 }
 
 // Merging tensor bundles.
@@ -700,31 +672,20 @@ static Status MergeOneBundle(Env* env, StringPiece prefix,
     to_merge_entry.set_shard_id(result.first->second);
     merge_state->entries[key] = to_merge_entry;
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 Status MergeBundles(Env* env, gtl::ArraySlice<tstring> prefixes,
-                    StringPiece merged_prefix, bool allow_missing_files) {
+                    StringPiece merged_prefix) {
   // Merges all metadata tables.
   // TODO(zhifengc): KeyValue sorter if it becomes too big.
   MergeState merge;
   Status status = env->CreateDir(string(io::Dirname(merged_prefix)));
   if (!status.ok() && !errors::IsAlreadyExists(status)) return status;
-  bool atleast_one_file_exists = false;
-  for (auto& prefix : prefixes) {
-    if (!env->FileExists(MetaFilename(prefix)).ok()) {
-      if (allow_missing_files) continue;
-      return errors::InvalidArgument(
-          "allow_missing_files was set to false and ", prefix,
-          " did not exist.", env->FileExists(prefix).ToString());
-    }
-    atleast_one_file_exists = true;
-    TF_RETURN_IF_ERROR(MergeOneBundle(env, prefix, &merge));
+  for (int i = 0; i < prefixes.size(); ++i) {
+    TF_RETURN_IF_ERROR(MergeOneBundle(env, prefixes[i], &merge));
   }
-  if (!atleast_one_file_exists) {
-    return errors::InvalidArgument(
-        "At least one prefix checkpoint file must exist, but none existed.");
-  }
+
   // Renames data files to contain the merged bundle prefix.
   for (const auto& p : merge.shard_ids) {
     VLOG(1) << "Renaming " << p.first << " to "
@@ -757,7 +718,7 @@ Status MergeBundles(Env* env, gtl::ArraySlice<tstring> prefixes,
   VLOG(1) << "Merged bundles to:" << merged_prefix;
 
   // Cleanup: best effort based and ignores errors.
-  for (const tstring& prefix : prefixes) {
+  for (const string& prefix : prefixes) {
     env->DeleteFile(MetaFilename(prefix)).IgnoreError();
   }
   return status;
@@ -765,17 +726,13 @@ Status MergeBundles(Env* env, gtl::ArraySlice<tstring> prefixes,
 
 // Interface for reading a tensor bundle.
 
-BundleReader::BundleReader(
-    Env* env, StringPiece prefix,
-    bool enable_multi_threading_for_testing /* = false */)
+BundleReader::BundleReader(Env* env, StringPiece prefix)
     : env_(env),
       prefix_(prefix),
       metadata_(nullptr),
       table_(nullptr),
-      index_cache_(nullptr),
       iter_(nullptr),
-      need_to_swap_bytes_(false),
-      enable_multi_threading_for_testing_(enable_multi_threading_for_testing) {
+      need_to_swap_bytes_(false) {
   const string filename = MetaFilename(prefix_);
   uint64 file_size;
   status_ = env_->GetFileSize(filename, &file_size);
@@ -786,17 +743,7 @@ BundleReader::BundleReader(
   status_ = env_->NewRandomAccessFile(filename, &wrapper);
   if (!status_.ok()) return;
   metadata_ = wrapper.release();
-
-  table::Options o;
-  int64_t cache_size;
-  Status s =
-      ReadInt64FromEnvVar("TF_TABLE_INDEX_CACHE_SIZE_IN_MB", 0, &cache_size);
-  if (s.ok() && cache_size > 0) {
-    index_cache_ = table::NewLRUCache(cache_size << 20);
-    o.block_cache = index_cache_;
-  }
-
-  status_ = table::Table::Open(o, metadata_, file_size, &table_);
+  status_ = table::Table::Open(table::Options(), metadata_, file_size, &table_);
   if (!status_.ok()) return;
   iter_ = table_->NewIterator();
 
@@ -827,23 +774,14 @@ BundleReader::~BundleReader() {
   delete metadata_;
   delete iter_;
   delete table_;
-  if (index_cache_) {
-    delete index_cache_;
-  }
   // InputBuffer does not own the underlying RandomAccessFile.
   for (auto pair : data_) {
     if (pair.second != nullptr && pair.second->file() != nullptr) {
       delete pair.second->file();
     }
   }
-  for (auto& temp : data_) {
-    delete temp.second;
-  }
-  for (auto& temp : tensor_slices_) {
-    delete temp.second;
-  }
-  data_.clear();
-  tensor_slices_.clear();
+  gtl::STLDeleteValues(&data_);
+  gtl::STLDeleteValues(&tensor_slices_);
 }
 
 Status BundleReader::GetBundleEntryProto(StringPiece key,
@@ -860,11 +798,11 @@ Status BundleReader::GetBundleEntryProto(StringPiece key,
       ParseEntryProto(iter_->key(), iter_->value(), &entry_copy));
   if (!TensorShape::IsValid(entry_copy.shape())) {
     return errors::DataLoss("Invalid tensor shape: ", key, " ",
-                            entry_copy.shape().ShortDebugString());
+                            ProtoShortDebugString(entry_copy.shape()));
   }
 
-  entry->Swap(&entry_copy);
-  return OkStatus();
+  *entry = entry_copy;
+  return Status::OK();
 }
 
 Status BundleReader::GetValue(const BundleEntryProto& entry, Tensor* val) {
@@ -916,55 +854,10 @@ Status BundleReader::GetValue(const BundleEntryProto& entry, Tensor* val) {
     size_t unused_bytes_read;
     if (entry.size() > kBufferSize) {
       StringPiece sp;
-      if (!enable_multi_threading_for_testing_ &&
-          entry.size() < kLargeTensorThreshold) {
-        TF_RETURN_IF_ERROR(buffered_file->file()->Read(
-            entry.offset(), entry.size(), &sp, backing_buffer));
-        if (sp.data() != backing_buffer) {
-          memmove(backing_buffer, sp.data(), entry.size());
-        }
-      } else {
-        int64_t section_size = kMinSectionSize;
-        int64_t thread_pool_size =
-            (entry.size() + kMinSectionSize - 1) / kMinSectionSize;
-        if (thread_pool_size > kMaxFileReadThreads ||
-            enable_multi_threading_for_testing_) {
-          thread_pool_size = kMaxFileReadThreads;
-          section_size =
-              (entry.size() + kMaxFileReadThreads - 1) / kMaxFileReadThreads;
-        }
-
-        std::vector<Status> statuses(thread_pool_size);
-        auto reader_pool = std::make_unique<thread::ThreadPool>(
-            Env::Default(), "restore_large_tensor", thread_pool_size);
-
-        for (int i = 0; i < thread_pool_size; ++i) {
-          reader_pool->Schedule([&, i]() {
-            int64_t offset = i * section_size;
-            int64_t size = i == thread_pool_size - 1 ? entry.size() - offset
-                                                     : section_size;
-            std::unique_ptr<RandomAccessFile> section_reader = nullptr;
-            StringPiece sp;
-            if (auto file_status = env_->NewRandomAccessFile(
-                    DataFilename(prefix_, entry.shard_id(), num_shards_),
-                    &section_reader);
-                !file_status.ok()) {
-              statuses[i] = file_status;
-              return;
-            }
-
-            auto backing_buffer_current_pos = backing_buffer + offset;
-            auto status = section_reader->Read(entry.offset() + offset, size,
-                                               &sp, backing_buffer_current_pos);
-            if (sp.data() != backing_buffer_current_pos) {
-              memmove(backing_buffer_current_pos, sp.data(), size);
-            }
-            statuses[i] = std::move(status);
-          });
-        }
-        for (const auto& status : statuses) {
-          TF_RETURN_IF_ERROR(status);
-        }
+      TF_RETURN_IF_ERROR(buffered_file->file()->Read(
+          entry.offset(), entry.size(), &sp, backing_buffer));
+      if (sp.data() != backing_buffer) {
+        memmove(backing_buffer, sp.data(), entry.size());
       }
     } else {
       TF_RETURN_IF_ERROR(buffered_file->ReadNBytes(entry.size(), backing_buffer,
@@ -997,15 +890,14 @@ Status BundleReader::GetValue(const BundleEntryProto& entry, Tensor* val) {
   }
   if (crc32c::Unmask(entry.crc32c()) != actual_crc32c) {
     return errors::DataLoss(
-        "TensorBundle at ", prefix_, " shard ", entry.shard_id(), " (",
-        entry.size(), " bytes): Checksum does not match: stored ",
+        "Checksum does not match: stored ",
         strings::Printf("%08u", crc32c::Unmask(entry.crc32c())),
         " vs. calculated on the restored bytes ", actual_crc32c);
   }
 
   *val = *ret;
   if (ret != val) delete ret;
-  return OkStatus();
+  return Status::OK();
 }
 
 Status BundleReader::Lookup(StringPiece key, Tensor* val) {
@@ -1028,7 +920,7 @@ Status BundleReader::ReadCurrent(Tensor* val) {
   TF_RETURN_IF_ERROR(ParseEntryProto(iter_->key(), iter_->value(), &entry));
   if (!TensorShape::IsValid(entry.shape())) {
     return errors::DataLoss("Invalid tensor shape: ", iter_->key(), " ",
-                            entry.shape().ShortDebugString());
+                            ProtoShortDebugString(entry.shape()));
   }
 
   if (entry.slices().empty()) {
@@ -1049,7 +941,7 @@ Status BundleReader::LookupTensorSlices(StringPiece key,
   for (const auto& slice : entry.slices()) {
     slices->emplace_back(slice);
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 Status BundleReader::LookupSlice(StringPiece full_tensor_key,
@@ -1160,7 +1052,7 @@ Status BundleReader::GetSliceValue(StringPiece full_tensor_key,
       HANDLE_COPY(int8)
       HANDLE_COPY(complex64)
       HANDLE_COPY(complex128)
-      HANDLE_COPY(int64_t)
+      HANDLE_COPY(int64)
       HANDLE_COPY(bool)
       HANDLE_COPY(qint32)
       HANDLE_COPY(quint8)
@@ -1172,7 +1064,7 @@ Status BundleReader::GetSliceValue(StringPiece full_tensor_key,
     }
 #undef HANDLE_COPY
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 bool BundleReader::Contains(StringPiece key) {
@@ -1186,7 +1078,7 @@ Status BundleReader::LookupDtypeAndShape(StringPiece key, DataType* dtype,
   TF_RETURN_IF_ERROR(GetBundleEntryProto(key, &entry));
   *dtype = entry.dtype();
   *shape = TensorShape(entry.shape());
-  return OkStatus();
+  return Status::OK();
 }
 
 Status BundleReader::LookupTensorShape(StringPiece key, TensorShape* shape) {
@@ -1203,19 +1095,57 @@ string BundleReader::DebugString() {
     CHECK(entry.ParseFromArray(value().data(), value().size()));
     if (entry.slices_size() > 0) continue;  // Slice of some partitioned var.
 
-    strings::StrAppend(&shape_str, key(), " (", DataType_Name(entry.dtype()),
-                       ") ", TensorShape(entry.shape()).DebugString());
+    strings::StrAppend(&shape_str, key(), " (",
+                       EnumName_DataType(entry.dtype()), ") ",
+                       TensorShape(entry.shape()).DebugString());
     strings::StrAppend(&shape_str, "\n");
   }
   return shape_str;
 }
 
-namespace {
-inline char* AlignedMalloc(size_t size) {
-  char* buffer = static_cast<char*>(port::AlignedMalloc(size, 64));
-  DCHECK(buffer);
-  return buffer;
+FileOutputBuffer::~FileOutputBuffer() { delete file_; }
+
+Status FileOutputBuffer::Append(StringPiece data) {
+  // In the below, it is critical to calculate the checksum on the actually
+  // copied bytes, not the source bytes.  This is because "data" typically
+  // points to tensor buffers, which may be concurrently written.
+  if (data.size() + position_ <= buffer_size_) {
+    // Can fit into the current buffer.
+    memcpy(&buffer_[position_], data.data(), data.size());
+    crc32c_ = crc32c::Extend(crc32c_, &buffer_[position_], data.size());
+  } else if (data.size() <= buffer_size_) {
+    // Cannot fit, but can fit after flushing.
+    TF_RETURN_IF_ERROR(FlushBuffer());
+    memcpy(&buffer_[0], data.data(), data.size());
+    crc32c_ = crc32c::Extend(crc32c_, &buffer_[0], data.size());
+  } else {
+    // Cannot fit even after flushing.  So we break down "data" by chunk, and
+    // flush/checksum each chunk.
+    TF_RETURN_IF_ERROR(FlushBuffer());
+    for (size_t i = 0; i < data.size(); i += buffer_size_) {
+      const size_t nbytes = std::min(data.size() - i, buffer_size_);
+      memcpy(&buffer_[0], data.data() + i, nbytes);
+      crc32c_ = crc32c::Extend(crc32c_, &buffer_[0], nbytes);
+      position_ = nbytes;
+      TF_RETURN_IF_ERROR(FlushBuffer());
+    }
+    return Status::OK();
+  }
+  position_ += data.size();
+  return Status::OK();
 }
-}  // namespace
+
+Status FileOutputBuffer::Close() {
+  TF_RETURN_IF_ERROR(FlushBuffer());
+  return file_->Close();
+}
+
+Status FileOutputBuffer::FlushBuffer() {
+  if (position_ > 0) {
+    TF_RETURN_IF_ERROR(file_->Append(StringPiece(&buffer_[0], position_)));
+    position_ = 0;
+  }
+  return Status::OK();
+}
 
 }  // namespace tensorflow

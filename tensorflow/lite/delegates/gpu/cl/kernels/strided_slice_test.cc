@@ -13,6 +13,10 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include "tensorflow/lite/delegates/gpu/cl/kernels/strided_slice.h"
+
+#include <cmath>
+#include <cstdlib>
 #include <vector>
 
 #include <gmock/gmock.h>
@@ -20,7 +24,9 @@ limitations under the License.
 #include "tensorflow/lite/delegates/gpu/cl/kernels/cl_test.h"
 #include "tensorflow/lite/delegates/gpu/common/operations.h"
 #include "tensorflow/lite/delegates/gpu/common/status.h"
-#include "tensorflow/lite/delegates/gpu/common/tasks/strided_slice_test_util.h"
+
+using ::testing::FloatNear;
+using ::testing::Pointwise;
 
 namespace tflite {
 namespace gpu {
@@ -28,8 +34,36 @@ namespace cl {
 namespace {
 
 TEST_F(OpenCLOperationTest, StridedSlice) {
-  auto status = StridedSliceTest(&exec_env_);
-  ASSERT_TRUE(status.ok()) << status.message();
+  TensorFloat32 src_tensor;
+  src_tensor.shape = BHWC(1, 3, 2, 4);
+  src_tensor.data = {half(0.1f),  half(0.2f),  half(0.3f),  half(0.4),
+                     half(1.1f),  half(1.2f),  half(1.3f),  half(1.4),
+                     half(10.1f), half(10.2f), half(10.3f), half(10.4),
+                     half(11.1f), half(11.2f), half(11.3f), half(11.4),
+                     half(20.1f), half(20.2f), half(20.3f), half(20.4),
+                     half(21.1f), half(21.2f), half(21.3f), half(21.4)};
+
+  SliceAttributes attr;
+  attr.starts = HWC(1, 0, 1);
+  attr.ends = HWC(2, 2, 3);
+  attr.strides = HWC(1, 2, 2);
+
+  for (auto storage : env_.GetSupportedStorages()) {
+    for (auto precision : env_.GetSupportedPrecisions()) {
+      OperationDef op_def;
+      op_def.precision = precision;
+      auto data_type = DeduceDataTypeFromPrecision(precision);
+      op_def.src_tensors.push_back({data_type, storage});
+      op_def.dst_tensors.push_back({data_type, storage});
+      TensorFloat32 dst_tensor;
+      StridedSlice operation = CreateStridedSlice(op_def, attr);
+      ASSERT_OK(ExecuteGPUOperation(src_tensor, creation_context_, &operation,
+                                    BHWC(1, 2, 1, 2), &dst_tensor));
+      EXPECT_THAT(dst_tensor.data,
+                  Pointwise(FloatNear(0.0f), {half(10.2f), half(10.4),
+                                              half(20.2f), half(20.4)}));
+    }
+  }
 }
 
 }  // namespace

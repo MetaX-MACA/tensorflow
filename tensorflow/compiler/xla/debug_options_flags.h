@@ -20,22 +20,13 @@ limitations under the License.
 
 #include "absl/strings/string_view.h"
 #include "tensorflow/compiler/xla/xla.pb.h"
-#include "tensorflow/tsl/platform/logging.h"
-#include "tensorflow/tsl/util/command_line_flags.h"
+#include "tensorflow/core/platform/logging.h"
+#include "tensorflow/core/util/command_line_flags.h"
 
 namespace xla {
 
-// Construct flags which write to the debug_options proto when parsed. Existing
-// contents of debug_options is used as the default. Can be called multiple
-// times.
-void MakeDebugOptionsFlags(std::vector<tsl::Flag>* flag_list,
-                           DebugOptions* debug_options);
-
-// Appends flag definitions for debug options to flag_list. Existing
-// contents of debug_options is used as the default. If debug_options is null,
-// uses global defaults. Modifies global state on first call.
-void AppendDebugOptionsFlags(std::vector<tsl::Flag>* flag_list,
-                             DebugOptions* debug_options = nullptr);
+// Appends flag definitions for debug options to flag_list.
+void AppendDebugOptionsFlags(std::vector<tensorflow::Flag>* flag_list);
 
 // Fetches a DebugOptions proto message from flags provided to the program.
 // Flags must be registered with the flags parser using AppendDebugOptionsFlags
@@ -61,7 +52,7 @@ DebugOptions DefaultDebugOptionsIgnoringFlags();
 // By default all passes have infinite fuel.  You can restrict how much fuel a
 // pass has by specifying XLA_FLAGS=--xla_fuel=PASS1=NUM1,PASS2=NUM2,...
 //
-// If a user specifies --xla_fuel=PASS=NUM but ConsumeFuel(PASS) is not called
+// If a user specifes --xla_fuel=PASS=NUM but ConsumeFuel(PASS) is not called
 // before the program exits, we'll print a warning.
 //
 // We recommend as a convention you use a pass's name for the `pass` argument,
@@ -100,7 +91,7 @@ bool ConsumeFuel(absl::string_view pass,
 // startup.
 //
 // You may call this function twice in the same thread to reset its fuel pool
-// back to the initial state.
+// back to the intitial state.
 void ResetThreadLocalFuel();
 
 }  // namespace xla

@@ -1,13 +1,16 @@
 # Description: Operations defined for Cluster Resolvers
 
-load("//tensorflow:tensorflow.default.bzl", "tf_py_test")
+load("//tensorflow:tensorflow.bzl", "tf_py_test")
+load(
+    "//tensorflow/core/platform:default/build_config.bzl",
+    "tf_additional_rpc_deps",
+)
 
 package(
-    # copybara:uncomment default_applicable_licenses = ["//tensorflow:license"],
     default_visibility = [
-        "//tensorflow:internal",
+        "//tensorflow:__subpackages__",
     ],
-    licenses = ["notice"],
+    licenses = ["notice"],  # Apache 2.0
 )
 
 py_library(
@@ -15,99 +18,82 @@ py_library(
     srcs = [
         "__init__.py",
     ],
-    srcs_version = "PY3",
+    srcs_version = "PY2AND3",
     visibility = ["//visibility:public"],
     deps = [
         ":base_cluster_resolver_py",
         ":gce_cluster_resolver_py",
         ":kubernetes_cluster_resolver_py",
-        ":sagemaker_cluster_resolver_py",
         ":slurm_cluster_resolver_py",
         ":tfconfig_cluster_resolver_py",
         ":tpu_cluster_resolver_py",
-    ],  # placeholder for google-internal dependencies,,
+        "//tensorflow/python:util",
+    ],
 )
 
 py_library(
     name = "base_cluster_resolver_py",
     srcs = ["cluster_resolver.py"],
-    srcs_version = "PY3",
+    srcs_version = "PY2AND3",
     deps = [
         "//tensorflow/python:training_server_lib",
-        "//tensorflow/python/util:tf_export",
     ],
 )
 
 py_library(
     name = "gce_cluster_resolver_py",
     srcs = ["gce_cluster_resolver.py"],
-    srcs_version = "PY3",
+    srcs_version = "PY2AND3",
     deps = [
         ":base_cluster_resolver_py",
         "//tensorflow/python:training_server_lib",
-        "//tensorflow/python/util:tf_export",
     ],
 )
 
 py_library(
     name = "tfconfig_cluster_resolver_py",
     srcs = ["tfconfig_cluster_resolver.py"],
-    srcs_version = "PY3",
+    srcs_version = "PY2AND3",
     deps = [
         ":base_cluster_resolver_py",
         "//tensorflow/python:training_server_lib",
-        "//tensorflow/python/util:tf_export",
-    ],
-)
-
-py_library(
-    name = "sagemaker_cluster_resolver_py",
-    srcs = ["sagemaker_cluster_resolver.py"],
-    srcs_version = "PY3",
-    deps = [
-        ":base_cluster_resolver_py",
-        "//tensorflow/python:training_server_lib",
-        "//tensorflow/python/util:tf_export",
     ],
 )
 
 py_library(
     name = "tpu_cluster_resolver_py",
     srcs = ["tpu_cluster_resolver.py"],
-    srcs_version = "PY3",
+    srcs_version = "PY2AND3",
     deps = [
-        "//tensorflow/python/distribute/cluster_resolver/tpu:tpu_cluster_resolver_py",
-        "//tensorflow/python/util:tf_export",
-    ],
+        ":base_cluster_resolver_py",
+        "//tensorflow/python:training_server_lib",
+    ] + tf_additional_rpc_deps(),
 )
 
 py_library(
     name = "slurm_cluster_resolver_py",
     srcs = ["slurm_cluster_resolver.py"],
-    srcs_version = "PY3",
+    srcs_version = "PY2AND3",
     deps = [
         ":base_cluster_resolver_py",
         "//tensorflow/python:training_server_lib",
-        "//tensorflow/python/util:tf_export",
     ],
 )
 
 py_library(
     name = "kubernetes_cluster_resolver_py",
     srcs = ["kubernetes_cluster_resolver.py"],
-    srcs_version = "PY3",
+    srcs_version = "PY2AND3",
     deps = [
         ":base_cluster_resolver_py",
         "//tensorflow/python:training_server_lib",
-        "//tensorflow/python/util:tf_export",
     ],
 )
 
 tf_py_test(
     name = "base_cluster_resolver_py_test",
     srcs = ["cluster_resolver_test.py"],
-    main = "cluster_resolver_test.py",
-    deps = [
+    additional_deps = [
         ":base_cluster_resolver_py",
         "//tensorflow/python:client_testlib",
         "//tensorflow/python:framework_for_generated_wrappers",
@@ -115,14 +101,14 @@ tf_py_test(
         "//tensorflow/python:platform_test",
         "//tensorflow/python:training_server_lib",
     ],
+    main = "cluster_resolver_test.py",
 )
 
 tf_py_test(
     name = "gce_cluster_resolver_py_test",
     size = "small",
     srcs = ["gce_cluster_resolver_test.py"],
-    main = "gce_cluster_resolver_test.py",
-    deps = [
+    additional_deps = [
         ":gce_cluster_resolver_py",
         "//tensorflow/python:client_testlib",
         "//tensorflow/python:framework_for_generated_wrappers",
@@ -130,15 +116,14 @@ tf_py_test(
         "//tensorflow/python:platform_test",
         "//tensorflow/python:training_server_lib",
     ],
+    main = "gce_cluster_resolver_test.py",
 )
 
 tf_py_test(
     name = "tfconfig_cluster_resolver_py_test",
     size = "small",
     srcs = ["tfconfig_cluster_resolver_test.py"],
-    grpc_enabled = True,
-    main = "tfconfig_cluster_resolver_test.py",
-    deps = [
+    additional_deps = [
         ":tfconfig_cluster_resolver_py",
         "//tensorflow/python:client_testlib",
         "//tensorflow/python:framework_for_generated_wrappers",
@@ -146,31 +131,31 @@ tf_py_test(
         "//tensorflow/python:platform_test",
         "//tensorflow/python:training_server_lib",
     ],
+    grpc_enabled = True,
+    main = "tfconfig_cluster_resolver_test.py",
 )
 
 tf_py_test(
-    name = "sagemaker_cluster_resolver_py_test",
+    name = "tpu_cluster_resolver_py_test",
     size = "small",
-    srcs = ["sagemaker_cluster_resolver_test.py"],
-    grpc_enabled = True,
-    main = "sagemaker_cluster_resolver_test.py",
-    deps = [
-        ":sagemaker_cluster_resolver_py",
+    srcs = ["tpu_cluster_resolver_test.py"],
+    additional_deps = [
+        ":tpu_cluster_resolver_py",
         "//tensorflow/python:client_testlib",
         "//tensorflow/python:framework_for_generated_wrappers",
         "//tensorflow/python:framework_test_lib",
         "//tensorflow/python:platform_test",
         "//tensorflow/python:training_server_lib",
     ],
+    grpc_enabled = True,
+    main = "tpu_cluster_resolver_test.py",
 )
 
 tf_py_test(
     name = "slurm_cluster_resolver_py_test",
     size = "small",
     srcs = ["slurm_cluster_resolver_test.py"],
-    main = "slurm_cluster_resolver_test.py",
-    tags = [],
-    deps = [
+    additional_deps = [
         ":slurm_cluster_resolver_py",
         "//tensorflow/python:client_testlib",
         "//tensorflow/python:framework_for_generated_wrappers",
@@ -178,14 +163,15 @@ tf_py_test(
         "//tensorflow/python:platform_test",
         "//tensorflow/python:training_server_lib",
     ],
+    main = "slurm_cluster_resolver_test.py",
+    tags = [],
 )
 
 tf_py_test(
     name = "kubernetes_cluster_resolver_py_test",
     size = "small",
     srcs = ["kubernetes_cluster_resolver_test.py"],
-    main = "kubernetes_cluster_resolver_test.py",
-    deps = [
+    additional_deps = [
         ":kubernetes_cluster_resolver_py",
         "//tensorflow/python:client_testlib",
         "//tensorflow/python:framework_for_generated_wrappers",
@@ -193,22 +179,5 @@ tf_py_test(
         "//tensorflow/python:platform_test",
         "//tensorflow/python:training_server_lib",
     ],
+    main = "kubernetes_cluster_resolver_test.py",
 )
-
-# copybara:uncomment_begin(google-only)
-# tf_py_test(
-#     name = "brain_jobs_cluster_resolver_test",
-#     size = "small",
-#     srcs = ["brain_jobs_cluster_resolver_test.py"],
-#     grpc_enabled = True,
-#     main = "brain_jobs_cluster_resolver_test.py",
-#     deps = [
-#         ":brain_jobs_cluster_resolver_py",
-#         "//tensorflow/python:client_testlib",
-#         "//tensorflow/python:framework_for_generated_wrappers",
-#         "//tensorflow/python:framework_test_lib",
-#         "//tensorflow/python:platform_test",
-#         "//tensorflow/python:training_server_lib",
-#     ],
-# )
-# copybara:uncomment_end

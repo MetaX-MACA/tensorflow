@@ -1,3 +1,5 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
+
 # Copyright 2015 The TensorFlow Authors. All Rights Reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -14,60 +16,53 @@
 # ==============================================================================
 """Tests for tensorflow.ops.test_util."""
 
+from __future__ import absolute_import
+from __future__ import division
+from __future__ import print_function
+
 import collections
 import copy
+import os
 import random
-import sys
 import threading
-import time
-import unittest
 import weakref
 
 from absl.testing import parameterized
 import numpy as np
 
 from google.protobuf import text_format
+
 from tensorflow.core.framework import graph_pb2
 from tensorflow.core.protobuf import meta_graph_pb2
-from tensorflow.python import pywrap_sanitizers
-from tensorflow.python.compat import compat
 from tensorflow.python.eager import context
-from tensorflow.python.eager import def_function
-from tensorflow.python.framework import combinations
-from tensorflow.python.framework import config
 from tensorflow.python.framework import constant_op
 from tensorflow.python.framework import dtypes
 from tensorflow.python.framework import errors
-from tensorflow.python.framework import indexed_slices
 from tensorflow.python.framework import ops
-from tensorflow.python.framework import random_seed
-from tensorflow.python.framework import test_ops
+from tensorflow.python.framework import test_ops  # pylint: disable=unused-import
 from tensorflow.python.framework import test_util
-from tensorflow.python.ops import array_ops
-from tensorflow.python.ops import control_flow_assert
-from tensorflow.python.ops import lookup_ops
+from tensorflow.python.ops import control_flow_ops
 from tensorflow.python.ops import math_ops
 from tensorflow.python.ops import random_ops
 from tensorflow.python.ops import resource_variable_ops
 from tensorflow.python.ops import variable_scope
 from tensorflow.python.ops import variables
-from tensorflow.python.ops.ragged import ragged_tensor
 from tensorflow.python.platform import googletest
-from tensorflow.python.util.protobuf import compare_test_pb2
 
 
 class TestUtilTest(test_util.TensorFlowTestCase, parameterized.TestCase):
 
+  @test_util.run_deprecated_v1
   def test_assert_ops_in_graph(self):
-    with ops.Graph().as_default():
+    with self.test_session():
       constant_op.constant(["hello", "taffy"], name="hello")
       test_util.assert_ops_in_graph({"hello": "Const"}, ops.get_default_graph())
 
-      self.assertRaises(ValueError, test_util.assert_ops_in_graph,
-                        {"bye": "Const"}, ops.get_default_graph())
+    self.assertRaises(ValueError, test_util.assert_ops_in_graph,
+                      {"bye": "Const"}, ops.get_default_graph())
 
-      self.assertRaises(ValueError, test_util.assert_ops_in_graph,
-                        {"hello": "Variable"}, ops.get_default_graph())
+    self.assertRaises(ValueError, test_util.assert_ops_in_graph,
+                      {"hello": "Variable"}, ops.get_default_graph())
 
   @test_util.run_deprecated_v1
   def test_session_functions(self):
@@ -109,30 +104,9 @@ class TestUtilTest(test_util.TensorFlowTestCase, parameterized.TestCase):
     # assert_equal_graph_def doesn't care about order
     test_util.assert_equal_graph_def(def_57, def_75)
     # Compare two unequal graphs
-    with self.assertRaisesRegex(AssertionError,
-                                r"^Found unexpected node '{{node seven}}"):
+    with self.assertRaisesRegexp(AssertionError,
+                                 r"^Found unexpected node '{{node seven}}"):
       test_util.assert_equal_graph_def(def_57, def_empty)
-
-  def test_assert_equal_graph_def_hash_table(self):
-    def get_graph_def():
-      with ops.Graph().as_default() as g:
-        x = constant_op.constant([2, 9], name="x")
-        keys = constant_op.constant([1, 2], name="keys")
-        values = constant_op.constant([3, 4], name="values")
-        default = constant_op.constant(-1, name="default")
-        table = lookup_ops.StaticHashTable(
-            lookup_ops.KeyValueTensorInitializer(keys, values), default)
-        _ = table.lookup(x)
-      return g.as_graph_def()
-    def_1 = get_graph_def()
-    def_2 = get_graph_def()
-    # The unique shared_name of each table makes the graph unequal.
-    with self.assertRaisesRegex(AssertionError, "hash_table_"):
-      test_util.assert_equal_graph_def(def_1, def_2,
-                                       hash_table_shared_name=False)
-    # That can be ignored. (NOTE: modifies GraphDefs in-place.)
-    test_util.assert_equal_graph_def(def_1, def_2,
-                                     hash_table_shared_name=True)
 
   def testIsGoogleCudaEnabled(self):
     # The test doesn't assert anything. It ensures the py wrapper
@@ -150,28 +124,12 @@ class TestUtilTest(test_util.TensorFlowTestCase, parameterized.TestCase):
     else:
       print("MKL is disabled")
 
-  @test_util.disable_asan("Skip test if ASAN is enabled.")
-  def testDisableAsan(self):
-    self.assertFalse(pywrap_sanitizers.is_asan_enabled())
-
-  @test_util.disable_msan("Skip test if MSAN is enabled.")
-  def testDisableMsan(self):
-    self.assertFalse(pywrap_sanitizers.is_msan_enabled())
-
-  @test_util.disable_tsan("Skip test if TSAN is enabled.")
-  def testDisableTsan(self):
-    self.assertFalse(pywrap_sanitizers.is_tsan_enabled())
-
-  @test_util.disable_ubsan("Skip test if UBSAN is enabled.")
-  def testDisableUbsan(self):
-    self.assertFalse(pywrap_sanitizers.is_ubsan_enabled())
-
   @test_util.run_in_graph_and_eager_modes
   def testAssertProtoEqualsStr(self):
 
     graph_str = "node { name: 'w1' op: 'params' }"
     graph_def = graph_pb2.GraphDef()
-    text_format.Parse(graph_str, graph_def)
+    text_format.Merge(graph_str, graph_def)
 
     # test string based comparison
     self.assertProtoEquals(graph_str, graph_def)
@@ -204,100 +162,9 @@ class TestUtilTest(test_util.TensorFlowTestCase, parameterized.TestCase):
 
     # Check if the assertion failure message contains the content of
     # the inner proto.
-    with self.assertRaisesRegex(AssertionError, r'meta_graph_version: "inner"'):
+    with self.assertRaisesRegexp(AssertionError,
+                                 r'meta_graph_version: "inner"'):
       self.assertProtoEquals("", meta_graph_def_outer)
-
-  def test_float_relative_tolerance(self):
-    pb1 = compare_test_pb2.Floats(float_=65061.0420, double_=164107.8938)
-    pb2 = compare_test_pb2.Floats(float_=65061.0322, double_=164107.9087)
-    self.assertRaises(
-        AssertionError,
-        self.assertProtoEquals,
-        pb1,
-        pb2,
-        relative_tolerance=1e-7,
-    )
-
-  def test_float_relative_tolerance_nan(self):
-    pb1 = compare_test_pb2.Floats(float_=float("nan"))
-    pb2 = compare_test_pb2.Floats(float_=float("nan"))
-    self.assertProtoEquals(pb1, pb2, relative_tolerance=1e-7)
-    pb2 = compare_test_pb2.Floats(float_=2)
-    self.assertRaises(
-        AssertionError,
-        self.assertProtoEquals,
-        pb1,
-        pb2,
-        relative_tolerance=1e-7,
-    )
-
-  def test_float_relative_tolerance_inf(self):
-    pb1 = compare_test_pb2.Floats(float_=float("inf"))
-    pb2 = compare_test_pb2.Floats(float_=float("inf"))
-    self.assertProtoEquals(pb1, pb2, relative_tolerance=1e-5)
-    pb1 = compare_test_pb2.Floats(float_=1)
-    self.assertRaises(
-        AssertionError,
-        self.assertProtoEquals,
-        pb1,
-        pb2,
-        relative_tolerance=1e-7,
-    )
-
-  def test_float_relative_tolerance_denormal(self):
-    pb1 = compare_test_pb2.Floats(
-        float_=sys.float_info.min * sys.float_info.epsilon
-    )
-    pb2 = compare_test_pb2.Floats(
-        float_=sys.float_info.min * sys.float_info.epsilon
-    )
-    self.assertProtoEquals(pb1, pb2, relative_tolerance=1e-5)
-
-  def test_repeated_float_relative_tolerance(self):
-    pb1 = compare_test_pb2.RepeatedFloats(
-        float_=(x for x in [1.0, 2.0, 65061.042])
-    )
-    pb2 = compare_test_pb2.RepeatedFloats(
-        float_=(x for x in [1.0, 2.0, 65061.0322])
-    )
-    self.assertRaises(
-        AssertionError,
-        self.assertProtoEquals,
-        pb1,
-        pb2,
-        relative_tolerance=1e-7,
-    )
-    self.assertProtoEquals(pb1, pb2, relative_tolerance=1e-5)
-
-  def test_nested_float_relative_tolerance(self):
-    pb1 = compare_test_pb2.NestedFloats()
-    pb2 = compare_test_pb2.NestedFloats()
-    pb1.floats.float_ = 65061.0420
-    pb2.floats.float_ = 65061.0322
-    self.assertRaises(
-        AssertionError,
-        self.assertProtoEquals,
-        pb1,
-        pb2,
-        relative_tolerance=1e-7,
-    )
-    self.assertProtoEquals(pb1, pb2, relative_tolerance=1e-5)
-
-  def test_map_float_relative_tolerance(self):
-    pb1 = compare_test_pb2.MapFloats()
-    pb2 = compare_test_pb2.MapFloats()
-    pb1.int_to_floats[1].float_ = 65061.0420
-    pb2.int_to_floats[1].float_ = 65061.0322
-    pb1.int_to_floats[1].double_ = 164107.8938
-    pb2.int_to_floats[1].double_ = 164107.9087
-    self.assertRaises(
-        AssertionError,
-        self.assertProtoEquals,
-        pb1,
-        pb2,
-        relative_tolerance=1e-7,
-    )
-    self.assertProtoEquals(pb1, pb2, relative_tolerance=1e-5)
 
   @test_util.run_in_graph_and_eager_modes
   def testNDArrayNear(self):
@@ -370,12 +237,9 @@ class TestUtilTest(test_util.TensorFlowTestCase, parameterized.TestCase):
       with ops.Graph().as_default():
         node_def = ops._NodeDef("IntOutput", "name")
         node_def_orig = ops._NodeDef("IntOutput", "orig")
-        op_orig = ops.Operation.from_node_def(
-            node_def_orig, ops.get_default_graph()
-        )
-        op = ops.Operation.from_node_def(
-            node_def, ops.get_default_graph(), original_op=op_orig
-        )
+        op_orig = ops.Operation(node_def_orig, ops.get_default_graph())
+        op = ops.Operation(node_def, ops.get_default_graph(),
+                           original_op=op_orig)
         raise errors.UnauthenticatedError(node_def, op, "true_err")
 
   @test_util.run_in_graph_and_eager_modes
@@ -387,18 +251,11 @@ class TestUtilTest(test_util.TensorFlowTestCase, parameterized.TestCase):
     self._WeMustGoDeeper("name")
     self._WeMustGoDeeper("orig")
 
-  @parameterized.named_parameters(
-      dict(testcase_name="tensors", ragged_tensors=False),
-      dict(testcase_name="ragged_tensors", ragged_tensors=True))
   @test_util.run_in_graph_and_eager_modes
-  def testAllCloseTensors(self, ragged_tensors: bool):
+  def testAllCloseTensors(self):
     a_raw_data = [[1, 2, 3], [4, 5, 6], [7, 8, 9]]
     a = constant_op.constant(a_raw_data)
     b = math_ops.add(1, constant_op.constant([[0, 1, 2], [3, 4, 5], [6, 7, 8]]))
-    if ragged_tensors:
-      a = ragged_tensor.RaggedTensor.from_tensor(a)
-      b = ragged_tensor.RaggedTensor.from_tensor(b)
-
     self.assertAllClose(a, b)
     self.assertAllClose(a, a_raw_data)
 
@@ -413,19 +270,19 @@ class TestUtilTest(test_util.TensorFlowTestCase, parameterized.TestCase):
   @test_util.run_in_graph_and_eager_modes
   def testAllCloseScalars(self):
     self.assertAllClose(7, 7 + 1e-8)
-    with self.assertRaisesRegex(AssertionError, r"Not equal to tolerance"):
+    with self.assertRaisesRegexp(AssertionError, r"Not equal to tolerance"):
       self.assertAllClose(7, 7 + 1e-5)
 
   @test_util.run_in_graph_and_eager_modes
   def testAllCloseList(self):
-    with self.assertRaisesRegex(AssertionError, r"not close dif"):
+    with self.assertRaisesRegexp(AssertionError, r"not close dif"):
       self.assertAllClose([0], [1])
 
   @test_util.run_in_graph_and_eager_modes
   def testAllCloseDictToNonDict(self):
-    with self.assertRaisesRegex(ValueError, r"Can't compare dict to non-dict"):
+    with self.assertRaisesRegexp(ValueError, r"Can't compare dict to non-dict"):
       self.assertAllClose(1, {"a": 1})
-    with self.assertRaisesRegex(ValueError, r"Can't compare dict to non-dict"):
+    with self.assertRaisesRegexp(ValueError, r"Can't compare dict to non-dict"):
       self.assertAllClose({"a": 1}, 1)
 
   @test_util.run_in_graph_and_eager_modes
@@ -456,17 +313,17 @@ class TestUtilTest(test_util.TensorFlowTestCase, parameterized.TestCase):
     for k in expected:
       actual = dict(expected)
       del actual[k]
-      with self.assertRaisesRegex(AssertionError, r"mismatched keys"):
+      with self.assertRaisesRegexp(AssertionError, r"mismatched keys"):
         self.assertAllClose(expected, actual)
 
     # With each item changed.
-    with self.assertRaisesRegex(AssertionError, r"Not equal to tolerance"):
+    with self.assertRaisesRegexp(AssertionError, r"Not equal to tolerance"):
       self.assertAllClose(expected, {"a": a + 1e-5, "b": b, "c": c})
-    with self.assertRaisesRegex(AssertionError, r"Shape mismatch"):
+    with self.assertRaisesRegexp(AssertionError, r"Shape mismatch"):
       self.assertAllClose(expected, {"a": a, "b": b + (4.,), "c": c})
     c_copy = np.array(c)
     c_copy[1, 1, 1] += 1e-5
-    with self.assertRaisesRegex(AssertionError, r"Not equal to tolerance"):
+    with self.assertRaisesRegexp(AssertionError, r"Not equal to tolerance"):
       self.assertAllClose(expected, {"a": a, "b": b, "c": c_copy})
 
   @test_util.run_in_graph_and_eager_modes
@@ -492,21 +349,9 @@ class TestUtilTest(test_util.TensorFlowTestCase, parameterized.TestCase):
 
     # Test mismatched values
     b["y"][1][0]["nested"]["n"] = 4.2
-    with self.assertRaisesRegex(AssertionError,
-                                r"\[y\]\[1\]\[0\]\[nested\]\[n\]"):
+    with self.assertRaisesRegexp(AssertionError,
+                                 r"\[y\]\[1\]\[0\]\[nested\]\[n\]"):
       self.assertAllClose(a, b)
-
-  @test_util.run_in_graph_and_eager_modes
-  def testAssertDictEqual(self):
-    a = 7
-    b = (2., 3.)
-    c = np.ones((3, 2, 4)) * 7.
-    d = "testing123"
-    expected = {"a": a, "b": b, "c": c, "d": d}
-    actual = {"a": a, "b": b, "c": constant_op.constant(c), "d": d}
-
-    self.assertDictEqual(expected, expected)
-    self.assertDictEqual(expected, actual)
 
   @test_util.run_in_graph_and_eager_modes
   def testArrayNear(self):
@@ -530,7 +375,7 @@ class TestUtilTest(test_util.TensorFlowTestCase, parameterized.TestCase):
         # seems sensible
         x = constant_op.constant(True)
         y = [15]
-        control_flow_assert.Assert(x, y).run()
+        control_flow_ops.Assert(x, y).run()
 
   @test_util.run_in_graph_and_eager_modes
   def testAssertAllCloseAccordingToType(self):
@@ -616,31 +461,11 @@ class TestUtilTest(test_util.TensorFlowTestCase, parameterized.TestCase):
     k = math_ops.add(i, j, name="k")
 
     self.evaluate(variables.global_variables_initializer())
-    self.assertAllEqual([100] * 3, i)
     self.assertAllEqual([120] * 3, k)
     self.assertAllEqual([20] * 3, j)
 
-    with self.assertRaisesRegex(AssertionError, r"not equal lhs"):
+    with self.assertRaisesRegexp(AssertionError, r"not equal lhs"):
       self.assertAllEqual([0] * 3, k)
-
-  @test_util.run_in_graph_and_eager_modes
-  def testAssertNotAllEqual(self):
-    i = variables.Variable([100], dtype=dtypes.int32, name="i")
-    j = constant_op.constant([20], dtype=dtypes.int32, name="j")
-    k = math_ops.add(i, j, name="k")
-
-    self.evaluate(variables.global_variables_initializer())
-    self.assertNotAllEqual([100] * 3, i)
-    self.assertNotAllEqual([120] * 3, k)
-    self.assertNotAllEqual([20] * 3, j)
-
-    with self.assertRaisesRegex(
-        AssertionError, r"two values are equal at all elements. $"):
-      self.assertNotAllEqual([120], k)
-
-    with self.assertRaisesRegex(
-        AssertionError, r"two values are equal at all elements.*extra message"):
-      self.assertNotAllEqual([120], k, msg="extra message")
 
   @test_util.run_in_graph_and_eager_modes
   def testAssertNotAllClose(self):
@@ -731,6 +556,7 @@ class TestUtilTest(test_util.TensorFlowTestCase, parameterized.TestCase):
     with self.assertRaises(AssertionError):
       self.assertAllLessEqual(x, 95.0)
 
+  @test_util.run_deprecated_v1
   def testAssertAllInRangeWithNonNumericValuesFails(self):
     s1 = constant_op.constant("Hello, ", name="s1")
     c = constant_op.constant([1 + 2j, -3 + 5j], name="c")
@@ -755,19 +581,6 @@ class TestUtilTest(test_util.TensorFlowTestCase, parameterized.TestCase):
     with self.assertRaises(AssertionError):
       self.assertAllInRange(
           x, 10, 15, open_lower_bound=True, open_upper_bound=True)
-
-  @test_util.run_in_graph_and_eager_modes
-  def testAssertAllInRangeScalar(self):
-    x = constant_op.constant(10.0, name="x")
-    nan = constant_op.constant(np.nan, name="nan")
-    self.assertAllInRange(x, 5, 15)
-    with self.assertRaises(AssertionError):
-      self.assertAllInRange(nan, 5, 15)
-
-    with self.assertRaises(AssertionError):
-      self.assertAllInRange(x, 10, 15, open_lower_bound=True)
-    with self.assertRaises(AssertionError):
-      self.assertAllInRange(x, 1, 2)
 
   @test_util.run_in_graph_and_eager_modes
   def testAssertAllInRangeErrorMessageEllipses(self):
@@ -807,88 +620,25 @@ class TestUtilTest(test_util.TensorFlowTestCase, parameterized.TestCase):
     with self.assertRaises(AssertionError):
       self.assertAllInSet(x, (42,))
 
-  @test_util.run_in_graph_and_eager_modes
-  def testAssertShapeEqualSameInputTypes(self):
-    # Test with arrays
-    array_a = np.random.rand(3, 1)
-    array_b = np.random.rand(3, 1)
-    array_c = np.random.rand(4, 2)
-
-    self.assertShapeEqual(array_a, array_b)
-    with self.assertRaises(AssertionError):
-      self.assertShapeEqual(array_a, array_c)
-
-    # Test with tensors
-    tensor_x = random_ops.random_uniform((5, 2, 1))
-    tensor_y = random_ops.random_uniform((5, 2, 1))
-    tensor_z = random_ops.random_uniform((2, 4))
-
-    self.assertShapeEqual(tensor_x, tensor_y)
-    with self.assertRaises(AssertionError):
-      self.assertShapeEqual(tensor_x, tensor_z)
-
-  @test_util.run_in_graph_and_eager_modes
-  def testAssertShapeEqualMixedInputTypes(self):
-
-    # Test mixed multi-dimensional inputs
-    array_input = np.random.rand(4, 3, 2)
-    tensor_input = random_ops.random_uniform((4, 3, 2))
-    tensor_input_2 = random_ops.random_uniform((10, 5))
-
-    self.assertShapeEqual(array_input, tensor_input)
-    self.assertShapeEqual(tensor_input, array_input)
-    with self.assertRaises(AssertionError):
-      self.assertShapeEqual(array_input, tensor_input_2)
-
-    # Test with scalar inputs
-    array_input = np.random.rand(1)
-    tensor_input = random_ops.random_uniform((1,))
-    tensor_input_2 = random_ops.random_uniform((3, 1))
-
-    self.assertShapeEqual(array_input, tensor_input)
-    self.assertShapeEqual(tensor_input, array_input)
-    with self.assertRaises(AssertionError):
-      self.assertShapeEqual(array_input, tensor_input_2)
-
-  def testAssertShapeEqualDynamicShapes(self):
-
-    array_a = np.random.rand(4)
-    values = [1, 1, 2, 3, 4, 4]
-
-    # Dynamic shape should be resolved in eager execution.
-    with context.eager_mode():
-      tensor_b = array_ops.unique(values)[0]
-      self.assertShapeEqual(array_a, tensor_b)
-
-    # Shape comparison should fail when a graph is traced but not evaluated.
-    with context.graph_mode():
-      tensor_c = array_ops.unique(values)[0]
-      with self.assertRaises(AssertionError):
-        self.assertShapeEqual(array_a, tensor_c)
-
+  @test_util.run_deprecated_v1
   def testRandomSeed(self):
-    # Call setUp again for WithCApi case (since it makes a new default graph
+    # Call setUp again for WithCApi case (since it makes a new defeault graph
     # after setup).
     # TODO(skyewm): remove this when C API is permanently enabled.
-    with context.eager_mode():
-      self.setUp()
-      a = random.randint(1, 1000)
-      a_np_rand = np.random.rand(1)
-      a_rand = random_ops.random_normal([1])
-      # ensure that randomness in multiple testCases is deterministic.
-      self.setUp()
-      b = random.randint(1, 1000)
-      b_np_rand = np.random.rand(1)
-      b_rand = random_ops.random_normal([1])
-      self.assertEqual(a, b)
-      self.assertEqual(a_np_rand, b_np_rand)
-      self.assertAllEqual(a_rand, b_rand)
-
-  def testIndexedSlices(self):
-    with context.eager_mode():
-      self.evaluate(
-          indexed_slices.IndexedSlices(
-              constant_op.constant(1.0), constant_op.constant(0.0)))
+    self.setUp()
+    a = random.randint(1, 1000)
+    a_np_rand = np.random.rand(1)
+    with self.test_session():
+      a_rand = random_ops.random_normal([1]).eval()
+    # ensure that randomness in multiple testCases is deterministic.
+    self.setUp()
+    b = random.randint(1, 1000)
+    b_np_rand = np.random.rand(1)
+    with self.test_session():
+      b_rand = random_ops.random_normal([1]).eval()
+    self.assertEqual(a, b)
+    self.assertEqual(a_np_rand, b_np_rand)
+    self.assertEqual(a_rand, b_rand)
 
   @test_util.run_in_graph_and_eager_modes
   def test_callable_evaluate(self):
@@ -919,7 +669,7 @@ class TestUtilTest(test_util.TensorFlowTestCase, parameterized.TestCase):
 
     f = test_util.run_in_graph_and_eager_modes(inc)
     f(self, with_brackets=False)
-    f = test_util.run_in_graph_and_eager_modes()(inc)  # pylint: disable=assignment-from-no-return
+    f = test_util.run_in_graph_and_eager_modes()(inc)
     f(self, with_brackets=True)
 
     self.assertEqual(len(l), 4)
@@ -939,8 +689,7 @@ class TestUtilTest(test_util.TensorFlowTestCase, parameterized.TestCase):
 
   def test_run_in_eager_and_graph_modes_test_class(self):
     msg = "`run_in_graph_and_eager_modes` only supports test methods.*"
-    with self.assertRaisesRegex(ValueError, msg):
-
+    with self.assertRaisesRegexp(ValueError, msg):
       @test_util.run_in_graph_and_eager_modes()
       class Foo(object):
         pass
@@ -964,6 +713,7 @@ class TestUtilTest(test_util.TensorFlowTestCase, parameterized.TestCase):
     test_util.run_in_graph_and_eager_modes(_test)(self)
     self.assertEqual(modes, ["graph"])
 
+  @test_util.run_deprecated_v1
   def test_run_in_graph_and_eager_modes_setup_in_same_mode(self):
     modes = []
     mode_name = lambda: "eager" if context.executing_eagerly() else "graph"
@@ -984,7 +734,7 @@ class TestUtilTest(test_util.TensorFlowTestCase, parameterized.TestCase):
     e.setUp()
     e.testBody()
 
-    self.assertEqual(modes[1:2], ["run_graph"])
+    self.assertEqual(modes[0:2], ["setup_graph", "run_graph"])
     self.assertEqual(modes[2:], ["setup_eager", "run_eager"])
 
   @parameterized.named_parameters(dict(testcase_name="argument",
@@ -993,17 +743,12 @@ class TestUtilTest(test_util.TensorFlowTestCase, parameterized.TestCase):
   def test_run_in_graph_and_eager_works_with_parameterized_keyword(self, arg):
     self.assertEqual(arg, True)
 
-  @combinations.generate(combinations.combine(arg=True))
-  @test_util.run_in_graph_and_eager_modes
-  def test_run_in_graph_and_eager_works_with_combinations(self, arg):
-    self.assertEqual(arg, True)
-
   def test_build_as_function_and_v1_graph(self):
 
-    class GraphModeAndFunctionTest(parameterized.TestCase):
+    class GraphModeAndFuncionTest(parameterized.TestCase):
 
       def __init__(inner_self):  # pylint: disable=no-self-argument
-        super(GraphModeAndFunctionTest, inner_self).__init__()
+        super(GraphModeAndFuncionTest, inner_self).__init__()
         inner_self.graph_mode_tested = False
         inner_self.inside_function_tested = False
 
@@ -1012,102 +757,19 @@ class TestUtilTest(test_util.TensorFlowTestCase, parameterized.TestCase):
 
       @test_util.build_as_function_and_v1_graph
       def test_modes(inner_self):  # pylint: disable=no-self-argument
-        if ops.inside_function():
+        is_building_function = ops.get_default_graph().building_function
+        if is_building_function:
           self.assertFalse(inner_self.inside_function_tested)
           inner_self.inside_function_tested = True
         else:
           self.assertFalse(inner_self.graph_mode_tested)
           inner_self.graph_mode_tested = True
 
-    test_object = GraphModeAndFunctionTest()
+    test_object = GraphModeAndFuncionTest()
     test_object.test_modes_v1_graph()
     test_object.test_modes_function()
     self.assertTrue(test_object.graph_mode_tested)
     self.assertTrue(test_object.inside_function_tested)
-
-  @test_util.run_in_graph_and_eager_modes
-  def test_consistent_random_seed_in_assert_all_equal(self):
-    random_seed.set_seed(1066)
-    index = random_ops.random_shuffle([0, 1, 2, 3, 4], seed=2021)
-    # This failed when `a` and `b` were evaluated in separate sessions.
-    self.assertAllEqual(index, index)
-
-  def test_with_forward_compatibility_horizons(self):
-
-    tested_codepaths = set()
-    def some_function_with_forward_compat_behavior():
-      if compat.forward_compatible(2050, 1, 1):
-        tested_codepaths.add("future")
-      else:
-        tested_codepaths.add("present")
-
-    @test_util.with_forward_compatibility_horizons(None, [2051, 1, 1])
-    def some_test(self):
-      del self  # unused
-      some_function_with_forward_compat_behavior()
-
-    some_test(None)
-    self.assertEqual(tested_codepaths, set(["present", "future"]))
-
-
-class SkipTestTest(test_util.TensorFlowTestCase):
-
-  def _verify_test_in_set_up_or_tear_down(self):
-    with self.assertRaises(unittest.SkipTest):
-      with test_util.skip_if_error(self, ValueError,
-                                   ["foo bar", "test message"]):
-        raise ValueError("test message")
-    try:
-      with self.assertRaisesRegex(ValueError, "foo bar"):
-        with test_util.skip_if_error(self, ValueError, "test message"):
-          raise ValueError("foo bar")
-    except unittest.SkipTest:
-      raise RuntimeError("Test is not supposed to skip.")
-
-  def setUp(self):
-    super(SkipTestTest, self).setUp()
-    self._verify_test_in_set_up_or_tear_down()
-
-  def tearDown(self):
-    super(SkipTestTest, self).tearDown()
-    self._verify_test_in_set_up_or_tear_down()
-
-  def test_skip_if_error_should_skip(self):
-    with self.assertRaises(unittest.SkipTest):
-      with test_util.skip_if_error(self, ValueError, "test message"):
-        raise ValueError("test message")
-
-  def test_skip_if_error_should_skip_with_list(self):
-    with self.assertRaises(unittest.SkipTest):
-      with test_util.skip_if_error(self, ValueError,
-                                   ["foo bar", "test message"]):
-        raise ValueError("test message")
-
-  def test_skip_if_error_should_skip_without_expected_message(self):
-    with self.assertRaises(unittest.SkipTest):
-      with test_util.skip_if_error(self, ValueError):
-        raise ValueError("test message")
-
-  def test_skip_if_error_should_skip_without_error_message(self):
-    with self.assertRaises(unittest.SkipTest):
-      with test_util.skip_if_error(self, ValueError):
-        raise ValueError()
-
-  def test_skip_if_error_should_raise_message_mismatch(self):
-    try:
-      with self.assertRaisesRegex(ValueError, "foo bar"):
-        with test_util.skip_if_error(self, ValueError, "test message"):
-          raise ValueError("foo bar")
-    except unittest.SkipTest:
-      raise RuntimeError("Test is not supposed to skip.")
-
-  def test_skip_if_error_should_raise_no_message(self):
-    try:
-      with self.assertRaisesRegex(ValueError, ""):
-        with test_util.skip_if_error(self, ValueError, "test message"):
-          raise ValueError()
-    except unittest.SkipTest:
-      raise RuntimeError("Test is not supposed to skip.")
 
 
 # Its own test case to reproduce variable sharing issues which only pop up when
@@ -1165,20 +827,19 @@ class GarbageCollectionTest(test_util.TensorFlowTestCase):
       def test_has_no_leak(self):
         constant_op.constant([3.], name="no-leak")
 
-    with self.assertRaisesRegex(AssertionError, "Tensors not deallocated"):
+    with self.assertRaisesRegexp(AssertionError, "Tensors not deallocated"):
       LeakedTensorTest().test_has_leak()
 
     LeakedTensorTest().test_has_no_leak()
 
   def test_no_new_objects_decorator(self):
 
-    class LeakedObjectTest(unittest.TestCase):
+    class LeakedObjectTest(object):
 
-      def __init__(self, *args, **kwargs):
-        super(LeakedObjectTest, self).__init__(*args, **kwargs)
-        self.accumulation = []
+      def __init__(inner_self):  # pylint: disable=no-self-argument
+        inner_self.assertEqual = self.assertEqual  # pylint: disable=invalid-name
+        inner_self.accumulation = []
 
-      @unittest.expectedFailure
       @test_util.assert_no_new_pyobjects_executing_eagerly
       def test_has_leak(self):
         self.accumulation.append([1.])
@@ -1187,85 +848,74 @@ class GarbageCollectionTest(test_util.TensorFlowTestCase):
       def test_has_no_leak(self):
         self.not_accumulating = [1.]
 
-    self.assertTrue(LeakedObjectTest("test_has_leak").run().wasSuccessful())
-    self.assertTrue(LeakedObjectTest("test_has_no_leak").run().wasSuccessful())
+    with self.assertRaises(AssertionError):
+      LeakedObjectTest().test_has_leak()
+
+    LeakedObjectTest().test_has_no_leak()
 
 
-class RunFunctionsEagerlyInV2Test(test_util.TensorFlowTestCase,
-                                  parameterized.TestCase):
-  @parameterized.named_parameters(
-      [("_RunEagerly", True), ("_RunGraph", False)])
-  def test_run_functions_eagerly(self, run_eagerly):  # pylint: disable=g-wrong-blank-lines
-    results = []
 
-    @def_function.function
-    def add_two(x):
-      for _ in range(5):
-        x += 2
-        results.append(x)
-      return x
+class DeterministicCudnnEnvTest(test_util.TensorFlowTestCase,
+                                parameterized.TestCase):
+  """Tests restoration of TF_CUDNN_DETERMINISTIC by the decorator."""
 
-    with test_util.run_functions_eagerly(run_eagerly):
-      add_two(constant_op.constant(2.))
-      if context.executing_eagerly():
-        if run_eagerly:
-          self.assertTrue(isinstance(t, ops.EagerTensor) for t in results)
-        else:
-          self.assertTrue(isinstance(t, ops.Tensor) for t in results)
+  def setUp(self):
+    super(DeterministicCudnnEnvTest, self).setUp()
+    key = "TF_CUDNN_DETERMINISTIC"
+    original = os.environ.get(key)
+
+    def restore_environment():
+      if original is None:
+        os.environ.pop(key, None)
       else:
-        self.assertTrue(isinstance(t, ops.Tensor) for t in results)
+        os.environ[key] = original
 
+    self.addCleanup(restore_environment)
 
-class SyncDevicesTest(test_util.TensorFlowTestCase):
+  @parameterized.named_parameters(
+      ("unset_normal", None, False, False),
+      ("set_normal", "false", False, False),
+      ("empty_normal", "", False, False),
+      ("unset_exception", None, True, False),
+      ("set_exception", "false", True, False),
+      ("nested_normal", None, False, True),
+      ("nested_exception", None, True, True),
+      ("nested_set_exception", "false", True, True))
+  def test_restores_environment(self, initial, should_raise, nested):
+    key = "TF_CUDNN_DETERMINISTIC"
 
-  def tearDown(self):
-    super().tearDown()
-    config.set_synchronous_execution(True)
+    if initial is None:
+      os.environ.pop(key, None)
+    else:
+      os.environ[key] = initial
 
-  def test_sync_device_cpu(self):
-    with context.eager_mode(), ops.device("/CPU:0"):
-      config.set_synchronous_execution(False)
-      start = time.time()
-      test_ops.sleep_op(sleep_seconds=1)
-      self.assertLess(time.time() - start, 1.0)
-      test_util.sync_devices()
-      self.assertGreater(time.time() - start, 1.0)
+    @test_util.use_deterministic_cudnn
+    def inner(_):
+      self.assertEqual(os.environ.get(key), "true")
+      if should_raise:
+        raise RuntimeError("expected exception")
+      return 123
 
-      config.set_synchronous_execution(True)
-      start = time.time()
-      test_ops.sleep_op(sleep_seconds=1)
-      self.assertGreaterEqual(time.time() - start, 1.0)
-      start = time.time()
-      test_util.sync_devices()
-      self.assertLess(time.time() - start, 1.0)
+    if nested:
+      @test_util.use_deterministic_cudnn
+      def outer(_):
+        try:
+          return inner(self)
+        finally:
+          self.assertEqual(os.environ.get(key), "true")
 
-  def test_sync_device_gpu(self):
-    if not test_util.is_gpu_available(min_cuda_compute_capability=(7, 0)):
-      # sleep_op requires compute capability 7.0
-      self.skipTest("Requires GPU with compute capability 7.0")
+      wrapped = outer
+    else:
+      wrapped = inner
 
-    with context.eager_mode(), ops.device("/GPU:0"):
-      config.set_synchronous_execution(False)
-      start = time.time()
-      test_ops.sleep_op(sleep_seconds=1)
-      self.assertLess(time.time() - start, 1.0)
-      test_util.sync_devices()
-      self.assertGreater(time.time() - start, 1.0)
+    if should_raise:
+      with self.assertRaisesRegex(RuntimeError, "expected exception"):
+        wrapped(self)
+    else:
+      self.assertEqual(wrapped(self), 123)
 
-      config.set_synchronous_execution(True)
-      start = time.time()
-      test_ops.sleep_op(sleep_seconds=1)
-      self.assertLess(time.time() - start, 1.0)
-      start = time.time()
-      test_util.sync_devices()
-      self.assertGreaterEqual(time.time() - start, 1.0)
-
-  def test_sync_devices_graph_mode_error(self):
-    with context.graph_mode():
-      with self.assertRaisesRegex(
-          RuntimeError, r"sync_devices\(\) must only be called in Eager mode"
-      ):
-        test_util.sync_devices()
+    self.assertEqual(os.environ.get(key), initial)
+    self.assertEqual(key in os.environ, initial is not None)
 
 
 if __name__ == "__main__":

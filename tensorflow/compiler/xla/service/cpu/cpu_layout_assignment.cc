@@ -21,22 +21,22 @@ limitations under the License.
 #include "tensorflow/compiler/xla/map_util.h"
 #include "tensorflow/compiler/xla/service/cpu/dot_op_emitter.h"
 #include "tensorflow/compiler/xla/service/cpu/ir_emission_utils.h"
-#include "tensorflow/tsl/platform/errors.h"
+#include "tensorflow/core/lib/core/errors.h"
 
 namespace xla {
 namespace cpu {
 
 // We want to change the layout of constant arrays to be column major when all
 // of their users are dot operations that can be made faster with the flipped
-// layout.  To avoid going quadratic over the # of instructions, we cache this
+// layout.  To avoid going quadriatic over the # of instructions, we cache this
 // property in should_make_rhs_col_major -- it maps a constant to true if all of
 // the users of said constant are dot operations that can be sped up.  This
 // cache is populated lazily as we encounter dot operations traversing the
 // instruction stream.
 
 namespace {
-using std::nullopt;
-using std::optional;
+using absl::nullopt;
+using absl::optional;
 
 using ShouldMakeOperandColMajorCache =
     absl::flat_hash_map<const HloInstruction*, bool>;
@@ -44,8 +44,7 @@ using ShouldMakeOperandColMajorCache =
 
 static bool ShouldMakeAllUsersColMajor(const HloInstruction* instruction) {
   for (auto* user : instruction->users()) {
-    optional<int64_t> operand_idx =
-        ProfitableToMakeDotOperandColumnMajor(*user);
+    optional<int64> operand_idx = ProfitableToMakeDotOperandColumnMajor(*user);
     if (!operand_idx || user->operand(*operand_idx) != instruction ||
         absl::c_count(user->operands(), instruction) != 1) {
       return false;
@@ -54,9 +53,9 @@ static bool ShouldMakeAllUsersColMajor(const HloInstruction* instruction) {
   return true;
 }
 
-static optional<int64_t> ShouldMakeOperandColumnMajor(
+static optional<int64> ShouldMakeOperandColumnMajor(
     ShouldMakeOperandColMajorCache* cache, const HloInstruction& instruction) {
-  optional<int64_t> operand_idx =
+  optional<int64> operand_idx =
       ProfitableToMakeDotOperandColumnMajor(instruction);
   if (!operand_idx) {
     return nullopt;
@@ -80,7 +79,7 @@ static optional<int64_t> ShouldMakeOperandColumnMajor(
 
 static Shape RowMajorShape(const Shape& old_shape) {
   Shape new_shape(old_shape);
-  std::vector<int64_t> dimension_order(new_shape.dimensions_size());
+  std::vector<int64> dimension_order(new_shape.dimensions_size());
   std::iota(dimension_order.rbegin(), dimension_order.rend(), 0);
   *new_shape.mutable_layout() = LayoutUtil::MakeLayout(dimension_order);
   return new_shape;
@@ -88,7 +87,7 @@ static Shape RowMajorShape(const Shape& old_shape) {
 
 static Shape ColMajorShape(const Shape& old_shape) {
   Shape new_shape(old_shape);
-  std::vector<int64_t> dimension_order(new_shape.dimensions_size());
+  std::vector<int64> dimension_order(new_shape.dimensions_size());
   std::iota(dimension_order.begin(), dimension_order.end(), 0);
   *new_shape.mutable_layout() = LayoutUtil::MakeLayout(dimension_order);
   return new_shape;
@@ -115,26 +114,26 @@ Status CpuLayoutAssignment::AddBackendConstraints(
   for (auto* instruction : computation->instructions()) {
     if (OperandsAndResultMustHaveRowMajorLayout(*instruction,
                                                 target_machine_features_)) {
-      TF_RETURN_IF_ERROR(SetInstructionLayout(
+      TF_RETURN_IF_ERROR(constraints->SetInstructionLayout(
           RowMajorShape(instruction->shape()), instruction));
       for (int i = 0; i < instruction->operand_count(); i++) {
-        TF_RETURN_IF_ERROR(SetOperandLayout(
+        TF_RETURN_IF_ERROR(constraints->SetOperandLayout(
             RowMajorShape(instruction->operand(i)->shape()), instruction, i));
       }
-    } else if (optional<int64_t> op_idx =
+    } else if (optional<int64> op_idx =
                    ShouldMakeOperandColumnMajor(&cache, *instruction)) {
       const HloInstruction* op = instruction->operand(*op_idx);
-      TF_RETURN_IF_ERROR(
-          SetOperandLayout(ColMajorShape(op->shape()), instruction, *op_idx));
+      TF_RETURN_IF_ERROR(constraints->SetOperandLayout(
+          ColMajorShape(op->shape()), instruction, *op_idx));
     } else {
-      for (int64_t operand_no = 0; operand_no < instruction->operand_count();
+      for (int64 operand_no = 0; operand_no < instruction->operand_count();
            ++operand_no) {
         // Skip operands which already have a constraint.
         if (constraints->OperandLayout(instruction, operand_no) != nullptr) {
           continue;
         }
         // Skip over forwarded operands.
-        if (AnyOperandBufferForwarded(instruction, operand_no)) {
+        if (constraints->OperandBufferForwarded(instruction, operand_no)) {
           continue;
         }
         // Skip operands with non-array shapes.
@@ -143,8 +142,8 @@ Status CpuLayoutAssignment::AddBackendConstraints(
         }
         Shape operand_shape(
             RowMajorShape(instruction->operand(operand_no)->shape()));
-        TF_RETURN_IF_ERROR(
-            SetOperandLayout(operand_shape, instruction, operand_no));
+        TF_RETURN_IF_ERROR(constraints->SetOperandLayout(
+            operand_shape, instruction, operand_no));
       }
       // Skip over the root instruction for the top-level computation.
       if (computation->parent()->entry_computation() == computation &&
@@ -158,7 +157,7 @@ Status CpuLayoutAssignment::AddBackendConstraints(
       }
     }
   }
-  return OkStatus();
+  return Status::OK();
 }
 }  // namespace cpu
 }  // namespace xla

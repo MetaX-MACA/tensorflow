@@ -15,13 +15,10 @@ limitations under the License.
 #ifndef TENSORFLOW_LITE_TOCO_TFLITE_OPERATOR_H_
 #define TENSORFLOW_LITE_TOCO_TFLITE_OPERATOR_H_
 
-#include <string>
-
 #include "flatbuffers/flatbuffers.h"
 #include "flatbuffers/flexbuffers.h"
 #include "tensorflow/lite/schema/schema_generated.h"
 #include "tensorflow/lite/toco/model.h"
-#include "tensorflow/lite/tools/versioning/op_version.h"
 
 namespace toco {
 
@@ -32,7 +29,7 @@ class BaseOperator;
 // Return a map contained all know TF Lite Operators, keyed by their names.
 // TODO(ycling): The pattern to propagate parameters (e.g. enable_select_tf_ops)
 // is ugly here. Consider refactoring.
-std::map<std::string, std::unique_ptr<BaseOperator>> BuildOperatorByNameMap(
+std::map<string, std::unique_ptr<BaseOperator>> BuildOperatorByNameMap(
     bool enable_select_tf_ops = false);
 
 // Return a map contained all know TF Lite Operators, keyed by the type of
@@ -43,7 +40,7 @@ std::map<OperatorType, std::unique_ptr<BaseOperator>> BuildOperatorByTypeMap(
 // Write the custom option FlexBuffer with a serialized TensorFlow NodeDef
 // for a Flex op.
 std::unique_ptr<flexbuffers::Builder> WriteFlexOpOptions(
-    const std::string& tensorflow_node_def);
+    const string& tensorflow_node_def);
 
 // These are the flatbuffer types for custom and builtin options.
 using CustomOptions = flatbuffers::Vector<uint8_t>;
@@ -73,11 +70,11 @@ struct Options {
 class BaseOperator {
  public:
   // Build an operator with the given TF Lite name and tf.mini type.
-  BaseOperator(const std::string& name, OperatorType type)
+  BaseOperator(const string& name, OperatorType type)
       : name_(name), type_(type) {}
   virtual ~BaseOperator() = default;
 
-  std::string name() const { return name_; }
+  string name() const { return name_; }
   OperatorType type() const { return type_; }
 
   // Given a tf.mini operator, create the corresponding flatbuffer options and
@@ -96,9 +93,8 @@ class BaseOperator {
   // * The first version for each op should be 1 (to be consistent with the
   //   default value in Flatbuffer. `return 1;` is okay for newly implemented
   //   ops.
-  // * When multiple versions are defined for an op, this function could be
-  //   overridden. (See example in `operator_test.cc` and
-  //   'tools/versioning/op_version.cc`)
+  // * When multiple versions are defined for an op, this function needs to be
+  //   overridden. (See example in `operator_test.cc`)
   virtual int GetVersion(const OperatorSignature& op_signature) const = 0;
 
   // Given a Toco `Operator`, return a list of booleans indicating the op
@@ -113,19 +109,14 @@ class BaseOperator {
   }
 
  private:
-  std::string name_;
+  string name_;
   OperatorType type_;
 };
-
-// Helper function to create ::tflite::OpSignature from the given
-// ::tflite::BuiltinOperator and OperatorSignature.
-::tflite::OpSignature GetVersioningOpSig(const ::tflite::BuiltinOperator op,
-                                         const OperatorSignature& op_signature);
 
 // Helper function to determine if a unsupported TensorFlow op should be
 // exported as an Flex op or a regular custom op.
 bool ShouldExportAsFlexOp(bool enable_select_tf_ops,
-                          const std::string& tensorflow_op_name);
+                          const string& tensorflow_op_name);
 
 }  // namespace tflite
 

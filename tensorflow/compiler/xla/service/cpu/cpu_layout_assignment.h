@@ -19,7 +19,7 @@ limitations under the License.
 #include "tensorflow/compiler/xla/service/computation_layout.h"
 #include "tensorflow/compiler/xla/service/cpu/target_machine_features.h"
 #include "tensorflow/compiler/xla/service/layout_assignment.h"
-#include "tensorflow/tsl/platform/status.h"
+#include "tensorflow/core/lib/core/status.h"
 
 namespace xla {
 namespace cpu {
@@ -30,17 +30,16 @@ class CpuLayoutAssignment : public LayoutAssignment {
  public:
   explicit CpuLayoutAssignment(
       ComputationLayout* entry_computation_layout,
-      const TargetMachineFeatures* target_machine_features,
-      ChannelLayoutConstraints* channel_constraints = nullptr)
-      : LayoutAssignment(entry_computation_layout, channel_constraints),
+      std::function<bool(const HloInstruction*)>
+          instruction_can_change_layout_func,
+      const TargetMachineFeatures* target_machine_features)
+      : LayoutAssignment(entry_computation_layout,
+                         std::move(instruction_can_change_layout_func)),
         target_machine_features_(*target_machine_features) {}
   ~CpuLayoutAssignment() override {}
 
  protected:
   Status AddBackendConstraints(LayoutConstraints* constraints) override;
-  // The CPU backend does not use memory spaces, so there is no need to
-  // propagate them.
-  Status PropagateMemorySpace(HloModule* module) override { return OkStatus(); }
 
   const TargetMachineFeatures& target_machine_features_;
 };

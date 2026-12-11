@@ -15,10 +15,7 @@ limitations under the License.
 
 #include "tensorflow/lite/delegates/gpu/gl/kernels/depthwise_conv.h"
 
-#include <any>
 #include <memory>
-#include <string>
-#include <utility>
 #include <vector>
 
 #include "absl/memory/memory.h"
@@ -39,29 +36,26 @@ namespace {
 
 class DepthwiseConvolution : public NodeShader {
  public:
-  absl::Status GenerateCode(const GenerationContext& ctx,
-                            GeneratedCode* generated_code) const final {
-    if (ctx.input_shapes.size() != 1) {
-      return absl::UnimplementedError(
-          "DepthWise Convolution does not support more than 1 runtime tensor");
-    }
-    const auto& attr =
-        std::any_cast<const DepthwiseConvolution2DAttributes&>(ctx.op_attr);
+  Status GenerateCode(const GenerationContext& ctx,
+                      GeneratedCode* generated_code) const final {
+    auto input = ctx.graph->FindInputs(ctx.node->id)[0];
+    auto attr = absl::any_cast<const DepthwiseConvolution2DAttributes&>(
+        ctx.node->operation.attributes);
     auto weights = attr.weights.shape;
     const int offsets_count = weights.h * weights.w;
     const bool offsets_count_too_large = offsets_count > kMaxConstArraySize;
     std::vector<Variable> parameters;
     if (offsets_count_too_large) {
       parameters = {
-          {"input_data_0_h", static_cast<int>(ctx.input_shapes[0][1])},
-          {"input_data_0_w", static_cast<int>(ctx.input_shapes[0][2])},
+          {"input_data_0_h", input->tensor.shape.h},
+          {"input_data_0_w", input->tensor.shape.w},
           {"padding_w", attr.padding.prepended.w},
           {"padding_h", attr.padding.prepended.h},
           {"dilation_w", attr.dilations.w},
           {"dilation_h", attr.dilations.h},
           {"kernel_w", weights.w},
           {"kernel_h", weights.h},
-          {"src_depth", DivideRoundUp(weights.i, 4)},
+          {"src_depth", IntegralDivideRoundUp(weights.i, 4)},
           {"channel_multiplier", weights.o},
           {"stride", int2(attr.strides.w, attr.strides.h)},
       };
@@ -74,11 +68,11 @@ class DepthwiseConvolution : public NodeShader {
         }
       }
       parameters = {
-          {"input_data_0_h", static_cast<int>(ctx.input_shapes[0][1])},
-          {"input_data_0_w", static_cast<int>(ctx.input_shapes[0][2])},
+          {"input_data_0_h", input->tensor.shape.h},
+          {"input_data_0_w", input->tensor.shape.w},
           {"offsets_count", offsets_count},
           {"offsets", offsets},
-          {"src_depth", DivideRoundUp(weights.i, 4)},
+          {"src_depth", IntegralDivideRoundUp(weights.i, 4)},
           {"channel_multiplier", weights.o},
           {"stride", int2(attr.strides.w, attr.strides.h)},
       };
@@ -95,6 +89,7 @@ class DepthwiseConvolution : public NodeShader {
       source = R"(
         int offsets_count = $kernel_w$ * $kernel_h$;
         int src_layer_offset = (gid.z % $channel_multiplier$) * 4;
+        int filter_offset = gid.z * $src_depth$ * offsets_count * 4;
         int i = 0;
         for (int ky = 0; ky < $kernel_h$; ky++) {
           for (int kx = 0; kx < $kernel_w$; kx++, i++) {
@@ -103,6 +98,7 @@ class DepthwiseConvolution : public NodeShader {
       source = R"(
         int offsets_count = $offsets_count$;
         int src_layer_offset = (gid.z % $channel_multiplier$) * 4;
+        int filter_offset = gid.z * $src_depth$ * offsets_count * 4;
         for (int i = 0; i < offsets_count; ++i) {
           ivec2 coord = gid.xy * $stride$ + $offsets[i]$;)";
     }
@@ -116,13 +112,13 @@ class DepthwiseConvolution : public NodeShader {
     source += R"(
         int src_layer = gid.z / $channel_multiplier$;
         vec4 input_ = $input_data_0[coord.x, coord.y, src_layer]$;
-        vec4 input_shifted = vec4(
-          input_[(src_layer_offset + 0) / $channel_multiplier$],
-          input_[(src_layer_offset + 1) / $channel_multiplier$],
-          input_[(src_layer_offset + 2) / $channel_multiplier$],
-          input_[(src_layer_offset + 3) / $channel_multiplier$]
-        );
-        value_0 += input_shifted * $weights[gid.z * offsets_count + i]$;
+        highp vec4 input_shifted;
+        input_shifted[0] = input_[(src_layer_offset + 0) / $channel_multiplier$];
+        input_shifted[1] = input_[(src_layer_offset + 1) / $channel_multiplier$];
+        input_shifted[2] = input_[(src_layer_offset + 2) / $channel_multiplier$];
+        input_shifted[3] = input_[(src_layer_offset + 3) / $channel_multiplier$];
+        int filter_offset = gid.z * offsets_count + i;
+        value_0 += input_shifted * $weights[filter_offset]$;
       }
 )";
     if (offsets_count_too_large) {
@@ -141,22 +137,22 @@ class DepthwiseConvolution : public NodeShader {
         /*workload=*/uint3(),
         /*workgroup=*/
         GetIdealWorkgroupIfPossible(
-            *ctx.gpu_info, OperationType::DEPTHWISE_CONVOLUTION,
+            ctx.gpu_info->gpu_model, OperationType::DEPTHWISE_CONVOLUTION,
             HW(attr.weights.shape.h, attr.weights.shape.w), attr.strides,
-            OHWI(attr.weights.shape.o, ctx.input_shapes[0][1],
-                 ctx.input_shapes[0][2], ctx.input_shapes[0][3])),
+            OHWI(attr.weights.shape.o, input->tensor.shape.h,
+                 input->tensor.shape.w, input->tensor.shape.c)),
         /*source_code=*/std::move(source),
         /*input=*/IOStructure::ONLY_DEFINITIONS,
         /*output=*/IOStructure::AUTO,
     };
-    return absl::OkStatus();
+    return OkStatus();
   }
 };
 
 }  // namespace
 
 std::unique_ptr<NodeShader> NewDepthwiseConvolutionNodeShader() {
-  return std::make_unique<DepthwiseConvolution>();
+  return absl::make_unique<DepthwiseConvolution>();
 }
 
 }  // namespace gl

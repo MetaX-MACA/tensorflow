@@ -15,39 +15,31 @@ limitations under the License.
 
 #include "tensorflow/core/common_runtime/gpu/gpu_bfc_allocator.h"
 
-#include <cstdlib>
-#include <cstring>
-#include <memory>
-#include <string>
-#include <utility>
-
-#include "tensorflow/tsl/framework/bfc_allocator.h"
-#include "tensorflow/tsl/platform/logging.h"
+#include "tensorflow/core/lib/strings/strcat.h"
 
 namespace tensorflow {
 
-namespace {
-bool GetAllowGrowthValue(bool orig_value) {
+bool GPUBFCAllocator::GetAllowGrowthValue(const GPUOptions& gpu_options) {
   const char* force_allow_growth_string =
       std::getenv("TF_FORCE_GPU_ALLOW_GROWTH");
   if (force_allow_growth_string == nullptr) {
-    return orig_value;
+    return gpu_options.allow_growth();
   }
 
   if (strcmp("false", force_allow_growth_string) == 0) {
-    if (orig_value) {
+    if (gpu_options.allow_growth()) {
       LOG(WARNING)
-          << "Overriding orig_value setting because the"
+          << "Overriding allow_growth setting because the"
           << " TF_FORCE_GPU_ALLOW_GROWTH environment variable is set. Original"
-          << " config value was " << orig_value << ".";
+          << " config value was " << gpu_options.allow_growth() << ".";
     }
     return false;
   } else if (strcmp("true", force_allow_growth_string) == 0) {
-    if (!orig_value) {
+    if (!gpu_options.allow_growth()) {
       LOG(WARNING)
-          << "Overriding orig_value setting because the"
+          << "Overriding allow_growth setting because the"
           << " TF_FORCE_GPU_ALLOW_GROWTH environment variable is set. Original"
-          << " config value was " << orig_value << ".";
+          << " config value was " << gpu_options.allow_growth() << ".";
     }
     return true;
   }
@@ -56,11 +48,11 @@ bool GetAllowGrowthValue(bool orig_value) {
       << "The TF_FORCE_GPU_ALLOW_GROWTH environment variable is set but could"
       << " not be parsed: \"" << force_allow_growth_string << "\". Valid"
       << " values are \"true\" or \"false\". Using original config value"
-      << " of " << orig_value << ".";
-  return orig_value;
+      << " of " << gpu_options.allow_growth() << ".";
+  return gpu_options.allow_growth();
 }
 
-bool GetGarbageCollectionValue() {
+bool GPUBFCAllocator::GetGarbageCollectionValue() {
   const char* enable_gpu_garbage_collection =
       std::getenv("TF_ENABLE_GPU_GARBAGE_COLLECTION");
   if (enable_gpu_garbage_collection == nullptr) {
@@ -80,22 +72,17 @@ bool GetGarbageCollectionValue() {
       << " Using the default value \"true\".";
   return true;
 }
-}  // anonymous namespace
 
-GPUBFCAllocator::GPUBFCAllocator(
-    std::unique_ptr<tsl::SubAllocator> sub_allocator, size_t total_memory,
-    const std::string& name, const Options& opts)
-    : BFCAllocator(std::move(sub_allocator), total_memory, name, [&] {
-        BFCAllocator::Options o;
-        o.allow_growth = GetAllowGrowthValue(opts.allow_growth);
-        o.allow_retry_on_failure = opts.allow_retry_on_failure;
-        if (opts.garbage_collection.has_value()) {
-          o.garbage_collection = *opts.garbage_collection;
-        } else {
-          o.garbage_collection = GetGarbageCollectionValue();
-        }
-        o.fragmentation_fraction = opts.fragmentation_fraction;
-        return o;
-      }()) {}
+GPUBFCAllocator::GPUBFCAllocator(GPUMemAllocator* sub_allocator,
+                                 size_t total_memory, const string& name)
+    : GPUBFCAllocator(sub_allocator, total_memory, GPUOptions(), name) {}
+
+GPUBFCAllocator::GPUBFCAllocator(GPUMemAllocator* sub_allocator,
+                                 size_t total_memory,
+                                 const GPUOptions& gpu_options,
+                                 const string& name)
+    : BFCAllocator(sub_allocator, total_memory,
+                   GPUBFCAllocator::GetAllowGrowthValue(gpu_options), name,
+                   GPUBFCAllocator::GetGarbageCollectionValue()) {}
 
 }  // namespace tensorflow

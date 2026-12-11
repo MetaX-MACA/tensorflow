@@ -1,7 +1,6 @@
 package(
-    # copybara:uncomment default_applicable_licenses = ["//tensorflow:license"],
     default_visibility = ["//visibility:private"],
-    licenses = ["notice"],
+    licenses = ["notice"],  # Apache 2.0
 )
 
 exports_files(

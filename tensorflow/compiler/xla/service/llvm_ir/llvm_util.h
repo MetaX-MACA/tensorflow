@@ -19,12 +19,12 @@ limitations under the License.
 #define TENSORFLOW_COMPILER_XLA_SERVICE_LLVM_IR_LLVM_UTIL_H_
 
 #include <stdint.h>
-
 #include <string>
 #include <vector>
 
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
+#include "llvm/ADT/StringRef.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/IRBuilder.h"
@@ -32,44 +32,53 @@ limitations under the License.
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Value.h"
 #include "llvm/Support/raw_ostream.h"
-#include "mlir/IR/BuiltinOps.h"  // from @llvm-project
-#include "mlir/IR/Operation.h"  // from @llvm-project
-#include "mlir/IR/Types.h"  // from @llvm-project
-#include "mlir/IR/Value.h"  // from @llvm-project
-#include "tensorflow/compiler/xla/hlo/ir/hlo_instruction.h"
 #include "tensorflow/compiler/xla/literal.h"
+#include "tensorflow/compiler/xla/service/hlo_instruction.h"
 #include "tensorflow/compiler/xla/service/hlo_module_config.h"
 #include "tensorflow/compiler/xla/types.h"
 #include "tensorflow/compiler/xla/xla_data.pb.h"
+#include "tensorflow/core/platform/types.h"
 
 namespace llvm {
 class FastMathFlags;
 class TargetOptions;
-};  // namespace llvm
+};
 
 namespace xla {
 namespace llvm_ir {
 
-// We have different DumpToString functions for each type for findability. We
-// use pointers / values based on the usual semantics of the parameter type.
+// Convert a absl::string_view to a llvm::StringRef. Note: both
+// absl::string_view and llvm::StringRef are non-owning pointers into a
+// string in memory. This method is used to feed strings to LLVM
+// & Clang APIs that expect llvm::StringRef.
+inline llvm::StringRef AsStringRef(absl::string_view str) {
+  return llvm::StringRef(str.data(), str.size());
+}
 
-std::string DumpToString(const llvm::Module* module);
-std::string DumpToString(const llvm::Type* type);
-std::string DumpToString(const llvm::Value* value);
+template <typename T>
+llvm::ArrayRef<T> AsArrayRef(const std::vector<T>& vec) {
+  return llvm::ArrayRef<T>(vec.data(), vec.size());
+}
 
-// This also works for mlir::Op<...> descendants, such as mlir::ModuleOp and
-// mlir::lmhlo::FusionOp.
-//
-// For findability:
-//   std::string DumpToString(mlir::Op<...>& op);
-//   std::string DumpToString(mlir::ModuleOp& module_op);
-//   std::string DumpToString(mlir::lmhlo::FusionOp& fusion_op);
-//
-// The `operation` parameter is not const, because the used print() method is
-// not const.
-std::string DumpToString(mlir::Operation* operation);
-std::string DumpToString(mlir::Type type);
-std::string DumpToString(mlir::Value value);
+template <typename T>
+llvm::ArrayRef<T> AsArrayRef(const absl::Span<const T>& slice) {
+  return llvm::ArrayRef<T>(slice.data(), slice.size());
+}
+
+// Dump the given LLVM entity to a string. This works for Types and Values.
+template <typename T>
+string DumpToString(const T& entity) {
+  std::string buffer_string;
+  llvm::raw_string_ostream ostream(buffer_string);
+  entity.print(ostream);
+  ostream.flush();
+  return buffer_string;
+}
+
+// Dump the given LLVM module to a string. This requires a function distinct
+// from DumpToString because the signatures of the print() methods for Values
+// and Modules are slightly different.
+string DumpModuleToString(const llvm::Module& module);
 
 // Constructs a human-friendly name from the given inputs.  The result is
 // suitable for use as an llvm::Value's name.
@@ -80,15 +89,15 @@ std::string DumpToString(mlir::Value value);
 //   - joining all of the nonempty inputs by '.', and then
 //   - removing all '%'s.
 //
-std::string IrName(absl::string_view a);
-std::string IrName(absl::string_view a, absl::string_view b);
-std::string IrName(const HloInstruction* a, absl::string_view b = "");
+string IrName(string a);
+string IrName(absl::string_view a, absl::string_view b);
+string IrName(const HloInstruction* a, absl::string_view b = "");
 
 // Removes special characters from a function name.
 //
 // Note that this can cause different inputs to map to the same output, so after
 // sanitizing a function name, you must run it through a uniquer.
-std::string SanitizeFunctionName(std::string function_name);
+string SanitizeFunctionName(string function_name);
 
 // Emits a call to the specified intrinsic with the given operands. Overloaded
 // intrinsics (for example, "minnum") must include a type in overloaded_types
@@ -96,29 +105,26 @@ std::string SanitizeFunctionName(std::string function_name);
 // overloaded type.
 llvm::CallInst* EmitCallToIntrinsic(
     llvm::Intrinsic::ID intrinsic_id, absl::Span<llvm::Value* const> operands,
-    absl::Span<llvm::Type* const> overloaded_types, llvm::IRBuilder<>* b,
-    absl::string_view name = "");
+    absl::Span<llvm::Type* const> overloaded_types, llvm::IRBuilder<>* b);
 
 // Emit float max. Emit maxnum intrinsic is fast math is disabled, or
 // fcmp+select otherwise
 llvm::Value* EmitFloatMax(llvm::Value* lhs_value, llvm::Value* rhs_value,
-                          llvm::IRBuilder<>* b, bool enable_fast_min_max,
-                          absl::string_view name = "");
+                          llvm::IRBuilder<>* b);
 
 // Emit float min. Emit minnum intrinsic is fast math is disabled, or
 // fcmp+select otherwise
 llvm::Value* EmitFloatMin(llvm::Value* lhs_value, llvm::Value* rhs_value,
-                          llvm::IRBuilder<>* b, bool enable_fast_min_max,
-                          absl::string_view name = "");
+                          llvm::IRBuilder<>* b);
 
 // Convenience methods for emitting a GEP instruction that indexes into a buffer
-// (1-dimensional array), equivalent to array[index]. The element type of the
-// array must be explicitly passed in.  The int64_t index overload
+// (1-dimensional array), equivalent to array[index]. The type is automatically
+// determined from the element type of the array.  The int64 index overload
 // wraps the index in a i64 llvm::Value.
-llvm::Value* EmitBufferIndexingGEP(llvm::Value* array, llvm::Type* element_type,
-                                   llvm::Value* index, llvm::IRBuilder<>* b);
-llvm::Value* EmitBufferIndexingGEP(llvm::Value* array, llvm::Type* element_type,
-                                   int64_t index, llvm::IRBuilder<>* b);
+llvm::Value* EmitBufferIndexingGEP(llvm::Value* array, llvm::Value* index,
+                                   llvm::IRBuilder<>* b);
+llvm::Value* EmitBufferIndexingGEP(llvm::Value* array, int64 index,
+                                   llvm::IRBuilder<>* b);
 
 // Returns the LLVM type which represents the given XLA primitive type.
 llvm::Type* PrimitiveTypeToIrType(PrimitiveType element_type,
@@ -133,7 +139,7 @@ int GetSizeInBits(llvm::Type* type);
 // - vector: <N x i1> -> <N x i8>
 llvm::Value* EmitComparison(llvm::CmpInst::Predicate predicate,
                             llvm::Value* lhs, llvm::Value* rhs,
-                            llvm::IRBuilder<>* b, absl::string_view name = "");
+                            llvm::IRBuilder<>* b);
 
 // Zero-extends a boolean value to an addressable i8 type while preserving
 // vector shape. If `v` is i1, returns i8; if `v` is <N x i1>, returns <N x i8>.
@@ -160,8 +166,16 @@ llvm::Type* ShapeToIrType(const Shape& shape, llvm::Module* module);
 // Returns a value that represents a pointer to a global string constant that
 // encodes the shape as a serialized protobuf.
 StatusOr<llvm::Value*> EncodeSelfDescribingShapeConstant(const Shape& shape,
-                                                         int32_t* shape_size,
+                                                         int32* shape_size,
                                                          llvm::IRBuilder<>* b);
+
+// Inverses the encoding of a Shape protobuf into an LLVM global variable.
+//
+// This is intended to be called from the runtime to decode the llvm::Constants
+// that are created via ConvertShapeToSelfDescribingConstant and subsequently
+// embedded into the program.
+StatusOr<Shape> DecodeSelfDescribingShapeConstant(const void* shape_ptr,
+                                                  int32 size_bytes);
 
 // Converts a given literal to an IR Constant. Literals have known constant
 // values at IR emission time.
@@ -239,7 +253,7 @@ LlvmIfData EmitIfThenElse(llvm::Value* condition, absl::string_view name,
 // This can be very useful for debugging generated programs in short order when
 // developing new generated routines.
 //
-// Precondition: value must be an int64_t.
+// Precondition: value must be an int64.
 // Precondition: tag must be a stable pointer for the lifetime of the generated
 // program (the constant pointer is burned in to the program).
 void EmitLogging(const char* tag, llvm::Value* value, llvm::IRBuilder<>* b);
@@ -255,7 +269,7 @@ void SetDereferenceableMetadataForLoad(llvm::LoadInst* load,
                                        uint64_t dereferenceable_bytes);
 
 // Tells LLVM `inst >= lower && inst < upper`. Returns `inst` for convenience.
-llvm::Instruction* AddRangeMetadata(int32_t lower, int32_t upper,
+llvm::Instruction* AddRangeMetadata(int64 lower, int64 upper,
                                     llvm::Instruction* inst);
 
 void SetToFirstInsertPoint(llvm::BasicBlock* blk, llvm::IRBuilder<>* builder);
@@ -267,7 +281,7 @@ llvm::Value* CreateRor(llvm::Value* rotand, llvm::Value* rotor,
                        llvm::IRBuilder<>* builder);
 
 // Returns the number of bytes within the shape.
-int64_t ByteSizeOf(const Shape& shape, const llvm::DataLayout& data_layout);
+int64 ByteSizeOf(const Shape& shape, const llvm::DataLayout& data_layout);
 
 // Gets an llvm::FastMathFlags that reflects the settings in the given
 // module config.
@@ -288,13 +302,16 @@ std::map<int, llvm::MDNode*> MergeMetadata(
 // If `optimized` is true then a suffix of "-with-opt.ll" is used, else a suffix
 // of "-no-opt.ll" is used.
 void DumpIrIfEnabled(const HloModule& hlo_module,
-                     const llvm::Module& llvm_module, bool optimized,
-                     absl::string_view filename_suffix = "");
+                     const llvm::Module& llvm_module, bool optimized);
 
 llvm::Function* CreateCpuFunction(llvm::FunctionType* function_type,
                                   llvm::GlobalValue::LinkageTypes linkage,
                                   const HloModuleConfig& module_config,
                                   absl::string_view name, llvm::Module* module);
+
+// Extracts the xla_backend_extra_options from `config` and passes those that
+// don't start with xla_ to LLVM.
+void InitializeLLVMCommandLineOptions(const HloModuleConfig& config);
 
 // Zero-extends two 32-bit values to 64 bits, multiplies them, and returns the
 // result as a pair of (low 32 bits, high 32 bits).
@@ -313,30 +330,12 @@ llvm::GlobalVariable* GetOrCreateVariableRngState(llvm::Module* module,
 
 // Adds a delta value to the global state variable and return the old value of
 // the variable.
-llvm::Value* RngGetAndUpdateState(uint64_t delta, llvm::Module* module,
+llvm::Value* RngGetAndUpdateState(uint64 delta, llvm::Module* module,
                                   llvm::IRBuilder<>* b);
-
-// Floating-point cast that preserves vector shape: if `v` is <N x Tsrc>, and
-// `dst_elem_ty` is a scalar FP type, returns cast to <N x dst_elem_ty>.
-// If `v` is scalar, just casts to `dst_elem_ty`.
-llvm::Value* FPCastPreservingVectorShape(llvm::Value* v,
-                                         llvm::Type* dst_elem_ty,
-                                         llvm::IRBuilder<>* b);
 
 // Gets the LLVM address space that should be used for global variables (e.g.
 // XLA's rng state).
-unsigned GetGlobalMemoryAddressSpace();
-
-// Emits a block which does "return void". Leaves the insert point as is.
-llvm::BasicBlock* EmitReturnBlock(llvm::IRBuilder<>* b);
-
-// Emits `if (condition) return`. Assumes that the current function returns
-// void.
-//
-// Can either use a supplied `return_block`, or generate a new one.
-void EmitEarlyReturn(llvm::Value* condition, llvm::IRBuilder<>* b,
-                     llvm::BasicBlock* return_block = nullptr);
-
+unsigned GetGlobalMemoryAddressSpace(const llvm::Module& module);
 }  // namespace llvm_ir
 }  // namespace xla
 

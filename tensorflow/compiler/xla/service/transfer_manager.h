@@ -20,16 +20,16 @@ limitations under the License.
 #include <set>
 #include <vector>
 
-#include "absl/container/flat_hash_map.h"
 #include "absl/types/span.h"
 #include "tensorflow/compiler/xla/literal.h"
-#include "tensorflow/compiler/xla/service/executable.h"
 #include "tensorflow/compiler/xla/service/shaped_buffer.h"
 #include "tensorflow/compiler/xla/statusor.h"
-#include "tensorflow/compiler/xla/stream_executor/device_memory.h"
-#include "tensorflow/compiler/xla/stream_executor/stream_executor.h"
 #include "tensorflow/compiler/xla/types.h"
 #include "tensorflow/compiler/xla/xla_data.pb.h"
+#include "tensorflow/core/platform/mutex.h"
+#include "tensorflow/core/platform/stream_executor_no_cuda.h"
+#include "tensorflow/core/platform/thread_annotations.h"
+#include "tensorflow/core/platform/types.h"
 
 namespace xla {
 
@@ -39,7 +39,7 @@ namespace xla {
 // device in terms of padding, leading dimension, etc.
 class TransferManager {
  public:
-  virtual ~TransferManager() = default;
+  virtual ~TransferManager() {}
 
   // Returns the ID of the platform that this transfer manager acts on.
   virtual se::Platform::Id PlatformId() const = 0;
@@ -49,11 +49,7 @@ class TransferManager {
   // pre-allocated by the host, e.g. TransferLiteralToDevice, without the user
   // needing to consider device-specific behaviors.
   virtual Shape HostShapeToDeviceShape(const Shape& host_shape) const {
-    // Strips off any preexisting tiling or memory space information.
-    // TODO(phawkins): fix clients not to including tiling or memory space
-    // information in shapes passed to this function and turn this into an
-    // assertion.
-    return ShapeUtil::DeviceShapeToHostShape(host_shape);
+    return host_shape;
   }
 
   // Base class for specifying platform specific transfer metadata that can be
@@ -62,7 +58,7 @@ class TransferManager {
   // subclass this class.
   class TransferMetadata {
    public:
-    virtual ~TransferMetadata() = default;
+    virtual ~TransferMetadata() = 0;
   };
   // Returns a literal containing the data held in the given ShapedBuffer
   // using the provided executor. This operation is performed synchronously
@@ -72,14 +68,22 @@ class TransferManager {
   //
   // Optionally caller can specify platform-specific transfer metadata that
   // tells the actual implementation to do something special.
-  StatusOr<Literal> TransferLiteralFromDevice(
+  virtual StatusOr<Literal> TransferLiteralFromDevice(
       se::Stream* stream, const ShapedBuffer& device_buffer,
-      const TransferMetadata* transfer_metadata = nullptr);
-
-  Status TransferLiteralFromDevice(
+      const TransferMetadata* transfer_metadata);
+  StatusOr<Literal> TransferLiteralFromDevice(
+      se::Stream* stream, const ShapedBuffer& device_buffer) {
+    return TransferLiteralFromDevice(stream, device_buffer, nullptr);
+  }
+  virtual Status TransferLiteralFromDevice(
       se::Stream* stream, const ShapedBuffer& device_buffer,
       const MutableBorrowingLiteral& literal,
-      const TransferMetadata* transfer_metadata = nullptr);
+      const TransferMetadata* transfer_metadata);
+  Status TransferLiteralFromDevice(se::Stream* stream,
+                                   const ShapedBuffer& device_buffer,
+                                   const MutableBorrowingLiteral& literal) {
+    return TransferLiteralFromDevice(stream, device_buffer, literal, nullptr);
+  }
 
   // Begins transferring a literal containing the data held in the given
   // ShapedBuffer using the provided executor.
@@ -97,7 +101,6 @@ class TransferManager {
       se::Stream* stream, const ShapedBuffer& device_buffer,
       MutableBorrowingLiteral literal, std::function<void(Status)> done,
       const TransferMetadata* transfer_metadata) = 0;
-
   void TransferLiteralFromDevice(se::Stream* stream,
                                  const ShapedBuffer& device_buffer,
                                  MutableBorrowingLiteral literal,
@@ -117,10 +120,15 @@ class TransferManager {
   //
   // Optionally caller can specify platform-specific transfer metadata that
   // tells the actual implementation to do something special.
-  Status TransferLiteralToDevice(
+  virtual Status TransferLiteralToDevice(
       se::Stream* stream, const LiteralSlice& literal,
       const ShapedBuffer& device_buffer,
-      const TransferMetadata* transfer_metadata = nullptr);
+      const TransferMetadata* transfer_metadata);
+  Status TransferLiteralToDevice(se::Stream* stream,
+                                 const LiteralSlice& literal,
+                                 const ShapedBuffer& device_buffer) {
+    return TransferLiteralToDevice(stream, literal, device_buffer, nullptr);
+  }
 
   // Transfers the given literal into the previously allocated device memory
   // represented by the given ShapedBuffer using the given executor. The shape
@@ -142,7 +150,6 @@ class TransferManager {
       se::Stream* stream, const LiteralSlice& literal,
       const ShapedBuffer& device_buffer,
       const TransferMetadata* transfer_metadata) = 0;
-
   Status TransferLiteralToDeviceAsync(se::Stream* stream,
                                       const LiteralSlice& literal,
                                       const ShapedBuffer& device_buffer) {
@@ -160,25 +167,20 @@ class TransferManager {
       se::Stream* stream, const LiteralSlice& literal,
       const se::DeviceMemoryBase& dest,
       const TransferMetadata* transfer_metadata = nullptr);
+  void TransferArrayFromDevice(
+      se::Stream* stream, const Shape& shape,
+      const se::DeviceMemoryBase& source,
+      const MutableBorrowingLiteral& literal, std::function<void(Status)> done,
+      const TransferMetadata* transfer_metadata = nullptr);
 
   Status TransferArrayToDeviceAsync(
       se::Stream* stream, const LiteralSlice& literal,
       const se::DeviceMemoryBase& dest,
       const TransferMetadata* transfer_metadata = nullptr);
-
   StatusOr<Literal> TransferArrayFromDevice(
       se::Stream* stream, const Shape& shape,
       const se::DeviceMemoryBase& source,
       const TransferMetadata* transfer_metadata = nullptr);
-
-  // Read from a device buffer and update the dynamic dimension sizes of
-  // `host_shape` and `device_shape`. The function takes in bounded dynamic
-  // shapes, and returns static shapes with dynamic shapes updated.
-  // The shape of the buffer also have to be compatible with the host shape and
-  // device shape.
-  virtual Status ReadDynamicShapes(se::Stream* stream,
-                                   const ShapedBuffer* device_buffer,
-                                   Shape* device_shape);
 
   // Transfers the given literal into the Infeed interface of the device,
   // using the given executor.
@@ -186,10 +188,10 @@ class TransferManager {
                                          const LiteralSlice& literal) = 0;
 
   // Transfers the given literal from the Outfeed interface of the device,
-  // using the given executor. The shape and layout are determined by the
-  // shape and layout of `literal`.
+  // using the given executor.
   virtual Status TransferLiteralFromOutfeed(
-      se::StreamExecutor* executor, MutableBorrowingLiteral literal) = 0;
+      se::StreamExecutor* executor, const Shape& literal_shape,
+      MutableBorrowingLiteral literal) = 0;
 
   // Resets the devices associated with this transfer manager.
   virtual Status ResetDevices(
@@ -208,14 +210,11 @@ class TransferManager {
   // rather than writing all subbuffers. This method is always asynchronous.
   Status WriteRootTupleIndexTable(se::Stream* stream,
                                   const ShapedBuffer& device_buffer);
-  Status WriteRootTupleIndexTable(
-      se::Stream* stream,
-      const ShapeTree<MaybeOwningDeviceMemory>& buffer_tree);
 
   // Determines the byte size requirement for the given shape on the underlying
   // architecture. This will be used to allocate an appropriately sized memory
   // region for a host-to-device transfer.
-  virtual int64_t GetByteSizeRequirement(const Shape& shape) const = 0;
+  virtual int64 GetByteSizeRequirement(const Shape& shape) const = 0;
 
   // Chooses a compact layout for 'shape', ignoring any existing layout on
   // 'shape'. What "reasonable" means is left up to the backend. The
@@ -226,20 +225,12 @@ class TransferManager {
   virtual StatusOr<Shape> ChooseCompactLayoutForShape(
       const Shape& host_shape) const;
 
-  // For the given shape, chooses a layout for infeed. The returned shape
-  // has the same dimensions as the original shape, and only the layout is
-  // changed.
-  virtual Shape ChooseGoodInfeedLayout(const Shape& shape) const;
-
-  typedef std::function<Shape(const Shape&)> DeviceShapeRepresentationFn;
-
   // Allocates a ScopedShapedBuffer which can hold data with the given on-host
   // shape. The on-device shape may be different as indicated by
   // HostShapeToDeviceShape.
   StatusOr<ScopedShapedBuffer> AllocateScopedShapedBuffer(
       const Shape& on_host_shape, se::DeviceMemoryAllocator* allocator,
-      int device_ordinal,
-      DeviceShapeRepresentationFn shape_representation_fn = nullptr);
+      int device_ordinal);
 
   // The given ShapedBuffer holds a handle to allocated memory, but it is not
   // in the general case legal to immediately copy or access that allocated
@@ -261,13 +252,6 @@ class TransferManager {
     return false;
   }
 
-  // Equivalent to CanShapedBufferBeAccessedNow but for a single device buffer.
-  virtual bool CanBufferBeAccessedNow(
-      se::StreamExecutor* executor,
-      const se::DeviceMemoryBase& device_buffer) const {
-    return false;
-  }
-
   /////
   // The TransferManager class also serves as a point to register objects for
   // the various platforms.
@@ -286,13 +270,6 @@ class TransferManager {
   static StatusOr<TransferManager*> GetForPlatform(
       const se::Platform* platform);
 
-  // Writes the given device-memory pointers in 'elements' to the given region
-  // to construct a tuple index table in the platform-specific tuple
-  // representation.
-  virtual Status WriteSingleTupleIndexTable(
-      se::Stream* stream, absl::Span<const se::DeviceMemoryBase> elements,
-      const Shape& shape, se::DeviceMemoryBase* region) = 0;
-
  protected:
   // Transfer a memory block of the given size from the device source into the
   // 'destination' buffer.
@@ -300,19 +277,26 @@ class TransferManager {
   // size is the size to transfer to destination in bytes.
   virtual Status TransferBufferFromDevice(se::Stream* stream,
                                           const se::DeviceMemoryBase& source,
-                                          int64_t size, void* destination);
+                                          int64 size, void* destination);
 
   // Transfer a memory block of the given size from 'source' buffer to the given
   // destination of the device.
   //
   // size is the size to transfer from source in bytes.
-  virtual Status TransferBufferToDevice(se::Stream* stream, int64_t size,
+  virtual Status TransferBufferToDevice(se::Stream* stream, int64 size,
                                         const void* source,
                                         se::DeviceMemoryBase* destination);
 
+  // Writes the given device-memory pointers in 'elements' to the given region
+  // to construct a tuple index table in the platform-specific tuple
+  // representation.
+  virtual Status WriteSingleTupleIndexTable(
+      se::Stream* stream, absl::Span<const se::DeviceMemoryBase> elements,
+      const Shape& shape, se::DeviceMemoryBase* region) = 0;
+
  private:
   // The mutex that guards the platform-to-transfer manager map.
-  static absl::Mutex platform_transfer_manager_mutex_;
+  static tensorflow::mutex platform_transfer_manager_mutex_;
 
   // State kept for each kind of TransferManager.  Registration functions
   // set up creation_function, and then we use that to lazily create
@@ -323,8 +307,7 @@ class TransferManager {
   };
 
   // Map from platform kind to transfer manager singleton.
-  static absl::flat_hash_map<se::Platform::Id, State>*
-  GetPlatformTransferManagers();
+  static std::map<se::Platform::Id, State>* GetPlatformTransferManagers();
 };
 
 }  // namespace xla

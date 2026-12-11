@@ -14,6 +14,10 @@
 # ==============================================================================
 """Upgrader for Python scripts according to an API change specification."""
 
+from __future__ import absolute_import
+from __future__ import division
+from __future__ import print_function
+
 import ast
 import collections
 import os
@@ -24,7 +28,7 @@ import tempfile
 import traceback
 
 import pasta
-
+import six
 
 # Some regular expressions we will need for parsing
 FIND_OPEN = re.compile(r"^\s*(\[).*$")
@@ -183,7 +187,7 @@ def excluded_from_module_rename(module, import_rename_spec):
   return False
 
 
-class APIChangeSpec:
+class APIChangeSpec(object):
   """This class defines the transformations that need to happen.
 
   This class must provide the following fields:
@@ -207,8 +211,8 @@ class APIChangeSpec:
   """
 
   def preprocess(self, root_node):  # pylint: disable=unused-argument
-    """Preprocess a parse tree. Return a preprocessed node, logs and errors."""
-    return root_node, [], []
+    """Preprocess a parse tree. Return any produced logs and errors."""
+    return [], []
 
   def clear_preprocessing(self):
     """Restore this APIChangeSpec to before it preprocessed a file.
@@ -431,7 +435,10 @@ class _PastaEditVisitor(ast.NodeVisitor):
       if not isinstance(parent, ast.Call):
         # ast.Call's constructor is really picky about how many arguments it
         # wants, and also, it changed between Py2 and Py3.
-        new_node = ast.Call(node, [], [])
+        if six.PY2:
+          new_node = ast.Call(node, [], [], None, None)
+        else:
+          new_node = ast.Call(node, [], [])
         pasta.ast_utils.replace_child(parent, node, new_node)
         ast.copy_location(new_node, node)
         self.add_log(INFO, node.lineno, node.col_offset,
@@ -452,23 +459,20 @@ class _PastaEditVisitor(ast.NodeVisitor):
                      "script cannot handle these automatically." % full_name)
 
       reordered = function_reorders[full_name]
-      new_args = []
       new_keywords = []
       idx = 0
       for arg in node.args:
         if sys.version_info[:2] >= (3, 5) and isinstance(arg, ast.Starred):
           continue  # Can't move Starred to keywords
         keyword_arg = reordered[idx]
-        if keyword_arg:
-          new_keywords.append(ast.keyword(arg=keyword_arg, value=arg))
-        else:
-          new_args.append(arg)
+        keyword = ast.keyword(arg=keyword_arg, value=arg)
+        new_keywords.append(keyword)
         idx += 1
 
       if new_keywords:
         self.add_log(INFO, node.lineno, node.col_offset,
                      "Added keywords to args of function %r" % full_name)
-        node.args = new_args
+        node.args = []
         node.keywords = new_keywords + (node.keywords or [])
         return True
     return False
@@ -613,79 +617,67 @@ class _PastaEditVisitor(ast.NodeVisitor):
     new_aliases = []
     import_updated = False
     import_renames = getattr(self._api_change_spec, "import_renames", {})
-    max_submodule_depth = getattr(self._api_change_spec, "max_submodule_depth",
-                                  1)
     inserts_after_imports = getattr(self._api_change_spec,
                                     "inserts_after_imports", {})
 
     # This loop processes imports in the format
     # import foo as f, bar as b
     for import_alias in node.names:
-      all_import_components = import_alias.name.split(".")
-      # Look for rename, starting with longest import levels.
-      found_update = False
-      for i in reversed(list(range(1, max_submodule_depth + 1))):
-        import_component = all_import_components[0]
-        for j in range(1, min(i, len(all_import_components))):
-          import_component += "." + all_import_components[j]
-        import_rename_spec = import_renames.get(import_component, None)
+      # Look for rename based on first component of from-import.
+      # i.e. based on foo in foo.bar.
+      import_first_component = import_alias.name.split(".")[0]
+      import_rename_spec = import_renames.get(import_first_component, None)
 
-        if not import_rename_spec or excluded_from_module_rename(
-            import_alias.name, import_rename_spec):
-          continue
-
-        new_name = (
-            import_rename_spec.new_name +
-            import_alias.name[len(import_component):])
-
-        # If current import is
-        #   import foo
-        # then new import should preserve imported name:
-        #   import new_foo as foo
-        # This happens when module has just one component.
-        new_asname = import_alias.asname
-        if not new_asname and "." not in import_alias.name:
-          new_asname = import_alias.name
-
-        new_alias = ast.alias(name=new_name, asname=new_asname)
-        new_aliases.append(new_alias)
-        import_updated = True
-        found_update = True
-
-        # Insert any followup lines that should happen after this import.
-        full_import = (import_alias.name, import_alias.asname)
-        insert_offset = 1
-        for line_to_insert in inserts_after_imports.get(full_import, []):
-          assert self._stack[-1] is node
-          parent = self._stack[-2]
-
-          new_line_node = pasta.parse(line_to_insert)
-          ast.copy_location(new_line_node, node)
-          parent.body.insert(
-              parent.body.index(node) + insert_offset, new_line_node)
-          insert_offset += 1
-
-          # Insert a newline after the import if necessary
-          old_suffix = pasta.base.formatting.get(node, "suffix")
-          if old_suffix is None:
-            old_suffix = os.linesep
-          if os.linesep not in old_suffix:
-            pasta.base.formatting.set(node, "suffix", old_suffix + os.linesep)
-
-          # Apply indentation to new node.
-          pasta.base.formatting.set(new_line_node, "prefix",
-                                    pasta.base.formatting.get(node, "prefix"))
-          pasta.base.formatting.set(new_line_node, "suffix", os.linesep)
-          self.add_log(
-              INFO, node.lineno, node.col_offset,
-              "Adding `%s` after import of %s" %
-              (new_line_node, import_alias.name))
-        # Find one match, break
-        if found_update:
-          break
-      # No rename is found for all levels
-      if not found_update:
+      if not import_rename_spec or excluded_from_module_rename(
+          import_alias.name, import_rename_spec):
         new_aliases.append(import_alias)  # no change needed
+        continue
+
+      new_name = (
+          import_rename_spec.new_name +
+          import_alias.name[len(import_first_component):])
+
+      # If current import is
+      #   import foo
+      # then new import should preserve imported name:
+      #   import new_foo as foo
+      # This happens when module has just one component.
+      new_asname = import_alias.asname
+      if not new_asname and "." not in import_alias.name:
+        new_asname = import_alias.name
+
+      new_alias = ast.alias(name=new_name, asname=new_asname)
+      new_aliases.append(new_alias)
+      import_updated = True
+
+      # Insert any followup lines that should happen after this import.
+      full_import = (import_alias.name, import_alias.asname)
+      insert_offset = 1
+      for line_to_insert in inserts_after_imports.get(full_import, []):
+        assert self._stack[-1] is node
+        parent = self._stack[-2]
+
+        new_line_node = pasta.parse(line_to_insert)
+        ast.copy_location(new_line_node, node)
+        parent.body.insert(
+            parent.body.index(node) + insert_offset, new_line_node)
+        insert_offset += 1
+
+        # Insert a newline after the import if necessary
+        old_suffix = pasta.base.formatting.get(node, "suffix")
+        if old_suffix is None:
+          old_suffix = os.linesep
+        if os.linesep not in old_suffix:
+          pasta.base.formatting.set(node, "suffix", old_suffix + os.linesep)
+
+        # Apply indentation to new node.
+        pasta.base.formatting.set(new_line_node, "prefix",
+                                  pasta.base.formatting.get(node, "prefix"))
+        pasta.base.formatting.set(new_line_node, "suffix", os.linesep)
+        self.add_log(
+            INFO, node.lineno, node.col_offset,
+            "Adding `%s` after import of %s" %
+            (new_line_node, import_alias.name))
 
     # Replace the node if at least one import needs to be updated.
     if import_updated:
@@ -775,7 +767,7 @@ class _PastaEditVisitor(ast.NodeVisitor):
     self.generic_visit(node)
 
 
-class AnalysisResult:
+class AnalysisResult(object):
   """This class represents an analysis result and how it should be logged.
 
   This class must provide the following fields:
@@ -787,7 +779,7 @@ class AnalysisResult:
   """
 
 
-class APIAnalysisSpec:
+class APIAnalysisSpec(object):
   """This class defines how `AnalysisResult`s should be generated.
 
   It specifies how to map imports and symbols to `AnalysisResult`s.
@@ -881,7 +873,7 @@ class PastaAnalyzeVisitor(_PastaEditVisitor):
     self.generic_visit(node)
 
 
-class ASTCodeUpgrader:
+class ASTCodeUpgrader(object):
   """Handles upgrading a set of Python files using a given API change spec."""
 
   def __init__(self, api_change_spec):
@@ -890,16 +882,12 @@ class ASTCodeUpgrader:
                       type(api_change_spec))
     self._api_change_spec = api_change_spec
 
-  def process_file(self,
-                   in_filename,
-                   out_filename,
-                   no_change_to_outfile_on_error=False):
+  def process_file(self, in_filename, out_filename):
     """Process the given python file for incompatible changes.
 
     Args:
       in_filename: filename to parse
       out_filename: output file to write to
-      no_change_to_outfile_on_error: not modify the output file on errors
     Returns:
       A tuple representing number of files processed, log of actions, errors
     """
@@ -912,10 +900,7 @@ class ASTCodeUpgrader:
                                      temp_file)
     # pylint: enable=g-backslash-continuation
 
-    if no_change_to_outfile_on_error and ret[0] == 0:
-      os.remove(temp_file.name)
-    else:
-      shutil.move(temp_file.name, out_filename)
+    shutil.move(temp_file.name, out_filename)
     return ret
 
   def format_log(self, log, in_filename):
@@ -933,7 +918,7 @@ class ASTCodeUpgrader:
       log = ["ERROR: Failed to parse.\n" + traceback.format_exc()]
       return 0, "", log, []
 
-    t, preprocess_logs, preprocess_errors = self._api_change_spec.preprocess(t)
+    preprocess_logs, preprocess_errors = self._api_change_spec.preprocess(t)
 
     visitor = _PastaEditVisitor(self._api_change_spec)
     visitor.visit(t)
@@ -1077,9 +1062,8 @@ class ASTCodeUpgrader:
     """Process a directory of python files in place."""
     files_to_process = []
     for dir_name, _, file_list in os.walk(root_directory):
-      py_files = [
-          os.path.join(dir_name, f) for f in file_list if f.endswith(".py")
-      ]
+      py_files = [os.path.join(dir_name,
+                               f) for f in file_list if f.endswith(".py")]
       files_to_process += py_files
 
     file_count = 0

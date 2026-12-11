@@ -14,10 +14,8 @@ limitations under the License.
 ==============================================================================*/
 
 #include <stdio.h>
-
 #include <memory>
 #include <string>
-#include <utility>
 
 #include "absl/types/span.h"
 #include "tensorflow/compiler/xla/client/client.h"
@@ -28,9 +26,9 @@ limitations under the License.
 #include "tensorflow/compiler/xla/service/service.h"
 #include "tensorflow/compiler/xla/statusor.h"
 #include "tensorflow/compiler/xla/types.h"
-#include "tensorflow/tsl/platform/env.h"
-#include "tensorflow/tsl/platform/init_main.h"
-#include "tensorflow/tsl/platform/logging.h"
+#include "tensorflow/core/platform/env.h"
+#include "tensorflow/core/platform/init_main.h"
+#include "tensorflow/core/platform/logging.h"
 
 namespace xla {
 namespace tools {
@@ -41,18 +39,19 @@ void RealMain(absl::Span<char* const> args, bool compile) {
       ClientLibrary::GetXlaService(client->platform());
   for (char* arg : args) {
     HloSnapshot snapshot;
-    TF_CHECK_OK(tsl::ReadBinaryProto(tsl::Env::Default(), arg, &snapshot));
+    TF_CHECK_OK(tensorflow::ReadBinaryProto(tensorflow::Env::Default(), arg,
+                                            &snapshot));
     auto computation_status = client->LoadSnapshot(snapshot);
     if (!computation_status.ok()) {
       fprintf(stderr, "could not load snapshot for %s: %s\n", arg,
               computation_status.status().ToString().c_str());
       continue;
     }
-    XlaComputation computation = std::move(computation_status).value();
+    XlaComputation computation = computation_status.ConsumeValueOrDie();
 
     if (compile) {
       std::unique_ptr<ProgramShape> program_shape =
-          client->GetComputationShape(computation).value();
+          client->GetComputationShape(computation).ConsumeValueOrDie();
 
       std::vector<const Shape*> layouts;
       layouts.reserve(program_shape->parameters_size());
@@ -63,11 +62,10 @@ void RealMain(absl::Span<char* const> args, bool compile) {
       ExecutableBuildOptions build_options;
       build_options.set_device_ordinal(0);
       build_options.set_result_layout(program_shape->result());
-      auto executables =
-          local_service->CompileExecutables(computation, layouts, build_options)
-              .value();
-      CHECK_EQ(executables.size(), 1);
-      const HloModule& module = executables[0]->module();
+      StatusOr<std::unique_ptr<Executable>> executable =
+          local_service->CompileExecutable(computation, layouts, build_options);
+
+      const HloModule& module = executable.ValueOrDie()->module();
 
       fprintf(stdout, "HLO compiled for %s backend:\n%s\n",
               local_service->backend().platform()->Name().c_str(),
@@ -75,9 +73,10 @@ void RealMain(absl::Span<char* const> args, bool compile) {
     } else {
       auto config = HloModule::CreateModuleConfigFromProto(computation.proto(),
                                                            DebugOptions())
-                        .value();
+                        .ConsumeValueOrDie();
       std::unique_ptr<HloModule> module =
-          HloModule::CreateFromProto(computation.proto(), config).value();
+          HloModule::CreateFromProto(computation.proto(), config)
+              .ConsumeValueOrDie();
 
       fprintf(stdout, "%s\n",
               module->ToString(HloPrintOptions::ShortParsable()).c_str());
@@ -90,16 +89,16 @@ void RealMain(absl::Span<char* const> args, bool compile) {
 
 int main(int argc, char** argv) {
   bool compile = false;
-  std::vector<tsl::Flag> flag_list = {
+  std::vector<tensorflow::Flag> flag_list = {
       {"compile", &compile,
        "If true, compile the computation using the default client before "
        "dumping the HLO. Otherwise dump the raw (uncompiled) HLO."},
   };
-  const std::string usage = tsl::Flags::Usage(argv[0], flag_list);
-  bool parsed_flags_ok = tsl::Flags::Parse(&argc, argv, flag_list);
+  const xla::string usage = tensorflow::Flags::Usage(argv[0], flag_list);
+  bool parsed_flags_ok = tensorflow::Flags::Parse(&argc, argv, flag_list);
   QCHECK(parsed_flags_ok) << "\n" << usage;
 
-  tsl::port::InitMain(usage.c_str(), &argc, &argv);
+  tensorflow::port::InitMain(usage.c_str(), &argc, &argv);
   QCHECK(argc > 1) << "\nERROR: must specify at least one module\n" << usage;
 
   absl::Span<char* const> args(argv, argc);

@@ -14,10 +14,15 @@
 # ==============================================================================
 """Tests for slices module."""
 
-from tensorflow.python.autograph.converters import directives as directives_converter
+from __future__ import absolute_import
+from __future__ import division
+from __future__ import print_function
+
 from tensorflow.python.autograph.converters import slices
 from tensorflow.python.autograph.core import converter_testing
 from tensorflow.python.autograph.lang import directives
+from tensorflow.python.autograph.pyct import anno
+from tensorflow.python.autograph.pyct import parser
 from tensorflow.python.framework import constant_op
 from tensorflow.python.framework import dtypes
 from tensorflow.python.ops import list_ops
@@ -28,26 +33,42 @@ class SliceTest(converter_testing.TestCase):
 
   def test_index_access(self):
 
-    def f(l):
-      directives.set_element_type(l, dtypes.int32)
+    def test_fn(l):
       return l[1]
 
-    tr = self.transform(f, (directives_converter, slices))
+    node, ctx = self.prepare(test_fn, {})
+    def_, = anno.getanno(node.args.args[0], anno.Static.DEFINITIONS)
+    def_.directives[directives.set_element_type] = {
+        'dtype': parser.parse_expression('tf.int32')
+    }
+    node = slices.transform(node, ctx)
 
-    tl = list_ops.tensor_list_from_tensor(
-        [1, 2], element_shape=constant_op.constant([], dtype=dtypes.int32))
-    y = tr(tl)
-    self.assertEqual(2, self.evaluate(y))
+    with self.compiled(node, {}, (dtypes.int32,)) as result:
+      with self.cached_session() as sess:
+        tl = list_ops.tensor_list_from_tensor(
+            [1, 2], element_shape=constant_op.constant([], dtype=dtypes.int32))
+        y = result.test_fn(tl)
+        self.assertEqual(2, self.evaluate(y))
 
   def test_index_access_multiple_definitions(self):
 
-    def f(l):
-      directives.set_element_type(l, dtypes.int32)
+    def test_fn(l):
       if l:
         l = []
       return l[1]
 
-    self.transform(f, (directives_converter, slices))
+    node, ctx = self.prepare(test_fn, {})
+    def_, = anno.getanno(node.args.args[0], anno.Static.DEFINITIONS)
+    def_.directives[directives.set_element_type] = {
+        'dtype': parser.parse_expression('tf.int32')
+    }
+    def_, = anno.getanno(node.body[0].body[0].targets[0],
+                         anno.Static.DEFINITIONS)
+    def_.directives[directives.set_element_type] = {
+        'dtype': parser.parse_expression('tf.float32')
+    }
+    with self.assertRaises(ValueError):
+      slices.transform(node, ctx)
 
 
 if __name__ == '__main__':

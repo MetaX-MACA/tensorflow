@@ -41,26 +41,26 @@ class TFRecordReader : public ReaderBase {
     io::RecordReaderOptions options =
         io::RecordReaderOptions::CreateRecordReaderOptions(compression_type_);
     reader_.reset(new io::RecordReader(file_.get(), options));
-    return OkStatus();
+    return Status::OK();
   }
 
   Status OnWorkFinishedLocked() override {
     reader_.reset(nullptr);
     file_.reset(nullptr);
-    return OkStatus();
+    return Status::OK();
   }
 
-  Status ReadLocked(tstring* key, tstring* value, bool* produced,
+  Status ReadLocked(string* key, string* value, bool* produced,
                     bool* at_end) override {
     *key = strings::StrCat(current_work(), ":", offset_);
     Status status = reader_->ReadRecord(&offset_, value);
     if (errors::IsOutOfRange(status)) {
       *at_end = true;
-      return OkStatus();
+      return Status::OK();
     }
     if (!status.ok()) return status;
     *produced = true;
-    return OkStatus();
+    return Status::OK();
   }
 
   Status ResetLocked() override {

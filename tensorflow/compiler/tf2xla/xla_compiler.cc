@@ -15,24 +15,14 @@ limitations under the License.
 
 #include "tensorflow/compiler/tf2xla/xla_compiler.h"
 
-#include <algorithm>
-#include <memory>
 #include <numeric>
-#include <string>
 #include <vector>
 
-#include "tensorflow/compiler/mlir/tf2xla/mlir_bridge_rollout_policy.h"
-#include "absl/container/flat_hash_map.h"
 #include "absl/memory/memory.h"
 #include "absl/types/variant.h"
-#include "tensorflow/compiler/jit/defs.h"
 #include "tensorflow/compiler/jit/flags.h"
 #include "tensorflow/compiler/jit/shape_inference.h"
-#include "tensorflow/compiler/jit/xla_compile_util.h"
-#include "tensorflow/compiler/mlir/tf2xla/api/v0/compile_mlir_util.h"
-#include "tensorflow/compiler/mlir/utils/array_container_utils.h"
 #include "tensorflow/compiler/tf2xla/graph_compiler.h"
-#include "tensorflow/compiler/tf2xla/layout_util.h"
 #include "tensorflow/compiler/tf2xla/rearrange_function_argument.h"
 #include "tensorflow/compiler/tf2xla/shape_util.h"
 #include "tensorflow/compiler/tf2xla/sharding_util.h"
@@ -41,30 +31,26 @@ limitations under the License.
 #include "tensorflow/compiler/tf2xla/type_util.h"
 #include "tensorflow/compiler/tf2xla/xla_compilation_device.h"
 #include "tensorflow/compiler/tf2xla/xla_context.h"
-#include "tensorflow/compiler/tf2xla/xla_helpers.h"
 #include "tensorflow/compiler/xla/client/client_library.h"
 #include "tensorflow/compiler/xla/client/xla_builder.h"
 #include "tensorflow/compiler/xla/client/xla_computation.h"
-#include "tensorflow/compiler/xla/protobuf_util.h"
-#include "tensorflow/compiler/xla/shape_util.h"
 #include "tensorflow/compiler/xla/util.h"
 #include "tensorflow/core/common_runtime/device.h"
 #include "tensorflow/core/common_runtime/executor.h"
 #include "tensorflow/core/common_runtime/function.h"
-#include "tensorflow/core/common_runtime/graph_constructor.h"
 #include "tensorflow/core/common_runtime/graph_optimizer.h"
 #include "tensorflow/core/framework/attr_value_util.h"
 #include "tensorflow/core/framework/function.h"
-#include "tensorflow/core/framework/graph_debug_info.pb.h"
 #include "tensorflow/core/framework/node_def_util.h"
 #include "tensorflow/core/framework/types.h"
+#include "tensorflow/core/graph/algorithm.h"
+#include "tensorflow/core/graph/graph_constructor.h"
 #include "tensorflow/core/graph/node_builder.h"
+#include "tensorflow/core/lib/core/error_codes.pb.h"
 #include "tensorflow/core/lib/core/errors.h"
 #include "tensorflow/core/lib/gtl/cleanup.h"
 #include "tensorflow/core/lib/hash/hash.h"
 #include "tensorflow/core/platform/logging.h"
-#include "tensorflow/core/protobuf/error_codes.pb.h"
-#include "tensorflow/core/tpu/tpu_defs.h"
 #include "tensorflow/core/util/dump_graph.h"
 
 namespace tensorflow {
@@ -77,7 +63,7 @@ Status CheckSignature(const DataTypeVector& types,
     return errors::Internal("Compilation arguments have ", args.size(),
                             " elements while function has ", types.size());
   }
-  for (int i = 0, end = types.size(); i < end; ++i) {
+  for (int i = 0; i < types.size(); ++i) {
     // Don't perform type checks on resource variables and tensor
     // lists (DT_VARIANT) as we have to trick the type system in order to
     // plumb them through. DT_VARIANTS are wrapped in a DT_UINT8 tensor.
@@ -88,20 +74,19 @@ Status CheckSignature(const DataTypeVector& types,
           " but function parameter has type ", DataTypeString(types[i]));
     }
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 // Uses the _Arg and _Retval nodes in the graph to determine an OpSharding for
 // each argument and return value.
-StatusOr<
+xla::StatusOr<
     std::pair<std::map<int, xla::OpSharding>, std::map<int, xla::OpSharding>>>
 ComputeArgAndRetvalShardings(const Graph& graph) {
   auto get_sharding_for_node =
-      [](const Node* n) -> StatusOr<std::optional<xla::OpSharding>> {
+      [](const Node* n) -> xla::StatusOr<absl::optional<xla::OpSharding>> {
     TF_ASSIGN_OR_RETURN(
         auto sharding,
-        ParseShardingFromDevice(*n, std::numeric_limits<int32>::max(),
-                                /*add_metadata=*/false));
+        ParseShardingFromDevice(*n, std::numeric_limits<int32>::max()));
     return sharding;
   };
   std::map<int, xla::OpSharding> arg_shardings;
@@ -126,13 +111,9 @@ ComputeArgAndRetvalShardings(const Graph& graph) {
   return std::make_pair(std::move(arg_shardings), std::move(retval_shardings));
 }
 
-// Due to the wonkiness with Resource Cleanup, changing how resources are
-// cleaned up here need to change how resources are cleaned up in
-// graph_compiler_test.
-// LINT.IfChange(ExecuteGraph)
 Status ExecuteGraph(XlaContext* xla_context, std::unique_ptr<Graph> graph,
                     XlaCompilationDevice* device, FunctionLibraryRuntime* flib,
-                    int64_t step_id) {
+                    int64 step_id) {
   // Resource cleanup is a bit messy. XlaContext is a ref-countd resource; the
   // resource manager takes ownership via Create, and unrefs via Cleanup.  We
   // explicitly add a reference to ensure the refcount at entry is maintained at
@@ -142,21 +123,20 @@ Status ExecuteGraph(XlaContext* xla_context, std::unique_ptr<Graph> graph,
   // unique_ptr so we can capture the cleanup status in the end.
   xla_context->Ref();
   Status status;
-  auto step_container = std::make_unique<ScopedStepContainer>(
+  auto step_container = absl::make_unique<ScopedStepContainer>(
       step_id, [&status, device](const string& name) {
         status = device->resource_manager()->Cleanup(name);
       });
-  TF_RETURN_IF_ERROR(step_container->Create(device->resource_manager(),
-                                            XlaContext::kXlaContextResourceName,
-                                            xla_context));
+  TF_RETURN_IF_ERROR(device->resource_manager()->Create(
+      step_container->name(), XlaContext::kXlaContextResourceName,
+      xla_context));
 
   GraphCompiler graph_compiler(device, graph.get(), flib, step_container.get());
   TF_RETURN_IF_ERROR(graph_compiler.Compile());
   // Explicitly clean up the step container, to capture the cleanup status.
   step_container.reset();
-  return status;
+  return Status::OK();
 }
-// LINT.ThenChange(//tensorflow/compiler/tf2xla/graph_compiler_test.cc)
 
 // Builds the XLA computation.
 // - `args` is the list of input arguments
@@ -180,47 +160,43 @@ Status BuildComputation(
     const std::map<int, xla::OpSharding>& retval_shardings,
     const std::vector<std::unique_ptr<XlaResource>>& resources,
     std::unique_ptr<xla::XlaOp> token_output,
-    const XlaShapeLayoutHelpers::ShapeDeterminationFns& shape_determination_fns,
-    bool is_entry_computation, bool return_updated_values_for_all_resources,
-    bool always_return_tuple, bool use_tuple_arg, bool alias_resource_update,
+    const XlaCompiler::ShapeRepresentationFn& shape_representation_fn,
+    bool return_updated_values_for_all_resources, bool always_return_tuple,
     xla::XlaBuilder* builder, xla::XlaComputation* computation,
     int* num_computation_outputs, int* num_nonconst_outputs,
     std::vector<XlaCompiler::OutputDescription>* outputs,
     std::vector<XlaCompiler::ResourceUpdate>* resource_updates,
-    xla::Shape* output_shape, absl::Span<int const> input_mapping) {
+    xla::Shape* output_shape) {
   // Attach a common operator name as metadata. This has no semantic effect — it
   // merely makes the HLO graph more readable when visualized via TensorBoard,
   // since TensorBoard forms groups out of operators with similar names.
   xla::OpMetadata retval_metadata;
   retval_metadata.set_op_name("XLA_Retvals");
   builder->SetOpMetadata(retval_metadata);
-  VLOG(1) << "Building new computation";
   auto cleanup = gtl::MakeCleanup([builder]() { builder->ClearOpMetadata(); });
 
   // Builds a no-op XLA computation. We need to set the sharding of outputs, but
   // cannot change the sharding of the existing output op. To do this, we build
   // a new identity op to which shardings can be applied.
-  auto identity_op = [builder](xla::XlaOp op,
-                               const std::optional<xla::OpSharding>& sharding) {
-    xla::XlaScopedShardingAssignment assign_sharding(builder, sharding);
-    return xla::Copy(op);
+  auto identity_op = [builder](xla::XlaOp op) {
+    return xla::GetTupleElement(xla::Tuple(builder, {op}), 0);
   };
 
   std::vector<xla::XlaOp> elems;
   elems.reserve(retvals.size());
 
-  // Keeps track of sharding of each retval. If a retval is not in this list,
-  // replicate sharding is used. The first element is the output index, second
-  // element is the sharding.
-  std::unordered_map<int, xla::OpSharding> retval_index_and_sharding;
-  for (int i = 0, end = retvals.size(); i < end; ++i) {
+  // Keeps track of the layout of each retval. If a retval is not in this list,
+  // a descending layout is used. The first element is the output index, second
+  // element is the new layout.
+  std::vector<std::pair<int64, xla::Layout>> retval_index_and_layout;
+  for (int i = 0; i < retvals.size(); ++i) {
     XlaCompiler::OutputDescription& output = (*outputs)[i];
     const XlaExpression& retval = retvals[i];
     output.type = retval.dtype();
     switch (retval.kind()) {
       case XlaExpression::Kind::kConstant:
         output.is_constant = true;
-        output.constant_value = *retval.constant_value();
+        output.constant_value = retval.constant_value();
         output.shape = output.constant_value.shape();
         break;
 
@@ -236,23 +212,21 @@ Status BuildComputation(
         TF_ASSIGN_OR_RETURN(output.shape, retval.GetShape());
         xla::XlaOp value = retval.handle();
         auto it = retval_shardings.find(i);
-        std::optional<xla::OpSharding> sharding =
-            it == retval_shardings.end() ? std::optional<xla::OpSharding>()
-                                         : it->second;
-        if (it != retval_shardings.end()) {
-          retval_index_and_sharding[elems.size()] = it->second;
-        }
-        if (shape_determination_fns.shape_representation_fn) {
-          TF_ASSIGN_OR_RETURN(auto original_shape, builder->GetShape(value));
-          TF_ASSIGN_OR_RETURN(value,
-                              ReshapeWithCorrectRepresentationAndSharding(
-                                  builder, value, original_shape,
-                                  shape_determination_fns, sharding,
-                                  /*fast_mem=*/false));
-        }
-        if (it != retval_shardings.end()) {
+        xla::XlaScopedShardingAssignment assign_sharding(
+            builder, it == retval_shardings.end()
+                         ? absl::optional<xla::OpSharding>()
+                         : it->second);
+        if (shape_representation_fn) {
+          // If there is a shape representation function, reshape the output
+          // tensor to the shape given by the representation shape function.
+          TF_ASSIGN_OR_RETURN(xla::Shape shape, shape_representation_fn(
+                                                    output.shape, output.type,
+                                                    /*use_fast_memory=*/false));
+          value = xla::Reshape(value, xla::AsInt64Slice(shape.dimensions()));
+          retval_index_and_layout.emplace_back(elems.size(), shape.layout());
+        } else if (it != retval_shardings.end()) {
           // Apply the sharding to the output, if there is a core assignment.
-          value = identity_op(value, sharding);
+          value = identity_op(value);
         }
 
         elems.push_back(value);
@@ -288,12 +262,6 @@ Status BuildComputation(
               return a->arg_num() < b->arg_num();
             });
 
-  absl::flat_hash_map<int, int> argument_to_xla_arg;
-  for (int xla_arg = 0; xla_arg < input_mapping.size(); xla_arg++) {
-    argument_to_xla_arg[input_mapping[xla_arg]] = xla_arg;
-  }
-
-  std::vector<xla::XlaBuilder::InputOutputAlias> aliases;
   for (const XlaResource* resource : arg_resources) {
     DCHECK_LT(resource->arg_num(), args.size());
     const XlaCompiler::Argument& arg = args[resource->arg_num()];
@@ -307,55 +275,51 @@ Status BuildComputation(
           !grad.second->value().IsIdenticalTo(grad.second->initial_value()) ||
           arg.tensor_array_gradients.count(grad.first) == 0;
     }
-
-    if (return_updated_values_for_all_resources || modified ||
-        arg.requires_broadcast) {
+    if (return_updated_values_for_all_resources || modified) {
       resource_updates->emplace_back();
       XlaCompiler::ResourceUpdate& update = resource_updates->back();
       update.input_index = resource->arg_num();
       update.type = resource->type();
       update.shape = resource->shape();
       update.modified = modified;
-      int param_num = use_tuple_arg ? 0 : update.input_index;
-      if (is_entry_computation &&
-          arg.resource_kind != XlaResource::kTensorArray &&
-          alias_resource_update && argument_to_xla_arg.count(param_num)) {
-        // Assuming tuple arg and results are used.
-        xla::ShapeIndex param_index =
-            use_tuple_arg ? xla::ShapeIndex({update.input_index})
-                          : xla::ShapeIndex{};
-        int xla_param_num = argument_to_xla_arg[param_num];
-        int64_t output_index_num = elems.size();
-        xla::ShapeIndex output_index = xla::ShapeIndex({output_index_num});
-        VLOG(3) << "Storing alias: " << output_index.ToString() << ": ("
-                << xla_param_num << ", " << param_index.ToString() << ")";
-        aliases.push_back({output_index, xla_param_num, param_index});
-      }
       for (const auto& grad : resource->tensor_array_gradients()) {
         update.tensor_array_gradients_accessed.insert(grad.first);
       }
 
+      // Request that the value be returned on a specific core.
+      xla::XlaScopedShardingAssignment assign_sharding(
+          builder, it == arg_shardings.end() ? absl::optional<xla::OpSharding>()
+                                             : it->second);
+
       xla::XlaOp handle;
       TF_RETURN_IF_ERROR(resource->Pack(&handle, builder));
-      auto sharding = it == arg_shardings.end()
-                          ? std::optional<xla::OpSharding>()
-                          : it->second;
+
+      // Ensures the correct sharding is applied to the output.
+      handle = identity_op(handle);
+
       // Set layout of the retval to device representation layout.
-      if (shape_determination_fns.layout_preference_fn &&
-          shape_determination_fns.shape_representation_fn) {
-        TF_ASSIGN_OR_RETURN(auto original_shape, builder->GetShape(handle));
+      absl::optional<xla::Shape> representation_shape;
+      if (shape_representation_fn) {
         TF_ASSIGN_OR_RETURN(
-            handle, ReshapeWithCorrectRepresentationAndSharding(
-                        builder, handle, original_shape,
-                        shape_determination_fns, sharding, arg.fast_mem));
+            xla::Shape xla_shape,
+            shape_representation_fn(resource->shape(), resource->type(),
+                                    /*use_fast_memory=*/false));
+        representation_shape = xla_shape;
+      }
+      if (resource->representation_shape().has_value()) {
+        const xla::Shape& xla_shape = resource->representation_shape().value();
+        if (representation_shape) {
+          TF_RET_CHECK(
+              xla::ShapeUtil::Compatible(*representation_shape, xla_shape));
+        } else {
+          representation_shape = xla_shape;
+        }
+      }
+      if (representation_shape) {
+        retval_index_and_layout.emplace_back(elems.size(),
+                                             representation_shape->layout());
       }
 
-      // Request that the value be returned on a specific core.
-      if (it != arg_shardings.end()) {
-        retval_index_and_sharding[elems.size()] = it->second;
-      }
-      // Ensures the correct sharding is applied to the output.
-      handle = identity_op(handle, sharding);
       elems.push_back(handle);
     }
   }
@@ -370,74 +334,69 @@ Status BuildComputation(
   // Builds the XLA computation. We *always* form a tuple here to ensure that
   // the output value is the last thing added into the XLA computation, even
   // if there is only one output value.
-  xla::XlaOp tuple;
-  if (retval_index_and_sharding.empty() || !is_entry_computation) {
-    tuple = xla::Tuple(builder, elems);
-  } else {
-    std::vector<xla::Shape> elem_shapes;
-    for (const auto& elem : elems) {
-      TF_ASSIGN_OR_RETURN(xla::Shape elem_shape,
-                          elem.builder()->GetShape(elem));
-      elem_shapes.push_back(elem_shape);
-    }
-    xla::Shape shape = xla::ShapeUtil::MakeTupleShape(elem_shapes);
-    // Copy specified sharding from retval_index_and_sharding.
-    std::vector<xla::HloSharding> sharding_elems;
-    for (int i = 0, end = elems.size(); i < end; i++) {
-      const auto& iter = retval_index_and_sharding.find(i);
-      TF_RET_CHECK(iter != retval_index_and_sharding.end());
-      const xla::OpSharding& sub_op_sharding = iter->second;
-      TF_ASSIGN_OR_RETURN(xla::HloSharding sub_sharding,
-                          xla::HloSharding::FromProto(sub_op_sharding));
-      if (elem_shapes[i].IsTuple()) {
-        const std::vector<xla::HloSharding> sub_sharding_elems =
-            sub_sharding.tuple_elements();
-        const int64_t sub_sharding_elems_size = sub_sharding_elems.size();
-        TF_RET_CHECK(sub_sharding_elems_size ==
-                     xla::ShapeUtil::GetLeafCount(elem_shapes[i]));
-        for (const auto& sub_sharding_elem : sub_sharding_elems) {
-          sharding_elems.push_back(sub_sharding_elem);
-        }
-      } else {
-        sharding_elems.push_back(sub_sharding);
-      }
-    }
-    xla::HloSharding modified_sharding =
-        xla::HloSharding::Tuple(shape, sharding_elems);
-    xla::OpSharding op_sharding = modified_sharding.ToProto();
-    // Assign proper sharding to the tuple instruction.
-    xla::XlaScopedShardingAssignment assign_sharding(builder, op_sharding);
-    tuple = xla::Tuple(builder, elems);
-  }
-  bool returns_tuple = always_return_tuple || elems.size() != 1;
-  VLOG(3) << "Computation returns a tuple=" << returns_tuple;
-  if (!returns_tuple) {
+  auto tuple = xla::Tuple(builder, elems);
+  if (!always_return_tuple && elems.size() == 1) {
     xla::GetTupleElement(tuple, 0);
-
-    for (xla::XlaBuilder::InputOutputAlias& alias : aliases) {
-      if (alias.output_index == xla::ShapeIndex({0})) {
-        VLOG(3) << "For aliased parameter " << alias.param_number << ": "
-                << alias.param_index.ToString()
-                << " normalizing output_index from {0} to {}, as a scalar is "
-                   "returned from the cluster";
-        alias.output_index = xla::ShapeIndex({});
-      }
-    }
   }
 
-  for (xla::XlaBuilder::InputOutputAlias& alias : aliases) {
-    builder->SetUpAlias(alias.output_index, alias.param_number,
-                        alias.param_index);
+  xla::StatusOr<xla::XlaComputation> computation_status = builder->Build();
+  if (!computation_status.ok()) {
+    return computation_status.status();
   }
-  TF_ASSIGN_OR_RETURN(*computation, builder->Build());
+  *computation = computation_status.ConsumeValueOrDie();
 
-  TF_ASSIGN_OR_RETURN(auto program_shape, computation->GetProgramShape());
+  TF_ASSIGN_OR_RETURN(const auto& program_shape,
+                      computation->GetProgramShape());
   *output_shape = program_shape.result();
-  return OkStatus();
+  // Update the output layout to the layout of retval.
+  for (auto& index_and_layout : retval_index_and_layout) {
+    if (!always_return_tuple && elems.size() == 1) {
+      *output_shape->mutable_layout() = index_and_layout.second;
+      continue;
+    }
+
+    xla::Shape* output_sub_shape = xla::ShapeUtil::GetMutableSubshape(
+        output_shape, {index_and_layout.first});
+    *output_sub_shape->mutable_layout() = index_and_layout.second;
+  }
+  return Status::OK();
 }
 
 }  // namespace
 
+bool XlaCompiler::Argument::operator==(
+    const XlaCompiler::Argument& other) const {
+  if (std::tie(kind, resource_kind, type, name, initialized, max_array_size,
+               tensor_array_gradients) !=
+      std::tie(other.kind, other.resource_kind, other.type, other.name,
+               other.initialized, other.max_array_size,
+               other.tensor_array_gradients)) {
+    return false;
+  }
+  if (absl::holds_alternative<xla::Shape>(shape)) {
+    if (!absl::holds_alternative<xla::Shape>(other.shape)) {
+      return false;
+    }
+    if (!xla::Shape::Equal()(absl::get<xla::Shape>(shape),
+                             absl::get<xla::Shape>(other.shape))) {
+      return false;
+    }
+  } else {
+    if (!absl::holds_alternative<TensorShape>(other.shape)) {
+      return false;
+    }
+    if (absl::get<TensorShape>(shape) != absl::get<TensorShape>(other.shape)) {
+      return false;
+    }
+  }
+  if (constant_value.shape() != other.constant_value.shape()) {
+    return false;
+  }
+  if (is_same_data_across_replicas != other.is_same_data_across_replicas) {
+    return false;
+  }
+  return constant_value.tensor_data() == other.constant_value.tensor_data();
+}
 
 string XlaCompiler::Argument::HumanString() const {
   string common;
@@ -454,14 +413,10 @@ string XlaCompiler::Argument::HumanString() const {
     case kConstant:
       return absl::StrCat("kind=constant", common,
                           " value=", constant_value.DebugString());
-    case kConstantResource:
-      return absl::StrCat("kind=constant-resource", common,
-                          " value=", constant_value.DebugString());
     case kResource: {
-      string output = absl::StrCat(
-          "kind=resource", common,
-          " resource_kind=", XlaResource::KindToString(resource_kind),
-          " initialized=", initialized, " is_fast_mem=", fast_mem);
+      string output = absl::StrCat("kind=resource", common, " resource_kind=",
+                                   XlaResource::KindToString(resource_kind),
+                                   " initialized=", initialized);
       if (max_array_size >= 0) {
         absl::StrAppend(&output, " max_array_size=", max_array_size);
       }
@@ -480,35 +435,26 @@ string XlaCompiler::Argument::HumanString() const {
   }
 }
 
-std::vector<int64_t> XlaCompiler::Argument::DimensionSizes() const {
+std::vector<int64> XlaCompiler::Argument::DimensionSizes() const {
   if (absl::holds_alternative<TensorShape>(shape)) {
-    return xla::InlinedVectorToVector(std::get<TensorShape>(shape).dim_sizes());
+    return xla::InlinedVectorToVector(
+        absl::get<TensorShape>(shape).dim_sizes());
   } else {
-    return xla::SpanToVector(std::get<xla::Shape>(shape).dimensions());
-  }
-}
-
-absl::InlinedVector<int64_t, 4>
-XlaCompiler::Argument::DimensionSizesAsInlinedVector() const {
-  if (absl::holds_alternative<TensorShape>(shape)) {
-    return std::get<TensorShape>(shape).dim_sizes();
-  } else {
-    auto v = std::get<xla::Shape>(shape).dimensions();
-    return absl::InlinedVector<int64_t, 4>(v.begin(), v.end());
+    return absl::get<xla::Shape>(shape).dimensions();
   }
 }
 
 string XlaCompiler::Argument::ShapeHumanString() const {
   if (absl::holds_alternative<TensorShape>(shape)) {
-    return std::get<TensorShape>(shape).DebugString();
+    return absl::get<TensorShape>(shape).DebugString();
   } else {
-    return std::get<xla::Shape>(shape).DebugString();
+    return absl::get<xla::Shape>(shape).DebugString();
   }
 }
 
 XlaCompiler::XlaCompiler(XlaCompiler::Options options)
     : options_(options),
-      initialization_status_(OkStatus()),
+      initialization_status_(Status::OK()),
       next_step_id_(1),
       device_(new XlaCompilationDevice(SessionOptions(), options_.device_type)),
       device_mgr_(absl::WrapUnique(device_)) {
@@ -521,31 +467,30 @@ XlaCompiler::XlaCompiler(XlaCompiler::Options options)
   local_flib_def_.reset(new FunctionLibraryDefinition(OpRegistry::Global(),
                                                       FunctionDefLibrary{}));
   local_pflr_.reset(new ProcessFunctionLibraryRuntime(
-      &device_mgr_, Env::Default(), /*config=*/nullptr,
-      options.graph_def_version, local_flib_def_.get(), OptimizerOptions()));
+      &device_mgr_, Env::Default(), options.graph_def_version,
+      local_flib_def_.get(), OptimizerOptions()));
   pflr_.reset(new ProcessFunctionLibraryRuntime(
-      &device_mgr_, Env::Default(), /*config=*/nullptr,
-      options.graph_def_version, options.flib_def, OptimizerOptions()));
+      &device_mgr_, Env::Default(), options.graph_def_version, options.flib_def,
+      OptimizerOptions()));
 
   local_flib_runtime_ = local_pflr_->GetFLR(device_->name());
   flib_runtime_ = pflr_->GetFLR(device_->name());
 
-  // The default layout preference is no preference and the default shape
-  // representation function is the identity.
-  XlaShapeLayoutHelpers::ShapeDeterminationFns& shape_determination_fns =
-      options_.shape_determination_fns;
-  if (!shape_determination_fns.shape_representation_fn) {
-    shape_determination_fns.shape_representation_fn =
-        IdentityShapeRepresentationFn();
-  }
-  if (!shape_determination_fns.layout_preference_fn) {
-    shape_determination_fns.layout_preference_fn = UseNoPreferenceLayoutFn();
+  // The default shape representation function is the identity.
+  if (!options_.shape_representation_fn) {
+    options_.shape_representation_fn =
+        [](const TensorShape& shape, DataType dtype,
+           bool use_fast_memory) -> xla::StatusOr<xla::Shape> {
+      xla::Shape xla_shape;
+      TF_RETURN_IF_ERROR(TensorShapeToXLAShape(dtype, shape, &xla_shape));
+      return xla_shape;
+    };
   }
 }
 
 XlaCompiler::~XlaCompiler() = default;
 
-int64_t XlaCompiler::NextStepId() { return next_step_id_++; }
+int64 XlaCompiler::NextStepId() { return next_step_id_++; }
 
 uint64 XlaCompiler::SignatureHash::operator()(
     const std::pair<string, std::vector<Argument>>& signature) const {
@@ -561,12 +506,11 @@ static Status GetFunctionBody(const NameAttrList& function,
 
   *fbody = flib_runtime->GetFunctionBody(handle);
   TF_RET_CHECK(*fbody);
-  return OkStatus();
+  return Status::OK();
 }
 
 Status XlaCompiler::FindFunctionBody(const NameAttrList& function,
-                                     const FunctionBody** fbody,
-                                     const ConfigProto** config_proto) {
+                                     const FunctionBody** fbody) {
   // The function may be in either the local_flib_runtime_ or flib_runtime_.
   // Look up the function in local first and if it is not found then look up the
   // function in flib_runtime_.
@@ -577,27 +521,17 @@ Status XlaCompiler::FindFunctionBody(const NameAttrList& function,
     }
     TF_RETURN_WITH_CONTEXT_IF_ERROR(
         GetFunctionBody(function, flib_runtime_, fbody),
-        "Local lookup failed with: ", status.message());
-    if (config_proto) {
-      *config_proto = flib_runtime_->config_proto();
-    }
+        "Local lookup failed with: ", status.error_message());
     VLOG(4) << "Function " << function.name() << " in flib_runtime_";
   } else {
-    if (config_proto) {
-      *config_proto = local_flib_runtime_->config_proto();
-    }
     VLOG(4) << "Function " << function.name() << " in local_flib_runtime_";
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 std::unique_ptr<Graph> XlaCompiler::GetGraph(const FunctionBody* fbody) {
   std::unique_ptr<Graph> graph(new Graph(options_.flib_def));
   CopyGraph(*fbody->graph, graph.get());
-
-  bool is_inside_mustcompile = false;
-  TryGetNodeAttr(AttrSlice(&fbody->fdef.attr()), kXlaMustCompileAttr,
-                 &is_inside_mustcompile);
 
   // Performs a first function inlining pass before shape inference, since
   // otherwise shape inference can't see inside functions and a comprehensive
@@ -626,22 +560,11 @@ std::unique_ptr<Graph> XlaCompiler::GetGraph(const FunctionBody* fbody) {
   // However since we are only allowed to specify the filter at the "Node"
   // level there is no good way to allow the above behavior. So we
   // disallow any sort of constant folding on Variant nodes for now.
-  //
-  // Also do not consider constant folding Shape ops. When there is a dynamic
-  // dimension in a tensor, TF2XLA currently represent them as the static
-  // upperbound shape, which can be constant folded and then lose the info
-  // that this Shape is dynamic.
   auto cf_consider_fn = [](const Node* n) {
     for (const auto& output_arg : n->op_def().output_arg()) {
       if (output_arg.type() == DT_VARIANT) {
         return false;
       }
-    }
-    const auto& ts = n->type_string();
-    // XLA has special logic to handle dynamic shapes, don't constant fold
-    // them.
-    if (ts == "Shape" || ts == "ShapeN" || ts == "Size") {
-      return false;
     }
     return true;
   };
@@ -649,31 +572,8 @@ std::unique_ptr<Graph> XlaCompiler::GetGraph(const FunctionBody* fbody) {
   graph_optimizer_options.cf_consider_fn = cf_consider_fn;
   graph_optimizer_options.inline_multi_device_functions = true;
   graph_optimizer_options.inline_impl_selection_group_functions = true;
-  graph_optimizer_options.inline_with_single_device_body_placer = true;
-  graph_optimizer_options.ignore_noinline = is_inside_mustcompile;
-
-  {
-    GraphShapeInfo shape_info;
-    InferShapes(graph.get(), /*arg_shapes=*/{},
-                flib_runtime_->GetFunctionLibraryDefinition(), &shape_info)
-        .IgnoreError();
-    auto node_name_index = graph->BuildNodeNameIndex();
-    std::unordered_map<string, std::vector<PartialTensorShape>> shape_map;
-    for (const auto& node_shape_info : shape_info) {
-      const string& node_name = node_shape_info.first;
-      const std::vector<InferredShape>& output_shapes = node_shape_info.second;
-      const auto& node_iter = node_name_index.find(node_name);
-      if (node_iter != node_name_index.end()) {
-        auto& partial_shapes = shape_map[node_name];
-        for (const auto& inferred_shape : output_shapes) {
-          partial_shapes.push_back(inferred_shape.shape);
-        }
-      }
-    }
-    graph_optimizer_options.shape_map = &shape_map;
-    optimizer.Optimize(flib_runtime_, flib_runtime_->env(),
-                       /*device=*/nullptr, &graph, graph_optimizer_options);
-  }
+  optimizer.Optimize(flib_runtime_, flib_runtime_->env(),
+                     /*device=*/nullptr, &graph, graph_optimizer_options);
 
   // Run shape inference on the graph and optimize the graph again.
   GraphShapeInfo shape_info;
@@ -700,98 +600,6 @@ std::unique_ptr<Graph> XlaCompiler::GetGraph(const FunctionBody* fbody) {
   return graph;
 }
 
-// Collects all control rets from `orig_control_ret_nodes` that are still valid,
-// keeping the same order.
-std::vector<std::string> GetValidControlRets(
-    absl::Span<Node* const> orig_control_ret_nodes, const Graph& graph) {
-  // Build map from control ret node name to index.
-  // We use Node name instead of Node* here to index into the map as we populate
-  // the map with nodes in FunctionDef control_ret_nodes and later query it
-  // using the nodes in `graph`. The Node pointers would be different but the
-  // Node name is expected to remain the same between the two.
-  absl::flat_hash_map<const string, int> control_ret_nodes_map;
-  for (int i = 0; i < orig_control_ret_nodes.size(); ++i) {
-    const Node* n = orig_control_ret_nodes[i];
-    control_ret_nodes_map[n->name()] = i;
-  }
-  // Check which control rets are still valid.
-  std::vector<bool> is_valid_control_ret(orig_control_ret_nodes.size(), false);
-  int num_valid_control_rets = 0;
-  for (const Node* n : graph.nodes()) {
-    auto iter = control_ret_nodes_map.find(n->name());
-    if (iter != control_ret_nodes_map.end()) {
-      ++num_valid_control_rets;
-      is_valid_control_ret[iter->second] = true;
-    }
-  }
-  // Return valid control rets in same order as they appear in
-  // `orig_control_ret_nodes`.
-  std::vector<std::string> valid_control_rets;
-  valid_control_rets.reserve(num_valid_control_rets);
-  for (int i = 0; i < orig_control_ret_nodes.size(); ++i) {
-    if (is_valid_control_ret[i]) {
-      valid_control_rets.push_back(orig_control_ret_nodes[i]->name());
-    }
-  }
-  return valid_control_rets;
-}
-
-Status XlaCompiler::CompileSingleOp(
-    const XlaCompiler::CompileOptions& compile_options,
-    const XlaCompiler::SingleOpCompileArgument& single_op_compile_argument,
-    absl::Span<const Argument> args, XlaCompiler::CompilationResult* result) {
-  const std::vector<DataType>& result_dtypes =
-      single_op_compile_argument.output_dtypes;
-  const NodeDef& node_def = single_op_compile_argument.node_def;
-  TF_ASSIGN_OR_RETURN(
-      auto graph,
-      CreateSingleOpGraph(node_def, args,
-                          single_op_compile_argument.output_dtypes));
-
-  auto compile_with_old_bridge = [&]() {
-    *result = {};
-    return CompileGraph(compile_options, node_def.name(), std::move(graph),
-                        args, result);
-  };
-
-  const ConfigProto* config = &(single_op_compile_argument.config_proto);
-  auto bridge_rollout = GetMlirBridgeRolloutState(
-      config ? std::optional<ConfigProto>(*config) : std::nullopt);
-  if (bridge_rollout ==
-          ConfigProto::Experimental::MLIR_BRIDGE_ROLLOUT_DISABLED ||
-      node_def.op() == "VarIsInitializedOp" ||
-      (bridge_rollout !=
-           ConfigProto::Experimental::MLIR_BRIDGE_ROLLOUT_ENABLED &&
-       options_.device_type.type_string() != DEVICE_TPU_XLA_JIT)) {
-    return compile_with_old_bridge();
-  }
-
-  GraphDebugInfo debug_info;
-  std::vector<std::string> control_rets;
-  if (result_dtypes.empty()) {
-    control_rets.push_back(node_def.name());
-  }
-
-  bool mlir_enabled = (bridge_rollout ==
-                       ConfigProto::Experimental::MLIR_BRIDGE_ROLLOUT_ENABLED);
-  VLOG(1) << "Attempting MLIR bridge."
-          << (mlir_enabled ? " MLIR is explicitly enabled." : "");
-  auto mlir_result = CompileGraphToXlaHlo(
-      *graph, mlir::SpanToArrayRef<XlaCompiler::Argument>(args), control_rets,
-      options_.device_type.type_string(), compile_options.use_tuple_arg,
-      /*analyse_graph=*/!mlir_enabled, *options_.flib_def, debug_info,
-      options_.shape_determination_fns, result);
-
-  if (mlir_result.ok() || mlir_enabled) {
-    return mlir_result;
-  }
-
-  VLOG(1) << "Failed second phase of the MLIR bridge. Will "
-             "retry with the old bridge. MLIR bridge compilation status: "
-          << mlir_result;
-  return compile_with_old_bridge();
-}
-
 Status XlaCompiler::CompileFunction(
     const XlaCompiler::CompileOptions& options,
     const NameAttrList& fn_name_attrs,
@@ -805,17 +613,11 @@ Status XlaCompiler::CompileFunction(
   auto it = cache_.find({function_id, arg_vector});
   if (it != cache_.end()) {
     *result = it->second;
-    return OkStatus();
+    return Status::OK();
   }
 
   const FunctionBody* fbody;
-  const ConfigProto* config = nullptr;
-  TF_RETURN_IF_ERROR(FindFunctionBody(fn_name_attrs, &fbody, &config));
-
-  std::optional<ConfigProto> config_proto;
-  if (config) {
-    config_proto = *config;
-  }
+  TF_RETURN_IF_ERROR(FindFunctionBody(fn_name_attrs, &fbody));
 
   TF_RETURN_WITH_CONTEXT_IF_ERROR(
       CheckSignature(fbody->arg_types, args),
@@ -824,7 +626,7 @@ Status XlaCompiler::CompileFunction(
   // Set shapes for _Arg nodes. They are useful for constant folding (e.g. an
   // Xla op requires a compile-time constant input, and that input is shape of
   // an _Arg node.
-  for (int i = 0, end = args.size(); i < end; i++) {
+  for (int i = 0; i < args.size(); i++) {
     // Skip resource variables and tensor lists.
     DataType dtype;
     TF_RETURN_IF_ERROR(GetNodeAttr(fbody->arg_nodes[i]->def(), "T", &dtype));
@@ -833,18 +635,15 @@ Status XlaCompiler::CompileFunction(
     }
 
     if (absl::holds_alternative<xla::Shape>(args[i].shape)) {
-      xla::Shape xla_shape = std::get<xla::Shape>(args[i].shape);
+      xla::Shape xla_shape = absl::get<xla::Shape>(args[i].shape);
       TensorShape tensor_shape;
-      // If xla_shape is dynamic, prevent constant folding by not setting
-      // output_shapes.
-      if (XLAShapeToTensorShape(xla_shape, &tensor_shape).ok() &&
-          xla_shape.is_static()) {
+      if (XLAShapeToTensorShape(xla_shape, &tensor_shape).ok()) {
         fbody->arg_nodes[i]->ClearAttr("_output_shapes");
         fbody->arg_nodes[i]->AddAttr("_output_shapes",
                                      std::vector<TensorShape>{tensor_shape});
       }
     } else {
-      TensorShape tensor_shape = std::get<TensorShape>(args[i].shape);
+      TensorShape tensor_shape = absl::get<TensorShape>(args[i].shape);
       fbody->arg_nodes[i]->ClearAttr("_output_shapes");
       fbody->arg_nodes[i]->AddAttr("_output_shapes",
                                    std::vector<TensorShape>{tensor_shape});
@@ -852,6 +651,17 @@ Status XlaCompiler::CompileFunction(
   }
 
   std::unique_ptr<Graph> graph = GetGraph(fbody);
+
+  // Clear the "_kernel" attribute if it is set to "host". This is used to
+  // indicate that a computation should happen on the host instead of the
+  // accelerator, but doesn't make sense in XLA.
+  const char* const kKernelAttr = "_kernel";
+  for (Node* n : graph->nodes()) {
+    string value;
+    if (TryGetNodeAttr(n->attrs(), kKernelAttr, &value) && value == "host") {
+      n->ClearAttr(kKernelAttr);
+    }
+  }
 
   // _Arg and _Retval nodes don't exist in the stored subgraph for the function;
   // they are added by the function body looked up.  Therefore, they don't have
@@ -879,44 +689,18 @@ Status XlaCompiler::CompileFunction(
   }
 
   VLOG(1) << "====================================================";
-
-  auto state = ConfigProto::Experimental::MLIR_BRIDGE_ROLLOUT_DISABLED;
-  if (options.is_entry_computation) {
-    state = GetMlirBridgeRolloutState(config_proto);
-  }
-
-  if (state == ConfigProto::Experimental::MLIR_BRIDGE_ROLLOUT_ENABLED) {
-    GraphDebugInfo debug_info;
-    VLOG(1) << "Using the MLIR bridge to compile the function.";
-    std::vector<std::string> valid_control_rets =
-        GetValidControlRets(fbody->control_ret_nodes, *graph);
-    auto mlir_result = CompileGraphToXlaHlo(
-        std::move(*graph), mlir::SpanToArrayRef<XlaCompiler::Argument>(args),
-        valid_control_rets, options_.device_type.type_string(),
-        options.use_tuple_arg, /*analyse_graph=*/false, *options_.flib_def,
-        debug_info, options_.shape_determination_fns, result);
-    if (mlir_result.ok()) {
-      VLOG(1) << "MLIR bridge was successfull";
-    } else {
-      VLOG(1) << "MLIR failed, no fallback";
-      return mlir_result;
-    }
-  } else {
-    VLOG(1) << "MLIR bridge off. Using the old bridge to compile the function";
-    TF_RETURN_IF_ERROR(
-        CompileGraph(options, function_id, std::move(graph), args, result));
-  }
+  TF_RETURN_IF_ERROR(
+      CompileGraph(options, function_id, std::move(graph), args, {}, result));
   VLOG(1) << "====================================================";
 
   cache_[{function_id, arg_vector}] = *result;
-  return OkStatus();
+  return Status::OK();
 }
 
 // Computes the XLA shape for argument 'arg'.
-Status XlaCompiler::XLAShapeForArgument(
-    const XlaCompiler::Argument& arg, bool is_entry_computation,
-    const std::optional<xla::HloSharding>& arg_sharding,
-    xla::Shape* xla_shape) const {
+Status XlaCompiler::XLAShapeForArgument(const XlaCompiler::Argument& arg,
+                                        bool is_entry_computation,
+                                        xla::Shape* xla_shape) const {
   switch (arg.kind) {
     case XlaCompiler::Argument::kConstant:
       LOG(FATAL) << "Unreachable case";
@@ -924,56 +708,41 @@ Status XlaCompiler::XLAShapeForArgument(
       if (is_entry_computation) {
         TensorShape shape;
         if (absl::holds_alternative<TensorShape>(arg.shape)) {
-          shape = std::get<TensorShape>(arg.shape);
+          shape = absl::get<TensorShape>(arg.shape);
         } else {
           TF_RETURN_IF_ERROR(
-              XLAShapeToTensorShape(std::get<xla::Shape>(arg.shape), &shape));
+              XLAShapeToTensorShape(absl::get<xla::Shape>(arg.shape), &shape));
         }
-        auto layout_preference =
-            options_.shape_determination_fns.layout_preference_fn(
-                shape, arg.type, arg.kind);
-        TF_ASSIGN_OR_RETURN(
-            *xla_shape,
-            options_.shape_determination_fns.shape_representation_fn(
-                shape, arg.type,
-                /*use_fast_memory=*/false, layout_preference));
-        TF_RETURN_IF_ERROR(RewriteLayoutWithShardedShape(
-            arg_sharding, /*use_fast_memory=*/false,
-            options_.shape_determination_fns, xla_shape));
+        TF_ASSIGN_OR_RETURN(*xla_shape, options_.shape_representation_fn(
+                                            shape, arg.type,
+                                            /*use_fast_memory=*/false));
       } else {
         if (absl::holds_alternative<xla::Shape>(arg.shape)) {
-          *xla_shape = std::get<xla::Shape>(arg.shape);
+          *xla_shape = absl::get<xla::Shape>(arg.shape);
         } else {
           TF_RETURN_IF_ERROR(TensorShapeToXLAShape(
-              arg.type, std::get<TensorShape>(arg.shape), xla_shape));
+              arg.type, absl::get<TensorShape>(arg.shape), xla_shape));
         }
       }
-      return OkStatus();
+      return Status::OK();
     }
     case XlaCompiler::Argument::kTensorList: {
       TF_RET_CHECK(absl::holds_alternative<xla::Shape>(arg.shape));
-      *xla_shape = std::get<xla::Shape>(arg.shape);
-      return OkStatus();
+      *xla_shape = absl::get<xla::Shape>(arg.shape);
+      return Status::OK();
     }
-    case XlaCompiler::Argument::kConstantResource:
     case XlaCompiler::Argument::kResource: {
       TF_RET_CHECK(arg.initialized);
 
       switch (arg.resource_kind) {
         case XlaResource::kVariable: {
           TF_RET_CHECK(absl::holds_alternative<TensorShape>(arg.shape));
-          auto layout_preference =
-              options_.shape_determination_fns.layout_preference_fn(
-                  std::get<TensorShape>(arg.shape), arg.type, arg.kind);
-          TF_ASSIGN_OR_RETURN(
-              *xla_shape,
-              options_.shape_determination_fns.shape_representation_fn(
-                  std::get<TensorShape>(arg.shape), arg.type,
-                  /*use_fast_memory=*/arg.fast_mem, layout_preference));
-          TF_RETURN_IF_ERROR(RewriteLayoutWithShardedShape(
-              arg_sharding, arg.fast_mem, options_.shape_determination_fns,
-              xla_shape));
-          return OkStatus();
+          TF_ASSIGN_OR_RETURN(*xla_shape,
+                              options_.shape_representation_fn(
+                                  absl::get<TensorShape>(arg.shape), arg.type,
+                                  /*use_fast_memory=*/false));
+
+          return Status::OK();
         }
         case XlaResource::kTensorArray: {
           if (arg.max_array_size < 0) {
@@ -982,8 +751,8 @@ Status XlaCompiler::XLAShapeForArgument(
           }
           TF_RET_CHECK(absl::holds_alternative<TensorShape>(arg.shape));
           TensorShape shape;
-          TF_RETURN_IF_ERROR(shape.AddDimWithStatus(arg.max_array_size));
-          shape.AppendShape(std::get<TensorShape>(arg.shape));
+          shape.AddDim(arg.max_array_size);
+          shape.AppendShape(absl::get<TensorShape>(arg.shape));
           TF_RETURN_IF_ERROR(TensorShapeToXLAShape(arg.type, shape, xla_shape));
 
           if (!arg.tensor_array_gradients.empty()) {
@@ -991,7 +760,7 @@ Status XlaCompiler::XLAShapeForArgument(
                 arg.tensor_array_gradients.size() + 1, *xla_shape);
             *xla_shape = xla::ShapeUtil::MakeTupleShape(tuple_shape);
           }
-          return OkStatus();
+          return Status::OK();
         }
         case XlaResource::kStack: {
           if (arg.max_array_size < 0) {
@@ -1000,14 +769,14 @@ Status XlaCompiler::XLAShapeForArgument(
           }
           TF_RET_CHECK(absl::holds_alternative<TensorShape>(arg.shape));
           TensorShape shape;
-          TF_RETURN_IF_ERROR(shape.AddDimWithStatus(arg.max_array_size));
-          shape.AppendShape(std::get<TensorShape>(arg.shape));
+          shape.AddDim(arg.max_array_size);
+          shape.AppendShape(absl::get<TensorShape>(arg.shape));
           xla::Shape buffer_shape;
           TF_RETURN_IF_ERROR(
               TensorShapeToXLAShape(arg.type, shape, &buffer_shape));
           *xla_shape = xla::ShapeUtil::MakeTupleShape(
               {buffer_shape, xla::ShapeUtil::MakeShape(xla::S32, {})});
-          return OkStatus();
+          return Status::OK();
         }
 
         case XlaResource::kInvalid:
@@ -1017,40 +786,10 @@ Status XlaCompiler::XLAShapeForArgument(
     }
     case XlaCompiler::Argument::kToken: {
       *xla_shape = xla::ShapeUtil::MakeTokenShape();
-      return OkStatus();
+      return Status::OK();
     }
     case XlaCompiler::Argument::kInvalid:
       return errors::Internal("Invalid argument type in XLAShapeForArgument()");
-  }
-}
-
-/* static */
-void XlaCompiler::PopulateArgumentFromResource(const XlaResource& resource,
-                                               Argument* arg) {
-  arg->initialized = resource.initialized();
-  arg->kind = XlaCompiler::Argument::kResource;
-  arg->resource_kind = resource.kind();
-
-  arg->type = resource.type();
-  arg->shape = resource.shape();
-  arg->max_array_size = resource.max_array_size();
-  for (const auto& gradient : resource.tensor_array_gradients()) {
-    arg->tensor_array_gradients.insert(gradient.first);
-  }
-  arg->name = resource.name();
-}
-
-XlaCompiler::SingleOpCompileArgument::SingleOpCompileArgument(
-    const OpKernelContext& ctx) {
-  std::vector<DataType> output_dtypes(ctx.num_outputs());
-  for (int i = 0; i < output_dtypes.size(); ++i) {
-    output_dtypes[i] = ctx.expected_output_dtype(i);
-  }
-  this->output_dtypes = output_dtypes;
-  this->node_def = ctx.op_kernel().def();
-  auto* config_proto = ctx.function_library()->config_proto();
-  if (config_proto != nullptr) {
-    this->config_proto = *config_proto;
   }
 }
 
@@ -1077,24 +816,19 @@ Status XlaCompiler::BuildArguments(
     const XlaCompiler::Argument& arg = args[i];
     XlaExpression& arg_expression = (*arg_expressions)[i];
     switch (arg.kind) {
-      case XlaCompiler::Argument::kConstantResource:
       case XlaCompiler::Argument::kResource: {
         TF_RET_CHECK(arg.resource_kind != XlaResource::kInvalid);
         TF_RET_CHECK(absl::holds_alternative<TensorShape>(arg.shape));
         // TODO(phawkins): this code assumes that resource arguments do not
         // alias.
         XlaResource* resource =
-            context->AddResource(std::make_unique<XlaResource>(
+            context->AddResource(absl::make_unique<XlaResource>(
                 arg.resource_kind, i, arg.name, arg.type,
-                std::get<TensorShape>(arg.shape), xla::XlaOp(),
+                absl::get<TensorShape>(arg.shape), xla::XlaOp(),
                 /*max_array_size=*/arg.max_array_size,
                 /*tensor_array_gradients=*/arg.tensor_array_gradients,
-                /*tensor_array_multiple_writes_aggregate=*/true,
-                arg.definition_stack_trace));
-        arg_expression =
-            arg.kind == XlaCompiler::Argument::kResource
-                ? XlaExpression::Resource(resource)
-                : XlaExpression::ConstantResource(arg.constant_value, resource);
+                /*tensor_array_multiple_writes_aggregate=*/true));
+        arg_expression = XlaExpression::Resource(resource);
         if (arg.initialized) {
           input_to_args->push_back(i);
         }
@@ -1116,30 +850,22 @@ Status XlaCompiler::BuildArguments(
   }
 
   if (input_to_args->empty() && !use_tuple_arg) {
-    return OkStatus();
+    return Status::OK();
   }
 
   // `arg_to_inputs[c] = d` means that the c'th original arg index corresponds
   // to the d'th XLA input. Note that the value -1 corresponds to constants, or
   // other args that don't correspond to an input.
   std::vector<int> arg_to_inputs(args.size(), -1);
-  for (int i = 0, end = input_to_args->size(); i < end; i++) {
+  for (int i = 0; i < input_to_args->size(); i++) {
     arg_to_inputs[input_to_args->at(i)] = i;
   }
 
   std::vector<xla::Shape> arg_shapes(input_to_args->size());
   for (std::vector<int>::size_type i = 0; i < input_to_args->size(); ++i) {
     // Computes the shapes of non-constant arguments.
-    auto arg_sharding = arg_shardings.find((*input_to_args)[i]);
-    std::optional<xla::HloSharding> sharding;
-    if (arg_sharding != arg_shardings.end()) {
-      TF_ASSIGN_OR_RETURN(auto hlo_sharding,
-                          xla::HloSharding::FromProto(arg_sharding->second));
-      sharding = hlo_sharding;
-    }
-    TF_RETURN_IF_ERROR(XLAShapeForArgument(args[(*input_to_args)[i]],
-                                           is_entry_computation, sharding,
-                                           &arg_shapes[i]));
+    TF_RETURN_IF_ERROR(XLAShapeForArgument(
+        args[(*input_to_args)[i]], is_entry_computation, &arg_shapes[i]));
   }
 
   if (use_tuple_arg) {
@@ -1162,14 +888,14 @@ Status XlaCompiler::BuildArguments(
     if (is_entry_computation) {
       xla::OpSharding tuple_sharding;
       tuple_sharding.set_type(xla::OpSharding::TUPLE);
-      for (int64_t parameter : *input_to_args) {
+      for (int64 parameter : *input_to_args) {
         auto it = arg_shardings.find(parameter);
         *tuple_sharding.add_tuple_shardings() =
             it == arg_shardings.end() ? xla::sharding_builder::AssignDevice(0)
                                       : it->second;
       }
       std::vector<bool> is_same_across_replicas;
-      for (int i = 0, end = input_to_args->size(); i < end; ++i) {
+      for (int i = 0; i < input_to_args->size(); ++i) {
         // Add an entry to is_same_across_replicas for every leaf buffer.
         is_same_across_replicas.insert(
             is_same_across_replicas.end(),
@@ -1177,7 +903,7 @@ Status XlaCompiler::BuildArguments(
             args[input_to_args->at(i)].is_same_data_across_replicas);
       }
       xla::XlaScopedShardingAssignment assign_tuple_sharding(
-          builder, input_to_args->empty() ? std::optional<xla::OpSharding>()
+          builder, input_to_args->empty() ? absl::optional<xla::OpSharding>()
                                           : tuple_sharding);
       tuple = xla::Parameter(builder, 0, (*input_shapes)[0], "arg_tuple",
                              is_same_across_replicas);
@@ -1185,23 +911,29 @@ Status XlaCompiler::BuildArguments(
       tuple = xla::Parameter(builder, 0, (*input_shapes)[0], "arg_tuple");
     }
 
+    for (int i = 0; i < input_to_args->size(); ++i) {
+      const XlaCompiler::Argument& arg = args[input_to_args->at(i)];
+      for (const auto& dim_and_arg_num : arg.dynamic_dim_to_arg_num_map) {
+        int dynamic_size_param_index = arg_to_inputs.at(dim_and_arg_num.second);
+        TF_RETURN_IF_ERROR(builder->SetDynamicBinding(
+            /*dynamic_size_param_num=*/0, {dynamic_size_param_index},
+            /*target_param_num=*/0, /*target_param_index=*/{i},
+            dim_and_arg_num.first));
+      }
+    }
+
     for (std::vector<int>::size_type i = 0; i < input_to_args->size(); ++i) {
       auto it = arg_shardings.find(i);
       xla::XlaScopedShardingAssignment assign_sharding(
-          builder, it == arg_shardings.end() ? std::optional<xla::OpSharding>()
+          builder, it == arg_shardings.end() ? absl::optional<xla::OpSharding>()
                                              : it->second);
-      auto& arg = args[input_to_args->at(i)];
-
-      xla::OpMetadata arg_metadata;
-      arg_metadata.set_op_name(arg.node_name);
-      builder->SetOneShotOpMetadata(arg_metadata);
       arg_handles[i] = xla::GetTupleElement(tuple, i);
     }
   } else {
     for (std::vector<int>::size_type i = 0; i < input_to_args->size(); ++i) {
       auto it = arg_shardings.find(i);
       xla::XlaScopedShardingAssignment assign_sharding(
-          builder, it == arg_shardings.end() ? std::optional<xla::OpSharding>()
+          builder, it == arg_shardings.end() ? absl::optional<xla::OpSharding>()
                                              : it->second);
       if (is_entry_computation) {
         // Add an entry to is_same_across_replicas for every leaf buffer.
@@ -1216,6 +948,17 @@ Status XlaCompiler::BuildArguments(
                                         absl::StrCat("arg", i));
       }
     }
+
+    for (int i = 0; i < input_to_args->size(); ++i) {
+      const XlaCompiler::Argument& arg = args[input_to_args->at(i)];
+      for (const auto& dim_and_arg_num : arg.dynamic_dim_to_arg_num_map) {
+        int dynamic_size_param_index = arg_to_inputs.at(dim_and_arg_num.second);
+        TF_RETURN_IF_ERROR(builder->SetDynamicBinding(
+            /*dynamic_size_param_num=*/dynamic_size_param_index, {},
+            /*target_param_num=*/i, /*target_param_index=*/{},
+            dim_and_arg_num.first));
+      }
+    }
   }
 
   builder->ClearOpMetadata();
@@ -1227,15 +970,9 @@ Status XlaCompiler::BuildArguments(
     const XlaCompiler::Argument& arg = args[input_to_args->at(i)];
     VLOG(2) << "  XLA arg " << i
             << " shape: " << xla::ShapeUtil::HumanString(arg_shapes[i])
-            << " name: " << arg.name << " TF arg " << input_to_args->at(i)
-            << " node name: " << arg.node_name
-            << (arg_shardings.find(i) == arg_shardings.end()
-                    ? ""
-                    : absl::StrCat(" sharding: ",
-                                   arg_shardings.at(i).DebugString()));
+            << " name: " << arg.name << " TF arg " << input_to_args->at(i);
     XlaExpression& arg_expression = (*arg_expressions)[input_to_args->at(i)];
     switch (arg.kind) {
-      case XlaCompiler::Argument::kConstantResource:
       case XlaCompiler::Argument::kResource: {
         TF_RET_CHECK(arg.initialized);
         XlaResource* resource = arg_expression.resource();
@@ -1254,12 +991,6 @@ Status XlaCompiler::BuildArguments(
               xla::Reshape(arg_handles[i], arg.DimensionSizes()), arg.type);
         } else {
           arg_expression = XlaExpression::XlaOp(arg_handles[i], arg.type);
-          if (arg.value_bound) {
-            TF_RET_CHECK(arg.value_dynamism);
-            // Propagate upper bound and value dynamism to arg_expression.
-            arg_expression.set_value_bound(arg.value_bound.value());
-            arg_expression.set_value_dynamism(arg.value_dynamism.value());
-          }
         }
         break;
       case XlaCompiler::Argument::kTensorList: {
@@ -1277,7 +1008,53 @@ Status XlaCompiler::BuildArguments(
     }
   }
 
-  return OkStatus();
+  return Status::OK();
+}
+
+Status XlaCompiler::CompileSingleOp(
+    const XlaCompiler::CompileOptions& options, const NodeDef& node_def,
+    absl::Span<const XlaCompiler::Argument> args,
+    absl::Span<const DataType> result_types, CompilationResult* result) {
+  // TODO(b/74182462): We implement this by creating a new dummy Graph including
+  // _Arg nodes, and let CompileGraph walk it. This could be optimized.
+  std::unique_ptr<Graph> graph(new Graph(OpRegistry::Global()));
+
+  Status status;
+  // First create the actual node we care about computing.
+  Node* main_node = graph->AddNode(node_def, &status);
+  TF_RETURN_IF_ERROR(status);
+
+  // Create dummy _Arg nodes. Link these to `node` and also via a control
+  // dependency edge to the _SOURCE node.
+  for (int64 i = 0; i < args.size(); ++i) {
+    Node* node;
+    string arg_name = absl::StrCat("_arg", i);
+    Status status =
+        NodeBuilder(arg_name, FunctionLibraryDefinition::kArgOp)
+            .ControlInput(graph->source_node())
+            .Attr("T", args[i].kind == Argument::kResource ? DT_RESOURCE
+                                                           : args[i].type)
+            .Attr("index", i)
+            .Finalize(graph.get(), &node);
+    TF_RETURN_IF_ERROR(status);
+    graph->AddEdge(node, 0, main_node, i);
+  }
+
+  // Similarly with return values, create dummy _Retval nodes fed by `node`.
+  for (int64 i = 0; i < result_types.size(); ++i) {
+    Node* node;
+    string retval_name = absl::StrCat("_retval", i);
+    Status status = NodeBuilder(retval_name, FunctionLibraryDefinition::kRetOp)
+                        .Input(main_node, i)
+                        .Attr("T", result_types[i])
+                        .Attr("index", i)
+                        .Finalize(graph.get(), &node);
+    TF_RETURN_IF_ERROR(status);
+  }
+  FixupSourceAndSinkEdges(graph.get());
+
+  return CompileGraph(options, node_def.name(), std::move(graph), args, {},
+                      result);
 }
 
 namespace {
@@ -1293,7 +1070,7 @@ Status ValidateFunctionDef(const FunctionDef* fdef,
     const OpDef* op_def;
     TF_RETURN_IF_ERROR(OpRegistry::Global()->LookUpOpDef(op, &op_def));
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 // If node is PartitionedCall or StatefulPartitionedCall, returns the
@@ -1312,10 +1089,10 @@ Status GetPotentialFunctionName(const Node& node, const string** name) {
           " does not have 'func' field set");
     }
     *name = &attr_value->func().name();
-    return OkStatus();
+    return Status::OK();
   }
   *name = &node.type_string();
-  return OkStatus();
+  return Status::OK();
 }
 
 // Check that the graph doesn't have any invalid nodes (e.g. incompatible with
@@ -1329,29 +1106,12 @@ Status ValidateGraph(const Graph* graph,
 
   auto maybe_error = [&](const Node* node, const Status& s) -> Status {
     if (!s.ok()) {
-      std::string errmsg = absl::StrCat(
+      return errors::InvalidArgument(absl::StrCat(
           "Detected unsupported operations when trying to compile graph ", name,
           " on ", device_type.type_string(), ": ", node->def().op(), " (",
-          s.message(), ")", FormatNodeForError(*node));
-      if (absl::StrContains(device_type.type_string(), "TPU")) {
-        absl::StrAppend(&errmsg,
-                        "\nOne approach is to outside compile the unsupported "
-                        "ops to run on CPUs by enabling soft placement "
-                        "`tf.config.set_soft_device_placement(True)`."
-                        " This has a potential performance penalty.\n");
-      }
-      if (std::shared_ptr<AbstractStackTrace> stack_trace =
-              node->GetStackTrace()) {
-        absl::StrAppend(
-            &errmsg, "\nThe op is created at: \n",
-            stack_trace->ToString({/*show_line_contents =*/true,
-                                   /*filter_common_prefix =*/true,
-                                   /*drop_internal_frames =*/true}));
-      }
-
-      return errors::InvalidArgument(errmsg);
+          s.error_message(), ")", FormatNodeForError(*node)));
     }
-    return OkStatus();
+    return Status::OK();
   };
 
   for (const Node* node : graph->nodes()) {
@@ -1374,7 +1134,23 @@ Status ValidateGraph(const Graph* graph,
     s = FindKernelDef(device_type, node->def(), nullptr, nullptr);
     TF_RETURN_IF_ERROR(maybe_error(node, s));
   }
-  return OkStatus();
+  return Status::OK();
+}
+
+// Converts the value of any expressions whose values are known at compile-time
+// to constants.
+Status ResolveConstantExpressionsToConstants(
+    xla::Client* client, absl::Span<XlaExpression> expressions) {
+  for (XlaExpression& expression : expressions) {
+    if (expression.kind() == XlaExpression::Kind::kXlaOp) {
+      TF_ASSIGN_OR_RETURN(absl::optional<Tensor> constant,
+                          expression.ResolveConstant(client));
+      if (constant.has_value()) {
+        expression = XlaExpression::Constant(*constant);
+      }
+    }
+  }
+  return Status::OK();
 }
 
 void ConvertConstantsToExpressions(xla::XlaBuilder* builder,
@@ -1389,38 +1165,12 @@ void ConvertConstantsToExpressions(xla::XlaBuilder* builder,
 
 }  // namespace
 
-// A temporary dummy stack trace, used to identify locations where stack trace
-// info is being lost, and to clarify how stack trace info is otherwise being
-// handled in individual passes. This class and its usage below will be removed
-// once we have robust end-to-end metadata handling.
-// TODO(b/265059672): Remove when end-to-end stack trace handling is in place
-class DummyStackTrace : public AbstractStackTrace {
-  absl::Span<StackFrame const> ToFrames() const override { return frames_; }
-
-  StackFrame LastUserFrame() const override { return frames_.back(); }
-
-  std::string ToString(const TracePrintingOptions& opts) const override {
-    auto frame = LastUserFrame();
-    return absl::StrCat(frame.file_name, ":", frame.line_number, ":",
-                        frame.function_name);
-  }
-
-  std::vector<StackFrame> frames_{
-      StackFrame({"dummy_file_name", 10, "dummy_function_name"})};
-};
-
 Status XlaCompiler::CompileGraph(
     const XlaCompiler::CompileOptions& options, string const& name,
     std::unique_ptr<Graph> graph, absl::Span<const XlaCompiler::Argument> args,
+    absl::Span<const xla::XlaBuilder::InputOutputAlias> user_aliases,
     CompilationResult* result) {
-  VLOG(1) << "Executing graph symbolically to populate XlaBuilder.: " << name;
-
-  DummyStackTrace stack_trace;
-  for (auto node : graph->nodes()) {
-    if (node->GetStackTrace() == nullptr) {
-      node->SetStackTrace(std::make_shared<DummyStackTrace>(stack_trace));
-    }
-  }
+  VLOG(1) << "Executing graph symbolically to populate XlaBuilder.";
 
   TF_RETURN_IF_ERROR(PropagateConstIntoFunctionalNodes(
       graph.get(), options_.flib_def, local_flib_def_.get()));
@@ -1428,9 +1178,7 @@ Status XlaCompiler::CompileGraph(
       [this](const NameAttrList& function, const FunctionBody** fbody) {
         return FindFunctionBody(function, fbody);
       },
-      graph.get(), local_flib_def_.get(),
-      pflr_->GetFunctionLibraryDefinition()));
-
+      graph.get(), local_flib_def_.get()));
   if (VLOG_IS_ON(2)) {
     VLOG(2) << "XlaCompiler::CompileGraph: "
             << DumpGraphToFile(absl::StrCat("xla_compile_graph_", name), *graph,
@@ -1444,8 +1192,9 @@ Status XlaCompiler::CompileGraph(
   // FunctionalizeControlFlow may remove some nodes from the graph.
   TF_RETURN_IF_ERROR(ValidateGraph(graph.get(), *options_.flib_def,
                                    options_.device_type, name));
+
   xla::XlaBuilder builder(name);
-  XlaContext* context = new XlaContext(this, &builder, graph.get());
+  XlaContext* context = new XlaContext(this, &builder);
   core::ScopedUnref context_unref(context);
 
   std::vector<XlaCompiler::Argument> real_args(args.begin(), args.end());
@@ -1472,6 +1221,12 @@ Status XlaCompiler::CompileGraph(
       &result->xla_input_shapes, options.is_entry_computation));
   context->set_args(std::move(arg_expressions));
 
+  // Propagate any aliases given to us by the user.
+  for (const xla::XlaBuilder::InputOutputAlias& alias : user_aliases) {
+    builder.SetUpAlias(alias.output_index, alias.param_number,
+                       alias.param_index);
+  }
+
   PushNodeTokenMapping();
   // Use std::set instead of std::unordered_set to ensure determinism.
   std::set<std::string> output_node_token_inputs;
@@ -1497,19 +1252,15 @@ Status XlaCompiler::CompileGraph(
     }
   }
 
-  Status execute_status = ExecuteGraph(context, std::move(graph), device_,
-                                       flib_runtime_, NextStepId());
-  if (!execute_status.ok()) {
-    VLOG(1) << "Failed executing graph " << name;
-    return execute_status;
-  }
+  TF_RETURN_IF_ERROR(ExecuteGraph(context, std::move(graph), device_,
+                                  flib_runtime_, NextStepId()));
   if (token_input_index != -1) {
     // Add extra token output.
     std::vector<xla::XlaOp> token_inputs;
     for (const auto& node_name : output_node_token_inputs) {
       auto token_or = GetNodeToken(node_name);
       TF_RETURN_IF_ERROR(token_or.status());
-      token_inputs.push_back(token_or.value());
+      token_inputs.push_back(token_or.ValueOrDie());
     }
     token_output.reset(new xla::XlaOp(xla::AfterAll(&builder, token_inputs)));
   }
@@ -1520,35 +1271,36 @@ Status XlaCompiler::CompileGraph(
   result->computation = std::make_shared<xla::XlaComputation>();
   result->outputs.resize(context->retvals().size());
   std::vector<XlaExpression> retvals = context->retvals();
-  ConvertConstantsToExpressions(&builder, absl::Span<XlaExpression>(retvals));
-  XlaShapeLayoutHelpers::ShapeDeterminationFns shape_determination_fns{
-      UseNoPreferenceLayoutFn(), IdentityShapeRepresentationFn()};
+  if (options.resolve_compile_time_constants) {
+    Status status = ResolveConstantExpressionsToConstants(
+        client(), absl::Span<XlaExpression>(retvals));
+
+    // If the HloEvaluator has not implemented an expression, just evaluate it
+    // at runtime.
+    if (status.code() == error::UNIMPLEMENTED) {
+      ConvertConstantsToExpressions(&builder,
+                                    absl::Span<XlaExpression>(retvals));
+    } else {
+      TF_RETURN_IF_ERROR(status);
+    }
+  } else {
+    ConvertConstantsToExpressions(&builder, absl::Span<XlaExpression>(retvals));
+  }
   TF_RETURN_IF_ERROR(BuildComputation(
       real_args, retvals, arg_shardings, retval_shardings, context->resources(),
       std::move(token_output),
-      options.is_entry_computation ? options_.shape_determination_fns
-                                   : shape_determination_fns,
-      options.is_entry_computation,
+      options.is_entry_computation ? options_.shape_representation_fn
+                                   : ShapeRepresentationFn{},
       options.return_updated_values_for_all_resources,
-      options.always_return_tuple, options.use_tuple_arg,
-      options.alias_resource_update, &builder, result->computation.get(),
+      options.always_return_tuple, &builder, result->computation.get(),
       &num_computation_outputs, &num_nonconst_outputs, &result->outputs,
-      &result->resource_updates, &result->xla_output_shape,
-      result->input_mapping));
-
-  for (const auto& [key, send] : host_compute_sends_) {
-    *result->host_compute_metadata.add_device_to_host() = send;
-  }
-  for (const auto& [key, recv] : host_compute_recvs_) {
-    *result->host_compute_metadata.add_host_to_device() = recv;
-  }
+      &result->resource_updates, &result->xla_output_shape));
 
   VLOG(2) << "Outputs: total: " << context->retvals().size()
           << " nonconstant: " << num_nonconst_outputs;
   VLOG(2) << "XLA output shape: "
           << xla::ShapeUtil::HumanStringWithLayout(result->xla_output_shape);
-  result->collective_info = context->GetCollectiveInfo();
-  return OkStatus();
+  return Status::OK();
 }
 
 Status XlaCompiler::GetChannelHandle(const string& key,
@@ -1559,7 +1311,7 @@ Status XlaCompiler::GetChannelHandle(const string& key,
   }
   *channel = result.first->second;
   VLOG(1) << "Channel: " << key << " " << channel->DebugString();
-  return OkStatus();
+  return Status::OK();
 }
 
 Status XlaCompiler::GetHostToDeviceChannelHandle(const string& key,
@@ -1571,7 +1323,7 @@ Status XlaCompiler::GetHostToDeviceChannelHandle(const string& key,
   }
   *channel = result.first->second;
   VLOG(1) << "Host to device channel: " << key << " " << channel->DebugString();
-  return OkStatus();
+  return Status::OK();
 }
 
 Status XlaCompiler::GetDeviceToHostChannelHandle(const string& key,
@@ -1583,7 +1335,7 @@ Status XlaCompiler::GetDeviceToHostChannelHandle(const string& key,
   }
   *channel = result.first->second;
   VLOG(1) << "Device to host channel: " << key << " " << channel->DebugString();
-  return OkStatus();
+  return Status::OK();
 }
 
 namespace {
@@ -1593,7 +1345,7 @@ void SetTransfer(const string& key, absl::Span<const DataType> types,
                  tf2xla::HostTransferMetadata* transfer) {
   transfer->set_key(key);
   CHECK(types.size() == shapes.size());
-  for (int i = 0, end = types.size(); i < end; ++i) {
+  for (int i = 0; i < types.size(); ++i) {
     tf2xla::TensorMetadata* metadata = transfer->add_metadata();
     metadata->set_type(types[i]);
     shapes[i].AsProto(metadata->mutable_shape());
@@ -1606,19 +1358,12 @@ Status XlaCompiler::SetDeviceToHostMetadata(
     const string& key, absl::Span<const DataType> types,
     absl::Span<const TensorShape> shapes) {
   if (host_compute_sends_.find(key) != host_compute_sends_.end()) {
-    tf2xla::HostTransferMetadata& existing_transfer = host_compute_sends_[key];
-    tf2xla::HostTransferMetadata new_transfer;
-    SetTransfer(key, types, shapes, &new_transfer);
-    if (xla::protobuf_util::ProtobufEquals(existing_transfer, new_transfer)) {
-      return OkStatus();
-    } else {
-      return errors::InvalidArgument(
-          "Duplicate calls to SetDeviceToHostMetadata with key ", key);
-    }
+    return errors::InvalidArgument(
+        "Duplicate calls to SetDeviceToHostMetadata with key ", key);
   }
   tf2xla::HostTransferMetadata& transfer = host_compute_sends_[key];
   SetTransfer(key, types, shapes, &transfer);
-  return OkStatus();
+  return Status::OK();
 }
 
 Status XlaCompiler::GetDeviceToHostShapes(
@@ -1633,26 +1378,19 @@ Status XlaCompiler::GetDeviceToHostShapes(
     TensorShape shape(iter->second.metadata(i).shape());
     shapes->push_back(shape);
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 Status XlaCompiler::SetHostToDeviceMetadata(
     const string& key, absl::Span<const DataType> types,
     absl::Span<const TensorShape> shapes) {
-  if (host_compute_recvs_.find(key) != host_compute_recvs_.end()) {
-    tf2xla::HostTransferMetadata& existing_transfer = host_compute_recvs_[key];
-    tf2xla::HostTransferMetadata new_transfer;
-    SetTransfer(key, types, shapes, &new_transfer);
-    if (xla::protobuf_util::ProtobufEquals(existing_transfer, new_transfer)) {
-      return OkStatus();
-    } else {
-      return errors::InvalidArgument(
-          "Duplicate calls to SetHostToDeviceMetadata with key ", key);
-    }
+  if (host_compute_recvs_.find(key) != host_compute_sends_.end()) {
+    return errors::InvalidArgument(
+        "Duplicate calls to SetHostToDeviceMetadata with key ", key);
   }
   tf2xla::HostTransferMetadata& transfer = host_compute_recvs_[key];
   SetTransfer(key, types, shapes, &transfer);
-  return OkStatus();
+  return Status::OK();
 }
 
 Status XlaCompiler::GetHostComputeControlDependency(
@@ -1665,19 +1403,19 @@ Status XlaCompiler::GetHostComputeControlDependency(
   } else {
     *handle = iter->second;
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 Status XlaCompiler::SetHostComputeControlDependency(
-    const string& host_compute_name, const xla::XlaOp handle) {
+    const string& host_compute_name, const xla::XlaOp& handle) {
   if (host_compute_control_output_.find(host_compute_name) !=
       host_compute_control_output_.end()) {
     return errors::InvalidArgument(
-        "Duplicate control handles registered for host compute Op ",
+        "Duplicate control handles registered for for host compute Op ",
         host_compute_name);
   }
   host_compute_control_output_[host_compute_name] = handle;
-  return OkStatus();
+  return Status::OK();
 }
 
 void XlaCompiler::PushNodeTokenMapping() {
@@ -1691,10 +1429,11 @@ Status XlaCompiler::PopNodeTokenMapping() {
         "empty.");
   }
   node_token_mapping_stack_.pop();
-  return OkStatus();
+  return Status::OK();
 }
 
-Status XlaCompiler::SetNodeToken(const string& node_name, const xla::XlaOp op) {
+Status XlaCompiler::SetNodeToken(const string& node_name,
+                                 const xla::XlaOp& op) {
   if (node_token_mapping_stack_.empty()) {
     return errors::FailedPrecondition(
         "Calling SetNodeToken() when node_token_mapping_stack_ is "
@@ -1705,10 +1444,10 @@ Status XlaCompiler::SetNodeToken(const string& node_name, const xla::XlaOp op) {
     return errors::FailedPrecondition("Token mapping already exists for node ",
                                       node_name);
   }
-  return OkStatus();
+  return Status::OK();
 }
 
-StatusOr<xla::XlaOp> XlaCompiler::GetNodeToken(const string& node_name) {
+xla::StatusOr<xla::XlaOp> XlaCompiler::GetNodeToken(const string& node_name) {
   if (node_token_mapping_stack_.empty()) {
     return errors::FailedPrecondition(
         "Calling GetNodeToken() when node_token_mapping_stack_ is "

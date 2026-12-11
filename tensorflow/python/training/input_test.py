@@ -14,19 +14,22 @@
 # ==============================================================================
 """Tests for training.input."""
 
+from __future__ import absolute_import
+from __future__ import division
+from __future__ import print_function
+
 import itertools
 import os
 
 import numpy as np
+from six.moves import xrange  # pylint: disable=redefined-builtin
 
 from tensorflow.python.framework import constant_op
 from tensorflow.python.framework import dtypes
 from tensorflow.python.framework import errors_impl
-from tensorflow.python.framework import ops
 from tensorflow.python.framework import sparse_tensor
 from tensorflow.python.framework import test_util
 from tensorflow.python.ops import array_ops
-from tensorflow.python.ops import array_ops_stack
 from tensorflow.python.ops import math_ops
 from tensorflow.python.ops import variables
 from tensorflow.python.platform import test as test_lib
@@ -37,10 +40,9 @@ from tensorflow.python.training import queue_runner_impl
 from tensorflow.python.util import compat
 
 
-# Queue-based input pipelines are not supported when eager execution is enabled.
-# Please use tf.data instead in TF2.
 class MatchFilenamesOnceTest(test_lib.TestCase):
 
+  @test_util.run_deprecated_v1
   def test(self):
     temp_dir = self.get_temp_dir()
     filenames = [os.path.join(temp_dir, n) for n in os.listdir(temp_dir)]
@@ -51,7 +53,7 @@ class MatchFilenamesOnceTest(test_lib.TestCase):
     for name in additional:
       open(name, "w").write("Some contents")
     filenames = list(set(filenames + additional))
-    with ops.Graph().as_default(), self.cached_session():
+    with self.cached_session():
       star = inp.match_filenames_once(os.path.join(self.get_temp_dir(), "*"))
       question = inp.match_filenames_once(
           os.path.join(self.get_temp_dir(), "match_filenames.?"))
@@ -68,16 +70,18 @@ class MatchFilenamesOnceTest(test_lib.TestCase):
 
 class LimitEpochsTest(test_lib.TestCase):
 
+  @test_util.run_deprecated_v1
   def testNoLimit(self):
-    with ops.Graph().as_default(), self.cached_session():
+    with self.cached_session():
       seven = constant_op.constant(7)
       seven_forever = inp.limit_epochs(seven)
       variables.local_variables_initializer().run()
       for _ in range(100):
         self.assertEqual(7, self.evaluate(seven_forever))
 
+  @test_util.run_deprecated_v1
   def testLimit(self):
-    with ops.Graph().as_default(), self.cached_session():
+    with self.cached_session():
       love_me = constant_op.constant("Love Me")
       love_me_two_times = inp.limit_epochs(love_me, num_epochs=2)
       self.evaluate(variables.global_variables_initializer())
@@ -90,8 +94,9 @@ class LimitEpochsTest(test_lib.TestCase):
 
 class InputProducerTest(test_lib.TestCase):
 
+  @test_util.run_deprecated_v1
   def testNoShuffle(self):
-    with ops.Graph().as_default(), self.cached_session():
+    with self.cached_session():
       input_tensor = [[1, 2, 3, 4],
                       [5, 6, 7, 8],
                       [9, 10, 11, 12]]
@@ -114,8 +119,9 @@ class InputProducerTest(test_lib.TestCase):
       for thread in threads:
         thread.join()
 
+  @test_util.run_deprecated_v1
   def testNoShapeInference(self):
-    with ops.Graph().as_default(), self.cached_session():
+    with self.cached_session():
       # Disable shape inference for the input.
       input_value = [[1, 2, 3, 4],
                      [5, 6, 7, 8],
@@ -139,17 +145,18 @@ class InputProducerTest(test_lib.TestCase):
       for thread in threads:
         thread.join()
 
+  @test_util.run_deprecated_v1
   def testShapeError(self):
-    with ops.Graph().as_default():
-      input_tensor = array_ops.placeholder(dtypes.float32, None)
-      with self.assertRaisesRegex(ValueError, "fully defined shape"):
-        _ = inp.input_producer(input_tensor)
+    input_tensor = array_ops.placeholder(dtypes.float32, None)
+    with self.assertRaisesRegexp(ValueError, "fully defined shape"):
+      _ = inp.input_producer(input_tensor)
 
 
 class StringInputProducerTest(test_lib.TestCase):
 
+  @test_util.run_deprecated_v1
   def testNoShuffle(self):
-    with ops.Graph().as_default(), self.cached_session():
+    with self.cached_session():
       strings = [b"to", b"be", b"or", b"not", b"to", b"be"]
       num_epochs = 3
       queue = inp.string_input_producer(
@@ -170,8 +177,9 @@ class StringInputProducerTest(test_lib.TestCase):
       for thread in threads:
         thread.join()
 
+  @test_util.run_deprecated_v1
   def testShuffle(self):
-    with ops.Graph().as_default(), self.cached_session():
+    with self.cached_session():
       strings = [b"a", b"b", b"c"]
       num_epochs = 600
       queue = inp.string_input_producer(
@@ -215,11 +223,12 @@ class StringInputProducerTest(test_lib.TestCase):
       with self.assertRaises(ValueError):
         _ = inp.string_input_producer([])
 
+  @test_util.run_deprecated_v1
   def testNullString(self):
     # Runtime check for empty string list.  This is slightly oblique:
     # The queue runner should die with an assertion error on the null
     # input tensor, causing the dequeue to fail with an OutOfRangeError.
-    with ops.Graph().as_default(), self.cached_session():
+    with self.cached_session():
       coord = coordinator.Coordinator()
       queue = inp.string_input_producer(
           constant_op.constant(
@@ -234,16 +243,18 @@ class StringInputProducerTest(test_lib.TestCase):
       for thread in threads:
         thread.join()
 
+  @test_util.run_deprecated_v1
   def testSharedName(self):
-    with ops.Graph().as_default(), self.cached_session():
+    with self.cached_session():
       strings = [b"to", b"be", b"or", b"not", b"to", b"be"]
       queue = inp.string_input_producer(
           strings, shared_name="SHARED_NAME_XYZ", name="Q")
       self.assertProtoEquals("s: 'SHARED_NAME_XYZ'",
                              queue.queue_ref.op.node_def.attr["shared_name"])
 
+  @test_util.run_deprecated_v1
   def testConstructionRace(self):
-    with ops.Graph().as_default(), self.cached_session() as sess:
+    with self.cached_session() as sess:
       strings = [b"to", b"be", b"or", b"not", b"to", b"be"]
       queue = inp.string_input_producer(strings, shuffle=False)
       coord = coordinator.Coordinator()
@@ -257,15 +268,16 @@ class StringInputProducerTest(test_lib.TestCase):
           # writing of the `tf.Graph` object. However, many users
           # write code this way, so we include this test to ensure
           # that we can support it.
-          self.assertEqual(string, self.evaluate(queue.dequeue()))
+          self.assertEquals(string, self.evaluate(queue.dequeue()))
       coord.request_stop()
       coord.join(threads)
 
 
 class RangeInputProducerTest(test_lib.TestCase):
 
+  @test_util.run_deprecated_v1
   def testNoShuffle(self):
-    with ops.Graph().as_default(), self.cached_session():
+    with self.cached_session():
       num_epochs = 3
       range_size = 5
       queue = inp.range_input_producer(
@@ -278,7 +290,7 @@ class RangeInputProducerTest(test_lib.TestCase):
 
       # No randomness, so just see repeated copies of the input.
       output = self.evaluate(dequeue_many)
-      self.assertAllEqual(list(range(range_size)) * num_epochs, output)
+      self.assertAllEqual(list(xrange(range_size)) * num_epochs, output)
 
       # Reached the limit.
       with self.assertRaises(errors_impl.OutOfRangeError):
@@ -286,8 +298,9 @@ class RangeInputProducerTest(test_lib.TestCase):
       for thread in threads:
         thread.join()
 
+  @test_util.run_deprecated_v1
   def testShuffle(self):
-    with ops.Graph().as_default(), self.cached_session():
+    with self.cached_session():
       num_epochs = 200
       range_size = 2
       queue = inp.range_input_producer(
@@ -325,8 +338,9 @@ class RangeInputProducerTest(test_lib.TestCase):
       for thread in threads:
         thread.join()
 
+  @test_util.run_deprecated_v1
   def testSharedName(self):
-    with ops.Graph().as_default(), self.cached_session():
+    with self.cached_session():
       range_size = 5
       queue = inp.range_input_producer(
           range_size, shared_name="SHARED_NAME_XYZ", name="Q")
@@ -336,8 +350,9 @@ class RangeInputProducerTest(test_lib.TestCase):
 
 class SliceInputProducerTest(test_lib.TestCase):
 
+  @test_util.run_deprecated_v1
   def testNoShuffle(self):
-    with ops.Graph().as_default(), self.cached_session():
+    with self.cached_session() as sess:
       num_epochs = 3
       source_strings = [b"Alpha", b"Beta", b"Delta", b"Gamma"]
       source_ints = [2, 3, 5, 7]
@@ -360,8 +375,9 @@ class SliceInputProducerTest(test_lib.TestCase):
       for thread in threads:
         thread.join()
 
+  @test_util.run_deprecated_v1
   def testShuffle(self):
-    with ops.Graph().as_default(), self.cached_session():
+    with self.cached_session() as sess:
       num_epochs = 1200
       source_strings = ["A", "B", "D", "G"]
       source_ints = [7, 3, 5, 2]
@@ -385,7 +401,7 @@ class SliceInputProducerTest(test_lib.TestCase):
         frequency[e] = 0
       for _ in range(num_epochs):
         output = [self.evaluate(slices) for _ in range(len(source_strings))]
-        key = b",".join(s + compat.as_bytes(str(i)) for s, i in output)
+        key = b",".join([s + compat.as_bytes(str(i)) for s, i in output])
         self.assertIn(key, expected)
         frequency[key] += 1
 
@@ -404,8 +420,9 @@ class SliceInputProducerTest(test_lib.TestCase):
       for thread in threads:
         thread.join()
 
+  @test_util.run_deprecated_v1
   def testSharedName(self):
-    with ops.Graph().as_default(), self.cached_session():
+    with self.cached_session():
       source_strings = ["A", "B", "D", "G"]
       source_ints = [7, 3, 5, 2]
       slices = inp.slice_input_producer(
@@ -423,29 +440,29 @@ class DictHelperTest(test_lib.TestCase):
   def testListInputs(self):
     l = [1, 2, 3, 11, 22, 33]
     l2 = inp._as_tensor_list(l)
-    self.assertEqual(l, l2)
+    self.assertEquals(l, l2)
     l3 = inp._as_original_type(l, l2)
-    self.assertEqual(l, l3)
+    self.assertEquals(l, l3)
 
   def testDictInputs(self):
     d = {"a": 1, "b": 2, "c": 3, "aa": 11, "bb": 22, "cc": 33}
     l = inp._as_tensor_list(d)
-    self.assertEqual([1, 11, 2, 22, 3, 33], l)
+    self.assertEquals([1, 11, 2, 22, 3, 33], l)
     d2 = inp._as_original_type(d, l)
-    self.assertEqual(d, d2)
+    self.assertEquals(d, d2)
 
   def testHeterogeneousKeysDictInputs(self):
     d = {"z": 1, 1: 42, ("a", "b"): 100}
     l = inp._as_tensor_list(d)
-    self.assertEqual([100, 42, 1], l)
+    self.assertEquals([100, 42, 1], l)
     d2 = inp._as_original_type(d, l)
-    self.assertEqual(d, d2)
+    self.assertEquals(d, d2)
 
 
 class BatchTest(test_lib.TestCase):
 
   def _testOneThreadHelper(self, use_dict):
-    with ops.Graph().as_default(), self.cached_session():
+    with self.cached_session() as sess:
       batch_size = 10
       num_batches = 3
       zero64 = constant_op.constant(0, dtype=dtypes.int64)
@@ -453,9 +470,9 @@ class BatchTest(test_lib.TestCase):
       counter = examples.count_up_to(num_batches * batch_size)
       sparse_counter = sparse_tensor.SparseTensor(
           indices=array_ops.reshape(
-              array_ops_stack.stack([zero64, zero64 + 1]), [2, 1]),
+              array_ops.stack([zero64, zero64 + 1]), [2, 1]),
           values=math_ops.cast(
-              array_ops_stack.stack([counter, -counter]), dtypes.float32),
+              array_ops.stack([counter, -counter]), dtypes.float32),
           dense_shape=[2])
       if use_dict:
         batched = inp.batch(
@@ -496,45 +513,48 @@ class BatchTest(test_lib.TestCase):
       for thread in threads:
         thread.join()
 
+  @test_util.run_deprecated_v1
   def testOneThread(self):
     self._testOneThreadHelper(use_dict=False)
 
+  @test_util.run_deprecated_v1
   def testOneThreadDict(self):
     self._testOneThreadHelper(use_dict=True)
 
+  @test_util.run_deprecated_v1
   def testUint32DataTypes(self):
-    with ops.Graph().as_default():
-      values = constant_op.constant([0, 1, 2, 3, 4, 5], dtype=dtypes.uint32)
-      batched = inp.batch([values], batch_size=2)
-      with self.cached_session() as sess:
-        coord = coordinator.Coordinator()
-        threads = queue_runner_impl.start_queue_runners(sess=sess, coord=coord)
-        self.evaluate(batched)
-        coord.request_stop()
-        for thread in threads:
-          thread.join()
+    values = constant_op.constant([0, 1, 2, 3, 4, 5], dtype=dtypes.uint32)
+    batched = inp.batch([values], batch_size=2)
+    with self.cached_session() as sess:
+      coord = coordinator.Coordinator()
+      threads = queue_runner_impl.start_queue_runners(sess=sess, coord=coord)
+      self.evaluate(batched)
+      coord.request_stop()
+      for thread in threads:
+        thread.join()
 
+  @test_util.run_deprecated_v1
   def testUint64DataTypes(self):
-    with ops.Graph().as_default():
-      values = constant_op.constant([0, 1, 2, 3, 4, 5], dtype=dtypes.uint64)
-      batched = inp.batch([values], batch_size=2)
-      with self.cached_session() as sess:
-        coord = coordinator.Coordinator()
-        threads = queue_runner_impl.start_queue_runners(sess=sess, coord=coord)
-        self.evaluate(batched)
-        coord.request_stop()
-        for thread in threads:
-          thread.join()
+    values = constant_op.constant([0, 1, 2, 3, 4, 5], dtype=dtypes.uint64)
+    batched = inp.batch([values], batch_size=2)
+    with self.cached_session() as sess:
+      coord = coordinator.Coordinator()
+      threads = queue_runner_impl.start_queue_runners(sess=sess, coord=coord)
+      self.evaluate(batched)
+      coord.request_stop()
+      for thread in threads:
+        thread.join()
 
+  @test_util.run_deprecated_v1
   def testOneThreadDynamicPad(self):
-    with ops.Graph().as_default(), self.cached_session():
+    with self.cached_session() as sess:
       batch_size = 10
       num_batches = 3
       zero64 = constant_op.constant(0, dtype=dtypes.int64)
       examples = variables.Variable(zero64)
       counter = examples.count_up_to(num_batches * batch_size)
       string = array_ops.tile(["string"],
-                              math_ops.cast(array_ops_stack.stack([counter]),
+                              math_ops.cast(array_ops.stack([counter]),
                                             dtypes.int32))
       self.evaluate(variables.global_variables_initializer())
       variables.local_variables_initializer().run()
@@ -557,8 +577,9 @@ class BatchTest(test_lib.TestCase):
       for thread in threads:
         thread.join()
 
+  @test_util.run_deprecated_v1
   def testOneThreadEnqueueMany(self):
-    with ops.Graph().as_default(), self.cached_session():
+    with self.cached_session() as sess:
       batch_size = 10
       num_batches = 3
       zero64 = constant_op.constant(0, dtype=dtypes.int64)
@@ -566,8 +587,7 @@ class BatchTest(test_lib.TestCase):
       counter = examples.count_up_to(num_batches * batch_size)
       sparse_counter = sparse_tensor.SparseTensor(
           indices=array_ops.reshape(zero64, [1, 1]),
-          values=array_ops_stack.stack(
-              [math_ops.cast(counter, dtypes.float32)]),
+          values=array_ops.stack([math_ops.cast(counter, dtypes.float32)]),
           dense_shape=[1])
       pre_batched = inp.batch([counter, sparse_counter, "string"], batch_size=2)
       batched = inp.batch(pre_batched, enqueue_many=True, batch_size=batch_size)
@@ -593,8 +613,9 @@ class BatchTest(test_lib.TestCase):
       for thread in threads:
         thread.join()
 
+  @test_util.run_deprecated_v1
   def testManyThreads(self):
-    with ops.Graph().as_default(), self.cached_session():
+    with self.cached_session() as sess:
       batch_size = 10
       num_batches = 3
       zero64 = constant_op.constant(0, dtype=dtypes.int64)
@@ -603,8 +624,7 @@ class BatchTest(test_lib.TestCase):
       counter = examples.count_up_to(num_batches * batch_size)
       sparse_counter = sparse_tensor.SparseTensor(
           indices=array_ops.reshape(zero64, [1, 1]),
-          values=array_ops_stack.stack(
-              [math_ops.cast(counter, dtypes.float32)]),
+          values=array_ops.stack([math_ops.cast(counter, dtypes.float32)]),
           dense_shape=[1])
       batched = inp.batch(
           [counter, sparse_counter, "string"],
@@ -634,8 +654,9 @@ class BatchTest(test_lib.TestCase):
       for thread in threads:
         thread.join()
 
+  @test_util.run_deprecated_v1
   def testOneThreadSmallerBatch(self):
-    with ops.Graph().as_default(), self.cached_session():
+    with self.cached_session() as sess:
       batch_size = 10
       num_batches = 3
       extra_elements = 5
@@ -644,9 +665,9 @@ class BatchTest(test_lib.TestCase):
       counter = examples.count_up_to(num_batches * batch_size + extra_elements)
       sparse_counter = sparse_tensor.SparseTensor(
           indices=array_ops.reshape(
-              array_ops_stack.stack([zero64, zero64 + 1]), [2, 1]),
+              array_ops.stack([zero64, zero64 + 1]), [2, 1]),
           values=math_ops.cast(
-              array_ops_stack.stack([counter, -counter]), dtypes.float32),
+              array_ops.stack([counter, -counter]), dtypes.float32),
           dense_shape=[2])
       batched = inp.batch(
           [counter, sparse_counter, "string"],
@@ -691,8 +712,9 @@ class BatchTest(test_lib.TestCase):
       for thread in threads:
         thread.join()
 
+  @test_util.run_deprecated_v1
   def testManyThreadsSmallerBatch(self):
-    with ops.Graph().as_default(), self.cached_session():
+    with self.cached_session() as sess:
       batch_size = 10
       num_batches = 3
       extra_elements = 5
@@ -702,8 +724,7 @@ class BatchTest(test_lib.TestCase):
       counter = examples.count_up_to(num_batches * batch_size + extra_elements)
       sparse_counter = sparse_tensor.SparseTensor(
           indices=array_ops.reshape(zero64, [1, 1]),
-          values=array_ops_stack.stack(
-              [math_ops.cast(counter, dtypes.float32)]),
+          values=array_ops.stack([math_ops.cast(counter, dtypes.float32)]),
           dense_shape=[1])
       batched = inp.batch(
           [counter, sparse_counter, "string"],
@@ -747,8 +768,9 @@ class BatchTest(test_lib.TestCase):
       for thread in threads:
         thread.join()
 
+  @test_util.run_deprecated_v1
   def testSharedName(self):
-    with ops.Graph().as_default(), self.cached_session():
+    with self.cached_session():
       batch_size = 10
       num_batches = 3
       zero64 = constant_op.constant(0, dtype=dtypes.int64)
@@ -764,56 +786,57 @@ class BatchTest(test_lib.TestCase):
           "s: 'SHARED_NAME_XYZ'",
           batched[0].op.inputs[0].op.node_def.attr["shared_name"])
 
+  @test_util.run_deprecated_v1
   def testCannotInferRankError(self):
-    with ops.Graph().as_default(), self.cached_session():
+    with self.cached_session():
       x = array_ops.placeholder(dtype=dtypes.int64)
-      with self.assertRaisesRegex(ValueError, "Cannot infer Tensor's rank"):
+      with self.assertRaisesRegexp(ValueError, "Cannot infer Tensor's rank"):
         inp.batch([x], batch_size=2)
 
+  @test_util.run_deprecated_v1
   def testBatchedSparseTensorInferredShape(self):
-    with ops.Graph().as_default():
-      sparse = sparse_tensor.SparseTensor(
-          indices=[[0]], values=[1.0], dense_shape=[1])
-      self.assertAllEqual((1,), sparse.dense_shape.get_shape().as_list())
-      batched = inp.batch([sparse], batch_size=2)
-      self.assertAllEqual((2,), batched.dense_shape.get_shape().as_list())
+    sparse = sparse_tensor.SparseTensor(
+        indices=[[0]], values=[1.0], dense_shape=[1])
+    self.assertAllEqual((1,), sparse.dense_shape.get_shape().as_list())
+    batched = inp.batch([sparse], batch_size=2)
+    self.assertAllEqual((2,), batched.dense_shape.get_shape().as_list())
 
+  @test_util.run_deprecated_v1
   def testBatchedSparseTensorInferredShapeEnqueueMany(self):
-    with ops.Graph().as_default():
-      sparse = sparse_tensor.SparseTensor(
-          indices=[[0]], values=[1.0], dense_shape=[1])
-      self.assertAllEqual((1,), sparse.dense_shape.get_shape().as_list())
-      batched = inp.batch([sparse], batch_size=2, enqueue_many=True)
-      self.assertAllEqual((1,), batched.dense_shape.get_shape().as_list())
+    sparse = sparse_tensor.SparseTensor(
+        indices=[[0]], values=[1.0], dense_shape=[1])
+    self.assertAllEqual((1,), sparse.dense_shape.get_shape().as_list())
+    batched = inp.batch([sparse], batch_size=2, enqueue_many=True)
+    self.assertAllEqual((1,), batched.dense_shape.get_shape().as_list())
 
+  @test_util.run_deprecated_v1
   def testBatchedSparseTensorInferredShapeUnknownRank(self):
-    with ops.Graph().as_default():
-      sparse = sparse_tensor.SparseTensor(
-          indices=array_ops.placeholder(dtypes.int64),
-          values=array_ops.placeholder(dtypes.float32),
-          dense_shape=array_ops.placeholder(dtypes.int64))
-      self.assertIs(None, sparse.dense_shape.get_shape().num_elements())
-      batched = inp.batch([sparse], batch_size=2)
-      self.assertIs(None, batched.dense_shape.get_shape().num_elements())
+    sparse = sparse_tensor.SparseTensor(
+        indices=array_ops.placeholder(dtypes.int64),
+        values=array_ops.placeholder(dtypes.float32),
+        dense_shape=array_ops.placeholder(dtypes.int64))
+    self.assertIs(None, sparse.dense_shape.get_shape().num_elements())
+    batched = inp.batch([sparse], batch_size=2)
+    self.assertIs(None, batched.dense_shape.get_shape().num_elements())
 
+  @test_util.run_deprecated_v1
   def testBatchedSparseTensorInferredShapeUnknownRankEnqueueMany(self):
-    with ops.Graph().as_default():
-      sparse = sparse_tensor.SparseTensor(
-          indices=array_ops.placeholder(dtypes.int64),
-          values=array_ops.placeholder(dtypes.float32),
-          dense_shape=array_ops.placeholder(dtypes.int64))
-      self.assertIs(None, sparse.dense_shape.get_shape().num_elements())
-      batched = inp.batch([sparse], batch_size=2, enqueue_many=True)
-      self.assertIs(None, batched.dense_shape.get_shape().num_elements())
+    sparse = sparse_tensor.SparseTensor(
+        indices=array_ops.placeholder(dtypes.int64),
+        values=array_ops.placeholder(dtypes.float32),
+        dense_shape=array_ops.placeholder(dtypes.int64))
+    self.assertIs(None, sparse.dense_shape.get_shape().num_elements())
+    batched = inp.batch([sparse], batch_size=2, enqueue_many=True)
+    self.assertIs(None, batched.dense_shape.get_shape().num_elements())
 
+  @test_util.run_deprecated_v1
   def testSingleElementDict(self):
-    with ops.Graph().as_default():
-      x = inp.batch({"c": [12, 12]}, batch_size=8)
-      self.assertAllEqual((8, 2), x["c"].get_shape().as_list())
+    x = inp.batch({"c": [12, 12]}, batch_size=8)
+    self.assertAllEqual((8, 2), x["c"].get_shape().as_list())
 
   def _testKeepInputHelper(self, num_threads, enqueue_many,
                            keep_input_vector=False):
-    with ops.Graph().as_default(), self.cached_session():
+    with self.cached_session() as sess:
       batch_size = 5
       num_batches = 4
       examples = variables.Variable(0)
@@ -821,8 +844,7 @@ class BatchTest(test_lib.TestCase):
       sparse_counter = sparse_tensor.SparseTensor(
           indices=array_ops.zeros(
               [1, 1], dtype=dtypes.int64),
-          values=array_ops_stack.stack(
-              [math_ops.cast(counter, dtypes.float32)]),
+          values=array_ops.stack([math_ops.cast(counter, dtypes.float32)]),
           dense_shape=[1])
       to_batch = [counter, sparse_counter, "string"]
       if enqueue_many:
@@ -851,156 +873,139 @@ class BatchTest(test_lib.TestCase):
       for thread in threads:
         thread.join()
 
-  @test_util.run_v1_only("Input pipelines based on Queues are not supported "
-                         "when eager execution is enabled. TF2 uses tf.data "
-                         "instead.")
+  @test_util.run_v1_only("b/120545219")
   def testSingleThreadKeepInput(self):
     self._testKeepInputHelper(1, False)
 
-  @test_util.run_v1_only("Input pipelines based on Queues are not supported "
-                         "when eager execution is enabled. TF2 uses tf.data "
-                         "instead.")
+  @test_util.run_v1_only("b/120545219")
   def testSingleThreadKeepInputEnqueueMany(self):
     self._testKeepInputHelper(1, True)
 
-  @test_util.run_v1_only("Input pipelines based on Queues are not supported "
-                         "when eager execution is enabled. TF2 uses tf.data "
-                         "instead.")
+  @test_util.run_v1_only("b/120545219")
   def testMultipleThreadKeepInput(self):
     self._testKeepInputHelper(5, False)
 
-  @test_util.run_v1_only("Input pipelines based on Queues are not supported "
-                         "when eager execution is enabled. TF2 uses tf.data "
-                         "instead.")
+  @test_util.run_v1_only("b/120545219")
   def testMultipleThreadKeepInputEnqueueMany(self):
     self._testKeepInputHelper(5, True)
 
+  @test_util.run_deprecated_v1
   def testMaybeEnqueuePerExample(self):
     self._testKeepInputHelper(1, True, keep_input_vector=True)
 
+  @test_util.run_deprecated_v1
   def testMultipleThreadMaybeEnqueuePerExample(self):
     self._testKeepInputHelper(5, True, keep_input_vector=True)
 
+  @test_util.run_deprecated_v1
   def testInvalidKeepInputVector(self):
-    with ops.Graph().as_default():
-      # Can't have vector `keep_input` with `enqueue_many=False`.
-      with self.assertRaisesRegex(ValueError,
-                                  "`keep_input` cannot be a vector"):
-        inp.maybe_batch([array_ops.zeros(5)],
-                        keep_input=constant_op.constant([True, False]),
-                        batch_size=1,
-                        enqueue_many=False)
-      # Can't have `keep_input` with more than one dimension.
-      with self.assertRaisesRegex(ValueError, "must be 0 or 1 dimensions"):
-        inp.maybe_batch([array_ops.zeros(5)],
-                        keep_input=constant_op.constant([[True], [False]]),
-                        batch_size=1,
-                        enqueue_many=True)
-      # `keep_input` must have dimensions determined at graph construction.
-      with self.assertRaisesRegex(ValueError,
-                                  "must be known at graph construction"):
-        inp.maybe_batch([array_ops.zeros(5)],
-                        keep_input=array_ops.placeholder(dtypes.bool),
-                        batch_size=1,
-                        enqueue_many=True)
+    # Can't have vector `keep_input` with `enqueue_many=False`.
+    with self.assertRaisesRegexp(ValueError, "`keep_input` cannot be a vector"):
+      inp.maybe_batch([array_ops.zeros(5)],
+                      keep_input=constant_op.constant([True, False]),
+                      batch_size=1,
+                      enqueue_many=False)
+    # Can't have `keep_input` with more than one dimension.
+    with self.assertRaisesRegexp(ValueError, "must be 0 or 1 dimensions"):
+      inp.maybe_batch([array_ops.zeros(5)],
+                      keep_input=constant_op.constant([[True], [False]]),
+                      batch_size=1,
+                      enqueue_many=True)
+    # `keep_input` must have dimensions determined at graph construction.
+    with self.assertRaisesRegexp(ValueError,
+                                 "must be known at graph construction"):
+      inp.maybe_batch([array_ops.zeros(5)],
+                      keep_input=array_ops.placeholder(dtypes.bool),
+                      batch_size=1,
+                      enqueue_many=True)
 
+  @test_util.run_deprecated_v1
   def testMaybeBatchedSparseTensorInferredShape(self):
-    with ops.Graph().as_default():
-      sparse = sparse_tensor.SparseTensor(
-          indices=[[0]], values=[1.0], dense_shape=[1])
-      self.assertAllEqual((1,), sparse.dense_shape.get_shape().as_list())
-      batched = inp.maybe_batch([sparse], keep_input=True, batch_size=2)
-      self.assertAllEqual((2,), batched.dense_shape.get_shape().as_list())
+    sparse = sparse_tensor.SparseTensor(
+        indices=[[0]], values=[1.0], dense_shape=[1])
+    self.assertAllEqual((1,), sparse.dense_shape.get_shape().as_list())
+    batched = inp.maybe_batch([sparse], keep_input=True, batch_size=2)
+    self.assertAllEqual((2,), batched.dense_shape.get_shape().as_list())
 
+  @test_util.run_deprecated_v1
   def testMaybeBatchedSparseTensorInferredShapeEnqueueMany(self):
-    with ops.Graph().as_default():
-      sparse = sparse_tensor.SparseTensor(
-          indices=[[0]], values=[1.0], dense_shape=[1])
-      self.assertAllEqual((1,), sparse.dense_shape.get_shape().as_list())
-      batched = inp.maybe_batch([sparse],
-                                keep_input=True,
-                                batch_size=2,
-                                enqueue_many=True)
-      self.assertAllEqual((1,), batched.dense_shape.get_shape().as_list())
+    sparse = sparse_tensor.SparseTensor(
+        indices=[[0]], values=[1.0], dense_shape=[1])
+    self.assertAllEqual((1,), sparse.dense_shape.get_shape().as_list())
+    batched = inp.maybe_batch(
+        [sparse], keep_input=True, batch_size=2, enqueue_many=True)
+    self.assertAllEqual((1,), batched.dense_shape.get_shape().as_list())
 
+  @test_util.run_deprecated_v1
   def testMaybeBatchedSparseTensorInferredShapeEnqueueManyPerExample(self):
-    with ops.Graph().as_default():
-      sparse = sparse_tensor.SparseTensor(
-          indices=[[0], [0]], values=[1.0, 2.0], dense_shape=[2])
-      self.assertAllEqual((1,), sparse.dense_shape.get_shape().as_list())
-      batched = inp.maybe_batch([sparse],
-                                keep_input=[True, False],
-                                batch_size=2,
-                                enqueue_many=True)
-      self.assertAllEqual((1,), batched.dense_shape.get_shape().as_list())
+    sparse = sparse_tensor.SparseTensor(
+        indices=[[0], [0]], values=[1.0, 2.0], dense_shape=[2])
+    self.assertAllEqual((1,), sparse.dense_shape.get_shape().as_list())
+    batched = inp.maybe_batch(
+        [sparse], keep_input=[True, False], batch_size=2, enqueue_many=True)
+    self.assertAllEqual((1,), batched.dense_shape.get_shape().as_list())
 
+  @test_util.run_deprecated_v1
   def testMaybeBatchedSparseTensorInferredShapeUnknownRank(self):
-    with ops.Graph().as_default():
-      sparse = sparse_tensor.SparseTensor(
-          indices=array_ops.placeholder(dtypes.int64),
-          values=array_ops.placeholder(dtypes.float32),
-          dense_shape=array_ops.placeholder(dtypes.int64))
-      self.assertIs(None, sparse.dense_shape.get_shape().num_elements())
-      batched = inp.maybe_batch([sparse], keep_input=True, batch_size=2)
-      self.assertIs(None, batched.dense_shape.get_shape().num_elements())
+    sparse = sparse_tensor.SparseTensor(
+        indices=array_ops.placeholder(dtypes.int64),
+        values=array_ops.placeholder(dtypes.float32),
+        dense_shape=array_ops.placeholder(dtypes.int64))
+    self.assertIs(None, sparse.dense_shape.get_shape().num_elements())
+    batched = inp.maybe_batch([sparse], keep_input=True, batch_size=2)
+    self.assertIs(None, batched.dense_shape.get_shape().num_elements())
 
+  @test_util.run_deprecated_v1
   def testMaybeBatchedSparseTensorInferredShapeUnknownRankEnqueueMany(self):
-    with ops.Graph().as_default():
-      sparse = sparse_tensor.SparseTensor(
-          indices=array_ops.placeholder(dtypes.int64),
-          values=array_ops.placeholder(dtypes.float32),
-          dense_shape=array_ops.placeholder(dtypes.int64))
-      self.assertIs(None, sparse.dense_shape.get_shape().num_elements())
-      batched = inp.maybe_batch([sparse],
-                                keep_input=True,
-                                batch_size=2,
-                                enqueue_many=True)
-      self.assertIs(None, batched.dense_shape.get_shape().num_elements())
+    sparse = sparse_tensor.SparseTensor(
+        indices=array_ops.placeholder(dtypes.int64),
+        values=array_ops.placeholder(dtypes.float32),
+        dense_shape=array_ops.placeholder(dtypes.int64))
+    self.assertIs(None, sparse.dense_shape.get_shape().num_elements())
+    batched = inp.maybe_batch(
+        [sparse], keep_input=True, batch_size=2, enqueue_many=True)
+    self.assertIs(None, batched.dense_shape.get_shape().num_elements())
 
+  @test_util.run_deprecated_v1
   def testMaybeBatchedSparseTensorInferredShapeUnknownRankPerExample(self):
-    with ops.Graph().as_default():
-      sparse = sparse_tensor.SparseTensor(
-          indices=array_ops.placeholder(dtypes.int64),
-          values=array_ops.placeholder(dtypes.float32),
-          dense_shape=array_ops.placeholder(dtypes.int64))
-      self.assertIs(None, sparse.dense_shape.get_shape().num_elements())
-      batched = inp.maybe_batch([sparse],
-                                keep_input=[True, False],
-                                batch_size=2,
-                                enqueue_many=True)
-      self.assertIs(None, batched.dense_shape.get_shape().num_elements())
+    sparse = sparse_tensor.SparseTensor(
+        indices=array_ops.placeholder(dtypes.int64),
+        values=array_ops.placeholder(dtypes.float32),
+        dense_shape=array_ops.placeholder(dtypes.int64))
+    self.assertIs(None, sparse.dense_shape.get_shape().num_elements())
+    batched = inp.maybe_batch(
+        [sparse], keep_input=[True, False], batch_size=2, enqueue_many=True)
+    self.assertIs(None, batched.dense_shape.get_shape().num_elements())
 
+  @test_util.run_deprecated_v1
   def testMaybeBatchCorrectValues(self):
-    with ops.Graph().as_default():
-      sparse_t = sparse_tensor.SparseTensor(
-          indices=[[0, 1], [0, 2], [1, 0], [1, 3]],
-          dense_shape=[2, 4],
-          values=[5, 4, 7, 2])
-      keep = constant_op.constant([True, False])
-      batched = inp.maybe_batch([sparse_t],
-                                keep_input=keep,
-                                batch_size=1,
-                                enqueue_many=True)
+    sparse_t = sparse_tensor.SparseTensor(
+        indices=[[0, 1], [0, 2], [1, 0], [1, 3]],
+        dense_shape=[2, 4],
+        values=[5, 4, 7, 2])
+    keep = constant_op.constant([True, False])
+    batched = inp.maybe_batch(
+        [sparse_t], keep_input=keep, batch_size=1, enqueue_many=True)
 
-      with self.cached_session():
-        coord = coordinator.Coordinator()
-        threads = queue_runner_impl.start_queue_runners(coord=coord)
+    with self.cached_session():
+      coord = coordinator.Coordinator()
+      threads = queue_runner_impl.start_queue_runners(coord=coord)
 
-        batched_np = self.evaluate(batched)
+      batched_np = self.evaluate(batched)
 
-        coord.request_stop()
-        for thread in threads:
-          thread.join()
+      coord.request_stop()
+      for thread in threads:
+        thread.join()
 
-      self.assertAllEqual([[0, 1], [0, 2]], batched_np.indices)
-      self.assertAllEqual([5, 4], batched_np.values)
-      self.assertAllEqual([1, 4], batched_np.dense_shape)
+    self.assertAllEqual([[0, 1], [0, 2]], batched_np.indices)
+    self.assertAllEqual([5, 4], batched_np.values)
+    self.assertAllEqual([1, 4], batched_np.dense_shape)
 
 
 class BatchJoinTest(test_lib.TestCase):
 
   def _testTwoThreadsHelper(self, use_dict):
-    with ops.Graph().as_default(), self.cached_session():
+    with self.cached_session() as sess:
       # Two threads, the first generates (0..69, "a").
       num_a = 70
       zero64 = constant_op.constant(0, dtype=dtypes.int64)
@@ -1008,8 +1013,7 @@ class BatchJoinTest(test_lib.TestCase):
       counter = examples.count_up_to(num_a)
       sparse_counter = sparse_tensor.SparseTensor(
           indices=array_ops.reshape(zero64, [1, 1]),
-          values=array_ops_stack.stack(
-              [math_ops.cast(counter, dtypes.float32)]),
+          values=array_ops.stack([math_ops.cast(counter, dtypes.float32)]),
           dense_shape=[1])
 
       # The second generates (99, "b") 90 times and then stops.
@@ -1019,8 +1023,7 @@ class BatchJoinTest(test_lib.TestCase):
               99, dtype=dtypes.int64), num_b)
       sparse_ninety_nine = sparse_tensor.SparseTensor(
           indices=array_ops.reshape(zero64, [1, 1]),
-          values=array_ops_stack.stack(
-              [math_ops.cast(ninety_nine, dtypes.float32)]),
+          values=array_ops.stack([math_ops.cast(ninety_nine, dtypes.float32)]),
           dense_shape=[1])
 
       # These get joined together and grouped into batches of 5.
@@ -1080,7 +1083,7 @@ class BatchJoinTest(test_lib.TestCase):
         self.assertEqual(len(which_a) + len(which_b), batch_size)
         if which_a and which_b:
           saw_both += 1
-        all_a.extend(results[0][i] for i in which_a)
+        all_a.extend([results[0][i] for i in which_a])
         seen_b += len(which_b)
         self.assertAllEqual([99] * len(which_b),
                             [results[0][i] for i in which_b])
@@ -1101,15 +1104,17 @@ class BatchJoinTest(test_lib.TestCase):
       for thread in threads:
         thread.join()
 
+  @test_util.run_deprecated_v1
   def testTwoThreads(self):
     self._testTwoThreadsHelper(use_dict=False)
 
+  @test_util.run_deprecated_v1
   def testTwoThreadsDict(self):
     self._testTwoThreadsHelper(use_dict=True)
 
+  @test_util.run_deprecated_v1
   def testMismatchedDictKeys(self):
-    with ops.Graph().as_default(), self.assertRaisesRegex(
-        ValueError, "must have the same keys"):
+    with self.assertRaisesRegexp(ValueError, "must have the same keys"):
       inp.batch_join(
           [{
               "c": 12,
@@ -1122,8 +1127,9 @@ class BatchJoinTest(test_lib.TestCase):
           }],
           batch_size=8)
 
+  @test_util.run_deprecated_v1
   def testTwoThreadsDynamicPad(self):
-    with ops.Graph().as_default(), self.cached_session():
+    with self.cached_session() as sess:
       # Two threads, the first generates (0..69, ["a"] * 1..70).
       num_a = 70
       zero64 = constant_op.constant(0, dtype=dtypes.int64)
@@ -1140,10 +1146,10 @@ class BatchJoinTest(test_lib.TestCase):
       batch_size = 5
       a = array_ops.tile(
           ["a"],
-          math_ops.cast(array_ops_stack.stack([counter + 1]), dtypes.int32))
+          math_ops.cast(array_ops.stack([counter + 1]), dtypes.int32))
       b = array_ops.tile(
           ["b"],
-          math_ops.cast(array_ops_stack.stack([ninety_nine]), dtypes.int32))
+          math_ops.cast(array_ops.stack([ninety_nine]), dtypes.int32))
       batched = inp.batch_join(
           [[counter, a], [ninety_nine, b]],
           batch_size=batch_size,
@@ -1179,7 +1185,7 @@ class BatchJoinTest(test_lib.TestCase):
         self.assertEqual(len(which_a) + len(which_b), batch_size)
         if which_a and which_b:
           saw_both += 1
-        all_a.extend(results[0][i] for i in which_a)
+        all_a.extend([results[0][i] for i in which_a])
         seen_b += len(which_b)
         self.assertAllEqual([99] * len(which_b),
                             [results[0][i] for i in which_b])
@@ -1201,8 +1207,9 @@ class BatchJoinTest(test_lib.TestCase):
       for thread in threads:
         thread.join()
 
+  @test_util.run_deprecated_v1
   def testTwoThreadsSmallerBatch(self):
-    with ops.Graph().as_default(), self.cached_session():
+    with self.cached_session() as sess:
       extra_elements = 2
       # Two threads, the first generates (0..69, "a").
       num_a = 70 + extra_elements
@@ -1211,8 +1218,7 @@ class BatchJoinTest(test_lib.TestCase):
       counter = examples.count_up_to(num_a)
       sparse_counter = sparse_tensor.SparseTensor(
           indices=array_ops.reshape(zero64, [1, 1]),
-          values=array_ops_stack.stack(
-              [math_ops.cast(counter, dtypes.float32)]),
+          values=array_ops.stack([math_ops.cast(counter, dtypes.float32)]),
           dense_shape=[1])
 
       # The second generates (99, "b") 90 times and then stops.
@@ -1222,8 +1228,7 @@ class BatchJoinTest(test_lib.TestCase):
               99, dtype=dtypes.int64), num_b)
       sparse_ninety_nine = sparse_tensor.SparseTensor(
           indices=array_ops.reshape(zero64, [1, 1]),
-          values=array_ops_stack.stack(
-              [math_ops.cast(ninety_nine, dtypes.float32)]),
+          values=array_ops.stack([math_ops.cast(ninety_nine, dtypes.float32)]),
           dense_shape=[1])
 
       # These get joined together and grouped into batches of 5.
@@ -1266,7 +1271,7 @@ class BatchJoinTest(test_lib.TestCase):
         self.assertEqual(len(which_a) + len(which_b), batch_size)
         if which_a and which_b:
           saw_both += 1
-        all_a.extend(results[0][i] for i in which_a)
+        all_a.extend([results[0][i] for i in which_a])
         seen_b += len(which_b)
         self.assertAllEqual([99] * len(which_b),
                             [results[0][i] for i in which_b])
@@ -1286,7 +1291,7 @@ class BatchJoinTest(test_lib.TestCase):
       self.assertEqual(len(which_a) + len(which_b), 2 * extra_elements)
       if which_a and which_b:
         saw_both += 1
-      all_a.extend(results[0][i] for i in which_a)
+      all_a.extend([results[0][i] for i in which_a])
       seen_b += len(which_b)
 
       # We'd like to see some minimum level of mixing of the results of both
@@ -1304,8 +1309,9 @@ class BatchJoinTest(test_lib.TestCase):
       for thread in threads:
         thread.join()
 
+  @test_util.run_deprecated_v1
   def testTwoThreadsDynamicPadSmallerBatch(self):
-    with ops.Graph().as_default(), self.cached_session():
+    with self.cached_session() as sess:
       extra_elements = 2
       # Two threads, the first generates (0..69, ["a"] * 1..70).
       num_a = 70 + extra_elements
@@ -1323,10 +1329,10 @@ class BatchJoinTest(test_lib.TestCase):
       batch_size = 5
       a = array_ops.tile(
           ["a"],
-          math_ops.cast(array_ops_stack.stack([counter + 1]), dtypes.int32))
+          math_ops.cast(array_ops.stack([counter + 1]), dtypes.int32))
       b = array_ops.tile(
           ["b"],
-          math_ops.cast(array_ops_stack.stack([ninety_nine]), dtypes.int32))
+          math_ops.cast(array_ops.stack([ninety_nine]), dtypes.int32))
       batched = inp.batch_join(
           [[counter, a], [ninety_nine, b]],
           batch_size=batch_size,
@@ -1363,7 +1369,7 @@ class BatchJoinTest(test_lib.TestCase):
         self.assertEqual(len(which_a) + len(which_b), batch_size)
         if which_a and which_b:
           saw_both += 1
-        all_a.extend(results[0][i] for i in which_a)
+        all_a.extend([results[0][i] for i in which_a])
         seen_b += len(which_b)
         self.assertAllEqual([99] * len(which_b),
                             [results[0][i] for i in which_b])
@@ -1383,7 +1389,7 @@ class BatchJoinTest(test_lib.TestCase):
       self.assertEqual(len(which_a) + len(which_b), 2 * extra_elements)
       if which_a and which_b:
         saw_both += 1
-      all_a.extend(results[0][i] for i in which_a)
+      all_a.extend([results[0][i] for i in which_a])
       seen_b += len(which_b)
 
       # We'd like to see some minimum level of mixing of the results of both
@@ -1404,8 +1410,9 @@ class BatchJoinTest(test_lib.TestCase):
       for thread in threads:
         thread.join()
 
+  @test_util.run_deprecated_v1
   def testSharedName(self):
-    with ops.Graph().as_default(), self.cached_session():
+    with self.cached_session():
       batch_size = 10
       num_batches = 3
       zero64 = constant_op.constant(0, dtype=dtypes.int64)
@@ -1426,20 +1433,21 @@ class BatchJoinTest(test_lib.TestCase):
           "s: 'SHARED_NAME_XYZ'",
           batched[0].op.inputs[0].op.node_def.attr["shared_name"])
 
+  @test_util.run_deprecated_v1
   def testCannotInferRankError(self):
-    with ops.Graph().as_default(), self.cached_session():
+    with self.cached_session():
       x = array_ops.placeholder(dtype=dtypes.int64)
-      with self.assertRaisesRegex(ValueError, "Cannot infer Tensor's rank"):
+      with self.assertRaisesRegexp(ValueError, "Cannot infer Tensor's rank"):
         inp.batch_join([[x]], batch_size=2)
 
+  @test_util.run_deprecated_v1
   def testSingleElementDict(self):
-    with ops.Graph().as_default():
-      x = inp.batch_join([{"c": [12, 12]}], batch_size=8)
-      self.assertAllEqual((8, 2), x["c"].get_shape().as_list())
+    x = inp.batch_join([{"c": [12, 12]}], batch_size=8)
+    self.assertAllEqual((8, 2), x["c"].get_shape().as_list())
 
   def _testKeepInputHelper(self, num_threads, enqueue_many,
                            keep_input_vector=False):
-    with ops.Graph().as_default(), self.cached_session():
+    with self.cached_session() as sess:
       batch_size = 5
       num_batches = 4
       examples = variables.Variable(0)
@@ -1447,8 +1455,7 @@ class BatchJoinTest(test_lib.TestCase):
       sparse_counter = sparse_tensor.SparseTensor(
           indices=array_ops.zeros(
               [1, 1], dtype=dtypes.int64),
-          values=array_ops_stack.stack(
-              [math_ops.cast(counter, dtypes.float32)]),
+          values=array_ops.stack([math_ops.cast(counter, dtypes.float32)]),
           dense_shape=[1])
       to_batch = [counter, sparse_counter, "string"]
       if enqueue_many:
@@ -1480,156 +1487,139 @@ class BatchJoinTest(test_lib.TestCase):
       for thread in threads:
         thread.join()
 
-  @test_util.run_v1_only("Input pipelines based on Queues are not supported "
-                         "when eager execution is enabled. TF2 uses tf.data "
-                         "instead.")
+  @test_util.run_v1_only("b/120545219")
   def testSingleThreadKeepInput(self):
     self._testKeepInputHelper(1, False)
 
-  @test_util.run_v1_only("Input pipelines based on Queues are not supported "
-                         "when eager execution is enabled. TF2 uses tf.data "
-                         "instead.")
+  @test_util.run_v1_only("b/120545219")
   def testSingleThreadKeepInputEnqueueMany(self):
     self._testKeepInputHelper(1, True)
 
-  @test_util.run_v1_only("Input pipelines based on Queues are not supported "
-                         "when eager execution is enabled. TF2 uses tf.data "
-                         "instead.")
+  @test_util.run_v1_only("b/120545219")
   def testMultipleThreadKeepInput(self):
     self._testKeepInputHelper(5, False)
 
-  @test_util.run_v1_only("Input pipelines based on Queues are not supported "
-                         "when eager execution is enabled. TF2 uses tf.data "
-                         "instead.")
+  @test_util.run_v1_only("b/120545219")
   def testMultipleThreadKeepInputEnqueueMany(self):
     self._testKeepInputHelper(5, True)
 
+  @test_util.run_deprecated_v1
   def testSingleThreadKeepInputPerExample(self):
     self._testKeepInputHelper(1, True, keep_input_vector=True)
 
+  @test_util.run_deprecated_v1
   def testMultipleThreadKeepInputPerExample(self):
     self._testKeepInputHelper(5, True, keep_input_vector=True)
 
+  @test_util.run_deprecated_v1
   def testInvalidKeepInputVector(self):
-    with ops.Graph().as_default():
-      # Can't have vector `keep_input` with `enqueue_many=False`.
-      with self.assertRaisesRegex(ValueError,
-                                  "`keep_input` cannot be a vector"):
-        inp.maybe_batch_join([[array_ops.zeros(5)]],
-                             keep_input=constant_op.constant([True, False]),
-                             batch_size=1,
-                             enqueue_many=False)
-      # Can't have `keep_input` with more than one dimension.
-      with self.assertRaisesRegex(ValueError, "must be 0 or 1 dimensions"):
-        inp.maybe_batch_join([[array_ops.zeros(5)]],
-                             keep_input=constant_op.constant([[True], [False]]),
-                             batch_size=1,
-                             enqueue_many=True)
-      # `keep_input` must have dimensions determined at graph construction.
-      with self.assertRaisesRegex(ValueError,
-                                  "must be known at graph construction"):
-        inp.maybe_batch_join([[array_ops.zeros(5)]],
-                             keep_input=array_ops.placeholder(dtypes.bool),
-                             batch_size=1,
-                             enqueue_many=True)
+    # Can't have vector `keep_input` with `enqueue_many=False`.
+    with self.assertRaisesRegexp(ValueError, "`keep_input` cannot be a vector"):
+      inp.maybe_batch_join([[array_ops.zeros(5)]],
+                           keep_input=constant_op.constant([True, False]),
+                           batch_size=1,
+                           enqueue_many=False)
+    # Can't have `keep_input` with more than one dimension.
+    with self.assertRaisesRegexp(ValueError, "must be 0 or 1 dimensions"):
+      inp.maybe_batch_join([[array_ops.zeros(5)]],
+                           keep_input=constant_op.constant([[True], [False]]),
+                           batch_size=1,
+                           enqueue_many=True)
+    # `keep_input` must have dimensions determined at graph construction.
+    with self.assertRaisesRegexp(ValueError,
+                                 "must be known at graph construction"):
+      inp.maybe_batch_join([[array_ops.zeros(5)]],
+                           keep_input=array_ops.placeholder(dtypes.bool),
+                           batch_size=1,
+                           enqueue_many=True)
 
+  @test_util.run_deprecated_v1
   def testMaybeBatchedSparseTensorInferredShape(self):
-    with ops.Graph().as_default():
-      sparse = sparse_tensor.SparseTensor(
-          indices=[[0]], values=[1.0], dense_shape=[1])
-      self.assertAllEqual((1,), sparse.dense_shape.get_shape().as_list())
-      batched = inp.maybe_batch_join([[sparse]], keep_input=True, batch_size=2)
-      self.assertAllEqual((2,), batched.dense_shape.get_shape().as_list())
+    sparse = sparse_tensor.SparseTensor(
+        indices=[[0]], values=[1.0], dense_shape=[1])
+    self.assertAllEqual((1,), sparse.dense_shape.get_shape().as_list())
+    batched = inp.maybe_batch_join([[sparse]], keep_input=True, batch_size=2)
+    self.assertAllEqual((2,), batched.dense_shape.get_shape().as_list())
 
+  @test_util.run_deprecated_v1
   def testMaybeBatchedSparseTensorInferredShapeEnqueueMany(self):
-    with ops.Graph().as_default():
-      sparse = sparse_tensor.SparseTensor(
-          indices=[[0]], values=[1.0], dense_shape=[1])
-      self.assertAllEqual((1,), sparse.dense_shape.get_shape().as_list())
-      batched = inp.maybe_batch_join([[sparse]],
-                                     keep_input=True,
-                                     batch_size=2,
-                                     enqueue_many=True)
-      self.assertAllEqual((1,), batched.dense_shape.get_shape().as_list())
+    sparse = sparse_tensor.SparseTensor(
+        indices=[[0]], values=[1.0], dense_shape=[1])
+    self.assertAllEqual((1,), sparse.dense_shape.get_shape().as_list())
+    batched = inp.maybe_batch_join(
+        [[sparse]], keep_input=True, batch_size=2, enqueue_many=True)
+    self.assertAllEqual((1,), batched.dense_shape.get_shape().as_list())
 
+  @test_util.run_deprecated_v1
   def testMaybeBatchedSparseTensorInferredShapeEnqueueManyPerExample(self):
-    with ops.Graph().as_default():
-      sparse = sparse_tensor.SparseTensor(
-          indices=[[0], [0]], values=[1.0, 2.0], dense_shape=[2])
-      self.assertAllEqual((1,), sparse.dense_shape.get_shape().as_list())
-      batched = inp.maybe_batch_join([[sparse]],
-                                     keep_input=[True, False],
-                                     batch_size=2,
-                                     enqueue_many=True)
-      self.assertAllEqual((1,), batched.dense_shape.get_shape().as_list())
+    sparse = sparse_tensor.SparseTensor(
+        indices=[[0], [0]], values=[1.0, 2.0], dense_shape=[2])
+    self.assertAllEqual((1,), sparse.dense_shape.get_shape().as_list())
+    batched = inp.maybe_batch_join(
+        [[sparse]], keep_input=[True, False], batch_size=2, enqueue_many=True)
+    self.assertAllEqual((1,), batched.dense_shape.get_shape().as_list())
 
+  @test_util.run_deprecated_v1
   def testMaybeBatchedSparseTensorInferredShapeUnknownRank(self):
-    with ops.Graph().as_default():
-      sparse = sparse_tensor.SparseTensor(
-          indices=array_ops.placeholder(dtypes.int64),
-          values=array_ops.placeholder(dtypes.float32),
-          dense_shape=array_ops.placeholder(dtypes.int64))
-      self.assertIs(None, sparse.dense_shape.get_shape().num_elements())
-      batched = inp.maybe_batch_join([[sparse]], keep_input=True, batch_size=2)
-      self.assertIs(None, batched.dense_shape.get_shape().num_elements())
+    sparse = sparse_tensor.SparseTensor(
+        indices=array_ops.placeholder(dtypes.int64),
+        values=array_ops.placeholder(dtypes.float32),
+        dense_shape=array_ops.placeholder(dtypes.int64))
+    self.assertIs(None, sparse.dense_shape.get_shape().num_elements())
+    batched = inp.maybe_batch_join([[sparse]], keep_input=True, batch_size=2)
+    self.assertIs(None, batched.dense_shape.get_shape().num_elements())
 
+  @test_util.run_deprecated_v1
   def testMaybeBatchedSparseTensorInferredShapeUnknownRankEnqueueMany(self):
-    with ops.Graph().as_default():
-      sparse = sparse_tensor.SparseTensor(
-          indices=array_ops.placeholder(dtypes.int64),
-          values=array_ops.placeholder(dtypes.float32),
-          dense_shape=array_ops.placeholder(dtypes.int64))
-      self.assertIs(None, sparse.dense_shape.get_shape().num_elements())
-      batched = inp.maybe_batch_join([[sparse]],
-                                     keep_input=True,
-                                     batch_size=2,
-                                     enqueue_many=True)
-      self.assertIs(None, batched.dense_shape.get_shape().num_elements())
+    sparse = sparse_tensor.SparseTensor(
+        indices=array_ops.placeholder(dtypes.int64),
+        values=array_ops.placeholder(dtypes.float32),
+        dense_shape=array_ops.placeholder(dtypes.int64))
+    self.assertIs(None, sparse.dense_shape.get_shape().num_elements())
+    batched = inp.maybe_batch_join(
+        [[sparse]], keep_input=True, batch_size=2, enqueue_many=True)
+    self.assertIs(None, batched.dense_shape.get_shape().num_elements())
 
+  @test_util.run_deprecated_v1
   def testMaybeBatchedSparseTensorInferredShapeUnknownRankPerExample(self):
-    with ops.Graph().as_default():
-      sparse = sparse_tensor.SparseTensor(
-          indices=array_ops.placeholder(dtypes.int64),
-          values=array_ops.placeholder(dtypes.float32),
-          dense_shape=array_ops.placeholder(dtypes.int64))
-      self.assertIs(None, sparse.dense_shape.get_shape().num_elements())
-      batched = inp.maybe_batch_join([[sparse]],
-                                     keep_input=[True, False],
-                                     batch_size=2,
-                                     enqueue_many=True)
-      self.assertIs(None, batched.dense_shape.get_shape().num_elements())
+    sparse = sparse_tensor.SparseTensor(
+        indices=array_ops.placeholder(dtypes.int64),
+        values=array_ops.placeholder(dtypes.float32),
+        dense_shape=array_ops.placeholder(dtypes.int64))
+    self.assertIs(None, sparse.dense_shape.get_shape().num_elements())
+    batched = inp.maybe_batch_join(
+        [[sparse]], keep_input=[True, False], batch_size=2, enqueue_many=True)
+    self.assertIs(None, batched.dense_shape.get_shape().num_elements())
 
+  @test_util.run_deprecated_v1
   def testMaybeBatchCorrectValues(self):
-    with ops.Graph().as_default():
-      sparse = sparse_tensor.SparseTensor(
-          indices=[[0, 1], [0, 2], [1, 0], [1, 3]],
-          dense_shape=[2, 4],
-          values=[5, 4, 7, 2])
-      keep = constant_op.constant([True, False])
-      batched = inp.maybe_batch_join([[sparse]],
-                                     keep_input=keep,
-                                     batch_size=1,
-                                     enqueue_many=True)
+    sparse = sparse_tensor.SparseTensor(
+        indices=[[0, 1], [0, 2], [1, 0], [1, 3]],
+        dense_shape=[2, 4],
+        values=[5, 4, 7, 2])
+    keep = constant_op.constant([True, False])
+    batched = inp.maybe_batch_join(
+        [[sparse]], keep_input=keep, batch_size=1, enqueue_many=True)
 
-      with self.cached_session():
-        coord = coordinator.Coordinator()
-        threads = queue_runner_impl.start_queue_runners(coord=coord)
+    with self.cached_session():
+      coord = coordinator.Coordinator()
+      threads = queue_runner_impl.start_queue_runners(coord=coord)
 
-        batched_np = self.evaluate(batched)
+      batched_np = self.evaluate(batched)
 
-        coord.request_stop()
-        for thread in threads:
-          thread.join()
+      coord.request_stop()
+      for thread in threads:
+        thread.join()
 
-      self.assertAllEqual([[0, 1], [0, 2]], batched_np.indices)
-      self.assertAllEqual([5, 4], batched_np.values)
-      self.assertAllEqual([1, 4], batched_np.dense_shape)
+    self.assertAllEqual([[0, 1], [0, 2]], batched_np.indices)
+    self.assertAllEqual([5, 4], batched_np.values)
+    self.assertAllEqual([1, 4], batched_np.dense_shape)
 
 
 class ShuffleBatchTest(test_lib.TestCase):
 
   def _testOneThreadHelper(self, use_dict):
-    with ops.Graph().as_default(), self.cached_session():
+    with self.cached_session() as sess:
       batch_size = 10
       num_batches = 3
       zero64 = constant_op.constant(0, dtype=dtypes.int64)
@@ -1637,8 +1627,7 @@ class ShuffleBatchTest(test_lib.TestCase):
       counter = examples.count_up_to(num_batches * batch_size)
       sparse_counter = sparse_tensor.SparseTensor(
           indices=array_ops.reshape(zero64, [1, 1]),
-          values=array_ops_stack.stack(
-              [math_ops.cast(counter, dtypes.float32)]),
+          values=array_ops.stack([math_ops.cast(counter, dtypes.float32)]),
           dense_shape=[1])
       if use_dict:
         batched = inp.shuffle_batch(
@@ -1688,14 +1677,17 @@ class ShuffleBatchTest(test_lib.TestCase):
       for thread in threads:
         thread.join()
 
+  @test_util.run_deprecated_v1
   def testOneThread(self):
     self._testOneThreadHelper(use_dict=False)
 
+  @test_util.run_deprecated_v1
   def testOneThreadDict(self):
     self._testOneThreadHelper(use_dict=True)
 
+  @test_util.run_deprecated_v1
   def testOneThreadSmallerBatch(self):
-    with ops.Graph().as_default(), self.cached_session():
+    with self.cached_session() as sess:
       batch_size = 10
       num_batches = 3
       extra_elements = 5
@@ -1705,8 +1697,7 @@ class ShuffleBatchTest(test_lib.TestCase):
       counter = examples.count_up_to(total_elements)
       sparse_counter = sparse_tensor.SparseTensor(
           indices=array_ops.reshape(zero64, [1, 1]),
-          values=array_ops_stack.stack(
-              [math_ops.cast(counter, dtypes.float32)]),
+          values=array_ops.stack([math_ops.cast(counter, dtypes.float32)]),
           dense_shape=[1])
       batched = inp.shuffle_batch(
           [counter, sparse_counter, "string"],
@@ -1751,8 +1742,9 @@ class ShuffleBatchTest(test_lib.TestCase):
       for thread in threads:
         thread.join()
 
+  @test_util.run_deprecated_v1
   def testManyThreads(self):
-    with ops.Graph().as_default(), self.cached_session():
+    with self.cached_session() as sess:
       batch_size = 10
       num_batches = 3
       zero64 = constant_op.constant(0, dtype=dtypes.int64)
@@ -1760,8 +1752,7 @@ class ShuffleBatchTest(test_lib.TestCase):
       counter = examples.count_up_to(num_batches * batch_size)
       sparse_counter = sparse_tensor.SparseTensor(
           indices=array_ops.reshape(zero64, [1, 1]),
-          values=array_ops_stack.stack(
-              [math_ops.cast(counter, dtypes.float32)]),
+          values=array_ops.stack([math_ops.cast(counter, dtypes.float32)]),
           dense_shape=[1])
       batched = inp.shuffle_batch(
           [counter, sparse_counter, "string"],
@@ -1799,8 +1790,9 @@ class ShuffleBatchTest(test_lib.TestCase):
       for thread in threads:
         thread.join()
 
+  @test_util.run_deprecated_v1
   def testManyThreadsSmallerBatch(self):
-    with ops.Graph().as_default(), self.cached_session():
+    with self.cached_session() as sess:
       batch_size = 10
       num_batches = 3
       extra_elements = 5
@@ -1810,8 +1802,7 @@ class ShuffleBatchTest(test_lib.TestCase):
       counter = examples.count_up_to(total_elements)
       sparse_counter = sparse_tensor.SparseTensor(
           indices=array_ops.reshape(zero64, [1, 1]),
-          values=array_ops_stack.stack(
-              [math_ops.cast(counter, dtypes.float32)]),
+          values=array_ops.stack([math_ops.cast(counter, dtypes.float32)]),
           dense_shape=[1])
       batched = inp.shuffle_batch(
           [counter, sparse_counter, "string"],
@@ -1858,8 +1849,9 @@ class ShuffleBatchTest(test_lib.TestCase):
       for thread in threads:
         thread.join()
 
+  @test_util.run_deprecated_v1
   def testSharedName(self):
-    with ops.Graph().as_default(), self.cached_session():
+    with self.cached_session():
       batch_size = 10
       num_batches = 3
       zero64 = constant_op.constant(0, dtype=dtypes.int64)
@@ -1879,7 +1871,7 @@ class ShuffleBatchTest(test_lib.TestCase):
 
   def _testKeepInputHelper(self, num_threads, enqueue_many,
                            keep_input_vector=False):
-    with ops.Graph().as_default(), self.cached_session():
+    with self.cached_session() as sess:
       batch_size = 5
       num_batches = 4
       examples = variables.Variable(0)
@@ -1887,8 +1879,7 @@ class ShuffleBatchTest(test_lib.TestCase):
       sparse_counter = sparse_tensor.SparseTensor(
           indices=array_ops.zeros(
               [1, 1], dtype=dtypes.int64),
-          values=array_ops_stack.stack(
-              [math_ops.cast(counter, dtypes.float32)]),
+          values=array_ops.stack([math_ops.cast(counter, dtypes.float32)]),
           dense_shape=[1])
       to_batch = [counter, sparse_counter, "string"]
       if enqueue_many:
@@ -1919,142 +1910,112 @@ class ShuffleBatchTest(test_lib.TestCase):
       for thread in threads:
         thread.join()
 
-  @test_util.run_v1_only("Input pipelines based on Queues are not supported "
-                         "when eager execution is enabled. TF2 uses tf.data "
-                         "instead.")
+  @test_util.run_v1_only("b/120545219")
   def testSingleThreadKeepInput(self):
     self._testKeepInputHelper(1, False)
 
-  @test_util.run_v1_only("Input pipelines based on Queues are not supported "
-                         "when eager execution is enabled. TF2 uses tf.data "
-                         "instead.")
+  @test_util.run_v1_only("b/120545219")
   def testSingleThreadKeepInputEnqueueMany(self):
     self._testKeepInputHelper(1, True)
 
-  @test_util.run_v1_only("Input pipelines based on Queues are not supported "
-                         "when eager execution is enabled. TF2 uses tf.data "
-                         "instead.")
+  @test_util.run_v1_only("b/120545219")
   def testMultipleThreadKeepInput(self):
     self._testKeepInputHelper(5, False)
 
-  @test_util.run_v1_only("Input pipelines based on Queues are not supported "
-                         "when eager execution is enabled. TF2 uses tf.data "
-                         "instead.")
+  @test_util.run_v1_only("b/120545219")
   def testMultipleThreadKeepInputEnqueueMany(self):
     self._testKeepInputHelper(5, True)
 
+  @test_util.run_deprecated_v1
   def testSingleThreadKeepInputPerExample(self):
     self._testKeepInputHelper(1, True, keep_input_vector=True)
 
+  @test_util.run_deprecated_v1
   def testMultipleThreadKeepInputPerExample(self):
     self._testKeepInputHelper(5, True, keep_input_vector=True)
 
+  @test_util.run_deprecated_v1
   def testInvalidKeepInputVector(self):
-    with ops.Graph().as_default():
-      # Can't have vector `keep_input` with `enqueue_many=False`.
-      with self.assertRaisesRegex(ValueError,
-                                  "`keep_input` cannot be a vector"):
-        inp.maybe_shuffle_batch([array_ops.zeros(5)],
-                                1,
-                                10,
-                                1,
-                                keep_input=constant_op.constant([True, False]),
-                                enqueue_many=False)
-      # Can't have `keep_input` with more than one dimension.
-      with self.assertRaisesRegex(ValueError, "must be 0 or 1 dimensions"):
-        inp.maybe_shuffle_batch([array_ops.zeros(5)],
-                                1,
-                                10,
-                                1,
-                                keep_input=constant_op.constant([[True]]),
-                                enqueue_many=True)
-      # `keep_input` must have dimensions determined at graph construction.
-      with self.assertRaisesRegex(ValueError,
-                                  "must be known at graph construction"):
-        inp.maybe_shuffle_batch([array_ops.zeros(5)],
-                                1,
-                                10,
-                                1,
-                                keep_input=array_ops.placeholder(dtypes.bool),
-                                enqueue_many=True)
+    # Can't have vector `keep_input` with `enqueue_many=False`.
+    with self.assertRaisesRegexp(ValueError, "`keep_input` cannot be a vector"):
+      inp.maybe_shuffle_batch([array_ops.zeros(5)], 1, 10, 1,
+                              keep_input=constant_op.constant([True, False]),
+                              enqueue_many=False)
+    # Can't have `keep_input` with more than one dimension.
+    with self.assertRaisesRegexp(ValueError, "must be 0 or 1 dimensions"):
+      inp.maybe_shuffle_batch([array_ops.zeros(5)], 1, 10, 1,
+                              keep_input=constant_op.constant([[True]]),
+                              enqueue_many=True)
+    # `keep_input` must have dimensions determined at graph construction.
+    with self.assertRaisesRegexp(ValueError,
+                                 "must be known at graph construction"):
+      inp.maybe_shuffle_batch([array_ops.zeros(5)], 1, 10, 1,
+                              keep_input=array_ops.placeholder(dtypes.bool),
+                              enqueue_many=True)
 
+  @test_util.run_deprecated_v1
   def testMaybeBatchedSparseTensorInferredShape(self):
-    with ops.Graph().as_default():
-      sparse = sparse_tensor.SparseTensor(
-          indices=[[0]], values=[1.0], dense_shape=[1])
-      self.assertAllEqual((1,), sparse.dense_shape.get_shape().as_list())
-      batched = inp.maybe_shuffle_batch([sparse], 2, 10, 1, True)
-      self.assertAllEqual((2,), batched.dense_shape.get_shape().as_list())
+    sparse = sparse_tensor.SparseTensor(
+        indices=[[0]], values=[1.0], dense_shape=[1])
+    self.assertAllEqual((1,), sparse.dense_shape.get_shape().as_list())
+    batched = inp.maybe_shuffle_batch([sparse], 2, 10, 1, True)
+    self.assertAllEqual((2,), batched.dense_shape.get_shape().as_list())
 
+  @test_util.run_deprecated_v1
   def testMaybeBatchedSparseTensorInferredShapeEnqueueMany(self):
-    with ops.Graph().as_default():
-      sparse = sparse_tensor.SparseTensor(
-          indices=[[0]], values=[1.0], dense_shape=[1])
-      self.assertAllEqual((1,), sparse.dense_shape.get_shape().as_list())
-      batched = inp.maybe_shuffle_batch([sparse],
-                                        2,
-                                        10,
-                                        1,
-                                        True,
-                                        enqueue_many=True)
-      self.assertAllEqual((1,), batched.dense_shape.get_shape().as_list())
+    sparse = sparse_tensor.SparseTensor(
+        indices=[[0]], values=[1.0], dense_shape=[1])
+    self.assertAllEqual((1,), sparse.dense_shape.get_shape().as_list())
+    batched = inp.maybe_shuffle_batch(
+        [sparse], 2, 10, 1, True, enqueue_many=True)
+    self.assertAllEqual((1,), batched.dense_shape.get_shape().as_list())
 
+  @test_util.run_deprecated_v1
   def testMaybeBatchedSparseTensorInferredShapeEnqueueManyPerExample(self):
-    with ops.Graph().as_default():
-      sparse = sparse_tensor.SparseTensor(
-          indices=[[0], [0]], values=[1.0, 2.0], dense_shape=[2])
-      self.assertAllEqual((1,), sparse.dense_shape.get_shape().as_list())
-      batched = inp.maybe_shuffle_batch([sparse],
-                                        2,
-                                        10,
-                                        1, [True, False],
-                                        enqueue_many=True)
-      self.assertAllEqual((1,), batched.dense_shape.get_shape().as_list())
+    sparse = sparse_tensor.SparseTensor(
+        indices=[[0], [0]], values=[1.0, 2.0], dense_shape=[2])
+    self.assertAllEqual((1,), sparse.dense_shape.get_shape().as_list())
+    batched = inp.maybe_shuffle_batch(
+        [sparse], 2, 10, 1, [True, False], enqueue_many=True)
+    self.assertAllEqual((1,), batched.dense_shape.get_shape().as_list())
 
+  @test_util.run_deprecated_v1
   def testMaybeBatchedSparseTensorInferredShapeUnknownRank(self):
-    with ops.Graph().as_default():
-      sparse = sparse_tensor.SparseTensor(
-          indices=array_ops.placeholder(dtypes.int64),
-          values=array_ops.placeholder(dtypes.float32),
-          dense_shape=array_ops.placeholder(dtypes.int64))
-      self.assertIs(None, sparse.dense_shape.get_shape().num_elements())
-      batched = inp.maybe_shuffle_batch([sparse], 2, 10, 1, True)
-      self.assertIs(None, batched.dense_shape.get_shape().num_elements())
+    sparse = sparse_tensor.SparseTensor(
+        indices=array_ops.placeholder(dtypes.int64),
+        values=array_ops.placeholder(dtypes.float32),
+        dense_shape=array_ops.placeholder(dtypes.int64))
+    self.assertIs(None, sparse.dense_shape.get_shape().num_elements())
+    batched = inp.maybe_shuffle_batch([sparse], 2, 10, 1, True)
+    self.assertIs(None, batched.dense_shape.get_shape().num_elements())
 
+  @test_util.run_deprecated_v1
   def testMaybeBatchedSparseTensorInferredShapeUnknownRankEnqueueMany(self):
-    with ops.Graph().as_default():
-      sparse = sparse_tensor.SparseTensor(
-          indices=array_ops.placeholder(dtypes.int64),
-          values=array_ops.placeholder(dtypes.float32),
-          dense_shape=array_ops.placeholder(dtypes.int64))
-      self.assertIs(None, sparse.dense_shape.get_shape().num_elements())
-      batched = inp.maybe_shuffle_batch([sparse],
-                                        2,
-                                        10,
-                                        1,
-                                        True,
-                                        enqueue_many=True)
-      self.assertIs(None, batched.dense_shape.get_shape().num_elements())
+    sparse = sparse_tensor.SparseTensor(
+        indices=array_ops.placeholder(dtypes.int64),
+        values=array_ops.placeholder(dtypes.float32),
+        dense_shape=array_ops.placeholder(dtypes.int64))
+    self.assertIs(None, sparse.dense_shape.get_shape().num_elements())
+    batched = inp.maybe_shuffle_batch(
+        [sparse], 2, 10, 1, True, enqueue_many=True)
+    self.assertIs(None, batched.dense_shape.get_shape().num_elements())
 
+  @test_util.run_deprecated_v1
   def testMaybeBatchedSparseTensorInferredShapeUnknownRankPerExample(self):
-    with ops.Graph().as_default():
-      sparse = sparse_tensor.SparseTensor(
-          indices=array_ops.placeholder(dtypes.int64),
-          values=array_ops.placeholder(dtypes.float32),
-          dense_shape=array_ops.placeholder(dtypes.int64))
-      self.assertIs(None, sparse.dense_shape.get_shape().num_elements())
-      batched = inp.maybe_shuffle_batch([sparse],
-                                        2,
-                                        10,
-                                        1, [True, False],
-                                        enqueue_many=True)
-      self.assertIs(None, batched.dense_shape.get_shape().num_elements())
+    sparse = sparse_tensor.SparseTensor(
+        indices=array_ops.placeholder(dtypes.int64),
+        values=array_ops.placeholder(dtypes.float32),
+        dense_shape=array_ops.placeholder(dtypes.int64))
+    self.assertIs(None, sparse.dense_shape.get_shape().num_elements())
+    batched = inp.maybe_shuffle_batch(
+        [sparse], 2, 10, 1, [True, False], enqueue_many=True)
+    self.assertIs(None, batched.dense_shape.get_shape().num_elements())
 
 
 class ShuffleBatchJoinTest(test_lib.TestCase):
 
   def _testTwoThreadsHelper(self, use_dict):
-    with ops.Graph().as_default(), self.cached_session():
+    with self.cached_session() as sess:
       # Two threads, the first generates (0..24, "a").
       num_a = 25
       zero64 = constant_op.constant(0, dtype=dtypes.int64)
@@ -2062,8 +2023,7 @@ class ShuffleBatchJoinTest(test_lib.TestCase):
       counter = examples.count_up_to(num_a)
       sparse_counter = sparse_tensor.SparseTensor(
           indices=array_ops.reshape(zero64, [1, 1]),
-          values=array_ops_stack.stack(
-              [math_ops.cast(counter, dtypes.float32)]),
+          values=array_ops.stack([math_ops.cast(counter, dtypes.float32)]),
           dense_shape=[1])
 
       # The second generates (99, "b") 35 times and then stops.
@@ -2073,8 +2033,7 @@ class ShuffleBatchJoinTest(test_lib.TestCase):
               99, dtype=dtypes.int64), num_b)
       sparse_ninety_nine = sparse_tensor.SparseTensor(
           indices=array_ops.reshape(zero64, [1, 1]),
-          values=array_ops_stack.stack(
-              [math_ops.cast(ninety_nine, dtypes.float32)]),
+          values=array_ops.stack([math_ops.cast(ninety_nine, dtypes.float32)]),
           dense_shape=[1])
 
       # These get joined together and grouped into batches of 5.
@@ -2140,7 +2099,7 @@ class ShuffleBatchJoinTest(test_lib.TestCase):
         self.assertEqual(len(which_a) + len(which_b), batch_size)
         if which_a and which_b:
           saw_both += 1
-        all_a.extend(results[0][i] for i in which_a)
+        all_a.extend([results[0][i] for i in which_a])
         seen_b += len(which_b)
         self.assertAllEqual([99] * len(which_b),
                             [results[0][i] for i in which_b])
@@ -2160,14 +2119,17 @@ class ShuffleBatchJoinTest(test_lib.TestCase):
       for thread in threads:
         thread.join()
 
+  @test_util.run_deprecated_v1
   def testTwoThreads(self):
     self._testTwoThreadsHelper(use_dict=False)
 
+  @test_util.run_deprecated_v1
   def testTwoThreadsDict(self):
     self._testTwoThreadsHelper(use_dict=True)
 
+  @test_util.run_deprecated_v1
   def testTwoThreadsSmallerBatch(self):
-    with ops.Graph().as_default(), self.cached_session():
+    with self.cached_session() as sess:
       # Two threads, the first generates (0..26, "a").
       extra_elements = 2
       num_a = 25 + extra_elements
@@ -2176,8 +2138,7 @@ class ShuffleBatchJoinTest(test_lib.TestCase):
       counter = examples.count_up_to(num_a)
       sparse_counter = sparse_tensor.SparseTensor(
           indices=array_ops.reshape(zero64, [1, 1]),
-          values=array_ops_stack.stack(
-              [math_ops.cast(counter, dtypes.float32)]),
+          values=array_ops.stack([math_ops.cast(counter, dtypes.float32)]),
           dense_shape=[1])
 
       # The second generates (99, "b") 37 times and then stops.
@@ -2187,8 +2148,7 @@ class ShuffleBatchJoinTest(test_lib.TestCase):
               99, dtype=dtypes.int64), num_b)
       sparse_ninety_nine = sparse_tensor.SparseTensor(
           indices=array_ops.reshape(zero64, [1, 1]),
-          values=array_ops_stack.stack(
-              [math_ops.cast(ninety_nine, dtypes.float32)]),
+          values=array_ops.stack([math_ops.cast(ninety_nine, dtypes.float32)]),
           dense_shape=[1])
 
       # These get joined together and grouped into batches of 5.
@@ -2234,7 +2194,7 @@ class ShuffleBatchJoinTest(test_lib.TestCase):
         self.assertEqual(len(which_a) + len(which_b), batch_size)
         if which_a and which_b:
           saw_both += 1
-        all_a.extend(results[0][i] for i in which_a)
+        all_a.extend([results[0][i] for i in which_a])
         seen_b += len(which_b)
         self.assertAllEqual([99] * len(which_b),
                             [results[0][i] for i in which_b])
@@ -2253,7 +2213,7 @@ class ShuffleBatchJoinTest(test_lib.TestCase):
       self.assertEqual(len(which_a) + len(which_b), 2 * extra_elements)
       if which_a and which_b:
         saw_both += 1
-      all_a.extend(results[0][i] for i in which_a)
+      all_a.extend([results[0][i] for i in which_a])
       seen_b += len(which_b)
 
       # Some minimum level of mixing of the results of both threads.
@@ -2271,9 +2231,9 @@ class ShuffleBatchJoinTest(test_lib.TestCase):
       for thread in threads:
         thread.join()
 
+  @test_util.run_deprecated_v1
   def testMismatchedDictKeys(self):
-    with ops.Graph().as_default(), self.assertRaisesRegex(
-        ValueError, "must have the same keys"):
+    with self.assertRaisesRegexp(ValueError, "must have the same keys"):
       inp.shuffle_batch_join(
           [{
               "c": 12,
@@ -2289,8 +2249,9 @@ class ShuffleBatchJoinTest(test_lib.TestCase):
           min_after_dequeue=16,
           seed=223607)
 
+  @test_util.run_deprecated_v1
   def testSharedName(self):
-    with ops.Graph().as_default(), self.cached_session():
+    with self.cached_session():
       batch_size = 10
       num_batches = 3
       zero64 = constant_op.constant(0, dtype=dtypes.int64)
@@ -2315,7 +2276,7 @@ class ShuffleBatchJoinTest(test_lib.TestCase):
 
   def _testKeepInputHelper(self, num_threads, enqueue_many,
                            keep_input_vector=False):
-    with ops.Graph().as_default(), self.cached_session():
+    with self.cached_session() as sess:
       batch_size = 5
       num_batches = 4
       examples = variables.Variable(0)
@@ -2323,8 +2284,7 @@ class ShuffleBatchJoinTest(test_lib.TestCase):
       sparse_counter = sparse_tensor.SparseTensor(
           indices=array_ops.zeros(
               [1, 1], dtype=dtypes.int64),
-          values=array_ops_stack.stack(
-              [math_ops.cast(counter, dtypes.float32)]),
+          values=array_ops.stack([math_ops.cast(counter, dtypes.float32)]),
           dense_shape=[1])
       to_batch = [counter, sparse_counter, "string"]
       if enqueue_many:
@@ -2354,138 +2314,109 @@ class ShuffleBatchJoinTest(test_lib.TestCase):
       for thread in threads:
         thread.join()
 
-  @test_util.run_v1_only("Input pipelines based on Queues are not supported "
-                         "when eager execution is enabled. TF2 uses tf.data "
-                         "instead.")
+  @test_util.run_v1_only("b/120545219")
   def testSingleThreadKeepInput(self):
     self._testKeepInputHelper(1, False)
 
-  @test_util.run_v1_only("Input pipelines based on Queues are not supported "
-                         "when eager execution is enabled. TF2 uses tf.data "
-                         "instead.")
+  @test_util.run_v1_only("b/120545219")
   def testSingleThreadKeepInputEnqueueMany(self):
     self._testKeepInputHelper(1, True)
 
-  @test_util.run_v1_only("Input pipelines based on Queues are not supported "
-                         "when eager execution is enabled. TF2 uses tf.data "
-                         "instead.")
+  @test_util.run_v1_only("b/120545219")
   def testMultipleThreadKeepInput(self):
     self._testKeepInputHelper(5, False)
 
-  @test_util.run_v1_only("Input pipelines based on Queues are not supported "
-                         "when eager execution is enabled. TF2 uses tf.data "
-                         "instead.")
+  @test_util.run_v1_only("b/120545219")
   def testMultipleThreadKeepInputEnqueueMany(self):
     self._testKeepInputHelper(5, True)
 
+  @test_util.run_deprecated_v1
   def testSingleThreadKeepInputPerExample(self):
     self._testKeepInputHelper(1, True, keep_input_vector=True)
 
+  @test_util.run_deprecated_v1
   def testMultipleThreadKeepInputPerExample(self):
     self._testKeepInputHelper(5, True, keep_input_vector=True)
 
+  @test_util.run_deprecated_v1
   def testInvalidKeepInputVector(self):
-    with ops.Graph().as_default():
-      # Can't have vector `keep_input` with `enqueue_many=False`.
-      with self.assertRaisesRegex(ValueError,
-                                  "`keep_input` cannot be a vector"):
-        inp.maybe_shuffle_batch_join([[array_ops.zeros(5)]],
-                                     1,
-                                     10,
-                                     1,
-                                     keep_input=constant_op.constant(
-                                         [True, False]),
-                                     enqueue_many=False)
-      # Can't have `keep_input` with more than one dimension.
-      with self.assertRaisesRegex(ValueError, "must be 0 or 1 dimensions"):
-        inp.maybe_shuffle_batch_join([[array_ops.zeros(5)]],
-                                     1,
-                                     10,
-                                     1,
-                                     keep_input=constant_op.constant([[True]]),
-                                     enqueue_many=True)
-      # `keep_input` must have dimensions determined at graph construction.
-      with self.assertRaisesRegex(ValueError,
-                                  "must be known at graph construction"):
-        inp.maybe_shuffle_batch_join([[array_ops.zeros(5)]],
-                                     1,
-                                     10,
-                                     1,
-                                     keep_input=array_ops.placeholder(
-                                         dtypes.bool),
-                                     enqueue_many=True)
+    # Can't have vector `keep_input` with `enqueue_many=False`.
+    with self.assertRaisesRegexp(ValueError, "`keep_input` cannot be a vector"):
+      inp.maybe_shuffle_batch_join(
+          [[array_ops.zeros(5)]], 1, 10, 1,
+          keep_input=constant_op.constant([True, False]),
+          enqueue_many=False)
+    # Can't have `keep_input` with more than one dimension.
+    with self.assertRaisesRegexp(ValueError, "must be 0 or 1 dimensions"):
+      inp.maybe_shuffle_batch_join(
+          [[array_ops.zeros(5)]], 1, 10, 1,
+          keep_input=constant_op.constant([[True]]),
+          enqueue_many=True)
+    # `keep_input` must have dimensions determined at graph construction.
+    with self.assertRaisesRegexp(ValueError,
+                                 "must be known at graph construction"):
+      inp.maybe_shuffle_batch_join(
+          [[array_ops.zeros(5)]], 1, 10, 1,
+          keep_input=array_ops.placeholder(dtypes.bool),
+          enqueue_many=True)
 
+  @test_util.run_deprecated_v1
   def testMaybeBatchedSparseTensorInferredShape(self):
-    with ops.Graph().as_default():
-      sparse = sparse_tensor.SparseTensor(
-          indices=[[0]], values=[1.0], dense_shape=[1])
-      self.assertAllEqual((1,), sparse.dense_shape.get_shape().as_list())
-      batched = inp.maybe_shuffle_batch_join([[sparse]], 2, 10, 1, True)
-      self.assertAllEqual((2,), batched.dense_shape.get_shape().as_list())
+    sparse = sparse_tensor.SparseTensor(
+        indices=[[0]], values=[1.0], dense_shape=[1])
+    self.assertAllEqual((1,), sparse.dense_shape.get_shape().as_list())
+    batched = inp.maybe_shuffle_batch_join([[sparse]], 2, 10, 1, True)
+    self.assertAllEqual((2,), batched.dense_shape.get_shape().as_list())
 
+  @test_util.run_deprecated_v1
   def testMaybeBatchedSparseTensorInferredShapeEnqueueMany(self):
-    with ops.Graph().as_default():
-      sparse = sparse_tensor.SparseTensor(
-          indices=[[0]], values=[1.0], dense_shape=[1])
-      self.assertAllEqual((1,), sparse.dense_shape.get_shape().as_list())
-      batched = inp.maybe_shuffle_batch_join([[sparse]],
-                                             2,
-                                             10,
-                                             1,
-                                             True,
-                                             enqueue_many=True)
-      self.assertAllEqual((1,), batched.dense_shape.get_shape().as_list())
+    sparse = sparse_tensor.SparseTensor(
+        indices=[[0]], values=[1.0], dense_shape=[1])
+    self.assertAllEqual((1,), sparse.dense_shape.get_shape().as_list())
+    batched = inp.maybe_shuffle_batch_join(
+        [[sparse]], 2, 10, 1, True, enqueue_many=True)
+    self.assertAllEqual((1,), batched.dense_shape.get_shape().as_list())
 
+  @test_util.run_deprecated_v1
   def testMaybeBatchedSparseTensorInferredShapeEnqueueManyPerExample(self):
-    with ops.Graph().as_default():
-      sparse = sparse_tensor.SparseTensor(
-          indices=[[0], [0]], values=[1.0, 2.0], dense_shape=[2])
-      self.assertAllEqual((1,), sparse.dense_shape.get_shape().as_list())
-      batched = inp.maybe_shuffle_batch_join([[sparse]],
-                                             2,
-                                             10,
-                                             1, [True, False],
-                                             enqueue_many=True)
-      self.assertAllEqual((1,), batched.dense_shape.get_shape().as_list())
+    sparse = sparse_tensor.SparseTensor(
+        indices=[[0], [0]], values=[1.0, 2.0], dense_shape=[2])
+    self.assertAllEqual((1,), sparse.dense_shape.get_shape().as_list())
+    batched = inp.maybe_shuffle_batch_join(
+        [[sparse]], 2, 10, 1, [True, False], enqueue_many=True)
+    self.assertAllEqual((1,), batched.dense_shape.get_shape().as_list())
 
+  @test_util.run_deprecated_v1
   def testMaybeBatchedSparseTensorInferredShapeUnknownRank(self):
-    with ops.Graph().as_default():
-      sparse = sparse_tensor.SparseTensor(
-          indices=array_ops.placeholder(dtypes.int64),
-          values=array_ops.placeholder(dtypes.float32),
-          dense_shape=array_ops.placeholder(dtypes.int64))
-      self.assertIs(None, sparse.dense_shape.get_shape().num_elements())
-      batched = inp.maybe_shuffle_batch_join([[sparse]], 2, 10, 1, True)
-      self.assertIs(None, batched.dense_shape.get_shape().num_elements())
+    sparse = sparse_tensor.SparseTensor(
+        indices=array_ops.placeholder(dtypes.int64),
+        values=array_ops.placeholder(dtypes.float32),
+        dense_shape=array_ops.placeholder(dtypes.int64))
+    self.assertIs(None, sparse.dense_shape.get_shape().num_elements())
+    batched = inp.maybe_shuffle_batch_join([[sparse]], 2, 10, 1, True)
+    self.assertIs(None, batched.dense_shape.get_shape().num_elements())
 
+  @test_util.run_deprecated_v1
   def testMaybeBatchedSparseTensorInferredShapeUnknownRankEnqueueMany(self):
-    with ops.Graph().as_default():
-      sparse = sparse_tensor.SparseTensor(
-          indices=array_ops.placeholder(dtypes.int64),
-          values=array_ops.placeholder(dtypes.float32),
-          dense_shape=array_ops.placeholder(dtypes.int64))
-      self.assertIs(None, sparse.dense_shape.get_shape().num_elements())
-      batched = inp.maybe_shuffle_batch_join([[sparse]],
-                                             2,
-                                             10,
-                                             1,
-                                             True,
-                                             enqueue_many=True)
-      self.assertIs(None, batched.dense_shape.get_shape().num_elements())
+    sparse = sparse_tensor.SparseTensor(
+        indices=array_ops.placeholder(dtypes.int64),
+        values=array_ops.placeholder(dtypes.float32),
+        dense_shape=array_ops.placeholder(dtypes.int64))
+    self.assertIs(None, sparse.dense_shape.get_shape().num_elements())
+    batched = inp.maybe_shuffle_batch_join(
+        [[sparse]], 2, 10, 1, True, enqueue_many=True)
+    self.assertIs(None, batched.dense_shape.get_shape().num_elements())
 
+  @test_util.run_deprecated_v1
   def testMaybeBatchedSparseTensorInferredShapeUnknownRankPerExample(self):
-    with ops.Graph().as_default():
-      sparse = sparse_tensor.SparseTensor(
-          indices=array_ops.placeholder(dtypes.int64),
-          values=array_ops.placeholder(dtypes.float32),
-          dense_shape=array_ops.placeholder(dtypes.int64))
-      self.assertIs(None, sparse.dense_shape.get_shape().num_elements())
-      batched = inp.maybe_shuffle_batch_join([[sparse]],
-                                             2,
-                                             10,
-                                             1, [True, False],
-                                             enqueue_many=True)
-      self.assertIs(None, batched.dense_shape.get_shape().num_elements())
+    sparse = sparse_tensor.SparseTensor(
+        indices=array_ops.placeholder(dtypes.int64),
+        values=array_ops.placeholder(dtypes.float32),
+        dense_shape=array_ops.placeholder(dtypes.int64))
+    self.assertIs(None, sparse.dense_shape.get_shape().num_elements())
+    batched = inp.maybe_shuffle_batch_join(
+        [[sparse]], 2, 10, 1, [True, False], enqueue_many=True)
+    self.assertIs(None, batched.dense_shape.get_shape().num_elements())
 
 
 if __name__ == "__main__":

@@ -1,65 +1,51 @@
-load("//tensorflow:strict.default.bzl", "py_strict_library")
-load("//tensorflow:tensorflow.default.bzl", "tf_py_strict_test")
+load("//tensorflow:tensorflow.bzl", "tf_py_test")
 
 package(
-    # copybara:uncomment default_applicable_licenses = ["//tensorflow:license"],
-    licenses = ["notice"],
+    licenses = ["notice"],  # Apache 2.0
 )
 
-py_strict_library(
+exports_files(["LICENSE"])
+
+py_library(
     name = "v2_compat",
     srcs = ["v2_compat.py"],
-    srcs_version = "PY3",
+    srcs_version = "PY2AND3",
     visibility = ["//tensorflow:internal"],
     deps = [
         "//tensorflow/python:control_flow_v2_toggles",
         "//tensorflow/python:tf2",
-        "//tensorflow/python:variable_scope",
-        "//tensorflow/python/data/experimental/ops:counter",
-        "//tensorflow/python/data/experimental/ops:interleave_ops",
-        "//tensorflow/python/data/experimental/ops:random_ops",
-        "//tensorflow/python/data/experimental/ops:readers",
-        "//tensorflow/python/data/ops:dataset_ops",
-        "//tensorflow/python/data/ops:readers",
-        "//tensorflow/python/eager:monitoring",
-        "//tensorflow/python/framework:ops",
-        "//tensorflow/python/framework:tensor_shape",
-        "//tensorflow/python/util:tf_export",
+        "//tensorflow/python:util",
     ],
 )
 
-py_strict_library(
+py_library(
     name = "compat",
     srcs = ["compat.py"],
-    srcs_version = "PY3",
+    srcs_version = "PY2AND3",
     visibility = ["//tensorflow:internal"],
     deps = [
-        "//tensorflow/python/platform:tf_logging",
-        "//tensorflow/python/util:tf_decorator",
-        "//tensorflow/python/util:tf_export",
+        "//tensorflow/python:util",
     ],
 )
 
-tf_py_strict_test(
+tf_py_test(
     name = "compat_test",
     size = "small",
     srcs = ["compat_test.py"],
-    tags = ["nofwdcompat"],
-    deps = [
+    additional_deps = [
         ":compat",
         "//tensorflow/python:client_testlib",
     ],
+    tags = ["nofwdcompat"],
 )
 
-tf_py_strict_test(
+tf_py_test(
     name = "disable_v2_behavior_test",
     size = "small",
     srcs = ["disable_v2_behavior_test.py"],
-    deps = [
+    additional_deps = [
         ":v2_compat",
+        "//tensorflow/python:framework",
         "//tensorflow/python:client_testlib",
-        "//tensorflow/python/framework:constant_op",
-        "//tensorflow/python/framework:ops",
-        "//tensorflow/python/platform:_pywrap_tf2",
     ],
 )

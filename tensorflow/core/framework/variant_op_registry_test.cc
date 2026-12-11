@@ -18,7 +18,7 @@ limitations under the License.
 
 #define EIGEN_USE_THREADS
 
-#if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
+#if GOOGLE_CUDA
 #define EIGEN_USE_GPU
 #endif
 
@@ -45,7 +45,7 @@ struct VariantValue {
       return errors::InvalidArgument("early exit zeros_like!");
     }
     v_out->value = 1;  // CPU
-    return OkStatus();
+    return Status::OK();
   }
   static Status GPUZerosLikeFn(OpKernelContext* ctx, const VariantValue& v,
                                VariantValue* v_out) {
@@ -53,7 +53,7 @@ struct VariantValue {
       return errors::InvalidArgument("early exit zeros_like!");
     }
     v_out->value = 2;  // GPU
-    return OkStatus();
+    return Status::OK();
   }
   static Status CPUAddFn(OpKernelContext* ctx, const VariantValue& a,
                          const VariantValue& b, VariantValue* out) {
@@ -61,7 +61,7 @@ struct VariantValue {
       return errors::InvalidArgument("early exit add!");
     }
     out->value = a.value + b.value;  // CPU
-    return OkStatus();
+    return Status::OK();
   }
   static Status GPUAddFn(OpKernelContext* ctx, const VariantValue& a,
                          const VariantValue& b, VariantValue* out) {
@@ -69,14 +69,14 @@ struct VariantValue {
       return errors::InvalidArgument("early exit add!");
     }
     out->value = -(a.value + b.value);  // GPU
-    return OkStatus();
+    return Status::OK();
   }
   static Status CPUToGPUCopyFn(
       const VariantValue& from, VariantValue* to,
       const std::function<Status(const Tensor&, Tensor*)>& copier) {
     TF_RETURN_IF_ERROR(copier(Tensor(), nullptr));
     to->value = 0xdeadbeef;
-    return OkStatus();
+    return Status::OK();
   }
   bool early_exit;
   int value;
@@ -155,12 +155,12 @@ TEST(VariantOpCopyToGPURegistryTest, TestBasic) {
   // No registered copy fn for GPU<->GPU.
   EXPECT_EQ(UnaryVariantOpRegistry::Global()->GetDeviceCopyFn(
                 VariantDeviceCopyDirection::DEVICE_TO_DEVICE,
-                TypeIndex::Make<VariantValue>()),
+                MakeTypeIndex<VariantValue>()),
             nullptr);
 
   auto* copy_to_gpu_fn = UnaryVariantOpRegistry::Global()->GetDeviceCopyFn(
       VariantDeviceCopyDirection::HOST_TO_DEVICE,
-      TypeIndex::Make<VariantValue>());
+      MakeTypeIndex<VariantValue>());
   EXPECT_NE(copy_to_gpu_fn, nullptr);
 
   VariantValue vv{true /* early_exit */};
@@ -170,7 +170,7 @@ TEST(VariantOpCopyToGPURegistryTest, TestBasic) {
   auto dummy_copy_fn = [&dummy_executed](const Tensor& from,
                                          Tensor* to) -> Status {
     dummy_executed = true;
-    return OkStatus();
+    return Status::OK();
   };
   TF_EXPECT_OK((*copy_to_gpu_fn)(v, &v_out, dummy_copy_fn));
   EXPECT_TRUE(dummy_executed);
@@ -183,7 +183,7 @@ TEST(VariantOpCopyToGPURegistryTest, TestDuplicate) {
   UnaryVariantOpRegistry registry;
   UnaryVariantOpRegistry::AsyncVariantDeviceCopyFn f;
   class FjFjFj {};
-  const auto kTypeIndex = TypeIndex::Make<FjFjFj>();
+  const auto kTypeIndex = MakeTypeIndex<FjFjFj>();
   registry.RegisterDeviceCopyFn(VariantDeviceCopyDirection::HOST_TO_DEVICE,
                                 kTypeIndex, f);
   EXPECT_DEATH(registry.RegisterDeviceCopyFn(
@@ -193,10 +193,9 @@ TEST(VariantOpCopyToGPURegistryTest, TestDuplicate) {
 
 TEST(VariantOpZerosLikeRegistryTest, TestBasicCPU) {
   class Blah {};
-  EXPECT_EQ(
-      UnaryVariantOpRegistry::Global()->GetUnaryOpFn(
-          ZEROS_LIKE_VARIANT_UNARY_OP, DEVICE_CPU, TypeIndex::Make<Blah>()),
-      nullptr);
+  EXPECT_EQ(UnaryVariantOpRegistry::Global()->GetUnaryOpFn(
+                ZEROS_LIKE_VARIANT_UNARY_OP, DEVICE_CPU, MakeTypeIndex<Blah>()),
+            nullptr);
 
   VariantValue vv_early_exit{true /* early_exit */, 0 /* value */};
   Variant v = vv_early_exit;
@@ -206,7 +205,7 @@ TEST(VariantOpZerosLikeRegistryTest, TestBasicCPU) {
   Status s0 = UnaryOpVariant<CPUDevice>(null_context_pointer,
                                         ZEROS_LIKE_VARIANT_UNARY_OP, v, &v_out);
   EXPECT_FALSE(s0.ok());
-  EXPECT_TRUE(absl::StrContains(s0.message(), "early exit zeros_like"));
+  EXPECT_TRUE(absl::StrContains(s0.error_message(), "early exit zeros_like"));
 
   VariantValue vv_ok{false /* early_exit */, 0 /* value */};
   v = vv_ok;
@@ -216,13 +215,12 @@ TEST(VariantOpZerosLikeRegistryTest, TestBasicCPU) {
   EXPECT_EQ(vv_out->value, 1);  // CPU
 }
 
-#if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
+#if GOOGLE_CUDA
 TEST(VariantOpUnaryOpRegistryTest, TestBasicGPU) {
   class Blah {};
-  EXPECT_EQ(
-      UnaryVariantOpRegistry::Global()->GetUnaryOpFn(
-          ZEROS_LIKE_VARIANT_UNARY_OP, DEVICE_GPU, TypeIndex::Make<Blah>()),
-      nullptr);
+  EXPECT_EQ(UnaryVariantOpRegistry::Global()->GetUnaryOpFn(
+                ZEROS_LIKE_VARIANT_UNARY_OP, DEVICE_GPU, MakeTypeIndex<Blah>()),
+            nullptr);
 
   VariantValue vv_early_exit{true /* early_exit */, 0 /* value */};
   Variant v = vv_early_exit;
@@ -232,7 +230,7 @@ TEST(VariantOpUnaryOpRegistryTest, TestBasicGPU) {
   Status s0 = UnaryOpVariant<GPUDevice>(null_context_pointer,
                                         ZEROS_LIKE_VARIANT_UNARY_OP, v, &v_out);
   EXPECT_FALSE(s0.ok());
-  EXPECT_TRUE(absl::StrContains(s0.message(), "early exit zeros_like"));
+  EXPECT_TRUE(absl::StrContains(s0.error_message(), "early exit zeros_like"));
 
   VariantValue vv_ok{false /* early_exit */, 0 /* value */};
   v = vv_ok;
@@ -241,13 +239,13 @@ TEST(VariantOpUnaryOpRegistryTest, TestBasicGPU) {
   VariantValue* vv_out = CHECK_NOTNULL(v_out.get<VariantValue>());
   EXPECT_EQ(vv_out->value, 2);  // GPU
 }
-#endif  // GOOGLE_CUDA || TENSORFLOW_USE_ROCM
+#endif  // GOOGLE_CUDA
 
 TEST(VariantOpUnaryOpRegistryTest, TestDuplicate) {
   UnaryVariantOpRegistry registry;
   UnaryVariantOpRegistry::VariantUnaryOpFn f;
   class FjFjFj {};
-  const auto kTypeIndex = TypeIndex::Make<FjFjFj>();
+  const auto kTypeIndex = MakeTypeIndex<FjFjFj>();
 
   registry.RegisterUnaryOpFn(ZEROS_LIKE_VARIANT_UNARY_OP, DEVICE_CPU,
                              kTypeIndex, f);
@@ -265,7 +263,7 @@ TEST(VariantOpUnaryOpRegistryTest, TestDuplicate) {
 TEST(VariantOpAddRegistryTest, TestBasicCPU) {
   class Blah {};
   EXPECT_EQ(UnaryVariantOpRegistry::Global()->GetBinaryOpFn(
-                ADD_VARIANT_BINARY_OP, DEVICE_CPU, TypeIndex::Make<Blah>()),
+                ADD_VARIANT_BINARY_OP, DEVICE_CPU, MakeTypeIndex<Blah>()),
             nullptr);
 
   VariantValue vv_early_exit{true /* early_exit */, 3 /* value */};
@@ -278,7 +276,7 @@ TEST(VariantOpAddRegistryTest, TestBasicCPU) {
   Status s0 = BinaryOpVariants<CPUDevice>(
       null_context_pointer, ADD_VARIANT_BINARY_OP, v_a, v_b, &v_out);
   EXPECT_FALSE(s0.ok());
-  EXPECT_TRUE(absl::StrContains(s0.message(), "early exit add"));
+  EXPECT_TRUE(absl::StrContains(s0.error_message(), "early exit add"));
 
   VariantValue vv_ok{false /* early_exit */, 3 /* value */};
   v_a = vv_ok;
@@ -288,11 +286,11 @@ TEST(VariantOpAddRegistryTest, TestBasicCPU) {
   EXPECT_EQ(vv_out->value, 7);  // CPU
 }
 
-#if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
+#if GOOGLE_CUDA
 TEST(VariantOpAddRegistryTest, TestBasicGPU) {
   class Blah {};
   EXPECT_EQ(UnaryVariantOpRegistry::Global()->GetBinaryOpFn(
-                ADD_VARIANT_BINARY_OP, DEVICE_GPU, TypeIndex::Make<Blah>()),
+                ADD_VARIANT_BINARY_OP, DEVICE_GPU, MakeTypeIndex<Blah>()),
             nullptr);
 
   VariantValue vv_early_exit{true /* early_exit */, 3 /* value */};
@@ -305,7 +303,7 @@ TEST(VariantOpAddRegistryTest, TestBasicGPU) {
   Status s0 = BinaryOpVariants<GPUDevice>(
       null_context_pointer, ADD_VARIANT_BINARY_OP, v_a, v_b, &v_out);
   EXPECT_FALSE(s0.ok());
-  EXPECT_TRUE(absl::StrContains(s0.message(), "early exit add"));
+  EXPECT_TRUE(absl::StrContains(s0.error_message(), "early exit add"));
 
   VariantValue vv_ok{false /* early_exit */, 3 /* value */};
   v_a = vv_ok;
@@ -314,13 +312,13 @@ TEST(VariantOpAddRegistryTest, TestBasicGPU) {
   VariantValue* vv_out = CHECK_NOTNULL(v_out.get<VariantValue>());
   EXPECT_EQ(vv_out->value, -7);  // GPU
 }
-#endif  // GOOGLE_CUDA || TENSORFLOW_USE_ROCM
+#endif  // GOOGLE_CUDA
 
 TEST(VariantOpAddRegistryTest, TestDuplicate) {
   UnaryVariantOpRegistry registry;
   UnaryVariantOpRegistry::VariantBinaryOpFn f;
   class FjFjFj {};
-  const auto kTypeIndex = TypeIndex::Make<FjFjFj>();
+  const auto kTypeIndex = MakeTypeIndex<FjFjFj>();
 
   registry.RegisterBinaryOpFn(ADD_VARIANT_BINARY_OP, DEVICE_CPU, kTypeIndex, f);
   EXPECT_DEATH(registry.RegisterBinaryOpFn(ADD_VARIANT_BINARY_OP, DEVICE_CPU,

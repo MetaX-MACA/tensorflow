@@ -15,7 +15,7 @@ limitations under the License.
 #include "tensorflow/core/framework/common_shape_fns.h"
 #include "tensorflow/core/framework/op.h"
 #include "tensorflow/core/framework/shape_inference.h"
-#include "tensorflow/core/util/ragged_to_dense_util.h"
+#include "tensorflow/core/ops/ragged_to_dense_util.h"
 
 namespace tensorflow {
 
@@ -84,7 +84,7 @@ tensorflow::Status ValidateRowPartitionTypesAndShapes(
       }
     }
   }
-  return OkStatus();
+  return tensorflow::Status::OK();
 }
 
 }  // namespace
@@ -92,8 +92,7 @@ tensorflow::Status ValidateRowPartitionTypesAndShapes(
 Status RaggedTensorToSparseShapeFn(InferenceContext* c);
 Status RaggedTensorToVariantShapeFn(InferenceContext* c);
 Status RaggedTensorFromVariantShapeFn(InferenceContext* c);
-Status RaggedTensorToVariantGradientShapeFn(InferenceContext* c);
-Status RaggedTensorToTensorShapeFn(InferenceContext* c);
+tensorflow::Status RaggedTensorToTensorShapeFn(InferenceContext* c);
 
 //==============================================================================
 // Registered Ops
@@ -114,11 +113,10 @@ REGISTER_OP("RaggedTensorToVariant")
     .Input("rt_nested_splits: RAGGED_RANK * Tsplits")
     .Input("rt_dense_values: Tvalues")
     .Output("encoded_ragged: variant")
-    .Attr("RAGGED_RANK: int >= 0")
+    .Attr("RAGGED_RANK: int >= 1")
     .Attr("Tvalues: type")
-    .Attr("Tsplits: {int32, int64} = DT_INT64")
+    .Attr("Tsplits: {int32, int64}")
     .Attr("batched_input: bool")
-    .SetTypeConstructor(full_type::Unary(TFT_RAGGED, "Tvalues"))
     .SetShapeFn(RaggedTensorToVariantShapeFn);
 
 REGISTER_OP("RaggedTensorFromVariant")
@@ -126,19 +124,10 @@ REGISTER_OP("RaggedTensorFromVariant")
     .Output("output_nested_splits: output_ragged_rank * Tsplits")
     .Output("output_dense_values: Tvalues")
     .Attr("input_ragged_rank: int >= -1")
-    .Attr("output_ragged_rank: int >= 0")
+    .Attr("output_ragged_rank: int >= 1")
     .Attr("Tvalues: type")
-    .Attr("Tsplits: {int32, int64} = DT_INT64")
+    .Attr("Tsplits: {int32, int64}")
     .SetShapeFn(RaggedTensorFromVariantShapeFn);
-
-REGISTER_OP("RaggedTensorToVariantGradient")
-    .Input("encoded_ragged_grad: variant")
-    .Input("row_splits: Tsplits")
-    .Input("dense_values_shape: int32")
-    .Output("dense_values_grad: Tvalues")
-    .Attr("Tvalues: type")
-    .Attr("Tsplits: {int32, int64} = DT_INT64")
-    .SetShapeFn(RaggedTensorToVariantGradientShapeFn);
 
 REGISTER_OP("RaggedTensorToTensor")
     .Attr("T: type")
@@ -158,8 +147,8 @@ REGISTER_OP("RaggedTensorToTensor")
 //==============================================================================
 
 Status RaggedTensorToSparseShapeFn(InferenceContext* c) {
-  int64_t num_splits;
-  TF_RETURN_IF_ERROR(c->GetAttr<int64_t>("RAGGED_RANK", &num_splits));
+  int64 num_splits;
+  TF_RETURN_IF_ERROR(c->GetAttr<int64>("RAGGED_RANK", &num_splits));
   // TODO(b/112274756): Allow ragged_rank to be 0.
   if (num_splits < 1) {
     return errors::InvalidArgument("Requires RAGGED_RANK>0");
@@ -168,7 +157,7 @@ Status RaggedTensorToSparseShapeFn(InferenceContext* c) {
   TF_RETURN_IF_ERROR(c->WithRankAtLeast(rt_dense_values, 1, &rt_dense_values));
 
   // Check that all rt_nested_splits have rank 1.
-  for (int64_t i = 0; i < num_splits; ++i) {
+  for (int64 i = 0; i < num_splits; ++i) {
     ShapeHandle splits = c->input(i);
     TF_RETURN_IF_ERROR(c->WithRank(splits, 1, &splits));
   }
@@ -183,17 +172,17 @@ Status RaggedTensorToSparseShapeFn(InferenceContext* c) {
   c->set_output(1, c->Vector(num_values));              // values
   c->set_output(2, c->Vector(dense_dims));              // dense_shape
 
-  return OkStatus();
+  return Status::OK();
 }
 
 Status RaggedTensorToVariantShapeFn(InferenceContext* c) {
-  int64_t num_splits;
-  TF_RETURN_IF_ERROR(c->GetAttr<int64_t>("RAGGED_RANK", &num_splits));
+  int64 num_splits;
+  TF_RETURN_IF_ERROR(c->GetAttr<int64>("RAGGED_RANK", &num_splits));
   bool batched;
   TF_RETURN_IF_ERROR(c->GetAttr<bool>("batched_input", &batched));
   shape_inference::ShapeHandle rt_dense_values = c->input(num_splits);
   TF_RETURN_IF_ERROR(c->WithRankAtLeast(rt_dense_values, 1, &rt_dense_values));
-  for (int64_t i = 0; i < num_splits; ++i) {
+  for (int64 i = 0; i < num_splits; ++i) {
     shape_inference::ShapeHandle splits = c->input(i);
     TF_RETURN_IF_ERROR(c->WithRank(splits, 1, &splits));
   }
@@ -205,35 +194,27 @@ Status RaggedTensorToVariantShapeFn(InferenceContext* c) {
   } else {
     c->set_output(0, c->Scalar());
   }
-  return OkStatus();
-}
-
-Status RaggedTensorToVariantGradientShapeFn(InferenceContext* c) {
-  ShapeHandle shape;
-  TF_RETURN_IF_ERROR(
-      c->MakeShapeFromShapeTensorTreatScalarAsUnknownShape(2, &shape));
-  c->set_output(0, shape);
-  return OkStatus();
+  return Status::OK();
 }
 
 Status RaggedTensorFromVariantShapeFn(InferenceContext* c) {
-  int64_t input_ragged_rank;
+  int64 input_ragged_rank;
   TF_RETURN_IF_ERROR(
-      c->GetAttr<int64_t>("input_ragged_rank", &input_ragged_rank));
-  int64_t output_ragged_rank;
+      c->GetAttr<int64>("input_ragged_rank", &input_ragged_rank));
+  int64 output_ragged_rank;
   TF_RETURN_IF_ERROR(
-      c->GetAttr<int64_t>("output_ragged_rank", &output_ragged_rank));
+      c->GetAttr<int64>("output_ragged_rank", &output_ragged_rank));
   shape_inference::ShapeHandle encoded_ragged = c->input(0);
   if (c->RankKnown(encoded_ragged) && input_ragged_rank >= 0) {
     shape_inference::ShapeHandle unused;
     TF_RETURN_IF_ERROR(c->WithRank(
         encoded_ragged, output_ragged_rank - input_ragged_rank, &unused));
   }
-  for (int64_t i = 0; i < output_ragged_rank; i++) {
+  for (int64 i = 0; i < output_ragged_rank; i++) {
     c->set_output(i, c->UnknownShapeOfRank(1));
   }
   c->set_output(output_ragged_rank, c->UnknownShape());
-  return OkStatus();
+  return Status::OK();
 }
 
 tensorflow::Status RaggedTensorToTensorShapeFn(InferenceContext* c) {
@@ -276,7 +257,7 @@ tensorflow::Status RaggedTensorToTensorShapeFn(InferenceContext* c) {
   TF_RETURN_IF_ERROR(
       c->MakeShapeFromShapeProto(output_shape, &output_shape_handle));
   c->set_output(0, output_shape_handle);
-  return OkStatus();
+  return Status::OK();
 }
 
 }  // namespace tensorflow

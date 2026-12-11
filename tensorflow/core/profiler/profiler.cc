@@ -15,17 +15,19 @@ limitations under the License.
 
 #include <stdio.h>
 #include <stdlib.h>
-
 #include <memory>
 #include <set>
 #include <string>
 #include <utility>
 #include <vector>
 
-#include "absl/strings/str_format.h"
-#include "absl/strings/str_split.h"
 #include "linenoise.h"
+#include "tensorflow/c/c_api.h"
+#include "tensorflow/c/checkpoint_reader.h"
+#include "tensorflow/core/framework/graph.pb.h"
+#include "tensorflow/core/framework/types.h"
 #include "tensorflow/core/lib/core/errors.h"
+#include "tensorflow/core/lib/strings/str_util.h"
 #include "tensorflow/core/platform/env.h"
 #include "tensorflow/core/platform/init_main.h"
 #include "tensorflow/core/platform/protobuf.h"
@@ -34,13 +36,14 @@ limitations under the License.
 #include "tensorflow/core/profiler/internal/tfprof_utils.h"
 #include "tensorflow/core/profiler/tfprof_log.pb.h"
 #include "tensorflow/core/profiler/tfprof_options.h"
+#include "tensorflow/core/protobuf/config.pb.h"
 #include "tensorflow/core/util/command_line_flags.h"
 
 namespace tensorflow {
 namespace tfprof {
 void completion(const char* buf, linenoiseCompletions* lc) {
   string buf_str = buf;
-  if (buf_str.find(' ') == buf_str.npos) {
+  if (buf_str.find(" ") == buf_str.npos) {
     for (const char* opt : kCmds) {
       if (string(opt).find(buf_str) == 0) {
         linenoiseAddCompletion(lc, opt);
@@ -68,18 +71,18 @@ int Run(int argc, char** argv) {
   string FLAGS_run_meta_path = "";
   string FLAGS_op_log_path = "";
   string FLAGS_checkpoint_path = "";
-  int32_t FLAGS_max_depth = 10;
-  int64_t FLAGS_min_bytes = 0;
-  int64_t FLAGS_min_peak_bytes = 0;
-  int64_t FLAGS_min_residual_bytes = 0;
-  int64_t FLAGS_min_output_bytes = 0;
-  int64_t FLAGS_min_micros = 0;
-  int64_t FLAGS_min_accelerator_micros = 0;
-  int64_t FLAGS_min_cpu_micros = 0;
-  int64_t FLAGS_min_params = 0;
-  int64_t FLAGS_min_float_ops = 0;
-  int64_t FLAGS_min_occurrence = 0;
-  int64_t FLAGS_step = -1;
+  int32 FLAGS_max_depth = 10;
+  int64 FLAGS_min_bytes = 0;
+  int64 FLAGS_min_peak_bytes = 0;
+  int64 FLAGS_min_residual_bytes = 0;
+  int64 FLAGS_min_output_bytes = 0;
+  int64 FLAGS_min_micros = 0;
+  int64 FLAGS_min_accelerator_micros = 0;
+  int64 FLAGS_min_cpu_micros = 0;
+  int64 FLAGS_min_params = 0;
+  int64 FLAGS_min_float_ops = 0;
+  int64 FLAGS_min_occurrence = 0;
+  int64 FLAGS_step = -1;
   string FLAGS_order_by = "name";
   string FLAGS_account_type_regexes = ".*";
   string FLAGS_start_name_regexes = ".*";
@@ -90,7 +93,7 @@ int Run(int argc, char** argv) {
   string FLAGS_select = "micros";
   string FLAGS_output = "";
   for (int i = 0; i < argc; i++) {
-    absl::FPrintF(stderr, "%s\n", argv[i]);
+    fprintf(stderr, "%s\n", argv[i]);
   }
 
   std::vector<Flag> flag_list = {
@@ -132,31 +135,31 @@ int Run(int argc, char** argv) {
   string usage = Flags::Usage(argv[0], flag_list);
   bool parse_ok = Flags::Parse(&argc, argv, flag_list);
   if (!parse_ok) {
-    absl::PrintF("%s", usage);
+    printf("%s", usage.c_str());
     return (2);
   }
   port::InitMain(argv[0], &argc, &argv);
 
   if (!FLAGS_profile_path.empty() &&
       (!FLAGS_graph_path.empty() || !FLAGS_run_meta_path.empty())) {
-    absl::FPrintF(stderr,
-                  "--profile_path is set, do not set --graph_path or "
-                  "--run_meta_path\n");
+    fprintf(stderr,
+            "--profile_path is set, do not set --graph_path or "
+            "--run_meta_path\n");
     return 1;
   }
 
   std::vector<string> account_type_regexes =
-      absl::StrSplit(FLAGS_account_type_regexes, ',', absl::SkipEmpty());
+      str_util::Split(FLAGS_account_type_regexes, ',', str_util::SkipEmpty());
   std::vector<string> start_name_regexes =
-      absl::StrSplit(FLAGS_start_name_regexes, ',', absl::SkipEmpty());
+      str_util::Split(FLAGS_start_name_regexes, ',', str_util::SkipEmpty());
   std::vector<string> trim_name_regexes =
-      absl::StrSplit(FLAGS_trim_name_regexes, ',', absl::SkipEmpty());
+      str_util::Split(FLAGS_trim_name_regexes, ',', str_util::SkipEmpty());
   std::vector<string> show_name_regexes =
-      absl::StrSplit(FLAGS_show_name_regexes, ',', absl::SkipEmpty());
+      str_util::Split(FLAGS_show_name_regexes, ',', str_util::SkipEmpty());
   std::vector<string> hide_name_regexes =
-      absl::StrSplit(FLAGS_hide_name_regexes, ',', absl::SkipEmpty());
+      str_util::Split(FLAGS_hide_name_regexes, ',', str_util::SkipEmpty());
   std::vector<string> select =
-      absl::StrSplit(FLAGS_select, ',', absl::SkipEmpty());
+      str_util::Split(FLAGS_select, ',', str_util::SkipEmpty());
 
   string output_type;
   std::map<string, string> output_options;
@@ -180,14 +183,14 @@ int Run(int argc, char** argv) {
     }
   }
 
-  absl::PrintF("Reading Files...\n");
+  printf("Reading Files...\n");
   std::unique_ptr<checkpoint::CheckpointReader> ckpt_reader;
   TF_Status* status = TF_NewStatus();
   if (!FLAGS_checkpoint_path.empty()) {
     ckpt_reader.reset(
         new checkpoint::CheckpointReader(FLAGS_checkpoint_path, status));
     if (TF_GetCode(status) != TF_OK) {
-      absl::FPrintF(stderr, "%s\n", TF_Message(status));
+      fprintf(stderr, "%s\n", TF_Message(status));
       TF_DeleteStatus(status);
       return 1;
     }
@@ -198,14 +201,15 @@ int Run(int argc, char** argv) {
   if (!FLAGS_profile_path.empty()) {
     tf_stat.reset(new TFStats(FLAGS_profile_path, std::move(ckpt_reader)));
   } else {
-    absl::PrintF(
+    printf(
         "Try to use a single --profile_path instead of "
         "graph_path,op_log_path,run_meta_path\n");
     std::unique_ptr<GraphDef> graph(new GraphDef());
     if (!FLAGS_graph_path.empty()) {
       s = ReadProtoFile(Env::Default(), FLAGS_graph_path, graph.get(), false);
       if (!s.ok()) {
-        absl::FPrintF(stderr, "Failed to read graph_path: %s\n", s.ToString());
+        fprintf(stderr, "Failed to read graph_path: %s\n",
+                s.ToString().c_str());
         return 1;
       }
     }
@@ -215,11 +219,12 @@ int Run(int argc, char** argv) {
       string op_log_str;
       s = ReadFileToString(Env::Default(), FLAGS_op_log_path, &op_log_str);
       if (!s.ok()) {
-        absl::FPrintF(stderr, "Failed to read op_log_path: %s\n", s.ToString());
+        fprintf(stderr, "Failed to read op_log_path: %s\n",
+                s.ToString().c_str());
         return 1;
       }
       if (!ParseProtoUnlimited(op_log.get(), op_log_str)) {
-        absl::FPrintF(stderr, "Failed to parse op_log_path\n");
+        fprintf(stderr, "Failed to parse op_log_path\n");
         return 1;
       }
     }
@@ -227,19 +232,18 @@ int Run(int argc, char** argv) {
                               std::move(ckpt_reader)));
 
     std::vector<string> run_meta_files =
-        absl::StrSplit(FLAGS_run_meta_path, ',', absl::SkipEmpty());
+        str_util::Split(FLAGS_run_meta_path, ',', str_util::SkipEmpty());
     for (int i = 0; i < run_meta_files.size(); ++i) {
       std::unique_ptr<RunMetadata> run_meta(new RunMetadata());
       s = ReadProtoFile(Env::Default(), run_meta_files[i], run_meta.get(),
                         true);
       if (!s.ok()) {
-        absl::FPrintF(stderr, "Failed to read run_meta_path %s. Status: %s\n",
-                      run_meta_files[i], s.ToString());
+        fprintf(stderr, "Failed to read run_meta_path %s. Status: %s\n",
+                run_meta_files[i].c_str(), s.ToString().c_str());
         return 1;
       }
       tf_stat->AddRunMeta(i, std::move(run_meta));
-      absl::FPrintF(stdout, "run graph coverage: %.2f\n",
-                    tf_stat->run_coverage());
+      fprintf(stdout, "run graph coverage: %.2f\n", tf_stat->run_coverage());
     }
   }
 
@@ -276,9 +280,9 @@ int Run(int argc, char** argv) {
     char* line = linenoise("tfprof> ");
     if (line == nullptr) {
       if (!looped) {
-        absl::FPrintF(stderr,
-                      "Cannot start interactive shell, "
-                      "use 'bazel-bin' instead of 'bazel run'.\n");
+        fprintf(stderr,
+                "Cannot start interative shell, "
+                "use 'bazel-bin' instead of 'bazel run'.\n");
       }
       break;
     }
@@ -287,7 +291,7 @@ int Run(int argc, char** argv) {
     free(line);
 
     if (line_s.empty()) {
-      absl::PrintF("%s", opts.ToString());
+      printf("%s", opts.ToString().c_str());
       continue;
     }
     linenoiseHistoryAdd(line_s.c_str());
@@ -296,7 +300,7 @@ int Run(int argc, char** argv) {
     Options new_opts = opts;
     Status s = ParseCmdLine(line_s, &cmd, &new_opts);
     if (!s.ok()) {
-      absl::FPrintF(stderr, "E: %s\n", s.ToString());
+      fprintf(stderr, "E: %s\n", s.ToString().c_str());
       continue;
     }
     if (cmd == kCmds[5]) {

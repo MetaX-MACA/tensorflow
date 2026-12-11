@@ -28,9 +28,7 @@ namespace {
 
 class CSVDatasetOp : public DatasetOpKernel {
  public:
-  explicit CSVDatasetOp(OpKernelConstruction* ctx)
-      : DatasetOpKernel(ctx),
-        op_version_(ctx->def().op() == "CSVDatasetV2" ? 2 : 1) {
+  explicit CSVDatasetOp(OpKernelConstruction* ctx) : DatasetOpKernel(ctx) {
     OP_REQUIRES_OK(ctx, ctx->GetAttr("output_types", &output_types_));
     OP_REQUIRES_OK(ctx, ctx->GetAttr("output_shapes", &output_shapes_));
   }
@@ -42,9 +40,9 @@ class CSVDatasetOp : public DatasetOpKernel {
         ctx, filenames_tensor->dims() <= 1,
         errors::InvalidArgument("`filenames` must be a scalar or a vector."));
 
-    tstring compression_type;
-    OP_REQUIRES_OK(ctx, ParseScalarArgument<tstring>(ctx, "compression_type",
-                                                     &compression_type));
+    string compression_type;
+    OP_REQUIRES_OK(ctx, ParseScalarArgument<string>(ctx, "compression_type",
+                                                    &compression_type));
 
     OpInputList record_defaults_list;
     OP_REQUIRES_OK(ctx,
@@ -64,27 +62,15 @@ class CSVDatasetOp : public DatasetOpKernel {
     OP_REQUIRES(ctx, select_cols_tensor->dims() == 1,
                 errors::InvalidArgument("`select_cols` must be a vector."));
 
-    std::vector<int64_t> exclude_cols;
-    if (op_version_ > 1) {
-      const Tensor* exclude_cols_tensor;
-      OP_REQUIRES_OK(ctx, ctx->input("exclude_cols", &exclude_cols_tensor));
-      OP_REQUIRES(ctx, exclude_cols_tensor->dims() == 1,
-                  errors::InvalidArgument("`exclude_cols` must be a vector"));
-      exclude_cols.reserve(exclude_cols_tensor->NumElements());
-      for (int i = 0; i < exclude_cols_tensor->NumElements(); ++i) {
-        exclude_cols.push_back(exclude_cols_tensor->flat<int64_t>()(i));
-      }
-    }
-
-    int64_t buffer_size = 0;
+    int64 buffer_size = 0;
     OP_REQUIRES_OK(
-        ctx, ParseScalarArgument<int64_t>(ctx, "buffer_size", &buffer_size));
+        ctx, ParseScalarArgument<int64>(ctx, "buffer_size", &buffer_size));
     OP_REQUIRES(ctx, buffer_size > 0,
                 errors::InvalidArgument("buffer_size should be positive"));
 
-    tstring delim;
+    string delim;
     OP_REQUIRES_OK(ctx,
-                   ParseScalarArgument<tstring>(ctx, "field_delim", &delim));
+                   ParseScalarArgument<string>(ctx, "field_delim", &delim));
     OP_REQUIRES(ctx, delim.size() == 1,
                 errors::InvalidArgument("field_delim should be only 1 char"));
 
@@ -94,9 +80,9 @@ class CSVDatasetOp : public DatasetOpKernel {
     bool use_quote_delim;
     OP_REQUIRES_OK(ctx, ParseScalarArgument<bool>(ctx, "use_quote_delim",
                                                   &use_quote_delim));
-    tstring na_value;
+    string na_value;
     OP_REQUIRES_OK(ctx,
-                   ParseScalarArgument<tstring>(ctx, "na_value", &na_value));
+                   ParseScalarArgument<string>(ctx, "na_value", &na_value));
 
     std::vector<Tensor> record_defaults;
     record_defaults.reserve(record_defaults_list.size());
@@ -123,10 +109,10 @@ class CSVDatasetOp : public DatasetOpKernel {
     }
     zlib_compression_options.input_buffer_size = buffer_size;
 
-    std::vector<int64_t> select_cols;
+    std::vector<int64> select_cols;
     select_cols.reserve(select_cols_tensor->NumElements());
     for (int i = 0; i < select_cols_tensor->NumElements(); ++i) {
-      select_cols.push_back(select_cols_tensor->flat<int64_t>()(i));
+      select_cols.push_back(select_cols_tensor->flat<int64>()(i));
     }
     OP_REQUIRES(
         ctx, output_types_.size() == select_cols.size() || select_cols.empty(),
@@ -140,24 +126,11 @@ class CSVDatasetOp : public DatasetOpKernel {
         ctx, select_cols.empty() || select_cols.front() >= 0,
         errors::InvalidArgument("select_cols should be non-negative indices"));
 
-    OP_REQUIRES(ctx, select_cols.empty() || exclude_cols.empty(),
-                errors::InvalidArgument(
-                    "Either select_cols or exclude_cols should be empty"));
-    for (int i = 1; i < exclude_cols.size(); i++) {
-      OP_REQUIRES(ctx, exclude_cols[i - 1] < exclude_cols[i],
-                  errors::InvalidArgument(
-                      "exclude_cols should be strictly increasing indices"));
-    }
-    OP_REQUIRES(
-        ctx, exclude_cols.empty() || exclude_cols.front() >= 0,
-        errors::InvalidArgument("exclude_cols should be non-negative indices"));
-
     *output = new Dataset(ctx, std::move(filenames), header,
                           std::move(compression_type), zlib_compression_options,
                           output_types_, output_shapes_,
                           std::move(record_defaults), std::move(select_cols),
-                          std::move(exclude_cols), use_quote_delim, delim[0],
-                          std::move(na_value), op_version_);
+                          use_quote_delim, delim[0], std::move(na_value));
   }
 
  private:
@@ -167,9 +140,8 @@ class CSVDatasetOp : public DatasetOpKernel {
             string compression_type, io::ZlibCompressionOptions options,
             const DataTypeVector& output_types,
             const std::vector<PartialTensorShape>& output_shapes,
-            std::vector<Tensor> record_defaults,
-            std::vector<int64_t> select_cols, std::vector<int64_t> exclude_cols,
-            bool use_quote_delim, char delim, string na_value, int op_version)
+            std::vector<Tensor> record_defaults, std::vector<int64> select_cols,
+            bool use_quote_delim, char delim, string na_value)
         : DatasetBase(DatasetContext(ctx)),
           filenames_(std::move(filenames)),
           header_(header),
@@ -177,18 +149,16 @@ class CSVDatasetOp : public DatasetOpKernel {
           output_shapes_(output_shapes),
           record_defaults_(std::move(record_defaults)),
           select_cols_(std::move(select_cols)),
-          exclude_cols_(std::move(exclude_cols)),
           use_quote_delim_(use_quote_delim),
           delim_(delim),
           na_value_(std::move(na_value)),
-          op_version_(op_version),
           use_compression_(!compression_type.empty()),
           compression_type_(std::move(compression_type)),
           options_(options) {}
 
     std::unique_ptr<IteratorBase> MakeIteratorInternal(
         const string& prefix) const override {
-      return std::make_unique<Iterator>(
+      return absl::make_unique<Iterator>(
           Iterator::Params{this, strings::StrCat(prefix, "::CSV")});
     }
 
@@ -200,13 +170,7 @@ class CSVDatasetOp : public DatasetOpKernel {
 
     string DebugString() const override { return "CSVDatasetOp::Dataset"; }
 
-    Status CheckExternalState() const override { return OkStatus(); }
-
-    Status InputDatasets(
-        std::vector<const DatasetBase*>* inputs) const override {
-      inputs->clear();
-      return OkStatus();
-    }
+    Status CheckExternalState() const override { return Status::OK(); }
 
    protected:
     Status AsGraphDefInternal(SerializationContext* ctx,
@@ -220,7 +184,6 @@ class CSVDatasetOp : public DatasetOpKernel {
       Node* use_quote_delim = nullptr;
       Node* na_value = nullptr;
       Node* select_cols = nullptr;
-      Node* exclude_cols = nullptr;
 
       std::vector<Node*> record_defaults;
       record_defaults.reserve(record_defaults_.size());
@@ -236,40 +199,22 @@ class CSVDatasetOp : public DatasetOpKernel {
           b->AddScalar(options_.input_buffer_size, &buffer_size));
       TF_RETURN_IF_ERROR(b->AddScalar(header_, &header));
 
-      tstring delim_string(1, delim_);
+      string delim_string(1, delim_);
       TF_RETURN_IF_ERROR(b->AddScalar(delim_string, &delim));
       TF_RETURN_IF_ERROR(b->AddScalar(use_quote_delim_, &use_quote_delim));
       TF_RETURN_IF_ERROR(b->AddScalar(na_value_, &na_value));
       TF_RETURN_IF_ERROR(b->AddVector(select_cols_, &select_cols));
-      TF_RETURN_IF_ERROR(b->AddVector(exclude_cols_, &exclude_cols));
 
-      if (op_version_ > 1) {
-        TF_RETURN_IF_ERROR(b->AddDataset(
-            this,
-            {std::make_pair(0, filenames), std::make_pair(1, compression_type),
-             std::make_pair(2, buffer_size), std::make_pair(3, header),
-             std::make_pair(4, delim), std::make_pair(5, use_quote_delim),
-             std::make_pair(6, na_value), std::make_pair(7, select_cols),
-             std::make_pair(9, exclude_cols)},     // Single tensor inputs
-            {std::make_pair(8, record_defaults)},  // Tensor list inputs
-            {}, output));
-      } else {
-        TF_RETURN_IF_ERROR(b->AddDataset(
-            this,
-            {
-                std::make_pair(0, filenames),
-                std::make_pair(1, compression_type),
-                std::make_pair(2, buffer_size),
-                std::make_pair(3, header),
-                std::make_pair(4, delim),
-                std::make_pair(5, use_quote_delim),
-                std::make_pair(6, na_value),
-                std::make_pair(7, select_cols),
-            },                                     // Single tensor inputs
-            {std::make_pair(8, record_defaults)},  // Tensor list inputs
-            {}, output));
-      }
-      return OkStatus();
+      TF_RETURN_IF_ERROR(b->AddDataset(
+          this,
+          {std::make_pair(0, filenames), std::make_pair(1, compression_type),
+           std::make_pair(2, buffer_size), std::make_pair(3, header),
+           std::make_pair(4, delim), std::make_pair(5, use_quote_delim),
+           std::make_pair(6, na_value),
+           std::make_pair(7, select_cols)},      // Single tensor inputs
+          {std::make_pair(8, record_defaults)},  // Tensor list inputs
+          {}, output));
+      return Status::OK();
     }
 
    private:
@@ -282,14 +227,12 @@ class CSVDatasetOp : public DatasetOpKernel {
                              std::vector<Tensor>* out_tensors,
                              bool* end_of_sequence) override {
         mutex_lock l(mu_);
-        bool select_all =
-            dataset()->select_cols_.empty() && dataset()->exclude_cols_.empty();
+        bool select_all = dataset()->select_cols_.empty();
         do {
           // We are currently processing a file, so try to read the next record
           if (input_stream_) {
-            Status s =
-                ReadRecord(ctx, out_tensors, select_all,
-                           dataset()->select_cols_, dataset()->exclude_cols_);
+            Status s = ReadRecord(ctx, out_tensors, select_all,
+                                  dataset()->select_cols_);
             if (s.ok()) {
               // Validate output
               if (out_tensors->size() != dataset()->out_type_.size()) {
@@ -314,7 +257,7 @@ class CSVDatasetOp : public DatasetOpKernel {
           // Iteration ends when there are no more files to process.
           if (current_file_index_ == dataset()->filenames_.size()) {
             *end_of_sequence = true;
-            return OkStatus();
+            return Status::OK();
           }
           TF_RETURN_IF_ERROR(SetupStreamsLocked(ctx->env()));
         } while (true);
@@ -326,8 +269,7 @@ class CSVDatasetOp : public DatasetOpKernel {
         return model::MakeSourceNode(std::move(args));
       }
 
-      Status SaveInternal(SerializationContext* ctx,
-                          IteratorStateWriter* writer) override {
+      Status SaveInternal(IteratorStateWriter* writer) override {
         mutex_lock l(mu_);
         TF_RETURN_IF_ERROR(writer->WriteScalar(full_name("current_file_index"),
                                                current_file_index_));
@@ -340,21 +282,21 @@ class CSVDatasetOp : public DatasetOpKernel {
           TF_RETURN_IF_ERROR(writer->WriteScalar(full_name("num_buffer_reads"),
                                                  num_buffer_reads_));
         }
-        return OkStatus();
+        return Status::OK();
       }
 
       Status RestoreInternal(IteratorContext* ctx,
                              IteratorStateReader* reader) override {
         mutex_lock l(mu_);
         ResetStreamsLocked();
-        int64_t current_file_index;
+        int64 current_file_index;
         TF_RETURN_IF_ERROR(reader->ReadScalar(full_name("current_file_index"),
                                               &current_file_index));
         current_file_index_ = size_t(current_file_index);
         // The keys "pos" and "num_buffer_reads" are written only if
         // the iterator was saved with an open, partially read file.
         if (reader->Contains(full_name("pos"))) {
-          int64_t pos, num_buffer_reads;
+          int64 pos, num_buffer_reads;
           TF_RETURN_IF_ERROR(reader->ReadScalar(full_name("pos"), &pos));
           TF_RETURN_IF_ERROR(reader->ReadScalar(full_name("num_buffer_reads"),
                                                 &num_buffer_reads));
@@ -380,7 +322,7 @@ class CSVDatasetOp : public DatasetOpKernel {
           }
           pos_ = size_t(pos);
         }
-        return OkStatus();
+        return Status::OK();
       }
 
      private:
@@ -393,9 +335,8 @@ class CSVDatasetOp : public DatasetOpKernel {
       // Note: ctx and out_tensors are only used in this function
       // when fields are included in the record.
       Status ReadRecord(IteratorContext* ctx, std::vector<Tensor>* out_tensors,
-                        bool select_all, const std::vector<int64_t>& selected,
-                        const std::vector<int64_t>& excluded)
-          TF_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+                        bool select_all, const std::vector<int64>& selected)
+          EXCLUSIVE_LOCKS_REQUIRED(mu_) {
         if (pos_ >= buffer_.size()) {
           // At the end of the file, this will return errors::OutOfRange
           TF_RETURN_IF_ERROR(FillBuffer(&buffer_));
@@ -408,17 +349,13 @@ class CSVDatasetOp : public DatasetOpKernel {
         bool end_of_record = false;  // Keep track of when we find \n, \r or EOF
         size_t num_parsed = 0;
         size_t num_selected_parsed = 0;
-        size_t num_excluded_parsed = 0;
 
         Status result;
 
         while (!end_of_record) {  // Read till we reach \n, \r or EOF
-          bool explicit_exclude = num_excluded_parsed < excluded.size() &&
-                                  excluded[num_excluded_parsed] == num_parsed;
-          bool include = select_all ||
-                         (num_selected_parsed < selected.size() &&
-                          selected[num_selected_parsed] == num_parsed) ||
-                         (!excluded.empty() && !explicit_exclude);
+          bool include =
+              select_all || (num_selected_parsed < selected.size() &&
+                             selected[num_selected_parsed] == num_parsed);
 
           // Don't fail fast, so that the next call to GetNext may still return
           // a valid record
@@ -427,7 +364,6 @@ class CSVDatasetOp : public DatasetOpKernel {
 
           num_parsed++;
           if (include) num_selected_parsed++;
-          if (explicit_exclude) num_excluded_parsed++;
         }
 
         return result;
@@ -439,7 +375,7 @@ class CSVDatasetOp : public DatasetOpKernel {
       Status ParseOneField(IteratorContext* ctx,
                            std::vector<Tensor>* out_tensors,
                            bool* end_of_record, bool include)
-          TF_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+          EXCLUSIVE_LOCKS_REQUIRED(mu_) {
         if (pos_ >= buffer_.size()) {
           // If we get here, this means the previous field's end coincided
           // with the end of the buffer. We can fill the buffer without abandon.
@@ -451,7 +387,7 @@ class CSVDatasetOp : public DatasetOpKernel {
             if (include) {
               return FieldToOutput(ctx, StringPiece(), out_tensors);
             } else {
-              return OkStatus();
+              return Status::OK();
             }
           } else if (!s.ok()) {
             return s;  // Surface other errors back to caller
@@ -482,8 +418,8 @@ class CSVDatasetOp : public DatasetOpKernel {
       // 0.
       Status SaveAndFillBuffer(std::vector<Piece>* earlier_pieces,
                                size_t* start, bool include)
-          TF_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
-        tstring temp_buffer;
+          EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+        string temp_buffer;
 
         buffer_.swap(temp_buffer);
         if (include && pos_ > *start) {
@@ -502,7 +438,7 @@ class CSVDatasetOp : public DatasetOpKernel {
       Status ParseQuotedField(IteratorContext* ctx,
                               std::vector<Tensor>* out_tensors,
                               bool* end_of_record, bool include)
-          TF_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+          EXCLUSIVE_LOCKS_REQUIRED(mu_) {
         std::vector<Piece> earlier_pieces;
         size_t start = pos_;
         pos_++;  // Starting quotation mark
@@ -573,9 +509,8 @@ class CSVDatasetOp : public DatasetOpKernel {
       Status QuotedFieldToOutput(IteratorContext* ctx, StringPiece field,
                                  std::vector<Tensor>* out_tensors,
                                  const std::vector<Piece>& earlier_pieces,
-                                 bool include)
-          TF_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
-        if (!include) return OkStatus();
+                                 bool include) EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+        if (!include) return Status::OK();
 
         if (earlier_pieces.empty()) {
           if (field.find('\"', 1) == field.size() - 1) {
@@ -636,7 +571,7 @@ class CSVDatasetOp : public DatasetOpKernel {
       Status ParseUnquotedField(IteratorContext* ctx,
                                 std::vector<Tensor>* out_tensors,
                                 bool* end_of_record, bool include)
-          TF_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+          EXCLUSIVE_LOCKS_REQUIRED(mu_) {
         std::vector<Piece> earlier_pieces;
         size_t start = pos_;
         Status parse_result;
@@ -687,7 +622,7 @@ class CSVDatasetOp : public DatasetOpKernel {
         }
       }
 
-      Status FillBuffer(tstring* result) TF_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+      Status FillBuffer(string* result) EXCLUSIVE_LOCKS_REQUIRED(mu_) {
         result->clear();
         ++num_buffer_reads_;
         Status s = input_stream_->ReadNBytes(
@@ -695,7 +630,7 @@ class CSVDatasetOp : public DatasetOpKernel {
 
         if (errors::IsOutOfRange(s) && !result->empty()) {
           // Ignore OutOfRange error when ReadNBytes read < N bytes.
-          return OkStatus();
+          return Status::OK();
         }
         return s;
       }
@@ -729,7 +664,7 @@ class CSVDatasetOp : public DatasetOpKernel {
               component.scalar<int32>()() =
                   dataset()->record_defaults_[output_idx].flat<int32>()(0);
             } else {
-              int32_t value;
+              int32 value;
               if (!strings::safe_strto32(field, &value)) {
                 return errors::InvalidArgument(
                     "Field ", output_idx,
@@ -741,16 +676,16 @@ class CSVDatasetOp : public DatasetOpKernel {
           }
           case DT_INT64: {
             if (field.empty() || field == dataset()->na_value_) {
-              component.scalar<int64_t>()() =
-                  dataset()->record_defaults_[output_idx].flat<int64_t>()(0);
+              component.scalar<int64>()() =
+                  dataset()->record_defaults_[output_idx].flat<int64>()(0);
             } else {
-              int64_t value;
+              int64 value;
               if (!strings::safe_strto64(field, &value)) {
                 return errors::InvalidArgument(
                     "Field ", output_idx,
                     " in record is not a valid int64: ", field);
               }
-              component.scalar<int64_t>()() = value;
+              component.scalar<int64>()() = value;
             }
             break;
           }
@@ -798,13 +733,13 @@ class CSVDatasetOp : public DatasetOpKernel {
                                            " not supported in field ",
                                            output_idx);
         }
-        return OkStatus();
+        return Status::OK();
       }
 
       // Records can be delimited by "\r\n" line breaks. When we encounter a
       // '\r', we have to check the next character to see if it is part of the
       // linebreak, and ignore it if so.
-      void SkipNewLineIfNecessary() TF_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+      void SkipNewLineIfNecessary() EXCLUSIVE_LOCKS_REQUIRED(mu_) {
         if (pos_ >= buffer_.size()) {
           Status s = FillBuffer(&buffer_);
           pos_ = 0;
@@ -823,9 +758,8 @@ class CSVDatasetOp : public DatasetOpKernel {
       Status UnquotedFieldToOutput(IteratorContext* ctx, StringPiece field,
                                    std::vector<Tensor>* out_tensors,
                                    const std::vector<Piece>& earlier_pieces,
-                                   bool include)
-          TF_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
-        if (!include) return OkStatus();
+                                   bool include) EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+        if (!include) return Status::OK();
 
         if (earlier_pieces.empty()) {
           return FieldToOutput(ctx, field, out_tensors);
@@ -847,7 +781,7 @@ class CSVDatasetOp : public DatasetOpKernel {
       }
 
       // Sets up reader streams to read from the file at `current_file_index_`.
-      Status SetupStreamsLocked(Env* env) TF_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+      Status SetupStreamsLocked(Env* env) EXCLUSIVE_LOCKS_REQUIRED(mu_) {
         if (current_file_index_ >= dataset()->filenames_.size()) {
           return errors::InvalidArgument(
               "current_file_index_:", current_file_index_,
@@ -877,52 +811,47 @@ class CSVDatasetOp : public DatasetOpKernel {
           // We need to process this as a record here instead of just finding
           // the first newline because it might contain quoted fields with
           // newlines in the header as well
-          std::vector<int64_t> empty;
-          Status s = ReadRecord(nullptr, nullptr, false, empty, empty);
+          std::vector<int64> empty;
+          Status s = ReadRecord(nullptr, nullptr, false, empty);
           if (!s.ok()) {
             return errors::InvalidArgument("Can't read header of file");
           }
         }
-        return OkStatus();
+        return Status::OK();
       }
 
       // Resets all reader streams.
-      void ResetStreamsLocked() TF_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+      void ResetStreamsLocked() EXCLUSIVE_LOCKS_REQUIRED(mu_) {
         input_stream_.reset();
         file_.reset();
       }
 
       mutex mu_;
-      tstring buffer_ TF_GUARDED_BY(mu_);  // Maintain our own buffer
-      size_t pos_ TF_GUARDED_BY(
+      string buffer_ GUARDED_BY(mu_);  // Maintain our own buffer
+      size_t pos_ GUARDED_BY(
           mu_);  // Index into the buffer must be maintained between iters
-      size_t num_buffer_reads_ TF_GUARDED_BY(mu_);
+      size_t num_buffer_reads_ GUARDED_BY(mu_);
       std::shared_ptr<io::RandomAccessInputStream> random_access_input_stream_
-          TF_GUARDED_BY(mu_);
-      std::shared_ptr<io::InputStreamInterface> input_stream_
-          TF_GUARDED_BY(mu_);
-      size_t current_file_index_ TF_GUARDED_BY(mu_) = 0;
+          GUARDED_BY(mu_);
+      std::shared_ptr<io::InputStreamInterface> input_stream_ GUARDED_BY(mu_);
+      size_t current_file_index_ GUARDED_BY(mu_) = 0;
       std::unique_ptr<RandomAccessFile> file_
-          TF_GUARDED_BY(mu_);  // must outlive input_stream_
-    };                         // class Iterator
+          GUARDED_BY(mu_);  // must outlive input_stream_
+    };                      // class Iterator
 
     const std::vector<string> filenames_;
     const bool header_;
     const DataTypeVector out_type_;
     const std::vector<PartialTensorShape> output_shapes_;
     const std::vector<Tensor> record_defaults_;
-    const std::vector<int64_t> select_cols_;
-    const std::vector<int64_t> exclude_cols_;
+    const std::vector<int64> select_cols_;
     const bool use_quote_delim_;
     const char delim_;
-    const tstring na_value_;
-    const int op_version_;
+    const string na_value_;
     const bool use_compression_;
-    const tstring compression_type_;
+    const string compression_type_;
     const io::ZlibCompressionOptions options_;
   };  // class Dataset
-
-  const int op_version_;
 
   DataTypeVector output_types_;
   std::vector<PartialTensorShape> output_shapes_;
@@ -931,7 +860,6 @@ class CSVDatasetOp : public DatasetOpKernel {
 REGISTER_KERNEL_BUILDER(Name("CSVDataset").Device(DEVICE_CPU), CSVDatasetOp);
 REGISTER_KERNEL_BUILDER(Name("ExperimentalCSVDataset").Device(DEVICE_CPU),
                         CSVDatasetOp);
-REGISTER_KERNEL_BUILDER(Name("CSVDatasetV2").Device(DEVICE_CPU), CSVDatasetOp);
 
 }  // namespace
 }  // namespace experimental

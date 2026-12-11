@@ -20,10 +20,10 @@ limitations under the License.
 #include <string>
 #include <unordered_map>
 #include <utility>
-
 #include "tensorflow/core/platform/mutex.h"
 
-#if GOOGLE_CUDA && GOOGLE_TENSORRT
+#if GOOGLE_CUDA
+#if GOOGLE_TENSORRT
 
 #include "third_party/gpus/cuda/include/cuda_runtime_api.h"
 #include "third_party/tensorrt/NvInfer.h"
@@ -34,8 +34,12 @@ namespace tensorrt {
 // TRTs pull model for calibration. When TRT implements a means for
 // a push calibration This class should be updated accordingly
 
-// IInt8EntropyCalibrator2 is preferred for TRT 5.1+.
+// IInt8EntropyCalibrator2 is prefferred for TRT 5.1+.
+#if NV_TENSORRT_MAJOR > 5 || (NV_TENSORRT_MAJOR == 5 && NV_TENSORRT_MINOR >= 1)
 struct TRTInt8Calibrator : public nvinfer1::IInt8EntropyCalibrator2 {
+#else
+struct TRTInt8Calibrator : public nvinfer1::IInt8EntropyCalibrator {
+#endif
  public:
   // Construct a calibrator for future calibration.
   TRTInt8Calibrator(
@@ -48,10 +52,10 @@ struct TRTInt8Calibrator : public nvinfer1::IInt8EntropyCalibrator2 {
 
   ~TRTInt8Calibrator();
 
-  int getBatchSize() const noexcept override;
+  int getBatchSize() const override;
 
   bool getBatch(void* bindings[], const char* names[],
-                int num_bindings) noexcept override;
+                int num_bindings) override;
 
   // Feed calibration data to the calibrator, and return true if the data is
   // accepted. Return false if the calibrator has been terminated.
@@ -66,10 +70,9 @@ struct TRTInt8Calibrator : public nvinfer1::IInt8EntropyCalibrator2 {
   void setDone();
 
   // If not null, calibration is skipped.
-  const void* readCalibrationCache(std::size_t& length) noexcept override;
+  const void* readCalibrationCache(std::size_t& length) override;
 
-  void writeCalibrationCache(const void* ptr,
-                             std::size_t length) noexcept override;
+  void writeCalibrationCache(const void* ptr, std::size_t length) override;
 
   const string& getCalibrationTableAsString() { return calibration_table_; }
 
@@ -98,5 +101,6 @@ struct TRTInt8Calibrator : public nvinfer1::IInt8EntropyCalibrator2 {
 }  // namespace tensorrt
 }  // namespace tensorflow
 
-#endif  // GOOGLE_CUDA && GOOGLE_TENSORRT
+#endif
+#endif
 #endif  // TENSORFLOW_COMPILER_TF2TENSORRT_UTILS_TRT_INT8_CALIBRATOR_H_

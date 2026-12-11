@@ -19,53 +19,37 @@ limitations under the License.
 
 #include <algorithm>
 #include <memory>
-#include <string>
 #include <vector>
 
 #include "absl/base/casts.h"
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
-#include "llvm/ADT/ArrayRef.h"
-#include "llvm/ADT/StringRef.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/GlobalValue.h"
 #include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/MDBuilder.h"
 #include "llvm/IR/Operator.h"
-#include "llvm/Support/CommandLine.h"
 #include "llvm/Target/TargetOptions.h"
-#include "llvm/TargetParser/Triple.h"
 #include "llvm/Transforms/Utils/Cloning.h"
-#include "tensorflow/compiler/xla/debug_options_flags.h"
 #include "tensorflow/compiler/xla/layout_util.h"
 #include "tensorflow/compiler/xla/literal.h"
 #include "tensorflow/compiler/xla/service/cpu/cpu_options.h"
 #include "tensorflow/compiler/xla/service/dump.h"
-#include "tensorflow/compiler/xla/service/llvm_ir/llvm_type_conversion_util.h"
 #include "tensorflow/compiler/xla/service/name_uniquer.h"
 #include "tensorflow/compiler/xla/shape_util.h"
 #include "tensorflow/compiler/xla/types.h"
 #include "tensorflow/compiler/xla/util.h"
-#include "tensorflow/tsl/platform/env.h"
-#include "tensorflow/tsl/platform/errors.h"
-#include "tensorflow/tsl/platform/logging.h"
+#include "tensorflow/core/lib/core/errors.h"
+#include "tensorflow/core/lib/io/path.h"
+#include "tensorflow/core/platform/byte_order.h"
+#include "tensorflow/core/platform/env.h"
+#include "tensorflow/core/platform/logging.h"
+#include "tensorflow/core/platform/types.h"
 
 namespace xla {
 namespace llvm_ir {
 
 namespace {
-
-// This works for most llvm / mlir types. This also accepts a const pointer to
-// objects which have a const print() method.
-template <typename T>
-std::string DumpToStringTempl(T* entity) {
-  CHECK_NE(entity, nullptr);
-
-  std::string s;
-  llvm::raw_string_ostream ostream(s);
-  ostream << *entity;
-  return s;
-}
 
 // Note, this function is only useful in an insertion context; in a global
 // (e.g. constants) context it will CHECK fail.
@@ -78,97 +62,86 @@ llvm::Module* ModuleFromIRBuilder(llvm::IRBuilder<>* b) {
 
 }  // namespace
 
-std::string DumpToString(const llvm::Module* module) {
-  return DumpToStringTempl(module);
+std::unique_ptr<llvm::Module> DropConstantInitializers(
+    const llvm::Module& module) {
+  std::unique_ptr<llvm::Module> cloned_module = CloneModule(module);
+  for (llvm::GlobalVariable& global_var : cloned_module->globals()) {
+    global_var.setInitializer(nullptr);
+    global_var.setLinkage(llvm::GlobalValue::LinkageTypes::ExternalLinkage);
+  }
+  return cloned_module;
 }
 
-std::string DumpToString(const llvm::Type* type) {
-  return DumpToStringTempl(type);
-}
-
-std::string DumpToString(const llvm::Value* value) {
-  return DumpToStringTempl(value);
-}
-
-std::string DumpToString(mlir::Operation* operation) {
-  return DumpToStringTempl(operation);
-}
-
-std::string DumpToString(mlir::Type type) { return DumpToStringTempl(&type); }
-
-std::string DumpToString(mlir::Value value) {
-  return DumpToStringTempl(&value);
+string DumpModuleToString(const llvm::Module& module) {
+  std::string buffer_string;
+  llvm::raw_string_ostream ostream(buffer_string);
+  module.print(ostream, nullptr);
+  ostream.flush();
+  return buffer_string;
 }
 
 llvm::CallInst* EmitCallToIntrinsic(
     llvm::Intrinsic::ID intrinsic_id, absl::Span<llvm::Value* const> operands,
-    absl::Span<llvm::Type* const> overloaded_types, llvm::IRBuilder<>* b,
-    absl::string_view name) {
+    absl::Span<llvm::Type* const> overloaded_types, llvm::IRBuilder<>* b) {
   llvm::Module* module = ModuleFromIRBuilder(b);
   llvm::Function* intrinsic = llvm::Intrinsic::getDeclaration(
       module, intrinsic_id, AsArrayRef(overloaded_types));
-  return b->CreateCall(intrinsic, AsArrayRef(operands), name.data());
+  return b->CreateCall(intrinsic, AsArrayRef(operands));
 }
 
 llvm::Value* EmitFloatMax(llvm::Value* lhs_value, llvm::Value* rhs_value,
-                          llvm::IRBuilder<>* b, bool enable_fast_min_max,
-                          absl::string_view name) {
-  if (b->getFastMathFlags().noNaNs() || enable_fast_min_max) {
+                          llvm::IRBuilder<>* b) {
+  if (b->getFastMathFlags().noNaNs()) {
     auto cmp = b->CreateFCmpUGE(lhs_value, rhs_value);
-    return b->CreateSelect(cmp, lhs_value, rhs_value, name.data());
+    return b->CreateSelect(cmp, lhs_value, rhs_value);
   } else {
     auto cmp_ge = b->CreateFCmpOGE(lhs_value, rhs_value);
     auto lhs_is_nan = b->CreateFCmpUNE(lhs_value, lhs_value);
     auto sel_lhs = b->CreateOr(cmp_ge, lhs_is_nan);
-    return b->CreateSelect(sel_lhs, lhs_value, rhs_value, name.data());
+    return b->CreateSelect(sel_lhs, lhs_value, rhs_value);
   }
 }
 
 llvm::Value* EmitFloatMin(llvm::Value* lhs_value, llvm::Value* rhs_value,
-                          llvm::IRBuilder<>* b, bool enable_fast_min_max,
-                          absl::string_view name) {
-  if (b->getFastMathFlags().noNaNs() || enable_fast_min_max) {
+                          llvm::IRBuilder<>* b) {
+  if (b->getFastMathFlags().noNaNs()) {
     auto cmp = b->CreateFCmpULE(lhs_value, rhs_value);
-    return b->CreateSelect(cmp, lhs_value, rhs_value, name.data());
+    return b->CreateSelect(cmp, lhs_value, rhs_value);
   } else {
     auto cmp_le = b->CreateFCmpOLE(lhs_value, rhs_value);
     auto lhs_is_nan = b->CreateFCmpUNE(lhs_value, lhs_value);
     auto sel_lhs = b->CreateOr(cmp_le, lhs_is_nan);
-    return b->CreateSelect(sel_lhs, lhs_value, rhs_value, name.data());
+    return b->CreateSelect(sel_lhs, lhs_value, rhs_value);
   }
 }
 
-llvm::Value* EmitBufferIndexingGEP(llvm::Value* array, llvm::Type* element_type,
-                                   llvm::Value* index, llvm::IRBuilder<>* b) {
+llvm::Value* EmitBufferIndexingGEP(llvm::Value* array, llvm::Value* index,
+                                   llvm::IRBuilder<>* b) {
   llvm::Type* array_type = array->getType();
   CHECK(array_type->isPointerTy());
   llvm::PointerType* array_type_as_pointer =
       llvm::cast<llvm::PointerType>(array_type);
-  CHECK(array_type_as_pointer->isOpaqueOrPointeeTypeMatches(element_type));
   VLOG(2) << "EmitBufferIndexingGEP with type="
-          << llvm_ir::DumpToString(array_type)
-          << " array=" << llvm_ir::DumpToString(array)
-          << " index=" << llvm_ir::DumpToString(index);
+          << llvm_ir::DumpToString(*array_type)
+          << " array=" << llvm_ir::DumpToString(*array)
+          << " index=" << llvm_ir::DumpToString(*index);
 
   return b->CreateInBoundsGEP(
-      element_type, array,
+      array_type_as_pointer->getElementType(), array,
       llvm::isa<llvm::GlobalVariable>(array)
           ? llvm::ArrayRef<llvm::Value*>({b->getInt64(0), index})
           : index);
 }
 
-llvm::Value* EmitBufferIndexingGEP(llvm::Value* array, llvm::Type* element_type,
-                                   int64_t index, llvm::IRBuilder<>* b) {
-  return EmitBufferIndexingGEP(array, element_type, b->getInt64(index), b);
+llvm::Value* EmitBufferIndexingGEP(llvm::Value* array, int64 index,
+                                   llvm::IRBuilder<>* b) {
+  return EmitBufferIndexingGEP(array, b->getInt64(index), b);
 }
 
 llvm::Type* PrimitiveTypeToIrType(PrimitiveType element_type,
                                   llvm::Module* module) {
   switch (element_type) {
     case PRED:
-    // Int8 is used as there is no LLVM S4/U4 dtype
-    case S4:
-    case U4:
     case S8:
     case U8:
       return llvm::Type::getInt8Ty(module->getContext());
@@ -179,14 +152,9 @@ llvm::Type* PrimitiveTypeToIrType(PrimitiveType element_type,
       // take up the right amount of space in memory. LLVM does not have a BF16
       // type (the LLVM half type is IEEE 16 bit floating point, not bfloat), so
       // we can't map it directly to an LLVM type. We will not map a BF16
-      // addition to an addition on this type (int16_t) - this is just the type
+      // addition to an addition on this type (int16) - this is just the type
       // used for storage.
       return llvm::Type::getInt16Ty(module->getContext());
-    case F8E5M2:
-    case F8E4M3FN:
-      // Similarly as with BF16, we represent F8 as an int since there is no
-      // LLVM F8 dtype.
-      return llvm::Type::getInt8Ty(module->getContext());
     case F16:
       return llvm::Type::getHalfTy(module->getContext());
     case S32:
@@ -200,8 +168,7 @@ llvm::Type* PrimitiveTypeToIrType(PrimitiveType element_type,
     case F64:
       return llvm::Type::getDoubleTy(module->getContext());
     case C64: {
-      auto cplx_t =
-          llvm::StructType::getTypeByName(module->getContext(), "complex64");
+      auto cplx_t = module->getTypeByName("complex64");
       if (cplx_t == nullptr) {
         // C++ standard dictates the memory layout of std::complex is contiguous
         // real followed by imaginary. C++11 section 26.4 [complex.numbers]:
@@ -218,8 +185,7 @@ llvm::Type* PrimitiveTypeToIrType(PrimitiveType element_type,
       return cplx_t;
     }
     case C128: {
-      auto cplx_t =
-          llvm::StructType::getTypeByName(module->getContext(), "complex128");
+      auto cplx_t = module->getTypeByName("complex128");
       if (cplx_t == nullptr) {
         return llvm::StructType::create(
             {llvm::Type::getDoubleTy(module->getContext()),
@@ -234,7 +200,7 @@ llvm::Type* PrimitiveTypeToIrType(PrimitiveType element_type,
       return llvm::Type::getInt8PtrTy(module->getContext());
     case TOKEN:
       // Tokens do not have a physical representation, but the compiler needs
-      // some placeholder type, so use int8_t*.
+      // some placeholder type, so use int8*.
       return llvm::Type::getInt8PtrTy(module->getContext());
     default:
       LOG(FATAL) << "unsupported type " << element_type;
@@ -262,7 +228,7 @@ llvm::Type* ShapeToIrType(const Shape& shape, llvm::Module* module) {
     // A tuple buffer is an array of pointers.
     result_type = llvm::ArrayType::get(result_type, shape.tuple_shapes_size());
   } else if (shape.IsArray()) {
-    for (int64_t dimension : LayoutUtil::MinorToMajor(shape)) {
+    for (int64 dimension : LayoutUtil::MinorToMajor(shape)) {
       result_type =
           llvm::ArrayType::get(result_type, shape.dimensions(dimension));
     }
@@ -271,20 +237,30 @@ llvm::Type* ShapeToIrType(const Shape& shape, llvm::Module* module) {
 }
 
 StatusOr<llvm::Value*> EncodeSelfDescribingShapeConstant(const Shape& shape,
-                                                         int32_t* shape_size,
+                                                         int32* shape_size,
                                                          llvm::IRBuilder<>* b) {
-  std::string encoded_shape = shape.SerializeAsString();
-  if (encoded_shape.size() > std::numeric_limits<int32_t>::max()) {
-    return InternalError("Encoded shape size exceeded int32_t size limit.");
+  string encoded_shape = shape.SerializeAsString();
+  if (encoded_shape.size() > std::numeric_limits<int32>::max()) {
+    return InternalError("Encoded shape size exceeded int32 size limit.");
   }
-  *shape_size = static_cast<int32_t>(encoded_shape.size());
+  *shape_size = static_cast<int32>(encoded_shape.size());
   return b->CreateGlobalStringPtr(encoded_shape);
+}
+
+StatusOr<Shape> DecodeSelfDescribingShapeConstant(const void* shape_ptr,
+                                                  int32 size_bytes) {
+  ShapeProto shape_proto;
+  TF_RET_CHECK(shape_proto.ParseFromArray(shape_ptr, size_bytes));
+  Shape shape(shape_proto);
+  TF_RETURN_IF_ERROR(ShapeUtil::ValidateShape(shape));
+  return std::move(shape);
 }
 
 llvm::Constant* ConvertLiteralToIrConstant(const Literal& literal,
                                            llvm::Module* module) {
   const char* data = static_cast<const char*>(literal.untyped_data());
-  CHECK_EQ(module->getDataLayout().isLittleEndian(), tsl::port::kLittleEndian);
+  CHECK_EQ(module->getDataLayout().isLittleEndian(),
+           tensorflow::port::kLittleEndian);
   return llvm::ConstantDataArray::getString(
       module->getContext(), llvm::StringRef(data, literal.size_bytes()),
       /*AddNull=*/false);
@@ -321,7 +297,7 @@ llvm::AllocaInst* EmitAllocaAtFunctionEntryWithCount(llvm::Type* type,
   llvm::AllocaInst* alloca =
       b->CreateAlloca(type, element_count, AsStringRef(name));
   if (alignment != 0) {
-    alloca->setAlignment(llvm::Align(alignment));
+    alloca->setAlignment(alignment);
   }
   return alloca;
 }
@@ -387,9 +363,9 @@ llvm::Value* ZExtI1ToI8(llvm::Value* v, llvm::IRBuilder<>* b) {
     return b->CreateZExt(v, i8_ty);
   }
 
-  if (auto* fixed = llvm::dyn_cast<llvm::FixedVectorType>(src_ty)) {
+  if (auto* vec = llvm::dyn_cast<llvm::VectorType>(src_ty)) {
     llvm::Type* dest_ty =
-        llvm::FixedVectorType::get(i8_ty, fixed->getNumElements());
+        llvm::VectorType::get(i8_ty, vec->getNumElements());
     return b->CreateZExt(v, dest_ty);
     return b->CreateZExt(v, i8_ty);
   }
@@ -408,9 +384,9 @@ llvm::Value* TruncToI1PreservingVectorShape(llvm::Value* v,
     return b->CreateTrunc(v, i1_ty);
   }
 
-  if (auto* fixed = llvm::dyn_cast<llvm::FixedVectorType>(src_ty)) {
+  if (auto* vec = llvm::dyn_cast<llvm::VectorType>(src_ty)) {
     llvm::Type* dest_ty =
-        llvm::FixedVectorType::get(i1_ty, fixed->getNumElements());
+        llvm::VectorType::get(i1_ty, vec->getNumElements());
     return b->CreateTrunc(v, dest_ty);
   }
 
@@ -428,60 +404,34 @@ llvm::Value* MaybeSplatScalarToVectorLike(llvm::Value* v, llvm::Type* like_ty,
   llvm::Type* elem_ty = vec_ty->getElementType();
   if (v->getType() != elem_ty) return v;
 
-  return b->CreateVectorSplat(vec_ty->getElementCount(), v);
+  return b->CreateVectorSplat(vec_ty->getNumElements(), v);
 }
 
 llvm::Value* EmitComparison(llvm::CmpInst::Predicate predicate,
                             llvm::Value* lhs_value, llvm::Value* rhs_value,
-                            llvm::IRBuilder<>* b, absl::string_view name) {
+                            llvm::IRBuilder<>* b) {
   llvm::Value* comparison_result;
-  llvm::VectorType* vec_type = llvm::dyn_cast<llvm::VectorType>(lhs_value->getType());
-  if(vec_type){
-    if (vec_type->getElementType()->isIntegerTy()) {
-      comparison_result =
-          b->CreateICmp(predicate, lhs_value, rhs_value, name.data());
-    } else {
-      comparison_result =
-          b->CreateFCmp(predicate, lhs_value, rhs_value, name.data());
-    }
-  }else{
-    if (lhs_value->getType()->isIntegerTy()) {
-      comparison_result =
-          b->CreateICmp(predicate, lhs_value, rhs_value, name.data());
-    } else {
-      comparison_result =
-          b->CreateFCmp(predicate, lhs_value, rhs_value, name.data());
-    }
+  if (lhs_value->getType()->isIntegerTy()) {
+    comparison_result = b->CreateICmp(predicate, lhs_value, rhs_value);
+  } else {
+    comparison_result = b->CreateFCmp(predicate, lhs_value, rhs_value);
   }
   return ZExtI1ToI8(comparison_result, b);
 }
 
-llvm::Value* FPCastPreservingVectorShape(llvm::Value* v,
-                                         llvm::Type* dst_elem_ty,
-                                         llvm::IRBuilder<>* b) {
-  llvm::Type* src_ty = v->getType();
-  if (!src_ty->isVectorTy()) {
-    return b->CreateFPCast(v, dst_elem_ty);
-  }
-  auto* vec_ty = llvm::cast<llvm::VectorType>(src_ty);
-  llvm::Type* dst_vec_ty =
-      llvm::VectorType::get(dst_elem_ty, vec_ty->getElementCount());
-  return b->CreateFPCast(v, dst_vec_ty);
-}
-
-// Internal helper that is called from emitted code to log an int64_t value with
-// a tag.
-static void LogS64(const char* tag, int64_t value) {
-  LOG(INFO) << tag << " (int64_t): " << value;
+// Internal helper that is called from emitted code to log an int64 value with a
+// tag.
+static void LogS64(const char* tag, int64 value) {
+  LOG(INFO) << tag << " (int64): " << value;
 }
 
 void EmitLogging(const char* tag, llvm::Value* value, llvm::IRBuilder<>* b) {
   llvm::FunctionType* log_function_type = llvm::FunctionType::get(
       b->getVoidTy(), {b->getInt64Ty(), b->getInt64Ty()}, /*isVarArg=*/false);
   b->CreateCall(log_function_type,
-                b->CreateIntToPtr(b->getInt64(absl::bit_cast<int64_t>(&LogS64)),
+                b->CreateIntToPtr(b->getInt64(absl::bit_cast<int64>(&LogS64)),
                                   log_function_type->getPointerTo()),
-                {b->getInt64(absl::bit_cast<int64_t>(tag)), value});
+                {b->getInt64(absl::bit_cast<int64>(tag)), value});
 }
 
 void SetAlignmentMetadataForLoad(llvm::LoadInst* load, uint64_t alignment) {
@@ -509,7 +459,7 @@ void SetDereferenceableMetadataForLoad(llvm::LoadInst* load,
                     llvm::MDNode::get(context, dereferenceable_bytes_metadata));
 }
 
-llvm::Instruction* AddRangeMetadata(int32_t lower, int32_t upper,
+llvm::Instruction* AddRangeMetadata(int64 lower, int64 upper,
                                     llvm::Instruction* inst) {
   llvm::LLVMContext& context = inst->getParent()->getContext();
   llvm::IntegerType* i32 = llvm::Type::getInt32Ty(context);
@@ -522,24 +472,23 @@ llvm::Instruction* AddRangeMetadata(int32_t lower, int32_t upper,
   return inst;
 }
 
-std::string IrName(absl::string_view a) {
-  std::string s(a);
-  s.erase(std::remove(s.begin(), s.end(), '%'), s.end());
-  return s;
+string IrName(string a) {
+  a.erase(std::remove(a.begin(), a.end(), '%'), a.end());
+  return a;
 }
 
-std::string IrName(absl::string_view a, absl::string_view b) {
+string IrName(absl::string_view a, absl::string_view b) {
   if (!a.empty() && !b.empty()) {
     return IrName(absl::StrCat(a, ".", b));
   }
   return IrName(absl::StrCat(a, b));
 }
 
-std::string IrName(const HloInstruction* a, absl::string_view b) {
+string IrName(const HloInstruction* a, absl::string_view b) {
   return IrName(a->name(), b);
 }
 
-std::string SanitizeFunctionName(std::string function_name) {
+string SanitizeFunctionName(string function_name) {
   // The backend with the strictest requirements on function names is NVPTX, so
   // we sanitize to its requirements.
   //
@@ -598,7 +547,7 @@ llvm::Value* CreateRor(llvm::Value* rotand, llvm::Value* rotor,
       builder->CreateLShr(rotand, mod(rotor)));
 }
 
-int64_t ByteSizeOf(const Shape& shape, const llvm::DataLayout& data_layout) {
+int64 ByteSizeOf(const Shape& shape, const llvm::DataLayout& data_layout) {
   unsigned pointer_size = data_layout.getPointerSize();
   return ShapeUtil::ByteSizeOf(shape, pointer_size);
 }
@@ -667,31 +616,40 @@ std::map<int, llvm::MDNode*> MergeMetadata(
   return result;
 }
 
-static Status CreateAndWriteStringToFile(const std::string& directory_name,
-                                         const std::string& file_name,
-                                         const std::string& text) {
-  std::unique_ptr<tsl::WritableFile> f;
-  TF_RETURN_IF_ERROR(tsl::Env::Default()->RecursivelyCreateDir(directory_name));
-  TF_RETURN_IF_ERROR(tsl::Env::Default()->NewWritableFile(file_name, &f));
+static Status CreateAndWriteStringToFile(const string& directory_name,
+                                         const string& file_name,
+                                         const string& text) {
+  std::unique_ptr<tensorflow::WritableFile> f;
+  TF_RETURN_IF_ERROR(
+      tensorflow::Env::Default()->RecursivelyCreateDir(directory_name));
+  TF_RETURN_IF_ERROR(
+      tensorflow::Env::Default()->NewWritableFile(file_name, &f));
   TF_RETURN_IF_ERROR(f->Append(text));
   TF_RETURN_IF_ERROR(f->Close());
-  return OkStatus();
+  return Status::OK();
 }
 
 void DumpIrIfEnabled(const HloModule& hlo_module,
-                     const llvm::Module& llvm_module, bool optimized,
-                     absl::string_view filename_suffix) {
+                     const llvm::Module& llvm_module, bool optimized) {
+  const auto& debug_opts = hlo_module.config().debug_options();
   if (!DumpingEnabledForHloModule(hlo_module)) {
     return;
   }
   // We can end up compiling different modules with the same name when using
   // XlaJitCompiledCpuFunction::Compile.  Avoid overwriting IR files previously
   // dumped from the same process in such cases.
-  std::string suffix =
-      absl::StrCat("ir-", optimized ? "with" : "no", "-opt",
-                   filename_suffix.empty() ? "" : ".", filename_suffix);
-  DumpToFileInDirOrStdout(hlo_module, "", absl::StrCat(suffix, ".ll"),
-                          DumpToString(&llvm_module));
+  string suffix = absl::StrCat("ir-", optimized ? "with" : "no", "-opt");
+  DumpToFileInDirOrStdout(hlo_module, absl::StrCat(suffix, ".ll"),
+                          DumpModuleToString(llvm_module));
+
+  // For some models the embedded constants can be huge, so also dump the module
+  // with the constants stripped to get IR that is easier to manipulate.  Skip
+  // this if we're dumping to stdout; there's no point in duplicating everything
+  // when writing to the terminal.
+  if (!DumpingToStdout(debug_opts)) {
+    DumpToFileInDir(hlo_module, absl::StrCat(suffix, "-noconst.ll"),
+                    DumpModuleToString(*DropConstantInitializers(llvm_module)));
+  }
 }
 
 llvm::Function* CreateCpuFunction(llvm::FunctionType* function_type,
@@ -706,14 +664,23 @@ llvm::Function* CreateCpuFunction(llvm::FunctionType* function_type,
 
   // Generate unwind information so that GDB can crawl through the stack frames
   // created by the JIT compiled code.
-  function->setUWTableKind(llvm::UWTableKind::Default);
+  function->setHasUWTable();
 
-  // Tensorflow always flushes denormals to zero, let LLVM know that flushing
-  // denormals is safe. This allows vectorization using ARM's neon instruction
-  // set.
-  function->addFnAttr("denormal-fp-math", "preserve-sign");
+  if (module_config.debug_options().xla_cpu_enable_fast_math()) {
+    function->addFnAttr("unsafe-fp-math", "true");
+    function->addFnAttr("no-signed-zeros-fp-math", "true");
+    if (!module_config.debug_options().xla_cpu_fast_math_honor_nans()) {
+      function->addFnAttr("no-nans-fp-math", "true");
+    }
+    if (!module_config.debug_options().xla_cpu_fast_math_honor_infs()) {
+      function->addFnAttr("no-infs-fp-math", "true");
+    }
+    if (module_config.debug_options().xla_cpu_fast_math_honor_division()) {
+      function->addFnAttr("reciprocal-estimates", "none");
+    }
+  }
 
-  // Add the optimize attribute to the function if optimizing for size. This
+  // Add the optize attribute to the function if optimizing for size. This
   // controls internal behavior of some optimization passes (e.g. loop
   // unrolling).
   if (cpu::options::OptimizeForSizeRequested(module_config)) {
@@ -721,6 +688,32 @@ llvm::Function* CreateCpuFunction(llvm::FunctionType* function_type,
   }
 
   return function;
+}
+
+void InitializeLLVMCommandLineOptions(const HloModuleConfig& config) {
+  auto options = config.debug_options().xla_backend_extra_options();
+  if (!options.empty()) {
+    std::vector<string> fake_argv_storage;
+    fake_argv_storage.push_back("");
+    for (const auto& it : options) {
+      // Skip options the XLA backend itself consumes.
+      if (!absl::StartsWith(it.first, "xla_")) {
+        if (it.second.empty()) {
+          fake_argv_storage.push_back(it.first);
+        } else {
+          fake_argv_storage.push_back(it.first + "=" + it.second);
+        }
+      }
+    }
+
+    VLOG(2) << "Passing argv to LLVM:";
+    std::vector<const char*> fake_argv;
+    for (const auto& s : fake_argv_storage) {
+      fake_argv.push_back(s.c_str());
+      VLOG(2) << s;
+    }
+    llvm::cl::ParseCommandLineOptions(fake_argv.size(), &fake_argv[0]);
+  }
 }
 
 std::pair<llvm::Value*, llvm::Value*> UMulLowHigh32(llvm::IRBuilder<>* b,
@@ -744,7 +737,15 @@ std::pair<llvm::Value*, llvm::Value*> SplitInt64ToInt32s(
   return std::make_pair(low_32bits, high_32bits);
 }
 
-unsigned GetGlobalMemoryAddressSpace() { return 1; }
+unsigned GetGlobalMemoryAddressSpace(const llvm::Module& module) {
+  const unsigned kAMDGPUGlobalMemoryAddrSpace = 1;
+  llvm::Triple target_triple = llvm::Triple(module.getTargetTriple());
+  if (target_triple.getArch() == llvm::Triple::amdgcn) {
+    // AMDGPU uses 1 for global memory address space.
+    return kAMDGPUGlobalMemoryAddrSpace;
+  }
+  return 0;
+}
 
 llvm::GlobalVariable* GetOrCreateVariableForRngState(llvm::Module* module,
                                                      llvm::IRBuilder<>* b) {
@@ -752,6 +753,7 @@ llvm::GlobalVariable* GetOrCreateVariableForRngState(llvm::Module* module,
   llvm::GlobalVariable* state_ptr =
       module->getNamedGlobal(kRngStateVariableName);
   if (!state_ptr) {
+    unsigned global_address_space = GetGlobalMemoryAddressSpace(*module);
     llvm::Type* state_type = b->getInt128Ty();
     // Use a non-zero initial value as zero state can cause the result of the
     // first random number generation not passing the chi-square test. The
@@ -766,65 +768,23 @@ llvm::GlobalVariable* GetOrCreateVariableForRngState(llvm::Module* module,
         /*Name=*/kRngStateVariableName,
         /*InsertBefore=*/nullptr,
         /*TLMode=*/llvm::GlobalValue::NotThreadLocal,
-        /*AddressSpace=*/GetGlobalMemoryAddressSpace(),
+        /*AddressSpace=*/global_address_space,
         /*isExternallyInitialized=*/false);
   }
   return state_ptr;
 }
 
-llvm::Value* RngGetAndUpdateState(uint64_t delta, llvm::Module* module,
+llvm::Value* RngGetAndUpdateState(uint64 delta, llvm::Module* module,
                                   llvm::IRBuilder<>* builder) {
   llvm::GlobalVariable* state_ptr =
       GetOrCreateVariableForRngState(module, builder);
   llvm::LoadInst* state_value_old =
-      builder->CreateLoad(state_ptr->getValueType(), state_ptr, "load_state");
+      builder->CreateLoad(state_ptr, "load_state");
   llvm::Value* state_value_new = builder->CreateAdd(
       state_value_old,
       llvm::ConstantInt::get(state_value_old->getType(), delta));
   builder->CreateStore(state_value_new, state_ptr);
   return state_value_old;
-}
-
-llvm::BasicBlock* EmitReturnBlock(llvm::IRBuilder<>* b) {
-  llvm::Function* function = b->GetInsertBlock()->getParent();
-  llvm::Module* module = b->GetInsertBlock()->getModule();
-  llvm::IRBuilder<>::InsertPointGuard guard(*b);
-  llvm::BasicBlock* early_return =
-      llvm::BasicBlock::Create(/*Context=*/module->getContext(),
-                               /*Name=*/"early_return",
-                               /*Parent=*/function);
-  b->SetInsertPoint(early_return);
-  b->CreateRetVoid();
-  return early_return;
-}
-
-void EmitEarlyReturn(llvm::Value* condition, llvm::IRBuilder<>* b,
-                     llvm::BasicBlock* return_block) {
-  if (!return_block) {
-    return_block = EmitReturnBlock(b);
-  }
-
-  llvm::BasicBlock* continued;
-
-  // Implicitly check whtether we are already at the end of unterminated block.
-  if (b->GetInsertBlock()->getTerminator() == nullptr) {
-    // If we are generating code into an incomplete basic block we can just
-    // create a new basic block to jump to after our conditional branch.
-    continued = llvm_ir::CreateBasicBlock(/*insert_before=*/nullptr,
-                                          /*name=*/"", b);
-  } else {
-    // If we are generating code into a basic block that already has code, we
-    // need to split that block so as to not disturb the existing code.
-    auto original = b->GetInsertBlock();
-    continued = original->splitBasicBlock(b->GetInsertPoint());
-    // Remove the auto-generated unconditional branch to replace with our
-    // conditional branch.
-    original->getTerminator()->eraseFromParent();
-    b->SetInsertPoint(original);
-  }
-
-  b->CreateCondBr(condition, continued, return_block);
-  b->SetInsertPoint(continued, continued->getFirstInsertionPt());
 }
 
 }  // namespace llvm_ir

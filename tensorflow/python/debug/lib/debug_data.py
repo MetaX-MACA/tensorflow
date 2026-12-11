@@ -14,6 +14,10 @@
 # ==============================================================================
 """Classes and functions to handle debug-dump data of TensorFlow Debugger."""
 
+from __future__ import absolute_import
+from __future__ import division
+from __future__ import print_function
+
 import collections
 import glob
 import json
@@ -22,6 +26,7 @@ import platform
 import re
 
 import numpy as np
+import six
 
 from tensorflow.core.framework import graph_pb2
 from tensorflow.core.framework import types_pb2
@@ -51,7 +56,7 @@ def _glob(glob_pattern):
     return gfile.Glob(glob_pattern)
 
 
-class InconvertibleTensorProto:
+class InconvertibleTensorProto(object):
   """Represents a TensorProto that cannot be converted to np.ndarray."""
 
   def __init__(self, tensor_proto, initialized=True):
@@ -219,7 +224,7 @@ def has_inf_or_nan(datum, tensor):
     # arrays.
     return False
   elif (np.issubdtype(tensor.dtype, np.floating) or
-        np.issubdtype(tensor.dtype, np.complexfloating) or
+        np.issubdtype(tensor.dtype, np.complex) or
         np.issubdtype(tensor.dtype, np.integer)):
     return np.any(np.isnan(tensor)) or np.any(np.isinf(tensor))
   else:
@@ -265,7 +270,7 @@ def device_path_to_device_name(device_dir):
       for path_item in path_items])
 
 
-class DebugTensorDatum:
+class DebugTensorDatum(object):
   """A single tensor dumped by TensorFlow Debugger (tfdbg).
 
   Contains metadata about the dumped tensor, including `timestamp`,
@@ -291,7 +296,7 @@ class DebugTensorDatum:
         directory is `/tmp/tfdbg_1` and the dump file is at
         `/tmp/tfdbg_1/<device_path>/>ns_1/node_a_0_DebugIdentity_123456789`,
         then the value of the debug_dump_rel_path should be
-        `<device_path>/ns_1/node_a_0_DebugIdentity_1234456789`.
+        `<device_path>/ns_1/node_a_0_DebugIdenity_1234456789`.
 
     Raises:
       ValueError: If the base file name of the dump file does not conform to
@@ -454,7 +459,7 @@ class WatchKeyDoesNotExistInDebugDumpDirError(ValueError):
   pass
 
 
-class DebugDumpDir:
+class DebugDumpDir(object):
   """Data set from a debug-dump directory on filesystem.
 
   An instance of `DebugDumpDir` contains all `DebugTensorDatum` instances
@@ -572,7 +577,7 @@ class DebugDumpDir:
 
   def _calculate_t0(self):
     """Calculate the first timestamp across all devices."""
-    t0s = [t0 for t0 in self._t0s.values() if t0 is not None]
+    t0s = [t0 for t0 in six.itervalues(self._t0s) if t0 is not None]
     self._t0 = min(t0s) if t0s else None
 
   def _load_core_metadata(self):
@@ -665,7 +670,7 @@ class DebugDumpDir:
     self._node_traceback = {}
     if self._python_graph:
       for op in self._python_graph.get_operations():
-        self._node_traceback[op.name] = tuple(map(tuple, op.traceback))
+        self._node_traceback[op.name] = op.traceback
 
   @property
   def python_graph(self):
@@ -718,7 +723,7 @@ class DebugDumpDir:
     if len(self.devices()) == 1:
       return self._dump_tensor_data[self.devices()[0]]
     else:
-      all_devices_data = self._dump_tensor_data.values()
+      all_devices_data = six.itervalues(self._dump_tensor_data)
       data = []
       for device_data in all_devices_data:
         data.extend(device_data)

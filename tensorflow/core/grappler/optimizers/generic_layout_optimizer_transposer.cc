@@ -30,13 +30,11 @@ limitations under the License.
 #include "tensorflow/core/framework/node_def.pb.h"
 #include "tensorflow/core/framework/tensor.pb.h"
 #include "tensorflow/core/framework/tensor_shape.pb.h"
-#include "tensorflow/core/framework/types.h"
 #include "tensorflow/core/framework/types.pb.h"
 #include "tensorflow/core/grappler/costs/graph_properties.h"
 #include "tensorflow/core/grappler/op_types.h"
 #include "tensorflow/core/grappler/utils.h"
 #include "tensorflow/core/grappler/utils/frame.h"
-#include "tensorflow/core/grappler/utils/graph_view.h"
 #include "tensorflow/core/lib/core/errors.h"
 #include "tensorflow/core/protobuf/device_properties.pb.h"
 #include "tensorflow/core/util/device_name_utils.h"
@@ -67,8 +65,6 @@ constexpr char kOpConst[] = "Const";
 constexpr char kReshape[] = "Reshape";
 constexpr char kReshapeConst[] = "ReshapeConst";
 constexpr int kRank = 4;
-constexpr int kUnknownRank = -1;
-constexpr int kInvalidRank = -2;
 
 inline bool AttrDataFormatMatch(const utils::MutableNodeView& node,
                                 absl::string_view src_data_format,
@@ -85,16 +81,6 @@ inline bool AttrDataFormatMatch(const utils::MutableNodeView& node,
                                 absl::string_view src_data_format) {
   bool missing = false;
   return AttrDataFormatMatch(node, src_data_format, &missing);
-}
-
-bool IsNonFloatingConv2D(const utils::MutableNodeView& node) {
-  if (IsConv2D(*node.node()) || IsConv2DBackpropInput(*node.node())) {
-    const auto* attr = node.GetAttr(kAttrT);
-    if (attr != nullptr) {
-      return !kDataTypeIsFloating.Contains(attr->type());
-    }
-  }
-  return false;
 }
 
 // Utils for layout agnostic transposer.
@@ -137,11 +123,6 @@ struct ComparatorByNodeNameAndIndex {
 };
 
 bool IsHostMemory(const NodeDef& node, int output_port) {
-  // If a node contains the attribute _xla_input=True, the node will be compiled
-  // via XLA GPU. This node will not be in host memory.
-  if (node.attr().contains("_xla_input") && node.attr().at("_xla_input").b())
-    return false;
-
   DeviceNameUtils::ParsedName parsed_name;
   if (DeviceNameUtils::ParseFullName(node.device(), &parsed_name)) {
     DeviceType device_type(parsed_name.type);
@@ -174,79 +155,32 @@ std::vector<int> GetDimensionIndicesFromLabel(
   return indices;
 }
 
-// RAII-styled object for keeping track of 4D to 5D data format
-// upgrade/conversion. Currently only NHWC -> NDHWC and NCHW -> NCDHW are
-// supported.
-class ScopedDataFormatUpgrader {
- public:
-  ScopedDataFormatUpgrader(TransposeContext* context, int rank)
-      : context_(context) {
-    if (rank == 5 && IsSupportedDataFormat(context_->src_format) &&
-        IsSupportedDataFormat(context_->dst_format)) {
-      old_src_format_ = context_->src_format;
-      old_dst_format_ = context_->dst_format;
-      std::string new_src_format = GetUpgradedDataFormat(context_->src_format);
-      std::string new_dst_format = GetUpgradedDataFormat(context_->dst_format);
-      context_->AssignDeviceAndDataFormats(context_->target_device,
-                                           new_src_format, new_dst_format);
-      upgraded_ = true;
-    }
-  }
-
-  ScopedDataFormatUpgrader(const ScopedDataFormatUpgrader&) = delete;
-  ScopedDataFormatUpgrader& operator=(const ScopedDataFormatUpgrader&) = delete;
-
-  ~ScopedDataFormatUpgrader() {
-    if (upgraded_) {
-      context_->AssignDeviceAndDataFormats(context_->target_device,
-                                           old_src_format_, old_dst_format_);
-    }
-  }
-
- private:
-  bool IsSupportedDataFormat(absl::string_view data_format) {
-    return data_format == "NHWC" || data_format == "NCHW";
-  }
-
-  std::string GetUpgradedDataFormat(absl::string_view data_format) {
-    if (data_format == "NHWC") {
-      return "NDHWC";
-    }
-
-    DCHECK_EQ(data_format, "NCHW");
-    return "NCDHW";
-  }
-
-  TransposeContext* context_ = nullptr;
-  bool upgraded_ = false;
-  std::string old_src_format_;
-  std::string old_dst_format_;
-};
-
 }  // namespace
 
 // TransposeContext.
 
-Status TransposeContext::InitializeTransposeContext(bool assume_valid_feeds,
-                                                    const GrapplerItem& item,
+Status TransposeContext::InitializeTransposeContext(const GrapplerItem& item,
                                                     const Cluster* cluster,
                                                     TransposeContext* context) {
   DCHECK(context != nullptr);
-  context->graph_properties = std::make_unique<GraphProperties>(item);
-  TF_RETURN_IF_ERROR(
-      context->graph_properties->InferStatically(assume_valid_feeds));
+  context->graph_properties = absl::make_unique<GraphProperties>(item);
+  TF_RETURN_IF_ERROR(context->graph_properties->InferStatically(false));
   TF_RETURN_IF_ERROR(
       context->graph_properties->AnnotateOutputShapes(&context->graph));
   Status status;
   context->graph_view =
-      std::make_unique<utils::MutableGraphView>(&context->graph, &status);
+      absl::make_unique<utils::MutableGraphView>(&context->graph, &status);
   TF_RETURN_IF_ERROR(status);
   context->num_nodes = context->graph.node_size();
   const auto& nodes_to_preserve = item.NodesToPreserve();
   context->nodes_to_preserve = absl::flat_hash_set<string>(
       nodes_to_preserve.begin(), nodes_to_preserve.end());
   TF_RETURN_IF_ERROR(context->frames.InferFromGraph(context->graph));
-  return OkStatus();
+  if (cluster != nullptr) {
+    context->virtual_placer =
+        absl::make_unique<const VirtualPlacer>(cluster->GetDevices());
+  }
+  return Status::OK();
 }
 
 // Sets data formats to convert from and to for specified device type.
@@ -267,22 +201,19 @@ void TransposeContext::AssignDeviceAndDataFormats(
 bool Transposer::ShouldProcess(const TransposeContext& context,
                                const utils::MutableNodeView& node) const {
   const auto* node_def = node.node();
-  const string& device_name = GetDeviceName(*node_def);
+  const string& device_name =
+      GetDeviceName(context.virtual_placer.get(), *node_def);
   string device;
   string task;
-  const bool is_on_target_device =
+  bool is_on_target_device =
       DeviceNameUtils::SplitDeviceName(device_name, &task, &device) &&
       absl::StrContains(absl::AsciiStrToLower(device),
                         absl::AsciiStrToLower(context.target_device));
 
   // Only checks data format for layout sensitive op.
-  const bool data_format_match = !IsLayoutSensitiveOp(*node_def) ||
-                                 AttrDataFormatMatch(node, context.src_format);
-
-  // Only transposes floating point nodes.
-  const bool is_integer_conv2d = IsNonFloatingConv2D(node);
-
-  return is_on_target_device && data_format_match && !is_integer_conv2d &&
+  bool data_format_match = !IsLayoutSensitiveOp(*node_def) ||
+                           AttrDataFormatMatch(node, context.src_format);
+  return is_on_target_device && data_format_match &&
          !context.nodes_to_preserve.contains(node_def->name()) &&
          !(node.NumRegularFanouts() == 0 && node.NumControlledFanouts() == 0);
 }
@@ -310,8 +241,8 @@ Status Transposer::CreateConstPermNode(TransposeContext* context,
   node.mutable_attr()->insert({"dtype", attr_data_type});
 
   AttrValue attr_tensor;
-  Tensor tensor(DT_INT32, TensorShape({(long long)permutation.size()}));
-  for (int i = 0, end = permutation.size(); i < end; i++) {
+  Tensor tensor(DT_INT32, TensorShape({4}));
+  for (int i = 0; i < permutation.size(); i++) {
     tensor.flat<int>()(i) = permutation[i];
   }
   tensor.AsProtoTensorContent(attr_tensor.mutable_tensor());
@@ -335,7 +266,7 @@ Status Transposer::CreateTransposeNode(
   *transpose_node_name = node_name;
 
   NodeDef node;
-  node.set_name(node_name);
+  node.set_name(string(node_name));
   node.set_op(kOpTranspose);
   node.set_device(string(device));
 
@@ -391,7 +322,7 @@ Status Transposer::UpdateFaninEdgesWithOp(TransposeContext* context,
                    /*is_src_format_to_dst_format=*/true, fanin_port.index(),
                    dst_port, fanin_node_view, dst_node));
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 Status Transposer::UpdateFanoutEdgesWithOp(TransposeContext* context,
@@ -437,7 +368,7 @@ Status Transposer::UpdateFanoutEdgesWithOp(TransposeContext* context,
           src_node, fanout.node_view()));
     }
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 Status Transposer::CreateDataFormatNode(
@@ -497,6 +428,7 @@ Status Transposer::UpdateEdge(
 
   // TODO(lyandy): Minimize device parsing/fetching.
   const string device = GetDeviceName(
+      context->virtual_placer.get(),
       is_src_format_to_dst_format ? *dst_node_def : *src_node_def);
   DataType data_type =
       is_src_format_to_dst_format
@@ -529,17 +461,18 @@ Status Transposer::UpdateEdge(
         control_node_name, &added_node, &added_node_name));
   } else if (op == kOpDataFormatVecPermute || op == kOpDataFormatDimMap) {
     DeviceNameUtils::ParsedName parsed_name;
-    bool is_fanin_on_host = DeviceNameUtils::ParseFullName(
-                                GetDeviceName(*src_node_def), &parsed_name) &&
-                            parsed_name.type != "CPU" &&
-                            IsHostMemory(*src_node_def, src_port);
+    bool is_fanin_on_host =
+        DeviceNameUtils::ParseFullName(
+            GetDeviceName(context->virtual_placer.get(), *src_node_def),
+            &parsed_name) &&
+        parsed_name.type != "CPU" && IsHostMemory(*src_node_def, src_port);
     const string node_name = absl::Substitute(name_format, op);
     TF_RETURN_IF_ERROR(CreateDataFormatNode(
         context, node_name, op, device, data_type, is_fanin_on_host,
         is_src_format_to_dst_format, &added_node));
     added_node_name = node_name;
   } else {
-    return Status(absl::StatusCode::kInvalidArgument,
+    return Status(error::INVALID_ARGUMENT,
                   absl::StrCat("Unsupported op \"", op,
                                "\". Supported ops are Transpose, "
                                "DataFormatVecPerm, DataFormatDimMap."));
@@ -553,26 +486,18 @@ Status Transposer::UpdateEdge(
   // Connect output of added_node to dst_node:dst_port.
   mutation->AddOrUpdateRegularFanin(dst_node, dst_port, {added_node_name, 0});
 
-  return OkStatus();
-}
-
-int Transposer::GetFanoutPortRank(const utils::MutableNodeView& node,
-                                  int port) const {
-  const auto* output_shape_attr = node.GetAttr(kAttrOutputShape);
-  if (output_shape_attr == nullptr ||
-      output_shape_attr->list().shape_size() <= port) {
-    return kInvalidRank;
-  }
-  const auto& shape = output_shape_attr->list().shape(port);
-  if (shape.unknown_rank()) {
-    return kUnknownRank;
-  }
-  return shape.dim_size();
+  return Status::OK();
 }
 
 bool Transposer::IsFanoutPortRankN(const utils::MutableNodeView& node, int port,
                                    int n) const {
-  return GetFanoutPortRank(node, port) == n;
+  const auto* output_shape_attr = node.GetAttr(kAttrOutputShape);
+  if (output_shape_attr == nullptr ||
+      output_shape_attr->list().shape_size() <= port) {
+    return false;
+  }
+  const auto& shape = output_shape_attr->list().shape(port);
+  return !shape.unknown_rank() && shape.dim_size() == n;
 }
 
 bool Transposer::IsFanoutPortsRankN(const utils::MutableNodeView& node,
@@ -585,18 +510,14 @@ bool Transposer::IsFanoutPortsRankN(const utils::MutableNodeView& node,
   return true;
 }
 
-int Transposer::GetFaninPortRank(const utils::MutableNodeView& node,
-                                 int port) const {
-  if (port < node.NumRegularFanins() && port >= 0) {
-    const auto& regular_fanin = node.GetRegularFanin(port);
-    return GetFanoutPortRank(*regular_fanin.node_view(), regular_fanin.index());
-  }
-  return kInvalidRank;
-}
-
 bool Transposer::IsFaninPortRankN(const utils::MutableNodeView& node, int port,
                                   int n) const {
-  return GetFaninPortRank(node, port) == n;
+  if (port < node.NumRegularFanins() && port >= 0) {
+    const auto& regular_fanin = node.GetRegularFanin(port);
+    return IsFanoutPortRankN(*regular_fanin.node_view(), regular_fanin.index(),
+                             n);
+  }
+  return false;
 }
 
 bool Transposer::IsFaninPortDimsNIfConst(const utils::MutableNodeView& node,
@@ -617,11 +538,10 @@ bool Transposer::IsFaninPortDimsNIfConst(const utils::MutableNodeView& node,
     if (!tensor.FromProto(value_attr->tensor())) {
       return false;
     }
-    const int dims_size = dims.size();
-    if (tensor.dims() != dims_size) {
+    if (tensor.dims() != dims.size()) {
       return false;
     }
-    for (int i = 0; i < dims_size; ++i) {
+    for (int i = 0; i < dims.size(); ++i) {
       if (tensor.dim_size(i) != dims[i]) {
         return false;
       }
@@ -707,7 +627,7 @@ Status LayoutSensitiveOpTransposer::UpdateNode(TransposeContext* context,
           context->src_to_dst, attr_copy.mutable_list()->mutable_i()));
       mutation->AddOrUpdateNodeAttr(node, attr_name, attr_copy);
     }
-    return OkStatus();
+    return Status::OK();
   };
 
   // Update attrs.
@@ -727,19 +647,14 @@ Status LayoutSensitiveOpTransposer::UpdateNode(TransposeContext* context,
                                   explicit_paddings_attr_copy);
   }
 
-  return OkStatus();
+  return Status::OK();
 }
 
 Status DefaultLayoutSensitiveOpTransposer::TransposeNode(
     TransposeContext* context, utils::MutableNodeView* node) {
   DCHECK(IsDefaultLayoutSensitiveOp(*node->node()));
-  const int rank = GetFanoutPortRank(*node, 0);
-  if (rank != 4 && rank != 5) {
-    return OkStatus();
-  }
-  ScopedDataFormatUpgrader data_format_upgrader(context, rank);
-  if (!ShouldProcess(*context, *node)) {
-    return OkStatus();
+  if (!ShouldProcess(*context, *node) || !IsFanoutPortRankN(*node, 0, 4)) {
+    return Status::OK();
   }
   VLOG(3) << "GenericLayoutOptimizer: transforming node '" << node->GetName()
           << "' with op '" << node->GetOp() << "' from data format '"
@@ -754,7 +669,7 @@ Status AvgPoolGradTransposer::TransposeNode(TransposeContext* context,
                                             utils::MutableNodeView* node) {
   DCHECK(IsAvgPoolGrad(*node->node()));
   if (!ShouldProcess(*context, *node) || !IsFaninPortRankN(*node, 1, 4)) {
-    return OkStatus();
+    return Status::OK();
   }
   VLOG(3) << "GenericLayoutOptimizer: transforming node '" << node->GetName()
           << "' with op '" << node->GetOp() << "' from data format '"
@@ -767,51 +682,16 @@ Status AvgPoolGradTransposer::TransposeNode(TransposeContext* context,
   return context->graph_view->GetMutationBuilder()->Apply();
 }
 
-Status BiasAddTransposer::TransposeNode(TransposeContext* context,
-                                        utils::MutableNodeView* node) {
-  // This TransposeNode allows for BiasAdd but not BiasAddV1, since BiasAdd
-  // supports different data format.
-  DCHECK(IsBiasAddV2(*node->node()));
-  const int rank = GetFanoutPortRank(*node, 0);
-  if (rank != 4 && rank != 5) {
-    return OkStatus();
-  }
-  if (!ShouldProcess(*context, *node) || !IsFanoutPortRankN(*node, 0, rank)) {
-    return OkStatus();
-  }
-  VLOG(3) << "GenericLayoutOptimizer: transforming node '" << node->GetName()
-          << "' with op '" << node->GetOp() << "' from data format '"
-          << context->src_format << "' to '" << context->dst_format << "'";
-  // BiasAdd itself only needs NCHW/NHWC to determine whether C dim is the
-  // second or the last dim. Therefore, we use the original 4D data format in
-  // the context to update the node. For the input/output tensor, the
-  // corresponding 4D or 5D data format is needed.
-  TF_RETURN_IF_ERROR(UpdateNode(context, node));
-  ScopedDataFormatUpgrader data_format_upgrader(context, rank);
-  TF_RETURN_IF_ERROR(UpdateFaninEdgesWithOp(context, {0}, node, kOpTranspose));
-  TF_RETURN_IF_ERROR(UpdateFanoutEdgesWithOp(context, {0}, node, kOpTranspose));
-  return context->graph_view->GetMutationBuilder()->Apply();
-}
-
 Status BiasAddGradTransposer::TransposeNode(TransposeContext* context,
                                             utils::MutableNodeView* node) {
   DCHECK(IsBiasAddGrad(*node->node()));
-  const int rank = GetFaninPortRank(*node, 0);
-  if (rank != 4 && rank != 5) {
-    return OkStatus();
-  }
-  if (!ShouldProcess(*context, *node)) {
-    return OkStatus();
+  if (!ShouldProcess(*context, *node) || !IsFaninPortRankN(*node, 0, 4)) {
+    return Status::OK();
   }
   VLOG(3) << "GenericLayoutOptimizer: transforming node '" << node->GetName()
           << "' with op '" << node->GetOp() << "' from data format '"
           << context->src_format << "' to '" << context->dst_format << "'";
-  // BiasAddGrad itself only needs NCHW/NHWC to determine whether C dim is the
-  // second or the last dim. Therefore, we use the original 4D data format in
-  // the context to update the node. For the input tensor, the corresponding 4D
-  // or 5D data format is needed.
   TF_RETURN_IF_ERROR(UpdateNode(context, node));
-  ScopedDataFormatUpgrader data_format_upgrader(context, rank);
   TF_RETURN_IF_ERROR(UpdateFaninEdgesWithOp(context, {0}, node, kOpTranspose));
   // No need to update output shape, as it is always of shape 1-D with size the
   // feature dimension of `out_backprop`, regardless of whether NCHW or NHWC is
@@ -824,7 +704,7 @@ Status Conv2DBackpropFilterTransposer::TransposeNode(
   DCHECK(IsConv2DBackpropFilter(*node->node()) ||
          IsDepthwiseConv2dNativeBackpropFilter(*node->node()));
   if (!ShouldProcess(*context, *node) || !IsFanoutPortRankN(*node, 0, 4)) {
-    return OkStatus();
+    return Status::OK();
   }
   VLOG(3) << "GenericLayoutOptimizer: transforming node '" << node->GetName()
           << "' with op '" << node->GetOp() << "' from data format '"
@@ -843,87 +723,7 @@ Status Conv2DBackpropInputTransposer::TransposeNode(
   DCHECK(IsConv2DBackpropInput(*node->node()) ||
          IsDepthwiseConv2dNativeBackpropInput(*node->node()));
   if (!ShouldProcess(*context, *node) || !IsFanoutPortRankN(*node, 0, 4)) {
-    return OkStatus();
-  }
-
-  const auto& fanin = node->GetRegularFanin(0);
-  auto* fanin_node = fanin.node_view();
-  const auto* output_shape_attr = fanin_node->GetAttr(kAttrOutputShape);
-  if (output_shape_attr == nullptr) {
-    VLOG(3) << "Cannot compute the shape of " << fanin_node->GetName()
-            << " because it is missing attribute " << kAttrOutputShape;
-    return OkStatus();
-  }
-  TensorShapeProto fanin_shape = output_shape_attr->list().shape(fanin.index());
-  if (fanin_shape.dim_size() != 1) {
-    VLOG(3) << fanin_node->GetName() << " is not a vector.";
-    return OkStatus();
-  }
-
-  VLOG(3) << "GenericLayoutOptimizer: transforming node '" << node->GetName()
-          << "' with op '" << node->GetOp() << "' from data format '"
-          << context->src_format << "' to '" << context->dst_format << "'";
-  TF_RETURN_IF_ERROR(UpdateNode(context, node));
-  TF_RETURN_IF_ERROR(
-      UpdateFaninEdgesWithOp(context, {0}, node, kOpDataFormatVecPermute));
-  TF_RETURN_IF_ERROR(UpdateFaninEdgesWithOp(context, {2}, node, kOpTranspose));
-  TF_RETURN_IF_ERROR(UpdateFanoutEdgesWithOp(context, {0}, node, kOpTranspose));
-  return context->graph_view->GetMutationBuilder()->Apply();
-}
-
-Status Conv3DTransposer::TransposeNode(TransposeContext* context,
-                                       utils::MutableNodeView* node) {
-  DCHECK(IsConv3D(*node->node()));
-  const int rank = GetFanoutPortRank(*node, 0);
-  if (rank != 5) {
-    return OkStatus();
-  }
-  ScopedDataFormatUpgrader data_format_upgrader(context, rank);
-  if (!ShouldProcess(*context, *node)) {
-    return OkStatus();
-  }
-  VLOG(3) << "GenericLayoutOptimizer: transforming node '" << node->GetName()
-          << "' with op '" << node->GetOp() << "' from data format '"
-          << context->src_format << "' to '" << context->dst_format << "'";
-  TF_RETURN_IF_ERROR(UpdateNode(context, node));
-  TF_RETURN_IF_ERROR(UpdateFaninEdgesWithOp(context, {0}, node, kOpTranspose));
-  TF_RETURN_IF_ERROR(UpdateFanoutEdgesWithOp(context, {0}, node, kOpTranspose));
-  return context->graph_view->GetMutationBuilder()->Apply();
-}
-
-Status Conv3DBackpropFilterTransposer::TransposeNode(
-    TransposeContext* context, utils::MutableNodeView* node) {
-  DCHECK(IsConv3DBackpropFilterV2(*node->node()));
-  const int rank = GetFanoutPortRank(*node, 0);
-  if (rank != 5) {
-    return OkStatus();
-  }
-  ScopedDataFormatUpgrader data_format_upgrader(context, rank);
-  if (!ShouldProcess(*context, *node)) {
-    return OkStatus();
-  }
-  VLOG(3) << "GenericLayoutOptimizer: transforming node '" << node->GetName()
-          << "' with op '" << node->GetOp() << "' from data format '"
-          << context->src_format << "' to '" << context->dst_format << "'";
-  TF_RETURN_IF_ERROR(UpdateNode(context, node));
-  TF_RETURN_IF_ERROR(
-      UpdateFaninEdgesWithOp(context, {0, 2}, node, kOpTranspose));
-  // No need to update output shape, as it is always of shape
-  // [filter_height, filter_width, in_channels, out_channels], regardless of
-  // whether NCHW or NHWC is used.
-  return context->graph_view->GetMutationBuilder()->Apply();
-}
-
-Status Conv3DBackpropInputTransposer::TransposeNode(
-    TransposeContext* context, utils::MutableNodeView* node) {
-  DCHECK(IsConv3DBackpropInputV2(*node->node()));
-  const int rank = GetFanoutPortRank(*node, 0);
-  if (rank != 5) {
-    return OkStatus();
-  }
-  ScopedDataFormatUpgrader data_format_upgrader(context, rank);
-  if (!ShouldProcess(*context, *node)) {
-    return OkStatus();
+    return Status::OK();
   }
   VLOG(3) << "GenericLayoutOptimizer: transforming node '" << node->GetName()
           << "' with op '" << node->GetOp() << "' from data format '"
@@ -940,7 +740,7 @@ Status FusedBatchNormExTransposer::TransposeNode(TransposeContext* context,
                                                  utils::MutableNodeView* node) {
   DCHECK(IsFusedBatchNormEx(*node->node()));
   if (!ShouldProcess(*context, *node) || !IsFanoutPortRankN(*node, 0, 4)) {
-    return OkStatus();
+    return Status::OK();
   }
   VLOG(3) << "GenericLayoutOptimizer: transforming node '" << node->GetName()
           << "' with op '" << node->GetOp() << "' from data format '"
@@ -969,13 +769,9 @@ bool FusedBatchNormGradTransposer::IsTraining(
 Status FusedBatchNormGradTransposer::TransposeNode(
     TransposeContext* context, utils::MutableNodeView* node) {
   DCHECK(IsFusedBatchNormGrad(*node->node()));
-  const int rank = GetFanoutPortRank(*node, 0);
-  if (rank != 4 && rank != 5) {
-    return OkStatus();
-  }
-  ScopedDataFormatUpgrader data_format_upgrader(context, rank);
-  if (!ShouldProcess(*context, *node) || !IsTraining(*node)) {
-    return OkStatus();
+  if (!ShouldProcess(*context, *node) || !IsFanoutPortRankN(*node, 0, 4) ||
+      !IsTraining(*node)) {
+    return Status::OK();
   }
   VLOG(3) << "GenericLayoutOptimizer: transforming node '" << node->GetName()
           << "' with op '" << node->GetOp() << "' from data format '"
@@ -997,7 +793,7 @@ Status MaxPoolV2Transposer::TransposeNode(TransposeContext* context,
   auto* data_fanin_node = data_fanin.node_view();
   if (!ShouldProcess(*context, *node) ||
       !IsFanoutPortRankN(*data_fanin_node, data_fanin.index(), 4)) {
-    return OkStatus();
+    return Status::OK();
   }
   VLOG(3) << "GenericLayoutOptimizer: transforming node '" << node->GetName()
           << "' with op '" << node->GetOp() << "' from data format '"
@@ -1014,7 +810,7 @@ Status MaxPoolGradTransposer::TransposeNode(TransposeContext* context,
                                             utils::MutableNodeView* node) {
   DCHECK(IsMaxPoolGrad(*node->node()) || IsMaxPoolGradGradV1(*node->node()));
   if (!ShouldProcess(*context, *node) || !IsFanoutPortRankN(*node, 0, 4)) {
-    return OkStatus();
+    return Status::OK();
   }
   VLOG(3) << "GenericLayoutOptimizer: transforming node '" << node->GetName()
           << "' with op '" << node->GetOp() << "' from data format '"
@@ -1030,7 +826,7 @@ Status MaxPoolGradV2Transposer::TransposeNode(TransposeContext* context,
                                               utils::MutableNodeView* node) {
   DCHECK(IsMaxPoolGradV2(*node->node()) || IsMaxPoolGradGradV2(*node->node()));
   if (!ShouldProcess(*context, *node) || !IsFanoutPortRankN(*node, 0, 4)) {
-    return OkStatus();
+    return Status::OK();
   }
   VLOG(3) << "GenericLayoutOptimizer: transforming node '" << node->GetName()
           << "' with op '" << node->GetOp() << "' from data format '"
@@ -1052,13 +848,12 @@ inline bool IsValidConstPermTransposeNode(const utils::MutableNodeView& node,
   if (!GetValueAttrFromConstInputNode(node, IsTranspose, 1, &tensor)) {
     return false;
   }
-  const int permutation_size = permutation.size();
-  if (tensor.NumElements() != permutation_size) {
+  if (tensor.NumElements() != permutation.size()) {
     return false;
   }
 
   const auto& tensor_data = tensor.unaligned_flat<int32>();
-  for (int i = 0; i < permutation_size; i++) {
+  for (int i = 0; i < permutation.size(); i++) {
     if (permutation[i] != tensor_data(i)) {
       return false;
     }
@@ -1131,9 +926,8 @@ bool LayoutAgnosticOpTransposer::IsAfterDstToSrcTransform(
   return false;
 }
 
-std::vector<int> LayoutAgnosticOpTransposer::GetVariadicNDFaninPorts(
-    const TransposeContext& context, const utils::MutableNodeView& node,
-    int rank) const {
+std::vector<int> LayoutAgnosticOpTransposer::GetVariadic4DFaninPorts(
+    const TransposeContext& context, const utils::MutableNodeView& node) const {
   std::vector<int> ports;
   const int num_regular_fanins = node.NumRegularFanins();
   ports.reserve(num_regular_fanins);
@@ -1141,7 +935,7 @@ std::vector<int> LayoutAgnosticOpTransposer::GetVariadicNDFaninPorts(
     const auto& regular_fanin = node.GetRegularFanin(i);
     auto* regular_fanin_node = regular_fanin.node_view();
     int regular_fanin_port = regular_fanin.index();
-    if ((IsFanoutPortRankN(*regular_fanin_node, regular_fanin_port, rank)) &&
+    if (IsFanoutPortRankN(*regular_fanin_node, regular_fanin_port, 4) &&
         ((IsAfterDstToSrcTransform(context, *regular_fanin_node) &&
           IsLayoutAgnosticOp(*regular_fanin_node->node())) ||
          IsLayoutOptimizerAddedDstToSrcTranspose(context,
@@ -1155,18 +949,10 @@ std::vector<int> LayoutAgnosticOpTransposer::GetVariadicNDFaninPorts(
 Status DefaultLayoutAgnosticOpTransposer::TransposeNode(
     TransposeContext* context, utils::MutableNodeView* node) {
   DCHECK(IsDefaultLayoutAgnosticOp(*node->node()));
-  const int rank = GetFanoutPortRank(*node, 0);
-  if (rank != 4 && rank != 5) {
-    return OkStatus();
-  }
-  ScopedDataFormatUpgrader data_format_upgrader(context, rank);
-  if (!ShouldProcess(*context, *node) ||
+  if (!ShouldProcess(*context, *node) || !IsFanoutPortRankN(*node, 0, 4) ||
       !IsAfterDstToSrcTransform(*context, *node)) {
-    return OkStatus();
+    return Status::OK();
   }
-  VLOG(3) << "GenericLayoutOptimizer: transforming node '" << node->GetName()
-          << "' with op '" << node->GetOp() << "' from data format '"
-          << context->src_format << "' to '" << context->dst_format << "'";
   TF_RETURN_IF_ERROR(UpdateFaninEdgesWithOp(context, {0}, node, kOpTranspose));
   TF_RETURN_IF_ERROR(UpdateFanoutEdgesWithOp(context, {0}, node, kOpTranspose));
   return context->graph_view->GetMutationBuilder()->Apply();
@@ -1175,18 +961,10 @@ Status DefaultLayoutAgnosticOpTransposer::TransposeNode(
 Status AddNTransposer::TransposeNode(TransposeContext* context,
                                      utils::MutableNodeView* node) {
   DCHECK(IsAddN(*node->node()));
-  const int rank = GetFanoutPortRank(*node, 0);
-  if (rank != 4 && rank != 5) {
-    return OkStatus();
-  }
-  ScopedDataFormatUpgrader data_format_upgrader(context, rank);
-  if (!ShouldProcess(*context, *node) ||
+  if (!ShouldProcess(*context, *node) || !IsFanoutPortRankN(*node, 0, 4) ||
       !IsAfterDstToSrcTransform(*context, *node)) {
-    return OkStatus();
+    return Status::OK();
   }
-  VLOG(3) << "GenericLayoutOptimizer: transforming node '" << node->GetName()
-          << "' with op '" << node->GetOp() << "' from data format '"
-          << context->src_format << "' to '" << context->dst_format << "'";
   TF_RETURN_IF_ERROR(UpdateFaninEdgesWithOp(context, GetDataFaninPorts(*node),
                                             node, kOpTranspose));
   TF_RETURN_IF_ERROR(UpdateFanoutEdgesWithOp(context, {0}, node, kOpTranspose));
@@ -1199,20 +977,19 @@ bool BinaryOpTransposer::IsNDOperateWithMD(const utils::MutableNodeView& node,
 }
 
 bool BinaryOpTransposer::IsFaninShapeSupported(
-    const utils::MutableNodeView& node, int rank) {
-  return (IsNDOperateWithMD(node, rank, 0) ||
-          IsNDOperateWithMD(node, rank, 1) ||
-          IsNDOperateWithMD(node, rank, rank) ||
-          IsNDOperateWithMD(node, 0, rank) || IsNDOperateWithMD(node, 1, rank));
+    const utils::MutableNodeView& node) {
+  return (IsNDOperateWithMD(node, 4, 0) || IsNDOperateWithMD(node, 4, 1) ||
+          IsNDOperateWithMD(node, 4, 4) || IsNDOperateWithMD(node, 0, 4) ||
+          IsNDOperateWithMD(node, 1, 4));
 }
 
-std::vector<int> BinaryOpTransposer::GetNDDataFaninPorts(
-    const utils::MutableNodeView& node, int rank) {
+std::vector<int> BinaryOpTransposer::Get4DDataFaninPorts(
+    const utils::MutableNodeView& node) {
   std::vector<int> values;
-  if (IsFaninPortRankN(node, 0, rank)) {
+  if (IsFaninPortRankN(node, 0, 4)) {
     values.push_back(0);
   }
-  if (IsFaninPortRankN(node, 1, rank)) {
+  if (IsFaninPortRankN(node, 1, 4)) {
     values.push_back(1);
   }
   return values;
@@ -1242,10 +1019,12 @@ Status BinaryOpTransposer::AddNodeReshape(
   return status;
 }
 
-Status BinaryOpTransposer::AddNodeShapeConst(
-    utils::Mutation* mutation, absl::string_view node_name,
-    absl::string_view node_device, bool node_in_frame, int num_channels,
-    absl::string_view depended_node, int rank) {
+Status BinaryOpTransposer::AddNodeShapeConst(utils::Mutation* mutation,
+                                             absl::string_view node_name,
+                                             absl::string_view node_device,
+                                             bool node_in_frame,
+                                             int num_channels,
+                                             absl::string_view depended_node) {
   NodeDef new_node;
   new_node.set_name(string(node_name));
   new_node.set_op(kOpConst);
@@ -1255,9 +1034,8 @@ Status BinaryOpTransposer::AddNodeShapeConst(
   new_node.mutable_attr()->insert({"dtype", attr_data_type});
 
   AttrValue attr_tensor;
-  Tensor tensor(DT_INT32, TensorShape({rank}));
-  std::vector<int> shape(rank, 1);
-  shape[1] = num_channels;
+  Tensor tensor(DT_INT32, TensorShape({4}));
+  std::vector<int> shape = {1, num_channels, 1, 1};
   for (int i = 0; i < static_cast<int>(shape.size()); i++) {
     tensor.flat<int>()(i) = shape[i];
   }
@@ -1275,13 +1053,12 @@ Status BinaryOpTransposer::AddNodeShapeConst(
   return status;
 }
 
-Status BinaryOpTransposer::MaybeReshapeVectorFanin(TransposeContext* context,
-                                                   utils::MutableNodeView* node,
-                                                   int rank) {
+Status BinaryOpTransposer::MaybeReshapeVectorFanin(
+    TransposeContext* context, utils::MutableNodeView* node) {
   int vector_index = -1;
-  if (IsNDOperateWithMD(*node, rank, 1)) {
+  if (IsNDOperateWithMD(*node, 4, 1)) {
     vector_index = 1;
-  } else if (IsNDOperateWithMD(*node, 1, rank)) {
+  } else if (IsNDOperateWithMD(*node, 1, 4)) {
     vector_index = 0;
   }
   if (vector_index != -1) {
@@ -1303,7 +1080,7 @@ Status BinaryOpTransposer::MaybeReshapeVectorFanin(TransposeContext* context,
     TF_RETURN_IF_ERROR(
         AddNodeShapeConst(mutation, shape_const_node_name, node_device,
                           context->frames.IsInFrame(*node->node()), vector_size,
-                          fanin_node->GetName(), rank));
+                          fanin_node->GetName()));
     const auto* t_attr = node->GetAttr(kAttrT);
     if (t_attr == nullptr) {
       return errors::InvalidArgument("Missing attribute ", kAttrT);
@@ -1315,27 +1092,19 @@ Status BinaryOpTransposer::MaybeReshapeVectorFanin(TransposeContext* context,
     mutation->AddOrUpdateRegularFanin(node, vector_index,
                                       {reshape_node_name, 0});
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 Status BinaryOpTransposer::TransposeNode(TransposeContext* context,
                                          utils::MutableNodeView* node) {
   DCHECK(IsBinaryOp(*node->node()));
-  const int rank = GetFanoutPortRank(*node, 0);
-  if (rank != 4 && rank != 5) {
-    return OkStatus();
-  }
-  ScopedDataFormatUpgrader data_format_upgrader(context, rank);
-  if (!ShouldProcess(*context, *node) || !IsFaninShapeSupported(*node, rank) ||
+  if (!ShouldProcess(*context, *node) || !IsFaninShapeSupported(*node) ||
       !IsAfterDstToSrcTransform(*context, *node)) {
-    return OkStatus();
+    return Status::OK();
   }
-  VLOG(3) << "GenericLayoutOptimizer: transforming node '" << node->GetName()
-          << "' with op '" << node->GetOp() << "' from data format '"
-          << context->src_format << "' to '" << context->dst_format << "'";
-  TF_RETURN_IF_ERROR(UpdateFaninEdgesWithOp(
-      context, GetNDDataFaninPorts(*node, rank), node, kOpTranspose));
-  TF_RETURN_IF_ERROR(MaybeReshapeVectorFanin(context, node, rank));
+  TF_RETURN_IF_ERROR(UpdateFaninEdgesWithOp(context, Get4DDataFaninPorts(*node),
+                                            node, kOpTranspose));
+  TF_RETURN_IF_ERROR(MaybeReshapeVectorFanin(context, node));
   TF_RETURN_IF_ERROR(UpdateFanoutEdgesWithOp(context, {0}, node, kOpTranspose));
   return context->graph_view->GetMutationBuilder()->Apply();
 }
@@ -1343,14 +1112,9 @@ Status BinaryOpTransposer::TransposeNode(TransposeContext* context,
 Status ConcatOpTransposer::TransposeNode(TransposeContext* context,
                                          utils::MutableNodeView* node) {
   DCHECK(IsConcat(*node->node()));
-  const int rank = GetFanoutPortRank(*node, 0);
-  if (rank != 4 && rank != 5) {
-    return OkStatus();
-  }
-  ScopedDataFormatUpgrader data_format_upgrader(context, rank);
-  if (!ShouldProcess(*context, *node) ||
+  if (!ShouldProcess(*context, *node) || !IsFanoutPortRankN(*node, 0, 4) ||
       !IsAfterDstToSrcTransform(*context, *node)) {
-    return OkStatus();
+    return Status::OK();
   }
   TF_RETURN_IF_ERROR(UpdateFaninEdgesWithOp(
       context, GetConcatDataFaninPorts(*node), node, kOpTranspose));
@@ -1361,9 +1125,6 @@ Status ConcatOpTransposer::TransposeNode(TransposeContext* context,
       axis_node = n_attr->i();
     }
   }
-  VLOG(3) << "GenericLayoutOptimizer: transforming node '" << node->GetName()
-          << "' with op '" << node->GetOp() << "' from data format '"
-          << context->src_format << "' to '" << context->dst_format << "'";
   TF_RETURN_IF_ERROR(
       UpdateFaninEdgesWithOp(context, {axis_node}, node, kOpDataFormatDimMap));
   TF_RETURN_IF_ERROR(UpdateFanoutEdgesWithOp(context, {0}, node, kOpTranspose));
@@ -1376,7 +1137,7 @@ Status FillOpTransposer::TransposeNode(TransposeContext* context,
   if (!ShouldProcess(*context, *node) || !IsFanoutPortRankN(*node, 0, 4) ||
       !IsFaninPortDimsNIfConst(*node, 0, {4}) ||
       !IsAfterDstToSrcTransform(*context, *node)) {
-    return OkStatus();
+    return Status::OK();
   }
   TF_RETURN_IF_ERROR(
       UpdateFaninEdgesWithOp(context, {0}, node, kOpDataFormatVecPermute));
@@ -1387,33 +1148,14 @@ Status FillOpTransposer::TransposeNode(TransposeContext* context,
 Status IdentityNTransposer::TransposeNode(TransposeContext* context,
                                           utils::MutableNodeView* node) {
   DCHECK(IsIdentityN(*node->node()));
-  const auto ports_4d = GetVariadicNDFaninPorts(*context, *node, 4);
-
-  // Temporarily upgrade the context to obtain the number of 5D fanin ports.
-  std::vector<int> ports_5d;
-  {
-    ScopedDataFormatUpgrader data_format_upgrader(context, 5);
-    ports_5d = GetVariadicNDFaninPorts(*context, *node, 5);
+  const auto ports = GetVariadic4DFaninPorts(*context, *node);
+  if (!ShouldProcess(*context, *node) || ports.empty()) {
+    return Status::OK();
   }
-
-  if (!ShouldProcess(*context, *node)) {
-    return OkStatus();
-  }
-
-  if (!ports_4d.empty()) {
-    TF_RETURN_IF_ERROR(
-        UpdateFaninEdgesWithOp(context, ports_4d, node, kOpTranspose));
-    TF_RETURN_IF_ERROR(
-        UpdateFanoutEdgesWithOp(context, ports_4d, node, kOpTranspose));
-  }
-
-  if (!ports_5d.empty()) {
-    ScopedDataFormatUpgrader data_format_upgrader(context, 5);
-    TF_RETURN_IF_ERROR(
-        UpdateFaninEdgesWithOp(context, ports_5d, node, kOpTranspose));
-    TF_RETURN_IF_ERROR(
-        UpdateFanoutEdgesWithOp(context, ports_5d, node, kOpTranspose));
-  }
+  TF_RETURN_IF_ERROR(
+      UpdateFaninEdgesWithOp(context, ports, node, kOpTranspose));
+  TF_RETURN_IF_ERROR(
+      UpdateFanoutEdgesWithOp(context, ports, node, kOpTranspose));
   return context->graph_view->GetMutationBuilder()->Apply();
 }
 
@@ -1438,7 +1180,7 @@ Status MergeTransposer::TransposeNode(TransposeContext* context,
   DCHECK(IsMerge(*node->node()));
   if (!ShouldProcess(*context, *node) || !IsFanoutPortRankN(*node, 0, 4) ||
       !IsEveryFaninAfterDstToSrcTransform(*context, *node)) {
-    return OkStatus();
+    return Status::OK();
   }
   TF_RETURN_IF_ERROR(UpdateFaninEdgesWithOp(context, GetDataFaninPorts(*node),
                                             node, kOpTranspose));
@@ -1453,7 +1195,7 @@ Status PadTransposer::TransposeNode(TransposeContext* context,
   if (!ShouldProcess(*context, *node) || !IsFanoutPortRankN(*node, 0, 4) ||
       !IsFaninPortDimsNIfConst(*node, 1, {4, 2}) ||
       !IsAfterDstToSrcTransform(*context, *node)) {
-    return OkStatus();
+    return Status::OK();
   }
   TF_RETURN_IF_ERROR(UpdateFaninEdgesWithOp(context, {0}, node, kOpTranspose));
   TF_RETURN_IF_ERROR(
@@ -1472,17 +1214,11 @@ bool ReduceTransposer::KeepDims(const utils::MutableNodeView& node) {
 
 bool ReduceTransposer::IsAlongAxis(const Tensor& tensor,
                                    absl::Span<const int> axis, int rank) {
-  const int axis_size = axis.size();
-  if (tensor.dims() != 1 || tensor.dim_size(0) != axis_size) {
+  if (tensor.dims() != 1 || tensor.dim_size(0) != axis.size()) {
     return false;
   }
-  for (int i = 0; i < axis_size; ++i) {
-    int local_axis = 0;
-    if (tensor.dtype() == DT_INT32) {
-      local_axis = tensor.flat<int32>()(i);
-    } else {
-      local_axis = tensor.flat<int64_t>()(i);
-    }
+  for (int i = 0; i < axis.size(); ++i) {
+    int local_axis = tensor.flat<int>()(i);
     if (local_axis < 0) {
       local_axis += rank;
     }
@@ -1500,9 +1236,8 @@ bool ReduceTransposer::IsAlongAxis(const Tensor& tensor,
   return true;
 }
 
-bool ReduceTransposer::IsReduceAxisSupported(const TransposeContext& context,
-                                             const utils::MutableNodeView& node,
-                                             int rank) {
+bool ReduceTransposer::IsReduceAxisSupported(
+    const TransposeContext& context, const utils::MutableNodeView& node) {
   if (KeepDims(node)) {
     return true;
   }
@@ -1523,37 +1258,21 @@ bool ReduceTransposer::IsReduceAxisSupported(const TransposeContext& context,
   auto indices = [&context](absl::Span<const char> labels) {
     return GetDimensionIndicesFromLabel(context.src_dim_indices, labels);
   };
-  if (rank == 5) {
-    return IsAlongAxis(tensor, indices({'N', 'D', 'H', 'W', 'C'}), 5) ||
-           IsAlongAxis(tensor, indices({'D', 'H', 'W', 'C'}), 5) ||
-           IsAlongAxis(tensor, indices({'N', 'D', 'H', 'W'}), 5) ||
-           IsAlongAxis(tensor, indices({'D', 'H', 'W'}), 5) ||
-           IsAlongAxis(tensor, indices({'C'}), 5);
-  }
-  DCHECK_EQ(rank, 4);
-  return IsAlongAxis(tensor, indices({'N', 'H', 'W', 'C'}), 4) ||
-         IsAlongAxis(tensor, indices({'H', 'W', 'C'}), 4) ||
-         IsAlongAxis(tensor, indices({'N', 'H', 'W'}), 4) ||
-         IsAlongAxis(tensor, indices({'H', 'W'}), 4) ||
-         IsAlongAxis(tensor, indices({'C'}), 4);
+  return IsAlongAxis(tensor, indices({'N', 'H', 'W', 'C'}), kRank) ||
+         IsAlongAxis(tensor, indices({'H', 'W', 'C'}), kRank) ||
+         IsAlongAxis(tensor, indices({'N', 'H', 'W'}), kRank) ||
+         IsAlongAxis(tensor, indices({'H', 'W'}), kRank) ||
+         IsAlongAxis(tensor, indices({'C'}), kRank);
 }
 
 Status ReduceTransposer::TransposeNode(TransposeContext* context,
                                        utils::MutableNodeView* node) {
   DCHECK(IsReduceOp(*node->node()));
-  const int rank = GetFaninPortRank(*node, 0);
-  if (rank != 4 && rank != 5) {
-    return OkStatus();
-  }
-  ScopedDataFormatUpgrader data_format_upgrader(context, rank);
-  if (!ShouldProcess(*context, *node) ||
-      !IsReduceAxisSupported(*context, *node, rank) ||
+  if (!ShouldProcess(*context, *node) || !IsFaninPortRankN(*node, 0, 4) ||
+      !IsReduceAxisSupported(*context, *node) ||
       !IsAfterDstToSrcTransform(*context, *node)) {
-    return OkStatus();
+    return Status::OK();
   }
-  VLOG(3) << "GenericLayoutOptimizer: transforming node '" << node->GetName()
-          << "' with op '" << node->GetOp() << "' from data format '"
-          << context->src_format << "' to '" << context->dst_format << "'";
   TF_RETURN_IF_ERROR(UpdateFaninEdgesWithOp(context, {0}, node, kOpTranspose));
   TF_RETURN_IF_ERROR(
       UpdateFaninEdgesWithOp(context, {1}, node, kOpDataFormatDimMap));
@@ -1569,7 +1288,7 @@ Status ReverseV2Transposer::TransposeNode(TransposeContext* context,
   DCHECK(IsReverseV2(*node->node()));
   if (!ShouldProcess(*context, *node) || !IsFanoutPortRankN(*node, 0, 4) ||
       !IsAfterDstToSrcTransform(*context, *node)) {
-    return OkStatus();
+    return Status::OK();
   }
   TF_RETURN_IF_ERROR(UpdateFaninEdgesWithOp(context, {0}, node, kOpTranspose));
   TF_RETURN_IF_ERROR(
@@ -1602,7 +1321,7 @@ Status SelectTransposer::TransposeNode(TransposeContext* context,
   if (!ShouldProcess(*context, *node) || !IsFanoutPortRankN(*node, 0, 4) ||
       !IsFaninScalarVector4D(*regular_fanin_0_node, regular_fanin_0.index()) ||
       !IsAfterDstToSrcTransform(*context, *node)) {
-    return OkStatus();
+    return Status::OK();
   }
   TF_RETURN_IF_ERROR(UpdateFaninEdgesWithOp(
       context, GetFaninPorts(*regular_fanin_0_node, regular_fanin_0.index()),
@@ -1614,18 +1333,10 @@ Status SelectTransposer::TransposeNode(TransposeContext* context,
 Status ShapeTransposer::TransposeNode(TransposeContext* context,
                                       utils::MutableNodeView* node) {
   DCHECK(IsShape(*node->node()));
-  const int rank = GetFaninPortRank(*node, 0);
-  if (rank != 4 && rank != 5) {
-    return OkStatus();
-  }
-  ScopedDataFormatUpgrader data_format_upgrader(context, rank);
-  if (!ShouldProcess(*context, *node) ||
+  if (!ShouldProcess(*context, *node) || !IsFaninPortRankN(*node, 0, 4) ||
       !IsAfterDstToSrcTransform(*context, *node)) {
-    return OkStatus();
+    return Status::OK();
   }
-  VLOG(3) << "GenericLayoutOptimizer: transforming node '" << node->GetName()
-          << "' with op '" << node->GetOp() << "' from data format '"
-          << context->src_format << "' to '" << context->dst_format << "'";
   TF_RETURN_IF_ERROR(UpdateFaninEdgesWithOp(context, {0}, node, kOpTranspose));
   TF_RETURN_IF_ERROR(
       UpdateFanoutEdgesWithOp(context, {0}, node, kOpDataFormatVecPermute));
@@ -1635,20 +1346,10 @@ Status ShapeTransposer::TransposeNode(TransposeContext* context,
 Status ShapeNTransposer::TransposeNode(TransposeContext* context,
                                        utils::MutableNodeView* node) {
   DCHECK(IsShapeN(*node->node()));
-  // ShapeN requires all input tensors to have the same dimensions. Therefore,
-  // we simply use the 0th fanin port.
-  const int rank = GetFaninPortRank(*node, 0);
-  if (rank != 4 && rank != 5) {
-    return OkStatus();
-  }
-  ScopedDataFormatUpgrader data_format_upgrader(context, rank);
-  const auto ports = GetVariadicNDFaninPorts(*context, *node, rank);
+  const auto ports = GetVariadic4DFaninPorts(*context, *node);
   if (!ShouldProcess(*context, *node) || ports.empty()) {
-    return OkStatus();
+    return Status::OK();
   }
-  VLOG(3) << "GenericLayoutOptimizer: transforming node '" << node->GetName()
-          << "' with op '" << node->GetOp() << "' from data format '"
-          << context->src_format << "' to '" << context->dst_format << "'";
   TF_RETURN_IF_ERROR(
       UpdateFaninEdgesWithOp(context, ports, node, kOpTranspose));
   TF_RETURN_IF_ERROR(
@@ -1659,19 +1360,11 @@ Status ShapeNTransposer::TransposeNode(TransposeContext* context,
 Status SliceTransposer::TransposeNode(TransposeContext* context,
                                       utils::MutableNodeView* node) {
   DCHECK(IsSlice(*node->node()));
-  const int rank = GetFanoutPortRank(*node, 0);
-  if (rank != 4 && rank != 5) {
-    return OkStatus();
-  }
-  ScopedDataFormatUpgrader data_format_upgrader(context, rank);
-  if (!ShouldProcess(*context, *node) ||
-      !IsFaninPortsDimsNIfConst(*node, {1, 2}, {rank}) ||
+  if (!ShouldProcess(*context, *node) || !IsFanoutPortRankN(*node, 0, 4) ||
+      !IsFaninPortsDimsNIfConst(*node, {1, 2}, {4}) ||
       !IsAfterDstToSrcTransform(*context, *node)) {
-    return OkStatus();
+    return Status::OK();
   }
-  VLOG(3) << "GenericLayoutOptimizer: transforming node '" << node->GetName()
-          << "' with op '" << node->GetOp() << "' from data format '"
-          << context->src_format << "' to '" << context->dst_format << "'";
   TF_RETURN_IF_ERROR(UpdateFaninEdgesWithOp(context, {0}, node, kOpTranspose));
   TF_RETURN_IF_ERROR(
       UpdateFaninEdgesWithOp(context, {1, 2}, node, kOpDataFormatVecPermute));
@@ -1685,7 +1378,7 @@ Status SplitTransposer::TransposeNode(TransposeContext* context,
   const auto ports = GetDataFanoutPorts(*node);
   if (!ShouldProcess(*context, *node) || !IsFanoutPortsRankN(*node, ports, 4) ||
       !IsAfterDstToSrcTransform(*context, *node)) {
-    return OkStatus();
+    return Status::OK();
   }
   TF_RETURN_IF_ERROR(UpdateFaninEdgesWithOp(context, {1}, node, kOpTranspose));
   TF_RETURN_IF_ERROR(
@@ -1701,7 +1394,7 @@ Status SplitVTransposer::TransposeNode(TransposeContext* context,
   const auto ports = GetDataFanoutPorts(*node);
   if (!ShouldProcess(*context, *node) || !IsFanoutPortsRankN(*node, ports, 4) ||
       !IsAfterDstToSrcTransform(*context, *node)) {
-    return OkStatus();
+    return Status::OK();
   }
   TF_RETURN_IF_ERROR(UpdateFaninEdgesWithOp(context, {0}, node, kOpTranspose));
   TF_RETURN_IF_ERROR(
@@ -1736,13 +1429,12 @@ bool SqueezeTransposer::IsAlongAxis(const AttrValue& attr,
                                     int rank) const {
   const auto& list = attr.list();
   // If list is empty, Squeeze op will squeeze all dimensions of size 1.
-  int axis_size = axis.size();
   if (list.i_size() == 0) {
     return true;
-  } else if (list.i_size() != axis_size) {
+  } else if (list.i_size() != axis.size()) {
     return false;
   }
-  for (int i = 0; i < axis_size; ++i) {
+  for (int i = 0; i < axis.size(); ++i) {
     int local_axis = list.i(i);
     if (local_axis < 0) {
       local_axis += rank;
@@ -1782,21 +1474,21 @@ Status SqueezeTransposer::UpdateSqueezeDims(TransposeContext* context,
   if (squeeze_dims_attr == nullptr) {
     return errors::InvalidArgument("Missing attribute ", kAttrSqueezeDims);
   }
-  const int num_input_dims = context->src_format.length();
-  const int min_squeeze_dim = -num_input_dims;
+  const int max_num_squeeze_dim = context->src_format.length() - 1;
+  const int min_squeeze_dim = -(max_num_squeeze_dim + 1);
   std::vector<int> squeeze_dims_mapped;
   const int squeeze_dims_size = squeeze_dims_attr->list().i_size();
   squeeze_dims_mapped.reserve(squeeze_dims_size);
   for (int i = 0; i < squeeze_dims_size; ++i) {
     int dim = squeeze_dims_attr->list().i(i);
-    if (dim < min_squeeze_dim || dim >= num_input_dims) {
+    if (dim < min_squeeze_dim || dim >= max_num_squeeze_dim) {
       return errors::InvalidArgument(
           "Attribute '", kAttrSqueezeDims, "' contains out of range index '",
           dim, "', index must be between [", min_squeeze_dim, ", ",
-          num_input_dims, ")");
+          max_num_squeeze_dim, ")");
     }
     if (dim < 0) {
-      dim += num_input_dims;
+      dim += max_num_squeeze_dim;
     }
     squeeze_dims_mapped.push_back(context->dst_to_src[dim]);
   }
@@ -1808,7 +1500,7 @@ Status SqueezeTransposer::UpdateSqueezeDims(TransposeContext* context,
   }
   context->graph_view->GetMutationBuilder()->AddOrUpdateNodeAttr(
       node, kAttrSqueezeDims, squeeze_dims);
-  return OkStatus();
+  return Status::OK();
 }
 
 Status SqueezeTransposer::TransposeNode(TransposeContext* context,
@@ -1817,7 +1509,7 @@ Status SqueezeTransposer::TransposeNode(TransposeContext* context,
   if (!ShouldProcess(*context, *node) || !IsDimsSupported(*context, *node) ||
       !IsInputConvertible(*context, *node) ||
       !IsAfterDstToSrcTransform(*context, *node)) {
-    return OkStatus();
+    return Status::OK();
   }
   TF_RETURN_IF_ERROR(UpdateFaninEdgesWithOp(context, {0}, node, kOpTranspose));
   TF_RETURN_IF_ERROR(UpdateSqueezeDims(context, node));
@@ -1856,7 +1548,7 @@ Status StridedSliceTransposer::PermuteMask(TransposeContext* context,
     return errors::InvalidArgument("invalid mask value: ", mask_i);
   }
   int result = 0;
-  for (int i = 0, end = context->src_to_dst.size(); i < end; i++) {
+  for (int i = 0; i < context->src_to_dst.size(); i++) {
     const int final_pos = context->src_to_dst[i];
     const int position_mask = 1 << final_pos;
     const int bit_i = (mask_i & position_mask) >> final_pos;
@@ -1866,7 +1558,7 @@ Status StridedSliceTransposer::PermuteMask(TransposeContext* context,
   new_mask_attr.set_i(result);
   context->graph_view->GetMutationBuilder()->AddOrUpdateNodeAttr(node, mask,
                                                                  new_mask_attr);
-  return OkStatus();
+  return Status::OK();
 }
 
 Status StridedSliceTransposer::TransposeNode(TransposeContext* context,
@@ -1876,7 +1568,7 @@ Status StridedSliceTransposer::TransposeNode(TransposeContext* context,
       !IsFaninPortsDimsNIfConst(*node, {1, 2, 3}, {4}) ||
       !HasOnlyBeginEndMask(*node) ||
       !IsAfterDstToSrcTransform(*context, *node)) {
-    return OkStatus();
+    return Status::OK();
   }
   TF_RETURN_IF_ERROR(UpdateFaninEdgesWithOp(context, {0}, node, kOpTranspose));
   TF_RETURN_IF_ERROR(PermuteMask(context, node, "begin_mask"));
@@ -1892,7 +1584,7 @@ Status SwitchTransposer::TransposeNode(TransposeContext* context,
   DCHECK(IsSwitch(*node->node()));
   if (!ShouldProcess(*context, *node) || !IsFaninPortRankN(*node, 0, 4) ||
       !IsAfterDstToSrcTransform(*context, *node)) {
-    return OkStatus();
+    return Status::OK();
   }
   TF_RETURN_IF_ERROR(UpdateFaninEdgesWithOp(context, {0}, node, kOpTranspose));
   TF_RETURN_IF_ERROR(UpdateFanoutEdgesWithOp(context, GetDataFanoutPorts(*node),
@@ -1905,7 +1597,7 @@ Status TernaryOpTransposer::TransposeNode(TransposeContext* context,
   DCHECK(IsTernaryOp(*node->node()));
   if (!ShouldProcess(*context, *node) || !IsFanoutPortRankN(*node, 0, 4) ||
       !IsAfterDstToSrcTransform(*context, *node)) {
-    return OkStatus();
+    return Status::OK();
   }
   TF_RETURN_IF_ERROR(
       UpdateFaninEdgesWithOp(context, {0, 1, 2}, node, kOpTranspose));
@@ -1919,7 +1611,7 @@ Status TileTransposer::TransposeNode(TransposeContext* context,
   if (!ShouldProcess(*context, *node) || !IsFanoutPortRankN(*node, 0, 4) ||
       !IsFaninPortDimsNIfConst(*node, 1, {4}) ||
       !IsAfterDstToSrcTransform(*context, *node)) {
-    return OkStatus();
+    return Status::OK();
   }
   TF_RETURN_IF_ERROR(UpdateFaninEdgesWithOp(context, {0}, node, kOpTranspose));
   TF_RETURN_IF_ERROR(
@@ -1931,18 +1623,10 @@ Status TileTransposer::TransposeNode(TransposeContext* context,
 Status UnaryGradTransposer::TransposeNode(TransposeContext* context,
                                           utils::MutableNodeView* node) {
   DCHECK(IsUnaryGrad(*node->node()));
-  const int rank = GetFanoutPortRank(*node, 0);
-  if (rank != 4 && rank != 5) {
-    return OkStatus();
-  }
-  ScopedDataFormatUpgrader data_format_upgrader(context, rank);
-  if (!ShouldProcess(*context, *node) ||
+  if (!ShouldProcess(*context, *node) || !IsFanoutPortRankN(*node, 0, 4) ||
       !IsAfterDstToSrcTransform(*context, *node)) {
-    return OkStatus();
+    return Status::OK();
   }
-  VLOG(3) << "GenericLayoutOptimizer: transforming node '" << node->GetName()
-          << "' with op '" << node->GetOp() << "' from data format '"
-          << context->src_format << "' to '" << context->dst_format << "'";
   TF_RETURN_IF_ERROR(
       UpdateFaninEdgesWithOp(context, {0, 1}, node, kOpTranspose));
   TF_RETURN_IF_ERROR(UpdateFanoutEdgesWithOp(context, {0}, node, kOpTranspose));
@@ -1951,100 +1635,71 @@ Status UnaryGradTransposer::TransposeNode(TransposeContext* context,
 
 // Utils.
 
-string GetDeviceName(const NodeDef& node) { return node.device(); }
+string GetDeviceName(const VirtualPlacer* virtual_placer, const NodeDef& node) {
+  return (node.device().empty() && virtual_placer != nullptr)
+             ? virtual_placer->get_canonical_device_name(node)
+             : node.device();
+}
 
 bool IsDefaultLayoutSensitiveOp(const NodeDef& node) {
-  static absl::flat_hash_set<string>* default_layout_sensitive_ops =
-      new absl::flat_hash_set<std::string>(
-          {"AvgPool", "Conv2D", "DepthwiseConv2dNative", "DepthToSpace",
-           "FusedBatchNorm", "FusedBatchNormV2", "FusedBatchNormV3",
-           "FusedConv2DBiasActivation", "MaxPool", "SpaceToDepth"});
-  return default_layout_sensitive_ops->find(node.op()) !=
-         default_layout_sensitive_ops->end();
+  std::set<string> default_layout_sensitive_ops = {"AvgPool",
+                                                   "BiasAdd",
+                                                   "Conv2D",
+                                                   "DepthwiseConv2dNative",
+                                                   "DepthToSpace",
+                                                   "FusedBatchNorm",
+                                                   "FusedBatchNormV2",
+                                                   "FusedBatchNormV3",
+                                                   "FusedConv2DBiasActivation",
+                                                   "MaxPool",
+                                                   "SpaceToDepth"};
+  return default_layout_sensitive_ops.find(node.op()) !=
+         default_layout_sensitive_ops.end();
 }
 
 bool IsLayoutSensitiveOp(const NodeDef& node) {
   return IsDefaultLayoutSensitiveOp(node) || IsAvgPoolGrad(node) ||
-         IsBiasAddV2(node) || IsBiasAddGrad(node) ||
-         IsConv2DBackpropFilter(node) || IsConv2DBackpropInput(node) ||
+         IsBiasAddGrad(node) || IsConv2DBackpropFilter(node) ||
+         IsConv2DBackpropInput(node) ||
          IsDepthwiseConv2dNativeBackpropFilter(node) ||
          IsDepthwiseConv2dNativeBackpropInput(node) ||
          IsFusedBatchNormEx(node) || IsFusedBatchNormGrad(node) ||
          IsMaxPoolV2(node) || IsMaxPoolGrad(node) || IsMaxPoolGradV2(node) ||
-         IsMaxPoolGradGradV1(node) || IsMaxPoolGradGradV2(node) ||
-         IsConv3D(node) || IsConv3DBackpropInputV2(node) ||
-         IsConv3DBackpropFilterV2(node);
+         IsMaxPoolGradGradV1(node) || IsMaxPoolGradGradV2(node);
 }
 
 bool IsDefaultLayoutAgnosticOp(const NodeDef& node) {
-  static absl::flat_hash_set<string>* agnostic_nodes =
-      new absl::flat_hash_set<std::string>({"Abs",
-                                            "Acos",
-                                            "Acosh",
-                                            "Angle",
-                                            "Asin",
-                                            "Asinh",
-                                            "Atan",
-                                            "Atanh",
-                                            "Bitcast",
-                                            "Cast",
-                                            "Ceil",
-                                            "CheckNumerics",
-                                            "ComplexAbs",
-                                            "Conj",
-                                            "Cos",
-                                            "Cosh",
-                                            "Digamma",
-                                            "Elu",
-                                            "Enter",
-                                            "Erf",
-                                            "Erfc",
-                                            "Exit",
-                                            "Exp",
-                                            "Expm1",
-                                            "FakeQuantWithMinMaxVars",
-                                            "FakeQuantWithMinMaxArgs",
-                                            "Floor",
-                                            "GuaranteeConst",
-                                            "Identity",
-                                            "Imag",
-                                            "Inv",
-                                            "IsFinite",
-                                            "IsInf",
-                                            "IsNan",
-                                            "LeakyRelu",
-                                            "Lgamma",
-                                            "Log",
-                                            "LogicalNot",
-                                            "Log1p",
-                                            "Neg",
-                                            "NextIteration",
-                                            "OnesLike",
-                                            "PreventGradient",
-                                            "QuantizeAndDequantizeV2",
-                                            "QuantizeAndDequantizeV3",
-                                            "QuantizeAndDequantizeV4",
-                                            "Real",
-                                            "Reciprocal",
-                                            "Relu",
-                                            "Relu6",
-                                            "Rint",
-                                            "Selu",
-                                            "Sigmoid",
-                                            "Sign",
-                                            "Sin",
-                                            "Sinh",
-                                            "Snapshot",
-                                            "Softplus",
-                                            "Round",
-                                            "Rsqrt",
-                                            "Sqrt",
-                                            "Square",
-                                            "StopGradient",
-                                            "Tan",
-                                            "Tanh",
-                                            "ZerosLike"});
-  return agnostic_nodes->find(node.op()) != agnostic_nodes->end();
+  std::set<string> agnostic_nodes = {"Abs",          "Acos",
+                                     "Acosh",        "Angle",
+                                     "Asin",         "Asinh",
+                                     "Atan",         "Atanh",
+                                     "Bitcast",      "Cast",
+                                     "Ceil",         "CheckNumerics",
+                                     "ComplexAbs",   "Conj",
+                                     "Cos",          "Cosh",
+                                     "Digamma",      "Elu",
+                                     "Enter",        "Erf",
+                                     "Erfc",         "Exit",
+                                     "Exp",          "Expm1",
+                                     "Floor",        "GuaranteeConst",
+                                     "Identity",     "Imag",
+                                     "Inv",          "IsFinite",
+                                     "IsInf",        "IsNan",
+                                     "Lgamma",       "Log",
+                                     "LogicalNot",   "Log1p",
+                                     "Neg",          "NextIteration",
+                                     "OnesLike",     "PreventGradient",
+                                     "Real",         "Reciprocal",
+                                     "Relu",         "Relu6",
+                                     "Rint",         "Selu",
+                                     "Sigmoid",      "Sign",
+                                     "Sin",          "Sinh",
+                                     "Snapshot",     "Softplus",
+                                     "Round",        "Rsqrt",
+                                     "Sqrt",         "Square",
+                                     "StopGradient", "Tan",
+                                     "Tanh",         "ZerosLike"};
+  return agnostic_nodes.find(node.op()) != agnostic_nodes.end();
 }
 
 bool IsLayoutAgnosticOp(const NodeDef& node) {
@@ -2062,11 +1717,10 @@ bool IsTernaryOp(const NodeDef& node) { return IsBetainc(node); }
 
 bool IsUnaryGrad(const NodeDef& node) {
   bool is_unary_grad =
-      IsEluGrad(node) || IsInvGrad(node) || IsLeakyReluGrad(node) ||
-      IsReciprocalGrad(node) || IsRelu6Grad(node) || IsReluGrad(node) ||
-      IsRsqrtGrad(node) || IsSeluGrad(node) || IsSigmoidGrad(node) ||
-      IsSoftplusGrad(node) || IsSoftsignGrad(node) || IsSqrtGrad(node) ||
-      IsTanhGrad(node);
+      IsEluGrad(node) || IsInvGrad(node) || IsReciprocalGrad(node) ||
+      IsRelu6Grad(node) || IsReluGrad(node) || IsRsqrtGrad(node) ||
+      IsSeluGrad(node) || IsSigmoidGrad(node) || IsSoftplusGrad(node) ||
+      IsSoftsignGrad(node) || IsSqrtGrad(node) || IsTanhGrad(node);
   return is_unary_grad;
 }
 

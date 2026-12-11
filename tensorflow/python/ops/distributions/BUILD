@@ -1,12 +1,9 @@
-load("//tensorflow:strict.default.bzl", "py_strict_library")
-
 package(
-    # copybara:uncomment default_applicable_licenses = ["//tensorflow:license"],
     default_visibility = ["//tensorflow:internal"],
-    licenses = ["notice"],
+    licenses = ["notice"],  # Apache 2.0
 )
 
-py_strict_library(
+py_library(
     name = "distributions",
     srcs = glob(
         ["*.py"],
@@ -19,49 +16,41 @@ py_strict_library(
                    "will not receive new features, and will be removed by " +
                    "early 2019. You should update all usage of " +
                    "`tf.distributions` to `tfp.distributions`."),
-    srcs_version = "PY3",
+    srcs_version = "PY2AND3",
     deps = [
         ":util",
         "//tensorflow/python:array_ops",
-        "//tensorflow/python:array_ops_stack",
         "//tensorflow/python:check_ops",
-        "//tensorflow/python:control_flow_assert",
         "//tensorflow/python:control_flow_ops",
         "//tensorflow/python:framework_for_generated_wrappers",
-        "//tensorflow/python:map_fn",
         "//tensorflow/python:math_ops",
         "//tensorflow/python:nn",
         "//tensorflow/python:nn_ops",
         "//tensorflow/python:random_ops",
         "//tensorflow/python:special_math_ops",
         "//tensorflow/python:tensor_util",
-        "//tensorflow/python/eager:context",
-        "//tensorflow/python/framework:constant_op",
-        "//tensorflow/python/util:deprecation",
-        "//tensorflow/python/util:object_identity",
-        "//tensorflow/python/util:tf_decorator",
-        "//tensorflow/python/util:tf_export",
+        "//tensorflow/python:util",
         "//third_party/py/numpy",
+        "@six_archive//:six",
     ],
 )
 
-py_strict_library(
+py_library(
     name = "util",
     srcs = ["util.py"],
-    srcs_version = "PY3",
+    srcs_version = "PY2AND3",
     deps = [
         "//tensorflow/python:array_ops",
-        "//tensorflow/python:array_ops_stack",
         "//tensorflow/python:check_ops",
-        "//tensorflow/python:cond",
         "//tensorflow/python:control_flow_ops",
         "//tensorflow/python:framework_for_generated_wrappers",
-        "//tensorflow/python:linalg_ops",
         "//tensorflow/python:math_ops",
         "//tensorflow/python:nn",
+        "//tensorflow/python:nn_ops",
+        "//tensorflow/python:random_ops",
+        "//tensorflow/python:special_math_ops",
         "//tensorflow/python:tensor_util",
-        "//tensorflow/python/framework:constant_op",
-        "//tensorflow/python/util:tf_decorator",
         "//third_party/py/numpy",
+        "@six_archive//:six",
     ],
 )

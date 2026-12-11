@@ -17,13 +17,10 @@ limitations under the License.
 
 #include <numeric>
 #include <vector>
-
-#include <gtest/gtest.h>
 #include "tensorflow/core/framework/attr_value.pb.h"
 #include "tensorflow/core/framework/tensor.pb.h"
-#include "tensorflow/core/framework/tensor_shape.pb.h"
-#include "tensorflow/core/framework/types.pb.h"
 #include "tensorflow/core/lib/core/status_test_util.h"
+#include "tensorflow/core/platform/protobuf.h"
 #include "tensorflow/core/platform/test.h"
 
 namespace tensorflow {
@@ -163,38 +160,13 @@ TEST(AttrValueUtil, SummarizeAttrValueDoesNotElideShortLists) {
 }
 
 TEST(AttrValueUtil, SummarizeAttrValueElidesLongLists) {
-  std::vector<int> alist(110);
+  std::vector<int> alist(30);
   std::iota(alist.begin(), alist.end(), 0);
 
   AttrValue attr_value;
   SetAttrValue(alist, &attr_value);
-  EXPECT_EQ(
-      "[0, 1, 2, 3, 4, ..., 105, 106, 107, 108, "
-      "109]{attr_hash=14506120815048308275}",
-      SummarizeAttrValue(attr_value));
-}
-
-TEST(AttrValueUtil, TensorByteSizeNumElementsOverflows) {
-  TensorProto proto;
-  proto.mutable_tensor_shape()->add_dim()->set_size(9223372036854775807L);
-  proto.mutable_tensor_shape()->add_dim()->set_size(2092026309338556617L);
-  proto.set_dtype(DT_INT32);
-  EXPECT_EQ(attr_value_util_internal::TensorByteSize(proto), -1);
-}
-
-TEST(AttrValueUtil, TensorByteSizeShouldNotOverflow) {
-  {
-    TensorProto proto;
-    proto.mutable_tensor_shape()->add_dim()->set_size(4611686018427387904L);
-    proto.set_dtype(DT_INT32);
-    EXPECT_EQ(attr_value_util_internal::TensorByteSize(proto), -1);
-  }
-  {
-    TensorProto proto;
-    proto.mutable_tensor_shape()->add_dim()->set_size(46123445412334L);
-    proto.set_dtype(DT_INT32);
-    EXPECT_NE(attr_value_util_internal::TensorByteSize(proto), -1);
-  }
+  EXPECT_EQ("[0, 1, 2, 3, 4, ..., 25, 26, 27, 28, 29]",
+            SummarizeAttrValue(attr_value));
 }
 
 AttrValue FromText(const string& text) {
@@ -252,29 +224,6 @@ TEST(AttrValueEquality, StringAndFuncTensors) {
   c2 = c1;
   c2.mutable_func()->mutable_attr()->erase("attr2");
   ExpectDifferent(c1, c2);
-}
-
-TEST(AttrValueEquality, GiantTensors) {
-  AttrValue tensor = FromText(R"(
-      tensor {
-        dtype: DT_INT32
-        tensor_shape {
-          dim {
-            size: 1024
-          }
-          dim {
-            size: 1024
-          }
-          dim {
-            size: 1024
-          }
-          dim {
-            size: 1024
-          }
-        }
-        int_val: 0
-      })");
-  EXPECT_TRUE(AreAttrValuesEqual(tensor, tensor));
 }
 
 }  // namespace tensorflow

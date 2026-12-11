@@ -19,40 +19,31 @@ limitations under the License.
 #ifndef TENSORFLOW_COMPILER_XLA_SHAPE_UTIL_H_
 #define TENSORFLOW_COMPILER_XLA_SHAPE_UTIL_H_
 
-#include <algorithm>
-#include <functional>
 #include <initializer_list>
-#include <numeric>
-#include <optional>
-#include <ostream>
 #include <string>
-#include <tuple>
-#include <utility>
-#include <vector>
 
 #include "absl/base/macros.h"
 #include "absl/container/inlined_vector.h"
-#include "absl/functional/function_ref.h"
+#include "absl/types/optional.h"
 #include "absl/types/span.h"
 #include "tensorflow/compiler/xla/layout_util.h"
 #include "tensorflow/compiler/xla/primitive_util.h"
-#include "tensorflow/compiler/xla/printer.h"
 #include "tensorflow/compiler/xla/shape.h"
+#include "tensorflow/compiler/xla/status_macros.h"
+#include "tensorflow/compiler/xla/statusor.h"
+#include "tensorflow/compiler/xla/types.h"
+#include "tensorflow/compiler/xla/util.h"
 #include "tensorflow/compiler/xla/xla_data.pb.h"
-#include "tensorflow/tsl/platform/cpu_info.h"
-#include "tensorflow/tsl/platform/env.h"
-#include "tensorflow/tsl/platform/threadpool.h"
+#include "tensorflow/core/lib/core/threadpool.h"
+#include "tensorflow/core/platform/cpu_info.h"
+#include "tensorflow/core/platform/env.h"
+#include "tensorflow/core/platform/macros.h"
+#include "tensorflow/core/platform/mutex.h"
+#include "tensorflow/core/platform/types.h"
 
 namespace xla {
 
-// A view into a ShapeIndex below, with the cheap/easy ability to consume the
-// value at the front of the view.
-//
-// NB! ShapeIndexView does not own the memory backing the index array.
-// The memory backing the index array should be owned by an object
-// that lives longer than the ShapeIndexView instances pointing into
-// it.
-using ShapeIndexView = absl::Span<const int64_t>;
+class ShapeIndexView;
 
 // An index for specifying a particular nested subshape within a shape. Used in
 // ShapeUtil::GetSubshape and other interfaces. Shapes are recursive data
@@ -70,21 +61,119 @@ using ShapeIndexView = absl::Span<const int64_t>;
 //   index {0, 0} : invalid index (element at {0} is an array not a tuple)
 //
 // For indexing into array shapes, the index is always trivially empty, ie {}.
-struct ShapeIndex : public absl::InlinedVector<int64_t, 2> {
-  using InlinedVector::InlinedVector;
-  TF_ATTRIBUTE_NOINLINE ShapeIndex() = default;
+//
+// ShapeIndex is a trivial wrapper around std::vector with a minimum number of
+// methods implemented.
+class ShapeIndex {
+ public:
+  ShapeIndex() = default;
+  ShapeIndex(std::initializer_list<int64> init) : indices_(init) {}
+  template <typename InputIt>
+  ShapeIndex(InputIt start, InputIt end) : indices_(start, end) {}
 
-  explicit ShapeIndex(ShapeIndexView view)
-      : ShapeIndex(view.begin(), view.end()) {}
+  explicit ShapeIndex(ShapeIndexView v);
+
+  bool empty() const { return indices_.empty(); }
+  size_t size() const { return indices_.size(); }
+  void push_back(int64 value) { indices_.push_back(value); }
+  void pop_back() { indices_.pop_back(); }
 
   // push_front is O(n), but shapes don't usually have a ton of dimensions.
-  void push_front(int64_t value) { insert(begin(), value); }
-  void pop_front() { erase(begin()); }
+  void push_front(int64 value) { indices_.insert(indices_.begin(), value); }
 
-  std::string ToString() const;
+  using container_type = absl::InlinedVector<int64, 2>;
+
+  container_type::const_iterator begin() const { return indices_.begin(); }
+  container_type::const_iterator end() const { return indices_.end(); }
+  container_type::iterator begin() { return indices_.begin(); }
+  container_type::iterator end() { return indices_.end(); }
+
+  const int64* data() const { return indices_.data(); }
+
+  int64 back() const { return indices_.back(); }
+  int64& back() { return indices_.back(); }
+
+  const int64& operator[](size_t i) const { return indices_[i]; }
+  int64& operator[](size_t i) { return indices_[i]; }
+
+  bool operator==(const ShapeIndex& other) const {
+    return indices_ == other.indices_;
+  }
+  bool operator!=(const ShapeIndex& other) const { return !(*this == other); }
+  bool operator<(const ShapeIndex& other) const {
+    return indices_ < other.indices_;
+  }
+
+  string ToString() const;
+
+  template <typename H>
+  friend H AbslHashValue(H h, const ShapeIndex& index) {
+    return H::combine(std::move(h), index.indices_);
+  }
+
+ private:
+  container_type indices_;
 };
 
+// A view into a ShapeIndex as above, with the cheap/easy ability to consume the
+// value at the front of the view.
+//
+// NB! ShapeIndexView does not own the memory backing the index array.
+// The memory backing the index array should be owned by an object
+// that lives longer than the ShapeIndexView instances pointing into
+// it.
+class ShapeIndexView {
+ public:
+  ShapeIndexView(const ShapeIndex& shape_index, int64 offset = 0)
+      : indices_(shape_index.data() + offset, shape_index.size() - offset) {
+    CHECK_LE(offset, shape_index.size());
+  }
+  ShapeIndexView(std::initializer_list<int64> indices) : indices_(indices) {}
+  ShapeIndexView(const ShapeIndexView& other) = default;
+
+  using iterator = const int64*;
+
+  iterator begin() const { return indices_.begin(); }
+  iterator end() const { return indices_.end(); }
+  int64 size() const { return indices_.size(); }
+  bool empty() const { return indices_.empty(); }
+  int64 front() const {
+    CHECK(!empty());
+    return indices_.front();
+  }
+  int64 back() const {
+    CHECK(!empty());
+    return indices_.back();
+  }
+  ShapeIndexView ConsumeFront() const {
+    ShapeIndexView result = *this;
+    result.indices_.remove_prefix(1);
+    return result;
+  }
+  ShapeIndexView ConsumeBack() const {
+    ShapeIndexView result = *this;
+    result.indices_.remove_suffix(1);
+    return result;
+  }
+  ShapeIndex ToShapeIndex() const { return ShapeIndex(begin(), end()); }
+
+  bool operator==(const ShapeIndexView& other) const;
+  bool operator!=(const ShapeIndexView& other) const;
+
+  string ToString() const;
+
+  // Returns true if this shape index starts with 'prefix'.
+  bool StartsWith(ShapeIndexView prefix) const;
+
+ private:
+  absl::Span<const int64> indices_;
+};
+
+inline ShapeIndex::ShapeIndex(ShapeIndexView v)
+    : ShapeIndex(v.begin(), v.end()) {}
+
 std::ostream& operator<<(std::ostream& out, const ShapeIndex& shape_index);
+std::ostream& operator<<(std::ostream& out, const ShapeIndexView& shape_index);
 
 // Namespaced collection of (static) shape utilities.
 //
@@ -103,21 +192,15 @@ class ShapeUtil {
   };
 
   // Returns the number of elements are contained within the provided shape;
-  // e.g. for rank 0 (scalars) the result is always 1.
+  // e.g. for rank 0 (scalars) the result is always 1. Note that sparse shapes
+  // may not actually be able to store this number of elements. See
+  // LayoutUtil::MaxSparseElements(shape) to obtain the maximum number of
+  // elements that can be stored in a sparse shape.
   // Precondition: shape.IsArray()
-  static inline int64_t ElementsIn(const Shape& shape) {
-    DCHECK(shape.IsArray()) << ShapeUtil::HumanString(shape);
-    DCHECK_EQ(shape.dimensions_size(), shape.rank());
-    if (shape.dimensions().size() == 1) {
-      return shape.dimensions()[0];
-    }
-    return std::accumulate<decltype(shape.dimensions().begin()), int64_t>(
-        shape.dimensions().begin(), shape.dimensions().end(), 1LL,
-        std::multiplies<int64_t>());
-  }
+  static int64 ElementsIn(const Shape& shape);
 
   // As ElementsIn(), but recurses through tuples.
-  static int64_t ElementsInRecursive(const Shape& shape);
+  static int64 ElementsInRecursive(const Shape& shape);
 
   // Returns true if shape has the primitive type, recurses through tuples.
   static bool HasPrimitiveType(const Shape& shape,
@@ -131,57 +214,48 @@ class ShapeUtil {
   // shapes. This includes only the size of the top-level buffer. For example, a
   // tuple is stored as an array of pointers to other buffers. In this case,
   // this method only returns the size of the pointer array.
-  static int64_t ByteSizeOf(const Shape& shape, int64_t pointer_size = -1);
+  static int64 ByteSizeOf(const Shape& shape, int64 pointer_size = -1);
 
   // Returns the number of bytes used to store the primitive_type.
   //
   // Precondition: shape.IsArray()
-  static int64_t ByteSizeOfPrimitiveType(PrimitiveType primitive_type);
+  static int64 ByteSizeOfPrimitiveType(PrimitiveType primitive_type);
 
   // Returns the number of bytes required to store the tuple member pointers for
   // a allocation of shape. The `shape` must be a TUPLE shape, and
   // `pointer_size` must be larger than zero.
-  static int64_t ByteSizeOfTupleIndexTable(const Shape& shape,
-                                           int64_t pointer_size);
+  static int64 ByteSizeOfTupleIndexTable(const Shape& shape,
+                                         int64 pointer_size);
 
   // Returns the number of bytes required for the elements in an allocation of
-  // `shape`, which must be an array shape. Shapes use a separate
+  // `shape`, which must be an array shape. The return value does not include
+  // the bytes needed to store sparse indices. Dense shapes use a separate
   // memory location for each element, and so for these shapes,
-  // `ByteSizeOf(shape) == ByteSizeOfElements(shape)`. This
-  // size also includes padding if present in the layout.
-  static int64_t ByteSizeOfElements(const Shape& shape);
+  // `ByteSizeOf(shape) == ByteSizeOfElements(shape)`. For dense shapes, this
+  // size also includes padding if present in the layout. For sparse shapes,
+  // `ByteSizeOf(shape) == ByteSizeOfElements(shape) +
+  // ByteSizeOfSparseindices(shape)`.
+  static int64 ByteSizeOfElements(const Shape& shape);
 
-  // Prints a human-readable string that represents the given shape, with or
-  // without layout. e.g. "f32[42x12] {0, 1}" or "f32[64]".
-  static void PrintHumanString(xla::Printer* printer, const Shape& shape);
-  static void PrintHumanStringWithLayout(xla::Printer* printer,
-                                         const Shape& shape);
-
-  // As above, but for program shapes, prints a string for the form:
-  //
-  // (param_name: f32[42x12], ...) -> f32[24x42]
-  static void PrintHumanString(xla::Printer* printer,
-                               const ProgramShape& program_shape);
+  // Returns the number of bytes required for the sparse indices in an
+  // allocation of shape. The shape must be an array shape. The return value
+  // does not include the bytes needed to store sparse indices.
+  static int64 ByteSizeOfSparseIndices(const Shape& shape);
 
   // Returns a human-readable string that represents the given shape, with or
   // without layout. e.g. "f32[42x12] {0, 1}" or "f32[64]".
-  static std::string HumanString(const Shape& shape);
-  static std::string HumanStringWithLayout(const Shape& shape);
+  static string HumanString(const Shape& shape);
+  static string HumanStringWithLayout(const Shape& shape);
 
   // As above, but for program shapes, returns a string for the form:
   //
   // (param_name: f32[42x12], ...) -> f32[24x42]
-  static std::string HumanString(const ProgramShape& program_shape);
+  static string HumanString(const ProgramShape& program_shape);
 
   // Returns whether the LHS and RHS shapes have the same dimensions; note: does
   // not check element type.
   // Precondition: IsArray(lhs) && IsArray(rhs)
   static bool SameDimensions(const Shape& lhs, const Shape& rhs);
-
-  // Returns whether the LHS and RHS shapes have the same rank; note: does
-  // not check element type.
-  // Precondition: IsArray(lhs) && IsArray(rhs)
-  static bool SameRank(const Shape& lhs, const Shape& rhs);
 
   // Returns whether the lhs and rhs shapes have the same element type.
   static bool SameElementType(const Shape& lhs, const Shape& rhs) {
@@ -203,8 +277,14 @@ class ShapeUtil {
   // and returns it.
   static PrimitiveType HigherPrecisionElementType(const Shape& a,
                                                   const Shape& b) {
-    return primitive_util::HigherPrecisionType(a.element_type(),
-                                               b.element_type());
+    if (SameElementType(a, b)) {
+      return a.element_type();
+    }
+    CHECK(SameElementTypeIgnoringFpPrecision(a, b));
+    return primitive_util::BitWidth(a.element_type()) <
+                   primitive_util::BitWidth(b.element_type())
+               ? b.element_type()
+               : a.element_type();
   }
 
   // Returns true if the rank, dimension sizes, and element type are
@@ -217,11 +297,6 @@ class ShapeUtil {
   // compatibility.
   static bool CompatibleIgnoringElementType(const Shape& lhs, const Shape& rhs);
 
-  // Returns true if the tuple tree shapes and leaf ranks are identical.
-  // Leaf dimensions, element type, and layout are ignored. Tuple elements are
-  // compared recursively for compatibility.
-  static bool CompatibleKind(const Shape& lhs, const Shape& rhs);
-
   // As Compatible, but allow one of lhs and rhs to be BF16 while the other
   // being F32. Tuple elements are compared recursively for compatibility.
   static bool CompatibleIgnoringFpPrecision(const Shape& lhs, const Shape& rhs);
@@ -229,27 +304,14 @@ class ShapeUtil {
   // Returns whether the lhs and rhs shapes are identical.
   static bool Equal(const Shape& lhs, const Shape& rhs);
 
-  // As Equal, but does not compare the element type.
-  static bool EqualIgnoringElementType(const Shape& lhs, const Shape& rhs);
-
   // As Equal, but allow one of lhs and rhs to be F16 while the other is F32.
   static bool EqualIgnoringFpPrecision(const Shape& lhs, const Shape& rhs);
-
-  // Two shapes have same structure if all subshape indices of lhs are presented
-  // on rhs and vice versa.
-  // A nested tuple shape of (F32, (S32[2], F32[2, 2])) is structurally equal to
-  // (S32, (F32[3], S32[2])) as their structures are both (,(,))
-  //
-  // In contrast, (F32, (F32, F32)) is structurally different from
-  // ((F32, F32), F32) as the former has structure (,(,)) while the latter has
-  // ((,),)
-  static bool EqualStructure(const Shape& lhs, const Shape& rhs);
 
   // Returns the number of dimensions for which the dimension is not (trivially)
   // 1. e.g., f32[2x1x1] has a true rank of 1D, the other dimensions are just
   // fluff. Note that zero dimensions are included in the true rank, e.g.,
   // f32[3,0,1] has a true rank of 2D.
-  static int64_t TrueRank(const Shape& shape);
+  static int64 TrueRank(const Shape& shape);
 
   static ProgramShape MakeProgramShape(std::initializer_list<Shape> parameters,
                                        Shape result);
@@ -270,7 +332,7 @@ class ShapeUtil {
 
   // Extracts the size of the shape's dimension at dimension number
   // GetDimensionNumber(dimension_number).
-  static int64_t GetDimension(const Shape& shape, int64_t dimension_number);
+  static int64 GetDimension(const Shape& shape, int64 dimension_number);
 
   // Resolves a dimension number, supporting negative indexing.
   //
@@ -280,23 +342,14 @@ class ShapeUtil {
   //
   // This function always returns a positive dimension number for any given
   // dimension_number (which itself can be negative).
-  static int64_t GetDimensionNumber(const Shape& shape,
-                                    int64_t dimension_number);
+  static int64 GetDimensionNumber(const Shape& shape, int64 dimension_number);
 
   // Returns a shape with the same dimensions as the original, but with the
   // element type changed to type.
   static Shape ChangeElementType(const Shape& original, PrimitiveType type);
 
-  // Returns a shape with same dimensions but with all dimensions set to static.
-  static Shape MakeStaticShape(const Shape& original);
-
   // Creates a tuple shape from a slice of element shapes within the tuple.
   static Shape MakeTupleShape(absl::Span<const Shape> shapes);
-  static Shape MakeTupleShapeWithPtrs(absl::Span<const Shape* const> shapes);
-
-  // Creates a tuple shape from a slice of element shapes within the tuple. If
-  // only one shape is passed, returns that.
-  static Shape MakeMaybeTupleShape(absl::Span<const Shape> shapes);
 
   // Creates an opaque shape. These are generally used for threading a context
   // into a custom operation.
@@ -309,28 +362,8 @@ class ShapeUtil {
   // Appends a shape to the given tuple.
   static void AppendShapeToTuple(const Shape& shape, Shape* tuple_shape);
 
-  // Update a subshape of a tuple.
-  static void UpdateTupleShape(const Shape& shape, int64_t index,
-                               Shape* tuple_shape);
-
-  // Update the dynamic dimension for a shape. This shape can be a nested tuple.
-  static void UpdateDynamicDimension(Shape* shape, ShapeIndexView index,
-                                     int64_t dim, bool is_dynamic);
-
   // Appends a major dimension to the shape with the given bound.
   static void AppendMajorDimension(int bound, Shape* shape);
-
-  // Appends a minor dimension to the shape with the given bound.
-  static void AppendMinorDimension(int bound, Shape* shape);
-
-  // Copy the dynamic dimensions property from one shape to another.
-  static void CopyDynamicDimensions(Shape* to, const Shape& from);
-
-  // Returns true if the given dimension is effectively the most major dimension
-  // of the shape taking into account any unit dimensions. Requires that the
-  // shape has a layout.
-  static bool IsEffectivelyMostMajorDimension(const Shape& shape,
-                                              int64_t dimension);
 
   // Returns an empty tuple shape. Can be used as a sentinel Shape value.
   static Shape MakeNil() { return MakeTupleShape({}); }
@@ -343,10 +376,7 @@ class ShapeUtil {
   // Constructs a new shape with the given element type and sequence of
   // dimensions.
   static Shape MakeShape(PrimitiveType element_type,
-                         absl::Span<const int64_t> dimensions);
-
-  // Make a scalar shape with given primitive type.
-  static Shape MakeScalarShape(PrimitiveType element_type);
+                         absl::Span<const int64> dimensions);
 
   // Constructs a new shape with the given element type and sequence of
   // potentially dynamic dimensions. The argument 'dynamic_dimensions' indicates
@@ -355,59 +385,42 @@ class ShapeUtil {
   // bound on the dimension size. 'dimensions' and 'dynamic_dimensions' must be
   // the same size.
   static Shape MakeShape(PrimitiveType element_type,
-                         absl::Span<const int64_t> dimensions,
+                         absl::Span<const int64> dimensions,
                          const std::vector<bool>& dynamic_dimensions);
 
   // Constructs a new shape with the given element type and sequence of
   // dimensions. Method checks if the element type is valid and the shape's
-  // size fits in std::numeric_limits<int64_t>::max().
+  // size fits in std::numeric_limits<int64>::max().
+  static StatusOr<Shape> MakeValidatedShape(PrimitiveType element_type,
+                                            absl::Span<const int64> dimensions);
   static StatusOr<Shape> MakeValidatedShape(
-      PrimitiveType element_type, absl::Span<const int64_t> dimensions);
-  static StatusOr<Shape> MakeValidatedShape(
-      PrimitiveType element_type, absl::Span<const int64_t> dimensions,
+      PrimitiveType element_type, absl::Span<const int64> dimensions,
       const std::vector<bool>& dynamic_dimensions);
 
   // Creates a Shape with element type corresponding to T and the given
   // dimensions
   template <typename T>
-  static Shape MakeShapeWithType(absl::Span<const int64_t> dimensions) {
+  static Shape MakeShapeWithType(absl::Span<const int64> dimensions) {
     return ShapeUtil::MakeShape(primitive_util::NativeToPrimitiveType<T>(),
                                 dimensions);
   }
 
-  // Constructs a new dense array shape with the given minor_to_major order in
-  // its Layout. Returns a value shape such that shape.has_layout().
-  static Shape MakeShapeWithDenseLayout(
-      PrimitiveType element_type, absl::Span<const int64_t> dimensions,
-      absl::Span<const int64_t> minor_to_major,
-      absl::Span<const Tile> tiles = {}, int64_t memory_space = 0);
+  // Constructs a new shape with the given minor_to_major order in its Layout.
+  // Returns a value shape such that shape.has_layout().
+  static Shape MakeShapeWithLayout(PrimitiveType element_type,
+                                   absl::Span<const int64> dimensions,
+                                   absl::Span<const int64> minor_to_major,
+                                   absl::Span<const Tile> tiles = {},
+                                   int64 element_size_in_bits = 0,
+                                   int64 memory_space = 0);
 
-  // Constructs a new sparse array shape with the given minor_to_major order and
-  // dim_level_types in its Layout. Returns a value shape such that
-  // shape.has_layout().
-  static Shape MakeShapeWithSparseLayout(
-      PrimitiveType element_type, absl::Span<const int64_t> dimensions,
-      absl::Span<const int64_t> minor_to_major,
-      absl::Span<const DimLevelType> dim_level_types,
-      absl::Span<const bool> dim_unique = {},
-      absl::Span<const bool> dim_ordered = {},
-      PrimitiveType index_primitive_type = PRIMITIVE_TYPE_INVALID,
-      PrimitiveType pointer_primitive_type = PRIMITIVE_TYPE_INVALID,
-      int64_t memory_space = 0,
-      std::optional<Shape> physical_shape = std::nullopt);
-
-  // Constructs a new shape with the given dimension `dim` as the most major
-  // dimension in the layout. If the shape does not have a layout, assumes a
-  // default layout. If the shape is a tuple, apply this to all the leaf shapes
-  // of the tuple.
-  static Shape MoveDimToMajor(const Shape& shape, int64_t dim);
-
-  // Returns the same shape except with all dimensions set to be static.
-  static Shape MakeShapeWithStaticDimensions(const Shape& shape);
+  static Shape MakeShapeWithSparseLayout(PrimitiveType element_type,
+                                         absl::Span<const int64> dimensions,
+                                         int64 max_sparse_elements);
 
   // Constructs a new shape with major-first layout (i.e. {n, n-1, ..., 0}).
   static Shape MakeShapeWithDescendingLayout(
-      PrimitiveType element_type, absl::Span<const int64_t> dimensions);
+      PrimitiveType element_type, absl::Span<const int64> dimensions);
 
   // Returns a new Shape based on the given Shape with low-dimension-major
   // layout (i.e. {n, n-1, ..., 0}, like Fortran), and with the dimensions
@@ -419,8 +432,7 @@ class ShapeUtil {
 
   // As MakeShape, but the object to write to is passed in.
   static Status PopulateShape(PrimitiveType element_type,
-                              absl::Span<const int64_t> dimensions,
-                              Shape* shape);
+                              absl::Span<const int64> dimensions, Shape* shape);
 
   // Validates that the provided shape satisfies invariants.
   static Status ValidateShape(const Shape& shape);
@@ -466,18 +478,18 @@ class ShapeUtil {
 
   // Returns the number of elements in the given tuple shape.
   // Precondition: IsTuple(shape)
-  static int64_t TupleElementCount(const Shape& shape);
+  static int64 TupleElementCount(const Shape& shape);
 
   // Returns the tuple element shape at given index.
   // Precondition: IsTuple(shape) && TupleElementCount(shape) > index
-  static const Shape& GetTupleElementShape(const Shape& shape, int64_t index);
+  static const Shape& GetTupleElementShape(const Shape& shape, int64 index);
 
   // Returns the number of elements, recursively, in the given shape.
-  static int64_t SubshapeCount(const Shape& shape);
+  static int64 SubshapeCount(const Shape& shape);
 
   // Slices tuple elements in the range [start, limit) and returns a new tuple
   // shape. E.g. a tuple like (f32, s32, u32) would slice via 1,3 to (s32, u32).
-  static Shape SliceTuple(const Shape& tuple, int64_t start, int64_t limit);
+  static Shape SliceTuple(const Shape& tuple, int64 start, int64 limit);
 
   // Returns the shape of the real/imaginary components of the given complex
   // shape.
@@ -499,7 +511,7 @@ class ShapeUtil {
   static bool IsLeafIndex(const Shape& shape, const ShapeIndex& index);
 
   // Returns the number of leaves in the shape.
-  static int64_t GetLeafCount(const Shape& shape);
+  static int64 GetLeafCount(const Shape& shape);
 
   // Retrieves all the leaf shapes and their indexes, in the order walked by
   // the ForEachSubshape() API.
@@ -508,49 +520,24 @@ class ShapeUtil {
   // Calls the given visitor function for each subshape of the given shape.
   // Subshapes are visited in DFS pre-order starting with the entire shape
   // (index {}).
-  //
-  // The visitor function must have the signature
-  //
-  //   void fn(const Shape& subshape, const ShapeIndex& index), or
-  //   void fn(Shape* subshape, const ShapeIndex& index) (mutable version)
-  template <typename Fn>
-  static void ForEachSubshape(const Shape& shape, Fn&& fn) {
-    ForEachSubshapeWithStatus(shape, [&](const Shape& subshape,
-                                         const ShapeIndex& index) {
-      fn(subshape, index);
-      return OkStatus();
-    }).IgnoreError();
-  }
-  template <typename Fn>
-  static void ForEachMutableSubshape(Shape* shape, Fn&& fn) {
-    ForEachMutableSubshapeWithStatus(shape, [&](Shape* subshape,
-                                                const ShapeIndex& index) {
-      fn(subshape, index);
-      return OkStatus();
-    }).IgnoreError();
-  }
+  using VisitorFunction = std::function<void(const Shape& /*subshape*/,
+                                             const ShapeIndex& /*index*/)>;
+  static void ForEachSubshape(const Shape& shape, const VisitorFunction& func);
+  using MutatingVisitorFunction =
+      std::function<void(Shape* /*subshape*/, const ShapeIndex& /*index*/)>;
+  static void ForEachMutableSubshape(Shape* shape,
+                                     const MutatingVisitorFunction& func);
 
   // Variants of ForEach(Mutable)Subshape which propagate Status from the
   // visitor function.
-  //
-  // Visitor function must have the signature
-  //
-  //   Status fn(const Shape& subshape, const ShapeIndex& index), or
-  //   Status fn(Shape* subshape, const ShapeIndex& index) (mutable version)
-  //
-  template <typename Fn>
-  static Status ForEachSubshapeWithStatus(const Shape& shape, Fn&& fn) {
-    return ForEachMutableSubshapeWithStatus(
-        const_cast<Shape*>(&shape),
-        [&](Shape* subshape, const ShapeIndex& index) -> Status {
-          return fn(*const_cast<const Shape*>(subshape), index);
-        });
-  }
-  template <typename Fn>
-  static Status ForEachMutableSubshapeWithStatus(Shape* shape, Fn&& fn) {
-    ShapeIndex index;
-    return ForEachMutableSubshapeWithStatusHelper(shape, fn, &index);
-  }
+  using StatusVisitorFunction = std::function<Status(
+      const Shape& /*subshape*/, const ShapeIndex& /*index*/)>;
+  static Status ForEachSubshapeWithStatus(const Shape& shape,
+                                          const StatusVisitorFunction& func);
+  using MutatingStatusVisitorFunction =
+      std::function<Status(Shape* /*subshape*/, const ShapeIndex& /*index*/)>;
+  static Status ForEachMutableSubshapeWithStatus(
+      Shape* shape, const MutatingStatusVisitorFunction& func);
 
   // Returns true if `shape` (which must be an array) with degenerate dimensions
   // (dimensions with bound 1).
@@ -560,25 +547,15 @@ class ShapeUtil {
   static Shape DropDegenerateDimensions(const Shape& shape);
 
   // Permutes the dimensions by the given permutation, so
-  // return_value.dimensions[i] = argument.dimensions[permutation[i]].
+  // return_value.dimensions[permutation[i]] = argument.dimensions[i].
   //
   // Postcondition: For any valid permutation,
   //
   //   !HasLayout(shape) ||
   //   TransposeIsBitcast(shape, PermuteDimensions(permutation, shape),
-  //                      permutation).
-  static Shape PermuteDimensions(absl::Span<const int64_t> permutation,
+  //                      InversePermutation(permutation)).
+  static Shape PermuteDimensions(absl::Span<const int64> permutation,
                                  const Shape& shape);
-
-  // Describes how we can go from shape A to shape B by inserting degenerate
-  // 1-sized dimensions in `added_dimensions` and removing degenerate 1-sized
-  // dimensions from B in `removed_dimensions`.
-  //
-  // Only exists if shapes A and B only differ by degenerate dimensions.
-  struct ShapeEqualityDescriptor {
-    std::vector<int64_t> deleted_dimensions;
-    std::vector<int64_t> inserted_dimensions;
-  };
 
   // If we can go from `shape_pre` to `shape_post` by merely inserting or
   // deleting 1-sized dimensions, return the indices in `shape_pre` of the
@@ -590,7 +567,7 @@ class ShapeUtil {
   // `j` and `a_(k-s) = b_(k-t)` where `s` and `t` are the number of `i`s and
   // `j`s less than `k` for all other `k`, we return the `i`s and `j`s.
   // For another example, if `shape_pre = shape_post = {}`, we return `{}`.
-  static std::optional<ShapeEqualityDescriptor>
+  static std::tuple<bool, std::vector<int64>, std::vector<int64>>
   InsertedOrDeleted1SizedDimensions(const Shape& shape_pre,
                                     const Shape& shape_post);
 
@@ -610,7 +587,7 @@ class ShapeUtil {
   //
   //   The two pairs represent the input and output dimension of size x and
   //   those of size y.
-  static std::vector<std::pair<int64_t, int64_t>> DimensionsUnmodifiedByReshape(
+  static std::vector<std::pair<int64, int64>> DimensionsUnmodifiedByReshape(
       const Shape& input_shape, const Shape& output_shape);
 
   // Return whether the given reshape instruction leaves the dimensions at the
@@ -623,9 +600,9 @@ class ShapeUtil {
   //   return value = {1, 3}
   //
   // Precondition: input_dim_indices is sorted.
-  static std::optional<std::vector<int64_t>> ReshapeLeavesDimensionsUnmodified(
+  static absl::optional<std::vector<int64>> ReshapeLeavesDimensionsUnmodified(
       const Shape& from_shape, const Shape& to_shape,
-      absl::Span<const int64_t> input_dim_indices);
+      absl::Span<const int64> input_dim_indices);
 
   // Returns whether a transpose from input_shape to output_shape with dimension
   // mapping "dimension_mapping" produces a result which is bit-wise identical
@@ -634,28 +611,14 @@ class ShapeUtil {
   // Precondition: Both input_shape and output_shape have explicit layouts.
   static bool TransposeIsBitcast(const Shape& input_shape,
                                  const Shape& output_shape,
-                                 absl::Span<const int64_t> dimension_mapping,
-                                 bool ignore_element_type = false);
+                                 absl::Span<const int64> dimension_mapping);
 
-  // Returns whether a reshape from `input_shape` to `output_shape` is a
-  // bitcast, when minor_to_major in layout is considered.
+  // Returns whether a reshape from "input_shape" to "output_shape" is a
+  // bitcast.
   //
   // Precondition: Both input_shape and output_shape have explicit layouts.
   static bool ReshapeIsBitcast(const Shape& input_shape,
-                               const Shape& output_shape,
-                               bool ignore_element_type = false);
-
-  // Returns whether there is a bitcasting reshape or transpose from `a` to `b`.
-  //
-  // Precondition: Both input_shape and output_shape have explicit layouts.
-  static bool IsReshapeOrTransposeBitcast(const Shape& a, const Shape& b,
-                                          bool ignore_element_type = false);
-
-  // If the given bitcast is a transpose, deduce and return `dimensions`
-  // attribute of such a transpose. Otherwise, return nullptr.
-  static std::optional<std::vector<int64_t>>
-  DeduceTransposeDimensionsForBitcast(const Shape& input_shape,
-                                      const Shape& output_shape);
+                               const Shape& output_shape);
 
   // Find a physical layout for 'output_shape' such that
   // ShapeUtil::ReshapeIsBitcast(input_shape, output_shape_with_layout) returns
@@ -663,56 +626,45 @@ class ShapeUtil {
   // layout). The layout of 'input_shape' is kept fixed. Returns
   // 'output_shape_with_layout' if such a layout can be found, and an error
   // otherwise.
-  static std::optional<Shape> AlignLayouts(const Shape& input_shape,
-                                           const Shape& output_shape);
+  static absl::optional<Shape> AlignLayouts(const Shape& input_shape,
+                                            const Shape& output_shape);
 
   // Returns a shape with the given dimension deleted.
   // For example:
   // • `DeleteDimension(1, T[m, n, k]) = T[m, k]`
-  static Shape DeleteDimension(int64_t dim_to_delete, Shape shape);
-
-  // Returns a shape with dimensions in `to_drop` dropped.
-  static Shape DeleteDimensions(absl::Span<int64_t const> dims_to_delete,
-                                Shape shape);
+  static Shape DeleteDimension(int64 dim_to_delete, Shape shape);
 
   // Returns a shape with all the dimensions of the input shape for which `p`
   // returns true.
   // For examples:
   // • `FilterDimensions((< 2), T[m, n, k]) = T[m, n]`
   // • `FilterDimensions(is_even_number, T[m, n, k]) = T[m, k]`
-  static Shape FilterDimensions(absl::FunctionRef<bool(int64_t)> p,
+  static Shape FilterDimensions(const std::function<bool(int64)>& p,
                                 Shape shape);
 
-  // Returns true if `dynamic_shape` has dimensions that are less-equal to the
-  // "bounded_shape". Shapes must be arrays.
-  static bool DynamicArrayShapeIsCompatible(const xla::Shape& dynamic_shape,
-                                            const xla::Shape& bounded_shape);
-
-  // Same as DynamicArrayShapeIsCompatible() but supports tuples.
-  static bool DynamicShapeIsCompatible(const xla::Shape& dynamic_shape,
-                                       const xla::Shape& bounded_shape);
-
-  using ForEachVisitorFunction =
-      absl::FunctionRef<StatusOr<bool>(absl::Span<const int64_t>)>;
-
-  using ForEachVisitorFunctionNoStatus =
-      absl::FunctionRef<bool(absl::Span<const int64_t>)>;
-
-  // Iterates through all the shape indexes, in minor to major order,
-  // starting from the base indexes, incrementing by the incr steps, up to
-  // count (index[i] < base[i] + count[i]), and calls the visitor_function
-  // with the current index. The visitor_function visitor function should
-  // return true if it wants to continue, or false otherwise.
-  static Status ForEachIndexWithStatus(
-      const Shape& shape, absl::Span<const int64_t> base,
-      absl::Span<const int64_t> count, absl::Span<const int64_t> incr,
-      const ForEachVisitorFunction& visitor_function);
+  // Iterates through all the shape indexes, in minor to major order, starting
+  // from the base indexes, incrementing by the incr steps, up to count
+  // (index[i] < base[i] + count[i]), and calls the visitor_function with the
+  // current index.
+  // The visitor_function visitor function should return true if it wants to
+  // continue, or false otherwise.
+  //
+  // visitor_function must be a callable of type
+  // StatusOr<bool>(absl::Span<int64>) or compatible.
+  template <typename FnType>
+  static Status ForEachIndexWithStatus(const Shape& shape,
+                                       absl::Span<const int64> base,
+                                       absl::Span<const int64> count,
+                                       absl::Span<const int64> incr,
+                                       const FnType& visitor_function) {
+    return ForEachIndexInternal(shape, base, count, incr, visitor_function);
+  }
 
   // Simple ergonomic wrapper around ShapeUtil::ForEachIndexWithStatus.
   struct IndexIterationSpace {
-    std::vector<int64_t> index_base;
-    std::vector<int64_t> index_count;
-    std::vector<int64_t> index_incr;
+    std::vector<int64> index_base;
+    std::vector<int64> index_count;
+    std::vector<int64> index_incr;
   };
 
   template <typename FnTy>
@@ -724,237 +676,134 @@ class ShapeUtil {
         iteration_space.index_incr, std::forward<FnTy>(function));
   }
 
-  static void ForEachIndex(const Shape& shape, absl::Span<const int64_t> base,
-                           absl::Span<const int64_t> count,
-                           absl::Span<const int64_t> incr,
-                           const ForEachVisitorFunction& visitor_function);
-
-  static void ForEachIndexNoStatus(
-      const Shape& shape, absl::Span<const int64_t> base,
-      absl::Span<const int64_t> count, absl::Span<const int64_t> incr,
-      const ForEachVisitorFunctionNoStatus& visitor_function);
+  template <typename FnType>
+  static void ForEachIndex(const Shape& shape, absl::Span<const int64> base,
+                           absl::Span<const int64> count,
+                           absl::Span<const int64> incr,
+                           const FnType& visitor_function) {
+    ForEachIndexWithStatus(shape, base, count, incr,
+                           [&](absl::Span<const int64> indices) {
+                             return StatusOr<bool>(visitor_function(indices));
+                           })
+        .IgnoreError();
+  }
 
   // These convenience wrappers don't take `base`, `count` and `incr`
   // explicitly, but iterate over every element in `shape` instead.
 
-  static Status ForEachIndexWithStatus(
-      const Shape& shape, const ForEachVisitorFunction& visitor_function) {
-    std::vector<int64_t> base(shape.dimensions_size());
-    std::vector<int64_t> incr(shape.dimensions_size(), 1);
+  template <typename FnType>
+  static Status ForEachIndexWithStatus(const Shape& shape,
+                                       const FnType& visitor_function) {
+    std::vector<int64> base(shape.dimensions_size());
+    std::vector<int64> incr(shape.dimensions_size(), 1);
     return ForEachIndexWithStatus(shape, base,
-                                  /*count=*/shape.dimensions(), incr,
-                                  visitor_function);
+                                  /*count=*/AsInt64Slice(shape.dimensions()),
+                                  incr, visitor_function);
   }
 
-  static void ForEachIndexNoStatus(
-      const Shape& shape,
-      const ForEachVisitorFunctionNoStatus& visitor_function) {
-    std::vector<int64_t> base(shape.dimensions_size());
-    std::vector<int64_t> incr(shape.dimensions_size(), 1);
-    ForEachIndexNoStatus(shape, base,
-                         /*count=*/shape.dimensions(), incr, visitor_function);
-  }
-
-  static void ForEachIndex(const Shape& shape,
-                           const ForEachVisitorFunction& visitor_function) {
-    ForEachIndexWithStatus(shape, [&](absl::Span<const int64_t> indices) {
+  template <typename FnType>
+  static void ForEachIndex(const Shape& shape, const FnType& visitor_function) {
+    ForEachIndexWithStatus(shape, [&](absl::Span<const int64> indices) {
       return StatusOr<bool>(visitor_function(indices));
     }).IgnoreError();
   }
-
-  using ForEachParallelVisitorFunction =
-      absl::FunctionRef<StatusOr<bool>(absl::Span<const int64_t>, int)>;
 
   // A parallel version of ForEachIndex(WithStatus). This can only be used if
   // the visitor_function is thread-safe and the order of iteration does not
   // matter.
   //
-  // Please use GetForEachIndexParallelThreadCount() to get the number of
-  // threads in the threadpool of ForEachIndexParallel*. This will not change
-  // during the runtime of the process. Please DO NOT use
-  // tsl::port::MaxParallelism() for this purpose, as it may change.
-  static void ForEachIndexParallel(
-      const Shape& shape, absl::Span<const int64_t> base,
-      absl::Span<const int64_t> count, absl::Span<const int64_t> incr,
-      const ForEachParallelVisitorFunction& visitor_function);
+  // visitor_function must be a callable of type
+  // void(Span<int64>) or compatible.
+  template <typename FnType>
+  static void ForEachIndexParallel(const Shape& shape,
+                                   absl::Span<const int64> base,
+                                   absl::Span<const int64> count,
+                                   absl::Span<const int64> incr,
+                                   const FnType& visitor_function) {
+    // The parallel version of ForEachIndexInternal can never fail.
+    CHECK(ForEachIndexInternal(
+              shape, base, count, incr,
+              [&visitor_function](
+                  absl::Span<const int64> indexes) -> StatusOr<bool> {
+                visitor_function(indexes);
+                return true;
+              },
+              /*parallel=*/true)
+              .ok());
+  }
 
-  // Returns the number of threads in the threadpool of ForEachIndexParallel*.
-  static int GetForEachIndexParallelThreadCount();
-
-  static Status ForEachIndexParallelWithStatus(
-      const Shape& shape, absl::Span<const int64_t> base,
-      absl::Span<const int64_t> count, absl::Span<const int64_t> incr,
-      const ForEachParallelVisitorFunction& visitor_function);
-
-  // Convenience wrapper which doesn't take `base`, `count` and `incr`
-  // explicitly, but iterates over every element in `shape` instead.
-  static void ForEachIndexParallel(
-      const Shape& shape,
-      const ForEachParallelVisitorFunction& visitor_function);
-
-  static Status ForEachIndexParallelWithStatus(
-      const Shape& shape,
-      const ForEachParallelVisitorFunction& visitor_function);
-
-  // In this case, we care about transposes that swap two dimensions of a
-  // a shape that can be viewed as three logical components 0-1-2 in the order
-  // of major to minor.
-  // As an example, let's consider a 0-2-1 transpose:
-  //
-  // If a shape can be viewed as three logical components 0-1-2 in the order of
-  // major to minor, a 0-2-1-transpose changes the order of such logical
-  // components to 0-2-1. We call the shape being transposed the input shape and
-  // the transposed shape the output shape. The logical view of the input/output
-  // shapes for the transpose are called the 0-1-2/0-2-1 shapes or the
-  // normalized shapes. The original input/output shapes are called unnormalized
-  // shapes.
-  //
-  // 'permutation' specifies the kind of transpose. For a 0-2-1 transpose, it
-  // should be set to {0, 2, 1}.
-  // If `b` is a 0-2-1 transpose of `a` in 0-1-2, return the dimensions for the
-  // normalized shape of `b` or the 0-2-1 shape. In general, the
-  // permutation[0]-permutation[1]-permutation[2] shape is returned.
-  static std::optional<Vector3> GetNormalizedTransposeShape(
-      const Shape& input_shape, const Shape& output_shape,
-      const Vector3& permutation);
-
-  // Entry point for physical + logical transposition.
-  static std::optional<Vector3> GetNormalizedLogicalTransposeShape(
-      const Shape& input_shape, const Shape& output_shape,
-      absl::Span<int64_t const> dimensions, const Vector3& permutation);
-
-  // Strips device-specific information, namely tiling and memory-space
-  // information, from a shape.
-  static Shape DeviceShapeToHostShape(Shape s);
-
-  // Returns true iff element type of shape `from` can be safely upcasted to
-  // element type of shape `to`.
-  static bool ElementCanUpcast(const Shape& from, const Shape& to);
-
-  // Computes byte strides of an array shape `shape`. `shape` must have a
-  // layout. Ignores tiling. `strides` must have size equal to the number of
-  // dimensions of `shape`.
-  static Status ByteStrides(const Shape& shape, absl::Span<int64_t> strides);
-
-  // Returns the array size in bytes (layout/tiling required), all paddings are
-  // included.
-  static int64_t ArraySize(const Shape& shape);
-
-  // Returns the size of array data in bytes, ignoring the trailing padding
-  // due to the tiling requirement.
-  static int64_t ArrayDataSize(const Shape& shape);
+  // Compute a hash for `shape`.
+  static size_t Hash(const Shape& shape);
 
  private:
-  // Fills *shape. Returns true on success.
-  // REQUIRES: *shape is empty.
-  static bool FillNewShape(PrimitiveType element_type,
-                           absl::Span<const int64_t> dimensions, Shape* shape);
-
   // Validates the shape size is sane. This makes sure it's safe to do
-  // calculations in int64_t without overflowing.
+  // calculations in int64 without overflowing.
   static Status ValidateShapeSize(const Shape& shape);
 
   // Validates all of the non-layout properties of the shape -- this is a helper
   // used by both the layout-optional and layout-required public method.
   static Status ValidateShapeWithOptionalLayoutInternal(const Shape& shape);
 
-  // Helper for ForEachSubshape which visits the subshapes of the given shape in
-  // DFS pre-order starting with the index.
-  template <typename Fn>
-  static Status ForEachMutableSubshapeWithStatusHelper(Shape* shape, Fn&& fn,
-                                                       ShapeIndex* index) {
-    TF_RETURN_IF_ERROR(fn(shape, *index));
-    if (shape->IsTuple()) {
-      for (int64_t i = 0; i < ShapeUtil::TupleElementCount(*shape); ++i) {
-        index->push_back(i);
-        TF_RETURN_IF_ERROR(ForEachMutableSubshapeWithStatusHelper(
-            shape->mutable_tuple_shapes(i), fn, index));
-        index->pop_back();
+  template <typename FnType>
+  static Status ForEachIndexInternal(const Shape& shape,
+                                     absl::Span<const int64> base,
+                                     absl::Span<const int64> count,
+                                     absl::Span<const int64> incr,
+                                     const FnType& visitor_function,
+                                     bool parallel = false) {
+    if (ShapeUtil::IsZeroElementArray(shape)) {
+      return Status::OK();
+    }
+    CHECK_EQ(shape.rank(), base.size());
+    CHECK_EQ(incr.size(), base.size());
+    CHECK_EQ(count.size(), base.size());
+    const int64 rank = LayoutUtil::MinorToMajor(shape).size();
+    // Allows handling R0 arrays, such that the visitor function will be called
+    // once with the proper empty indexes.
+    int64 n = -1;
+    std::vector<int64> indexes(base.begin(), base.end());
+    const int kNumThreads = tensorflow::port::MaxParallelism();
+    absl::optional<tensorflow::thread::ThreadPool> pool;
+    if (parallel) {
+      pool.emplace(tensorflow::Env::Default(), "foreach", kNumThreads);
+    }
+
+    tensorflow::mutex mu;
+    Status status;  // Guarded by mu
+
+    while (n < rank) {
+      if (pool != absl::nullopt) {
+        pool->Schedule([indexes, &visitor_function, &mu, &status] {
+          StatusOr<bool> result = visitor_function(indexes);
+          if (!result.ok()) {
+            tensorflow::mutex_lock lock(mu);
+            status = status.ok() ? result.status() : status;
+          }
+        });
+      } else {
+        TF_ASSIGN_OR_RETURN(bool should_continue, visitor_function(indexes));
+        if (!should_continue) {
+          break;
+        }
+      }
+      // Increments dimensions in minor to major order.
+      for (n = 0; n < rank; ++n) {
+        int64 dim = LayoutUtil::Minor(shape.layout(), n);
+        indexes[dim] += incr[dim];
+        if (indexes[dim] < base[dim] + count[dim]) {
+          break;
+        }
+        indexes[dim] = base[dim];
       }
     }
-    return OkStatus();
+
+    // Waits for the scheduled work to complete.
+    pool.reset();
+    return status;
   }
 
-  // Keeps track of the iteration state for the ForEach...Internal routines
-  struct ForEachState {
-    ForEachState(const Shape& s, absl::Span<const int64_t> b,
-                 absl::Span<const int64_t> c, absl::Span<const int64_t> i);
-    inline ~ForEachState() = default;
-
-    const Shape& shape;
-    // Pointers to arrays of the passed-in spans
-    const int64_t* const base;
-    const int64_t* const count;
-    const int64_t* const incr;
-
-    const int64_t* const minor_to_major;  // Base of s's minor_to_major array
-    const int64_t rank;
-
-    std::vector<int64_t> indexes;  // The mutable set of indices we go through
-    int64_t* indexes_ptr;          // Points into "indexes"
-    absl::Span<const int64_t> indexes_span;  // Pre-formed span of "indexes"
-
-    int64_t IncrementDim();
-    bool IsZeroElementArray() const;
-
-    // Returns the number of visited elements assuming that the iteration will
-    // not be interrupted.
-    int64_t CalculateNumSteps() const;
-  };
-
-  static Status ForEachIndexInternal(
-      const Shape& shape, absl::Span<const int64_t> base,
-      absl::Span<const int64_t> count, absl::Span<const int64_t> incr,
-      const ForEachVisitorFunction& visitor_function);
-
-  static void ForEachIndexInternalNoStatus(
-      const Shape& shape, absl::Span<const int64_t> base,
-      absl::Span<const int64_t> count, absl::Span<const int64_t> incr,
-      const ForEachVisitorFunctionNoStatus& visitor_function);
-
-  static Status ForEachIndexInternalParallel(
-      const Shape& shape, absl::Span<const int64_t> base,
-      absl::Span<const int64_t> count, absl::Span<const int64_t> incr,
-      const ForEachParallelVisitorFunction& visitor_function);
-
-  ShapeUtil(const ShapeUtil&) = delete;
-  ShapeUtil& operator=(const ShapeUtil&) = delete;
+  TF_DISALLOW_COPY_AND_ASSIGN(ShapeUtil);
 };
-
-inline ShapeUtil::ForEachState::ForEachState(const Shape& s,
-                                             absl::Span<const int64_t> b,
-                                             absl::Span<const int64_t> c,
-                                             absl::Span<const int64_t> i)
-    : shape(s),
-      base(b.data()),
-      count(c.data()),
-      incr(i.data()),
-      minor_to_major(shape.layout().minor_to_major().data()),
-      rank(LayoutUtil::MinorToMajor(shape).size()),
-      indexes(b.begin(), b.end()),
-      indexes_ptr((rank == 0) ? nullptr : &indexes[0]),
-      indexes_span(indexes) {
-  CHECK_EQ(shape.rank(), b.size());
-  CHECK_EQ(i.size(), b.size());
-  CHECK_EQ(c.size(), b.size());
-}
-
-inline int64_t ShapeUtil::ForEachState::IncrementDim() {
-  int64_t n;
-  for (n = 0; n < rank; ++n) {
-    int64_t dim = minor_to_major[n];
-    indexes_ptr[dim] += incr[dim];
-    if (indexes_ptr[dim] < base[dim] + count[dim]) {
-      break;
-    }
-    indexes_ptr[dim] = base[dim];
-  }
-  return n;
-}
-
-inline bool ShapeUtil::ForEachState::IsZeroElementArray() const {
-  return ShapeUtil::IsZeroElementArray(shape);
-}
 
 }  // namespace xla
 

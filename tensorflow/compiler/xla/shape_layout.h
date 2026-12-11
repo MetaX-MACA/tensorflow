@@ -18,11 +18,10 @@ limitations under the License.
 
 #include <string>
 
-#include "tensorflow/compiler/xla/printer.h"
 #include "tensorflow/compiler/xla/shape_util.h"
 #include "tensorflow/compiler/xla/types.h"
 #include "tensorflow/compiler/xla/xla_data.pb.h"
-#include "tensorflow/tsl/platform/status.h"
+#include "tensorflow/core/lib/core/status.h"
 
 namespace xla {
 
@@ -45,12 +44,9 @@ class ShapeLayout {
 
   // Returns true if the Layouts in this ShapeLayout match the layouts in the
   // given shape. Returns false otherwise. If the given shape is not compatible
-  // with the ShapeLayout's shape, then false is returned. If
-  // `ignore_fully_empty_tiling` is true, tiling info is ignored if one of the
-  // shapes has no tiling at all in all its subshapes.
+  // with the ShapeLayout's shape, then false is returned.
   bool MatchesLayoutInShape(const Shape& shape,
-                            bool minor_to_major_only = false,
-                            bool ignore_fully_empty_tiling = false) const;
+                            bool minor_to_major_only = false) const;
 
   // Copies the layout from the given shape into this ShapeLayout. 'other_shape'
   // must be compatible with the ShapeLayout's shape.
@@ -64,10 +60,6 @@ class ShapeLayout {
 
   // Returns the shape (with layouts).
   const Shape& shape() const { return shape_; }
-
-  // Clear dynamic dimensions of this module. Pretending the module creates
-  // static results. Useful in inspecting full outputs when testing.
-  void ClearDynamicShape() { shape_.clear_dynamic_dimensions(); }
 
   // Checks that a layout is set for the shape, and returns a reference to the
   // layout directly on the shape. Shape must not be a tuple.
@@ -86,10 +78,7 @@ class ShapeLayout {
   void ResetLayout(const Layout& layout, ShapeIndexView shape_index);
 
   // Returns a string representation of this object.
-  void Print(Printer* printer) const { shape_.Print(printer, true); }
-
-  // Returns a string representation of this object.
-  std::string ToString() const { return shape_.ToString(true); }
+  string ToString() const { return ShapeUtil::HumanStringWithLayout(shape_); }
 
   // Tests for equality of both shape and layout (ShapeUtil::Equal).
   bool operator==(const ShapeLayout& other) const;

@@ -14,8 +14,11 @@
 # ==============================================================================
 """Tests for ragged_range op."""
 
-import math
+from __future__ import absolute_import
+from __future__ import division
+from __future__ import print_function
 
+import math
 from absl.testing import parameterized
 
 from tensorflow.python.framework import constant_op
@@ -183,7 +186,7 @@ class RaggedSegmentOpsTest(test_util.TensorFlowTestCase,
   def testShapeMismatchError1(self):
     dt = constant_op.constant([1, 2, 3, 4, 5, 6])
     segment_ids = ragged_factory_ops.constant([[1, 2], []])
-    self.assertRaisesRegex(
+    self.assertRaisesRegexp(
         ValueError, 'segment_ids.shape must be a prefix of data.shape, '
         'but segment_ids is ragged and data is not.',
         ragged_math_ops.segment_sum, dt, segment_ids, 3)
@@ -198,7 +201,7 @@ class RaggedSegmentOpsTest(test_util.TensorFlowTestCase,
     segment_ids = ragged_factory_ops.constant([[1, 2], [1], [1, 1, 2], [2]])
 
     # Error is raised at graph-building time if we can detect it then.
-    self.assertRaisesRegex(
+    self.assertRaisesRegexp(
         errors.InvalidArgumentError,
         'segment_ids.shape must be a prefix of data.shape.*',
         ragged_math_ops.segment_sum, rt, segment_ids, 3)
@@ -207,7 +210,7 @@ class RaggedSegmentOpsTest(test_util.TensorFlowTestCase,
     segment_ids2 = ragged_tensor.RaggedTensor.from_row_splits(
         array_ops.placeholder_with_default(segment_ids.values, None),
         array_ops.placeholder_with_default(segment_ids.row_splits, None))
-    with self.assertRaisesRegex(
+    with self.assertRaisesRegexp(
         errors.InvalidArgumentError,
         'segment_ids.shape must be a prefix of data.shape.*'):
       self.evaluate(ragged_math_ops.segment_sum(rt, segment_ids2, 3))

@@ -58,19 +58,19 @@ const uint64 kIdTiers[] = {
     0x7fffffffffffULL,  // 47-bit (5 bytes on disk)
                         // remaining bits for future use
 };
-const int kMaxIdTier = sizeof(kIdTiers) / sizeof(uint64) - 1;
+const int kMaxIdTier = sizeof(kIdTiers) / sizeof(uint64);
 const int kIdCollisionDelayMicros = 10;
 const int kMaxIdCollisions = 21;  // sum(2**i*10µs for i in range(21))~=21s
-const int64_t kAbsent = 0LL;
+const int64 kAbsent = 0LL;
 
 const char* kScalarPluginName = "scalars";
 const char* kImagePluginName = "images";
 const char* kAudioPluginName = "audio";
 const char* kHistogramPluginName = "histograms";
 
-const int64_t kReserveMinBytes = 32;
+const int64 kReserveMinBytes = 32;
 const double kReserveMultiplier = 1.5;
-const int64_t kPreallocateRows = 1000;
+const int64 kPreallocateRows = 1000;
 
 // Flush is a misnomer because what we're actually doing is having lots
 // of commits inside any SqliteTransaction that writes potentially
@@ -109,7 +109,7 @@ Status CheckSupportedType(const Tensor& t) {
       return errors::Unimplemented(DataTypeString(t.dtype()),
                                    " tensors unsupported on platform");
   }
-  return OkStatus();
+  return Status::OK();
 #undef CASE
 }
 
@@ -136,7 +136,7 @@ void PatchPluginName(SummaryMetadata* metadata, const char* name) {
   }
 }
 
-Status SetDescription(Sqlite* db, int64_t id, const StringPiece& markdown) {
+Status SetDescription(Sqlite* db, int64 id, const StringPiece& markdown) {
   const char* sql = R"sql(
     INSERT OR REPLACE INTO Descriptions (id, description) VALUES (?, ?)
   )sql";
@@ -165,13 +165,13 @@ class IdAllocator {
     DCHECK(db_ != nullptr);
   }
 
-  Status CreateNewId(int64_t* id) TF_LOCKS_EXCLUDED(mu_) {
+  Status CreateNewId(int64* id) LOCKS_EXCLUDED(mu_) {
     mutex_lock lock(mu_);
     Status s;
     SqliteStatement stmt;
     TF_RETURN_IF_ERROR(db_->Prepare("INSERT INTO Ids (id) VALUES (?)", &stmt));
     for (int i = 0; i < kMaxIdCollisions; ++i) {
-      int64_t tid = MakeRandomId();
+      int64 tid = MakeRandomId();
       stmt.BindInt(1, tid);
       s = stmt.StepAndReset();
       if (s.ok()) {
@@ -199,8 +199,8 @@ class IdAllocator {
   }
 
  private:
-  int64_t MakeRandomId() TF_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
-    int64_t id = static_cast<int64_t>(random::New64() & kIdTiers[tier_]);
+  int64 MakeRandomId() EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+    int64 id = static_cast<int64>(random::New64() & kIdTiers[tier_]);
     if (id == kAbsent) ++id;
     return id;
   }
@@ -208,7 +208,7 @@ class IdAllocator {
   mutex mu_;
   Env* const env_;
   Sqlite* const db_;
-  int tier_ TF_GUARDED_BY(mu_) = 0;
+  int tier_ GUARDED_BY(mu_) = 0;
 
   TF_DISALLOW_COPY_AND_ASSIGN(IdAllocator);
 };
@@ -216,8 +216,7 @@ class IdAllocator {
 class GraphWriter {
  public:
   static Status Save(Sqlite* db, SqliteTransaction* txn, IdAllocator* ids,
-                     GraphDef* graph, uint64 now, int64_t run_id,
-                     int64_t* graph_id)
+                     GraphDef* graph, uint64 now, int64 run_id, int64* graph_id)
       SQLITE_EXCLUSIVE_TRANSACTIONS_REQUIRED(*db) {
     TF_RETURN_IF_ERROR(ids->CreateNewId(graph_id));
     GraphWriter saver{db, txn, graph, now, *graph_id};
@@ -225,12 +224,12 @@ class GraphWriter {
     TF_RETURN_WITH_CONTEXT_IF_ERROR(saver.SaveNodeInputs(), "SaveNodeInputs");
     TF_RETURN_WITH_CONTEXT_IF_ERROR(saver.SaveNodes(), "SaveNodes");
     TF_RETURN_WITH_CONTEXT_IF_ERROR(saver.SaveGraph(run_id), "SaveGraph");
-    return OkStatus();
+    return Status::OK();
   }
 
  private:
   GraphWriter(Sqlite* db, SqliteTransaction* txn, GraphDef* graph, uint64 now,
-              int64_t graph_id)
+              int64 graph_id)
       : db_(db), txn_(txn), graph_(graph), now_(now), graph_id_(graph_id) {}
 
   void MapNameToNodeId() {
@@ -262,9 +261,9 @@ class GraphWriter {
       const NodeDef& node = graph_->node(node_id);
       for (int idx = 0; idx < node.input_size(); ++idx) {
         StringPiece name = node.input(idx);
-        int64_t input_node_id;
-        int64_t input_node_idx = 0;
-        int64_t is_control = 0;
+        int64 input_node_id;
+        int64 input_node_idx = 0;
+        int64 is_control = 0;
         size_t i = name.rfind(':');
         if (i != StringPiece::npos) {
           if (!strings::safe_strto64(name.substr(i + 1, name.size() - i - 1),
@@ -294,7 +293,7 @@ class GraphWriter {
         TF_RETURN_IF_ERROR(MaybeFlush());
       }
     }
-    return OkStatus();
+    return Status::OK();
   }
 
   Status SaveNodes() {
@@ -329,10 +328,10 @@ class GraphWriter {
       TF_RETURN_WITH_CONTEXT_IF_ERROR(insert.StepAndReset(), node->name());
       TF_RETURN_IF_ERROR(MaybeFlush());
     }
-    return OkStatus();
+    return Status::OK();
   }
 
-  Status SaveGraph(int64_t run_id) {
+  Status SaveGraph(int64 run_id) {
     const char* sql = R"sql(
       INSERT OR REPLACE INTO Graphs (
         run_id,
@@ -360,7 +359,7 @@ class GraphWriter {
                                       unflushed_bytes_, " bytes");
       unflushed_bytes_ = 0;
     }
-    return OkStatus();
+    return Status::OK();
   }
 
   Sqlite* const db_;
@@ -368,9 +367,9 @@ class GraphWriter {
   uint64 unflushed_bytes_ = 0;
   GraphDef* const graph_;
   const uint64 now_;
-  const int64_t graph_id_;
+  const int64 graph_id_;
   std::vector<string> name_copies_;
-  std::unordered_map<StringPiece, int64_t, StringPieceHasher> name_to_node_id_;
+  std::unordered_map<StringPiece, int64, StringPieceHasher> name_to_node_id_;
 
   TF_DISALLOW_COPY_AND_ASSIGN(GraphWriter);
 };
@@ -397,21 +396,21 @@ class RunMetadata {
   const string& run_name() { return run_name_; }
   const string& user_name() { return user_name_; }
 
-  int64_t run_id() TF_LOCKS_EXCLUDED(mu_) {
+  int64 run_id() LOCKS_EXCLUDED(mu_) {
     mutex_lock lock(mu_);
     return run_id_;
   }
 
   Status SetGraph(Sqlite* db, uint64 now, double computed_time,
                   std::unique_ptr<GraphDef> g) SQLITE_TRANSACTIONS_EXCLUDED(*db)
-      TF_LOCKS_EXCLUDED(mu_) {
-    int64_t run_id;
+      LOCKS_EXCLUDED(mu_) {
+    int64 run_id;
     {
       mutex_lock lock(mu_);
       TF_RETURN_IF_ERROR(InitializeRun(db, now, computed_time));
       run_id = run_id_;
     }
-    int64_t graph_id;
+    int64 graph_id;
     SqliteTransaction txn(*db);  // only to increase performance
     TF_RETURN_IF_ERROR(
         GraphWriter::Save(db, &txn, ids_, g.get(), now, run_id, &graph_id));
@@ -419,14 +418,14 @@ class RunMetadata {
   }
 
   Status GetTagId(Sqlite* db, uint64 now, double computed_time,
-                  const string& tag_name, int64_t* tag_id,
-                  const SummaryMetadata& metadata) TF_LOCKS_EXCLUDED(mu_) {
+                  const string& tag_name, int64* tag_id,
+                  const SummaryMetadata& metadata) LOCKS_EXCLUDED(mu_) {
     mutex_lock lock(mu_);
     TF_RETURN_IF_ERROR(InitializeRun(db, now, computed_time));
     auto e = tag_ids_.find(tag_name);
     if (e != tag_ids_.end()) {
       *tag_id = e->second;
-      return OkStatus();
+      return Status::OK();
     }
     TF_RETURN_IF_ERROR(ids_->CreateNewId(tag_id));
     tag_ids_[tag_name] = *tag_id;
@@ -464,9 +463,8 @@ class RunMetadata {
   }
 
  private:
-  Status InitializeUser(Sqlite* db, uint64 now)
-      TF_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
-    if (user_id_ != kAbsent || user_name_.empty()) return OkStatus();
+  Status InitializeUser(Sqlite* db, uint64 now) EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+    if (user_id_ != kAbsent || user_name_.empty()) return Status::OK();
     const char* get_sql = R"sql(
       SELECT user_id FROM Users WHERE user_name = ?
     )sql";
@@ -477,7 +475,7 @@ class RunMetadata {
     TF_RETURN_IF_ERROR(get.Step(&is_done));
     if (!is_done) {
       user_id_ = get.ColumnInt(0);
-      return OkStatus();
+      return Status::OK();
     }
     TF_RETURN_IF_ERROR(ids_->CreateNewId(&user_id_));
     const char* insert_sql = R"sql(
@@ -493,12 +491,12 @@ class RunMetadata {
     insert.BindText(2, user_name_);
     insert.BindDouble(3, DoubleTime(now));
     TF_RETURN_IF_ERROR(insert.StepAndReset());
-    return OkStatus();
+    return Status::OK();
   }
 
   Status InitializeExperiment(Sqlite* db, uint64 now, double computed_time)
-      TF_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
-    if (experiment_name_.empty()) return OkStatus();
+      EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+    if (experiment_name_.empty()) return Status::OK();
     if (experiment_id_ == kAbsent) {
       TF_RETURN_IF_ERROR(InitializeUser(db, now));
       const char* get_sql = R"sql(
@@ -560,12 +558,12 @@ class RunMetadata {
       update.BindInt(2, experiment_id_);
       TF_RETURN_IF_ERROR(update.StepAndReset());
     }
-    return OkStatus();
+    return Status::OK();
   }
 
   Status InitializeRun(Sqlite* db, uint64 now, double computed_time)
-      TF_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
-    if (run_name_.empty()) return OkStatus();
+      EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+    if (run_name_.empty()) return Status::OK();
     TF_RETURN_IF_ERROR(InitializeExperiment(db, now, computed_time));
     if (run_id_ == kAbsent) {
       TF_RETURN_IF_ERROR(ids_->CreateNewId(&run_id_));
@@ -604,7 +602,7 @@ class RunMetadata {
       update.BindInt(2, run_id_);
       TF_RETURN_IF_ERROR(update.StepAndReset());
     }
-    return OkStatus();
+    return Status::OK();
   }
 
   mutex mu_;
@@ -612,12 +610,12 @@ class RunMetadata {
   const string experiment_name_;
   const string run_name_;
   const string user_name_;
-  int64_t experiment_id_ TF_GUARDED_BY(mu_) = kAbsent;
-  int64_t run_id_ TF_GUARDED_BY(mu_) = kAbsent;
-  int64_t user_id_ TF_GUARDED_BY(mu_) = kAbsent;
-  double experiment_started_time_ TF_GUARDED_BY(mu_) = 0.0;
-  double run_started_time_ TF_GUARDED_BY(mu_) = 0.0;
-  std::unordered_map<string, int64_t> tag_ids_ TF_GUARDED_BY(mu_);
+  int64 experiment_id_ GUARDED_BY(mu_) = kAbsent;
+  int64 run_id_ GUARDED_BY(mu_) = kAbsent;
+  int64 user_id_ GUARDED_BY(mu_) = kAbsent;
+  double experiment_started_time_ GUARDED_BY(mu_) = 0.0;
+  double run_started_time_ GUARDED_BY(mu_) = 0.0;
+  std::unordered_map<string, int64> tag_ids_ GUARDED_BY(mu_);
 
   TF_DISALLOW_COPY_AND_ASSIGN(RunMetadata);
 };
@@ -627,14 +625,13 @@ class RunMetadata {
 /// This class is thread safe.
 class SeriesWriter {
  public:
-  SeriesWriter(int64_t series, RunMetadata* meta)
-      : series_{series}, meta_{meta} {
+  SeriesWriter(int64 series, RunMetadata* meta) : series_{series}, meta_{meta} {
     DCHECK(series_ > 0);
   }
 
-  Status Append(Sqlite* db, int64_t step, uint64 now, double computed_time,
+  Status Append(Sqlite* db, int64 step, uint64 now, double computed_time,
                 const Tensor& t) SQLITE_TRANSACTIONS_EXCLUDED(*db)
-      TF_LOCKS_EXCLUDED(mu_) {
+      LOCKS_EXCLUDED(mu_) {
     mutex_lock lock(mu_);
     if (rowids_.empty()) {
       Status s = Reserve(db, t);
@@ -643,7 +640,7 @@ class SeriesWriter {
         return s;
       }
     }
-    int64_t rowid = rowids_.front();
+    int64 rowid = rowids_.front();
     Status s = Write(db, rowid, step, computed_time, t);
     if (s.ok()) {
       ++count_;
@@ -653,7 +650,7 @@ class SeriesWriter {
   }
 
   Status Finish(Sqlite* db) SQLITE_TRANSACTIONS_EXCLUDED(*db)
-      TF_LOCKS_EXCLUDED(mu_) {
+      LOCKS_EXCLUDED(mu_) {
     mutex_lock lock(mu_);
     // Delete unused pre-allocated Tensors.
     if (!rowids_.empty()) {
@@ -671,11 +668,11 @@ class SeriesWriter {
       TF_RETURN_IF_ERROR(txn.Commit());
       rowids_.clear();
     }
-    return OkStatus();
+    return Status::OK();
   }
 
  private:
-  Status Write(Sqlite* db, int64_t rowid, int64_t step, double computed_time,
+  Status Write(Sqlite* db, int64 rowid, int64 step, double computed_time,
                const Tensor& t) SQLITE_TRANSACTIONS_EXCLUDED(*db) {
     if (t.dtype() == DT_STRING) {
       if (t.dims() == 0) {
@@ -692,8 +689,8 @@ class SeriesWriter {
     }
   }
 
-  Status Update(Sqlite* db, int64_t step, double computed_time, const Tensor& t,
-                const StringPiece& data, int64_t rowid) {
+  Status Update(Sqlite* db, int64 step, double computed_time, const Tensor& t,
+                const StringPiece& data, int64 rowid) {
     const char* sql = R"sql(
       UPDATE OR REPLACE
         Tensors
@@ -715,10 +712,10 @@ class SeriesWriter {
     stmt.BindBlobUnsafe(5, data);
     stmt.BindInt(6, rowid);
     TF_RETURN_IF_ERROR(stmt.StepAndReset());
-    return OkStatus();
+    return Status::OK();
   }
 
-  Status UpdateNdString(Sqlite* db, const Tensor& t, int64_t tensor_rowid)
+  Status UpdateNdString(Sqlite* db, const Tensor& t, int64 tensor_rowid)
       SQLITE_EXCLUSIVE_TRANSACTIONS_REQUIRED(*db) {
     DCHECK_EQ(t.dtype(), DT_STRING);
     DCHECK_GT(t.dims(), 0);
@@ -739,17 +736,17 @@ class SeriesWriter {
     SqliteStatement inserter;
     TF_RETURN_IF_ERROR(db->Prepare(inserter_sql, &inserter));
     auto flat = t.flat<tstring>();
-    for (int64_t i = 0; i < flat.size(); ++i) {
+    for (int64 i = 0; i < flat.size(); ++i) {
       inserter.BindInt(1, tensor_rowid);
       inserter.BindInt(2, i);
       inserter.BindBlobUnsafe(3, flat(i));
       TF_RETURN_WITH_CONTEXT_IF_ERROR(inserter.StepAndReset(), "i=", i);
     }
-    return OkStatus();
+    return Status::OK();
   }
 
   Status Reserve(Sqlite* db, const Tensor& t) SQLITE_TRANSACTIONS_EXCLUDED(*db)
-      TF_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+      EXCLUSIVE_LOCKS_REQUIRED(mu_) {
     SqliteTransaction txn(*db);  // only for performance
     unflushed_bytes_ = 0;
     if (t.dtype() == DT_STRING) {
@@ -766,17 +763,17 @@ class SeriesWriter {
 
   Status ReserveData(Sqlite* db, SqliteTransaction* txn, size_t size)
       SQLITE_EXCLUSIVE_TRANSACTIONS_REQUIRED(*db)
-          TF_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
-    int64_t space =
-        static_cast<int64_t>(static_cast<double>(size) * kReserveMultiplier);
+          EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+    int64 space =
+        static_cast<int64>(static_cast<double>(size) * kReserveMultiplier);
     if (space < kReserveMinBytes) space = kReserveMinBytes;
     return ReserveTensors(db, txn, space);
   }
 
   Status ReserveTensors(Sqlite* db, SqliteTransaction* txn,
-                        int64_t reserved_bytes)
+                        int64 reserved_bytes)
       SQLITE_EXCLUSIVE_TRANSACTIONS_REQUIRED(*db)
-          TF_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+          EXCLUSIVE_LOCKS_REQUIRED(mu_) {
     const char* sql = R"sql(
       INSERT INTO Tensors (
         series,
@@ -788,7 +785,7 @@ class SeriesWriter {
     // TODO(jart): Maybe preallocate index pages by setting step. This
     //             is tricky because UPDATE OR REPLACE can have a side
     //             effect of deleting preallocated rows.
-    for (int64_t i = 0; i < kPreallocateRows; ++i) {
+    for (int64 i = 0; i < kPreallocateRows; ++i) {
       insert.BindInt(1, series_);
       insert.BindInt(2, reserved_bytes);
       TF_RETURN_WITH_CONTEXT_IF_ERROR(insert.StepAndReset(), "i=", i);
@@ -796,26 +793,26 @@ class SeriesWriter {
       unflushed_bytes_ += reserved_bytes;
       TF_RETURN_IF_ERROR(MaybeFlush(db, txn));
     }
-    return OkStatus();
+    return Status::OK();
   }
 
   Status MaybeFlush(Sqlite* db, SqliteTransaction* txn)
       SQLITE_EXCLUSIVE_TRANSACTIONS_REQUIRED(*db)
-          TF_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+          EXCLUSIVE_LOCKS_REQUIRED(mu_) {
     if (unflushed_bytes_ >= kFlushBytes) {
       TF_RETURN_WITH_CONTEXT_IF_ERROR(txn->Commit(), "flushing ",
                                       unflushed_bytes_, " bytes");
       unflushed_bytes_ = 0;
     }
-    return OkStatus();
+    return Status::OK();
   }
 
   mutex mu_;
-  const int64_t series_;
+  const int64 series_;
   RunMetadata* const meta_;
-  uint64 count_ TF_GUARDED_BY(mu_) = 0;
-  std::deque<int64_t> rowids_ TF_GUARDED_BY(mu_);
-  uint64 unflushed_bytes_ TF_GUARDED_BY(mu_) = 0;
+  uint64 count_ GUARDED_BY(mu_) = 0;
+  std::deque<int64> rowids_ GUARDED_BY(mu_);
+  uint64 unflushed_bytes_ GUARDED_BY(mu_) = 0;
 
   TF_DISALLOW_COPY_AND_ASSIGN(SeriesWriter);
 };
@@ -831,28 +828,28 @@ class RunWriter {
  public:
   explicit RunWriter(RunMetadata* meta) : meta_{meta} {}
 
-  Status Append(Sqlite* db, int64_t tag_id, int64_t step, uint64 now,
+  Status Append(Sqlite* db, int64 tag_id, int64 step, uint64 now,
                 double computed_time, const Tensor& t)
-      SQLITE_TRANSACTIONS_EXCLUDED(*db) TF_LOCKS_EXCLUDED(mu_) {
+      SQLITE_TRANSACTIONS_EXCLUDED(*db) LOCKS_EXCLUDED(mu_) {
     SeriesWriter* writer = GetSeriesWriter(tag_id);
     return writer->Append(db, step, now, computed_time, t);
   }
 
   Status Finish(Sqlite* db) SQLITE_TRANSACTIONS_EXCLUDED(*db)
-      TF_LOCKS_EXCLUDED(mu_) {
+      LOCKS_EXCLUDED(mu_) {
     mutex_lock lock(mu_);
-    if (series_writers_.empty()) return OkStatus();
+    if (series_writers_.empty()) return Status::OK();
     for (auto i = series_writers_.begin(); i != series_writers_.end(); ++i) {
       if (!i->second) continue;
       TF_RETURN_WITH_CONTEXT_IF_ERROR(i->second->Finish(db),
                                       "finish tag_id=", i->first);
       i->second.reset();
     }
-    return OkStatus();
+    return Status::OK();
   }
 
  private:
-  SeriesWriter* GetSeriesWriter(int64_t tag_id) TF_LOCKS_EXCLUDED(mu_) {
+  SeriesWriter* GetSeriesWriter(int64 tag_id) LOCKS_EXCLUDED(mu_) {
     mutex_lock sl(mu_);
     auto spot = series_writers_.find(tag_id);
     if (spot == series_writers_.end()) {
@@ -866,8 +863,8 @@ class RunWriter {
 
   mutex mu_;
   RunMetadata* const meta_;
-  std::unordered_map<int64_t, std::unique_ptr<SeriesWriter>> series_writers_
-      TF_GUARDED_BY(mu_);
+  std::unordered_map<int64, std::unique_ptr<SeriesWriter>> series_writers_
+      GUARDED_BY(mu_);
 
   TF_DISALLOW_COPY_AND_ASSIGN(RunWriter);
 };
@@ -896,7 +893,7 @@ class SummaryDbWriter : public SummaryWriterInterface {
       // TODO(jart): Retry on transient errors here.
       LOG(ERROR) << s.ToString();
     }
-    int64_t run_id = meta_.run_id();
+    int64 run_id = meta_.run_id();
     if (run_id == kAbsent) return;
     const char* sql = R"sql(
       UPDATE Runs SET finished_time = ? WHERE run_id = ?
@@ -914,9 +911,9 @@ class SummaryDbWriter : public SummaryWriterInterface {
     }
   }
 
-  Status Flush() override { return OkStatus(); }
+  Status Flush() override { return Status::OK(); }
 
-  Status WriteTensor(int64_t global_step, Tensor t, const string& tag,
+  Status WriteTensor(int64 global_step, Tensor t, const string& tag,
                      const string& serialized_metadata) override {
     TF_RETURN_IF_ERROR(CheckSupportedType(t));
     SummaryMetadata metadata;
@@ -926,15 +923,14 @@ class SummaryDbWriter : public SummaryWriterInterface {
     return Write(global_step, t, tag, metadata);
   }
 
-  Status WriteScalar(int64_t global_step, Tensor t,
-                     const string& tag) override {
+  Status WriteScalar(int64 global_step, Tensor t, const string& tag) override {
     TF_RETURN_IF_ERROR(CheckSupportedType(t));
     SummaryMetadata metadata;
     PatchPluginName(&metadata, kScalarPluginName);
     return Write(global_step, AsScalar(t), tag, metadata);
   }
 
-  Status WriteGraph(int64_t global_step, std::unique_ptr<GraphDef> g) override {
+  Status WriteGraph(int64 global_step, std::unique_ptr<GraphDef> g) override {
     uint64 now = env_->NowMicros();
     return meta_.SetGraph(db_, now, DoubleTime(now), std::move(g));
   }
@@ -943,7 +939,7 @@ class SummaryDbWriter : public SummaryWriterInterface {
     return MigrateEvent(std::move(e));
   }
 
-  Status WriteHistogram(int64_t global_step, Tensor t,
+  Status WriteHistogram(int64 global_step, Tensor t,
                         const string& tag) override {
     uint64 now = env_->NowMicros();
     std::unique_ptr<Event> e{new Event};
@@ -954,7 +950,7 @@ class SummaryDbWriter : public SummaryWriterInterface {
     return MigrateEvent(std::move(e));
   }
 
-  Status WriteImage(int64_t global_step, Tensor t, const string& tag,
+  Status WriteImage(int64 global_step, Tensor t, const string& tag,
                     int max_images, Tensor bad_color) override {
     uint64 now = env_->NowMicros();
     std::unique_ptr<Event> e{new Event};
@@ -965,7 +961,7 @@ class SummaryDbWriter : public SummaryWriterInterface {
     return MigrateEvent(std::move(e));
   }
 
-  Status WriteAudio(int64_t global_step, Tensor t, const string& tag,
+  Status WriteAudio(int64 global_step, Tensor t, const string& tag,
                     int max_outputs, float sample_rate) override {
     uint64 now = env_->NowMicros();
     std::unique_ptr<Event> e{new Event};
@@ -979,18 +975,18 @@ class SummaryDbWriter : public SummaryWriterInterface {
   string DebugString() const override { return "SummaryDbWriter"; }
 
  private:
-  Status Write(int64_t step, const Tensor& t, const string& tag,
+  Status Write(int64 step, const Tensor& t, const string& tag,
                const SummaryMetadata& metadata) {
     uint64 now = env_->NowMicros();
     double computed_time = DoubleTime(now);
-    int64_t tag_id;
+    int64 tag_id;
     TF_RETURN_IF_ERROR(
         meta_.GetTagId(db_, now, computed_time, tag, &tag_id, metadata));
     TF_RETURN_WITH_CONTEXT_IF_ERROR(
         run_.Append(db_, tag_id, step, now, computed_time, t),
         meta_.user_name(), "/", meta_.experiment_name(), "/", meta_.run_name(),
         "/", tag, "@", step);
-    return OkStatus();
+    return Status::OK();
   }
 
   Status MigrateEvent(std::unique_ptr<Event> e) {
@@ -1017,7 +1013,7 @@ class SummaryDbWriter : public SummaryWriterInterface {
         // TODO(@jart): Handle other stuff.
         break;
     }
-    return OkStatus();
+    return Status::OK();
   }
 
   Status MigrateGraph(const Event* e, const string& graph_def) {
@@ -1049,14 +1045,14 @@ class SummaryDbWriter : public SummaryWriterInterface {
       default:
         break;
     }
-    return OkStatus();
+    return Status::OK();
   }
 
   Status MigrateTensor(const Event* e, Summary::Value* s, uint64 now) {
     Tensor t;
     if (!t.FromProto(s->tensor())) return errors::InvalidArgument("bad proto");
     TF_RETURN_IF_ERROR(CheckSupportedType(t));
-    int64_t tag_id;
+    int64 tag_id;
     TF_RETURN_IF_ERROR(meta_.GetTagId(db_, now, e->wall_time(), s->tag(),
                                       &tag_id, s->metadata()));
     return run_.Append(db_, tag_id, e->step(), now, e->wall_time(), t);
@@ -1068,7 +1064,7 @@ class SummaryDbWriter : public SummaryWriterInterface {
     // See tensorboard/plugins/scalar/summary.py and data_compat.py
     Tensor t{DT_FLOAT, {}};
     t.scalar<float>()() = s->simple_value();
-    int64_t tag_id;
+    int64 tag_id;
     PatchPluginName(s->mutable_metadata(), kScalarPluginName);
     TF_RETURN_IF_ERROR(meta_.GetTagId(db_, now, e->wall_time(), s->tag(),
                                       &tag_id, s->metadata()));
@@ -1099,7 +1095,7 @@ class SummaryDbWriter : public SummaryWriterInterface {
       data(j++) = histo.bucket_limit(i);
       data(j++) = histo.bucket(i);
     }
-    int64_t tag_id;
+    int64 tag_id;
     PatchPluginName(s->mutable_metadata(), kHistogramPluginName);
     TF_RETURN_IF_ERROR(meta_.GetTagId(db_, now, e->wall_time(), s->tag(),
                                       &tag_id, s->metadata()));
@@ -1113,7 +1109,7 @@ class SummaryDbWriter : public SummaryWriterInterface {
     t.flat<tstring>()(0) = strings::StrCat(img->width());
     t.flat<tstring>()(1) = strings::StrCat(img->height());
     t.flat<tstring>()(2) = std::move(*img->mutable_encoded_image_string());
-    int64_t tag_id;
+    int64 tag_id;
     PatchPluginName(s->mutable_metadata(), kImagePluginName);
     TF_RETURN_IF_ERROR(meta_.GetTagId(db_, now, e->wall_time(), s->tag(),
                                       &tag_id, s->metadata()));
@@ -1126,7 +1122,7 @@ class SummaryDbWriter : public SummaryWriterInterface {
     auto wav = s->mutable_audio();
     t.flat<tstring>()(0) = std::move(*wav->mutable_encoded_audio_string());
     t.flat<tstring>()(1) = "";
-    int64_t tag_id;
+    int64 tag_id;
     PatchPluginName(s->mutable_metadata(), kAudioPluginName);
     TF_RETURN_IF_ERROR(meta_.GetTagId(db_, now, e->wall_time(), s->tag(),
                                       &tag_id, s->metadata()));
@@ -1146,7 +1142,7 @@ Status CreateSummaryDbWriter(Sqlite* db, const string& experiment_name,
                              const string& run_name, const string& user_name,
                              Env* env, SummaryWriterInterface** result) {
   *result = new SummaryDbWriter(env, db, experiment_name, run_name, user_name);
-  return OkStatus();
+  return Status::OK();
 }
 
 }  // namespace tensorflow

@@ -30,19 +30,13 @@ limitations under the License.
 
 namespace tensorflow {
 
-namespace attr_value_util_internal {
-// Return the size of the tensor represented by this TensorProto. If shape is
-// not fully defined return -1.
-int64_t TensorByteSize(const TensorProto& t);
-}  // namespace attr_value_util_internal
-
 // Forward declare protos so their symbols can be removed from .so exports
 class AttrValue;
 class NameAttrList;
 
 // A human-readable rendering of attr_value, that is more concise than a
 // text-format proto.
-std::string SummarizeAttrValue(const AttrValue& attr_value);
+string SummarizeAttrValue(const AttrValue& attr_value);
 
 // Generates an error if attr_value doesn't have the indicated attr type.
 Status AttrValueHasType(const AttrValue& attr_value, StringPiece type);
@@ -57,12 +51,11 @@ Status AttrValueHasType(const AttrValue& attr_value, StringPiece type);
 bool ParseAttrValue(StringPiece type, StringPiece text, AttrValue* out);
 
 // Sets *out based on the type of value.
-void SetAttrValue(const std::string& value, AttrValue* out);
-void SetAttrValue(const tstring& value, AttrValue* out);
+void SetAttrValue(const string& value, AttrValue* out);
 void SetAttrValue(const char* value, AttrValue* out);
 void SetAttrValue(StringPiece value, AttrValue* out);
-void SetAttrValue(int64_t value, AttrValue* out);
-void SetAttrValue(int32_t value, AttrValue* out);
+void SetAttrValue(int64 value, AttrValue* out);
+void SetAttrValue(int32 value, AttrValue* out);
 void SetAttrValue(float value, AttrValue* out);
 void SetAttrValue(double value, AttrValue* out);
 void SetAttrValue(bool value, AttrValue* out);
@@ -75,10 +68,9 @@ void SetAttrValue(const TensorProto& value, AttrValue* out);
 void SetAttrValue(const NameAttrList& value, AttrValue* out);
 
 void SetAttrValue(gtl::ArraySlice<string> value, AttrValue* out);
-void SetAttrValue(gtl::ArraySlice<tstring> value, AttrValue* out);
 void SetAttrValue(gtl::ArraySlice<const char*> value, AttrValue* out);
 void SetAttrValue(gtl::ArraySlice<StringPiece> value, AttrValue* out);
-void SetAttrValue(gtl::ArraySlice<int64_t> value, AttrValue* out);
+void SetAttrValue(gtl::ArraySlice<int64> value, AttrValue* out);
 void SetAttrValue(gtl::ArraySlice<int32> value, AttrValue* out);
 void SetAttrValue(gtl::ArraySlice<float> value, AttrValue* out);
 void SetAttrValue(gtl::ArraySlice<double> value, AttrValue* out);
@@ -96,6 +88,9 @@ void SetAttrValue(gtl::ArraySlice<NameAttrList> value, AttrValue* out);
 void SetAttrValue(const AttrValue& value, AttrValue* out);
 
 void MoveAttrValue(std::vector<string>&& value, AttrValue* out);
+
+// Returns true if a and b have the same value.
+bool AreAttrValuesEqual(const AttrValue& a, const AttrValue& b);
 
 // Returns a hash of `a` that is consistent with AreAttrValuesEqual. In other
 // words, if two AttrValues compare equal according to AreAttrValuesEqual,
@@ -116,11 +111,7 @@ uint64 AttrValueHash(const AttrValue& a);
 // Small (less than 32mb) tensors with different TensorProto representations
 // hashed/compared by their tensor content.
 uint64 FastAttrValueHash(const AttrValue& a);
-// Returns true if a and b have the same value. If false negatives are allowed,
-// then compares proto representation to avoid construction of large (> 32mb)
-// tensors.
-bool AreAttrValuesEqual(const AttrValue& a, const AttrValue& b,
-                        bool allow_false_negatives = false);
+bool FastAreAttrValuesEqual(const AttrValue& a, const AttrValue& b);
 
 // Returns true if "val" has a placeholder.
 bool HasPlaceHolder(const AttrValue& val);

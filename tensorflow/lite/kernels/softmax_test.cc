@@ -14,18 +14,17 @@ limitations under the License.
 ==============================================================================*/
 // Unit test for TFLite SOFTMAX op.
 
-#include "tensorflow/lite/kernels/internal/reference/softmax.h"
-
-#include <initializer_list>
+#include <iomanip>
 #include <memory>
 #include <vector>
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
-#include "flatbuffers/flatbuffers.h"  // from @flatbuffers
+#include "tensorflow/lite/interpreter.h"
 #include "tensorflow/lite/kernels/internal/reference/reference_ops.h"
-#include "tensorflow/lite/kernels/internal/types.h"
+#include "tensorflow/lite/kernels/register.h"
 #include "tensorflow/lite/kernels/test_util.h"
-#include "tensorflow/lite/schema/schema_generated.h"
+#include "tensorflow/lite/model.h"
 
 namespace tflite {
 namespace {
@@ -67,7 +66,7 @@ TEST(SoftmaxOpTest, SimpleTest) {
       -1.0, -2.0, -3.0, -4.0, -5.0,  // b = 0
   });
 
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
 
   EXPECT_THAT(
       m.GetOutput(),
@@ -90,7 +89,7 @@ TEST(SoftmaxOpTest, CompareWithTFminiBetaEq1) {
 
   m.SetInput(0, input_buffer, input_buffer + input_size * batch_size);
 
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
 
   std::unique_ptr<float[]> output_buffer(new float[input_size * batch_size]);
   auto input_shape = RuntimeShape({batch_size, 1, 1, input_size});
@@ -119,7 +118,7 @@ TEST(SoftmaxOpTest, CompareWithTFminiBetaNotEq1) {
 
   m.SetInput(0, input_buffer, input_buffer + input_size * batch_size);
 
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
 
   std::unique_ptr<float[]> output_buffer(new float[input_size * batch_size]);
   auto input_shape = RuntimeShape({batch_size, 1, 1, input_size});

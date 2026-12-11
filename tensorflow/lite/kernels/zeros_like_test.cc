@@ -12,16 +12,11 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
-#include <stdint.h>
-
-#include <vector>
-
-#include <gmock/gmock.h>
 #include <gtest/gtest.h>
-#include "flatbuffers/flatbuffers.h"  // from @flatbuffers
-#include "tensorflow/lite/core/interpreter.h"
+#include "tensorflow/lite/interpreter.h"
+#include "tensorflow/lite/kernels/register.h"
 #include "tensorflow/lite/kernels/test_util.h"
-#include "tensorflow/lite/schema/schema_generated.h"
+#include "tensorflow/lite/model.h"
 
 namespace tflite {
 namespace {
@@ -49,7 +44,7 @@ class ZerosLikeOpModel : public SingleOpModel {
 TEST(ZerosLikeOpModel, ZerosLikeFloat) {
   ZerosLikeOpModel m({TensorType_FLOAT32, {2, 3}});
   m.PopulateTensor<float>(m.input(), {-2.0, -1.0, 0.0, 1.0, 2.0, 3.0});
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(m.ExtractVector<float>(m.output()),
               ElementsAreArray({0.0, 0.0, 0.0, 0.0, 0.0, 0.0}));
   EXPECT_THAT(m.GetTensorShape(m.output()), ElementsAreArray({2, 3}));
@@ -58,7 +53,7 @@ TEST(ZerosLikeOpModel, ZerosLikeFloat) {
 TEST(ZerosLikeOpModel, ZerosLikeInt32) {
   ZerosLikeOpModel m({TensorType_INT32, {1, 2, 2, 1}});
   m.PopulateTensor<int32_t>(m.input(), {-2, -1, 0, 3});
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(m.ExtractVector<int32_t>(m.output()),
               ElementsAreArray({0, 0, 0, 0}));
   EXPECT_THAT(m.GetTensorShape(m.output()), ElementsAreArray({1, 2, 2, 1}));
@@ -67,7 +62,7 @@ TEST(ZerosLikeOpModel, ZerosLikeInt32) {
 TEST(ZerosLikeOpModel, ZerosLikeInt64) {
   ZerosLikeOpModel m({TensorType_INT64, {1, 2, 2, 1}});
   m.PopulateTensor<int64_t>(m.input(), {-2, -1, 0, 3});
-  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  m.Invoke();
   EXPECT_THAT(m.ExtractVector<int64_t>(m.output()),
               ElementsAreArray({0, 0, 0, 0}));
   EXPECT_THAT(m.GetTensorShape(m.output()), ElementsAreArray({1, 2, 2, 1}));
@@ -75,16 +70,16 @@ TEST(ZerosLikeOpModel, ZerosLikeInt64) {
 
 TEST(ZerosLikeOpModel, InvalidTypeTest) {
   ZerosLikeOpModel m_uint8({TensorType_UINT8, {1, 1}});
-  ASSERT_NE(m_uint8.Invoke(), kTfLiteOk)
+  ASSERT_NE(m_uint8.InvokeUnchecked(), kTfLiteOk)
       << "ZerosLike only currently supports int64, int32, and float32";
   ZerosLikeOpModel m_int16({TensorType_INT16, {1, 1}});
-  ASSERT_NE(m_int16.Invoke(), kTfLiteOk)
+  ASSERT_NE(m_int16.InvokeUnchecked(), kTfLiteOk)
       << "ZerosLike only currently supports int64, int32, and float32";
   ZerosLikeOpModel m_complex({TensorType_COMPLEX64, {1, 1}});
-  ASSERT_NE(m_complex.Invoke(), kTfLiteOk)
+  ASSERT_NE(m_complex.InvokeUnchecked(), kTfLiteOk)
       << "ZerosLike only currently supports int64, int32, and float32";
   ZerosLikeOpModel m_int8({TensorType_INT8, {1, 1}});
-  ASSERT_NE(m_int8.Invoke(), kTfLiteOk)
+  ASSERT_NE(m_int8.InvokeUnchecked(), kTfLiteOk)
       << "ZerosLike only currently supports int64, int32, and float32";
 }
 

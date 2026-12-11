@@ -13,6 +13,10 @@
 # limitations under the License.
 # ==============================================================================
 """Classes and methods for processing debugger-decorated graphs."""
+from __future__ import absolute_import
+from __future__ import division
+from __future__ import print_function
+
 from tensorflow.core.framework import graph_pb2
 from tensorflow.python.framework import op_def_registry
 from tensorflow.python.platform import tf_logging as logging
@@ -313,15 +317,13 @@ class DebugGraph(object):
     Returns:
       A list of the arg names (as strs) that are ref-type.
     """
-    op_def = op_def_registry.get(node.op)
-    if op_def is None:
-      return []
-
+    op_def = op_def_registry.get_registered_ops().get(node.op)
     ref_args = []
-    for i, output_arg in enumerate(op_def.output_arg):
-      if output_arg.is_ref:
-        arg_name = node.name if i == 0 else ("%s:%d" % (node.name, i))
-        ref_args.append(arg_name)
+    if op_def:
+      for i, output_arg in enumerate(op_def.output_arg):
+        if output_arg.is_ref:
+          arg_name = node.name if i == 0 else ("%s:%d" % (node.name, i))
+          ref_args.append(arg_name)
     return ref_args
 
   def _get_copy_nodes(self):

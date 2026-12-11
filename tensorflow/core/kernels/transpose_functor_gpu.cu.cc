@@ -1,5 +1,3 @@
-// 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
-
 /* Copyright 2016 The TensorFlow Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -33,18 +31,9 @@ typedef Eigen::GpuDevice GPUDevice;
 namespace tensorflow {
 namespace internal {
 
-template <typename T>
-__global__ void ConjugateKernel(int nthreads, const T* __restrict__ src,
-                                T* __restrict__ dst) {
-  GPU_1D_KERNEL_LOOP(idx, nthreads) {
-    dst[idx] = Eigen::numext::conj(ldg(src + idx));
-  }
-}
-
 template <typename T, bool conjugate>
-__global__ void TransposeKernel(int nthreads, const T* __restrict__ src,
-                                const int32* __restrict__ buf,
-                                const int32 ndims, T* __restrict__ dst) {
+__global__ void TransposeKernel(int nthreads, const T* src, const int32* buf,
+                                const int32 ndims, T* dst) {
   const int32* in_strides = buf;
   const int32* out_strides = buf + ndims;
   const int32* perm = buf + ndims * 2;
@@ -72,15 +61,6 @@ void TransposeSimple(const GPUDevice& d, const Tensor& in,
   CHECK_LT(nelem, kint32max) << "Tensor too large to transpose on GPU";
   // Pack strides and permutation into one buffer.
   const int32 ndims = in.dims();
-  GpuLaunchConfig cfg = GetGpuLaunchConfig(nelem, d);
-  const T* p = reinterpret_cast<const T*>(in.tensor_data().data());
-  T* q = reinterpret_cast<T*>(const_cast<char*>((out->tensor_data().data())));
-  if (conjugate && ndims < 2) {
-    TF_CHECK_OK(GpuLaunchKernel(ConjugateKernel<T>, cfg.block_count,
-                                cfg.thread_per_block, 0, d.stream(),
-                                cfg.virtual_thread_count, p, q));
-    return;
-  }
   gtl::InlinedVector<int32, 24> host_buf(ndims * 3);
   gtl::InlinedVector<int32, 8> in_strides = ComputeStride<int32>(in.shape());
   gtl::InlinedVector<int32, 8> out_strides = ComputeStride<int32>(out->shape());
@@ -91,12 +71,15 @@ void TransposeSimple(const GPUDevice& d, const Tensor& in,
     host_buf[ndims * 2 + i] = perm[i];
   }
   // Copies the input strides, output strides and permutation to the device.
-  auto num_bytes = sizeof(int32) * host_buf.size();
+  auto num_bytes = sizeof(int64) * host_buf.size();
   auto dev_buf = d.allocate(num_bytes);
   // NOTE: host_buf is not allocated by GpuHostAllocator, and
   // therefore we are doing a sync copy effectively.
   d.memcpyHostToDevice(dev_buf, host_buf.data(), num_bytes);
   // Launch kernel to q[...] = p[...].
+  const T* p = reinterpret_cast<const T*>(in.tensor_data().data());
+  T* q = reinterpret_cast<T*>(const_cast<char*>((out->tensor_data().data())));
+  GpuLaunchConfig cfg = GetGpuLaunchConfig(nelem, d);
   TF_CHECK_OK(GpuLaunchKernel(
       TransposeKernel<T, conjugate>, cfg.block_count, cfg.thread_per_block, 0,
       d.stream(), cfg.virtual_thread_count, p,
@@ -120,8 +103,7 @@ struct TransposeUsingTile {
 
     // Only use special GPU kernel when dimension is 2 or 3.
     int dims = new_dims.size();
-    // if (dims < 2 || dims > 3) return false;
-    if (dims < 2 || dims > 4) return false;
+    if (dims < 2 || dims > 3) return false;
     auto in_data = reinterpret_cast<const T*>(in.tensor_data().data());
     auto out_data =
         reinterpret_cast<T*>(const_cast<char*>(out->tensor_data().data()));
@@ -152,20 +134,6 @@ struct TransposeUsingTile {
           return false;
         }
         break;
-      case 4:
-        if (new_perm == TransposePermsVec({0, 2, 1, 3})) {
-          tensorflow::functor::Shuffle4Test0213<GPUDevice, T,conjugate>()(
-                d, in_data, new_dims, out_data);
-          return true;  
-        // } else if (new_perm == TransposePermsVec({0, 3, 2, 1})) {
-        //   tensorflow::functor::Shuffle4Test0321<GPUDevice, T,conjugate>()(
-        //         d, in_data, new_dims, out_data);
-        //   return true;
-        } else {
-          return false;
-        }
-        break;
-
       default:
         return false;
     }
@@ -210,8 +178,8 @@ template <typename T, bool conjugate>
 struct Transpose<GPUDevice, T, conjugate> {
   static void run(const GPUDevice& d, const Tensor& in,
                   const gtl::ArraySlice<int32> perm, Tensor* out) {
-    if (in.dims() > 1 &&
-        internal::TransposeUsingTile<T, conjugate>::run(d, in, perm, out)) {
+    if (in.dims() < 2) return;
+    if (internal::TransposeUsingTile<T, conjugate>::run(d, in, perm, out)) {
       return;
     }
 

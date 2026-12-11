@@ -14,13 +14,15 @@
 # ==============================================================================
 """Tests for utilities working with arbitrarily nested structures."""
 
-import collections
-import numpy as np
-from absl.testing import parameterized
+from __future__ import absolute_import
+from __future__ import division
+from __future__ import print_function
 
-from tensorflow.python.data.kernel_tests import test_base
+import collections
+
+import numpy as np
+
 from tensorflow.python.data.util import nest
-from tensorflow.python.framework import combinations
 from tensorflow.python.framework import constant_op
 from tensorflow.python.framework import sparse_tensor
 from tensorflow.python.ops import array_ops
@@ -29,9 +31,8 @@ from tensorflow.python.ops.ragged import ragged_factory_ops
 from tensorflow.python.platform import test
 
 
-class NestTest(test_base.DatasetTestBase, parameterized.TestCase):
+class NestTest(test.TestCase):
 
-  @combinations.generate(test_base.default_test_combinations())
   def testFlattenAndPack(self):
     structure = ((3, 4), 5, (6, 7, (9, 10), 8))
     flat = ["a", "b", "c", "d", "e", "f", "g", "h"]
@@ -57,16 +58,15 @@ class NestTest(test_base.DatasetTestBase, parameterized.TestCase):
     self.assertEqual(
         np.array([5]), nest.pack_sequence_as("scalar", [np.array([5])]))
 
-    with self.assertRaisesRegex(ValueError, "Argument `structure` is a scalar"):
+    with self.assertRaisesRegexp(ValueError, "Structure is a scalar"):
       nest.pack_sequence_as("scalar", [4, 5])
 
-    with self.assertRaisesRegex(TypeError, "flat_sequence"):
+    with self.assertRaisesRegexp(TypeError, "flat_sequence"):
       nest.pack_sequence_as([4, 5], "bad_sequence")
 
     with self.assertRaises(ValueError):
       nest.pack_sequence_as([5, 6, [7, 8]], ["a", "b", "c"])
 
-  @combinations.generate(test_base.default_test_combinations())
   def testFlattenDictOrder(self):
     """`flatten` orders dicts by key, including OrderedDicts."""
     ordered = collections.OrderedDict([("d", 3), ("b", 1), ("a", 0), ("c", 2)])
@@ -76,7 +76,6 @@ class NestTest(test_base.DatasetTestBase, parameterized.TestCase):
     self.assertEqual([0, 1, 2, 3], ordered_flat)
     self.assertEqual([0, 1, 2, 3], plain_flat)
 
-  @combinations.generate(test_base.default_test_combinations())
   def testPackDictOrder(self):
     """Packing orders dicts by key, including OrderedDicts."""
     ordered = collections.OrderedDict([("d", 0), ("b", 0), ("a", 0), ("c", 0)])
@@ -89,7 +88,6 @@ class NestTest(test_base.DatasetTestBase, parameterized.TestCase):
         ordered_reconstruction)
     self.assertEqual({"d": 3, "b": 1, "a": 0, "c": 2}, plain_reconstruction)
 
-  @combinations.generate(test_base.default_test_combinations())
   def testFlattenAndPackWithDicts(self):
     # A nice messy mix of tuples, lists, dicts, and `OrderedDict`s.
     named_tuple = collections.namedtuple("A", ("b", "c"))
@@ -136,7 +134,6 @@ class NestTest(test_base.DatasetTestBase, parameterized.TestCase):
     self.assertIsInstance(unflattened_ordered_dict, collections.OrderedDict)
     self.assertEqual(list(unflattened_ordered_dict.keys()), ["b", "a"])
 
-  @combinations.generate(test_base.default_test_combinations())
   def testFlattenSparseValue(self):
     st = sparse_tensor.SparseTensorValue([[0]], [0], [1])
     single_value = st
@@ -148,7 +145,6 @@ class NestTest(test_base.DatasetTestBase, parameterized.TestCase):
     self.assertEqual([st, st, st], nest.flatten(nest_of_values))
     self.assertEqual([st, st, st], nest.flatten(dict_of_values))
 
-  @combinations.generate(test_base.default_test_combinations())
   def testFlattenRaggedValue(self):
     rt = ragged_factory_ops.constant_value([[[0]], [[1]]])
     single_value = rt
@@ -160,24 +156,22 @@ class NestTest(test_base.DatasetTestBase, parameterized.TestCase):
     self.assertEqual([rt, rt, rt], nest.flatten(nest_of_values))
     self.assertEqual([rt, rt, rt], nest.flatten(dict_of_values))
 
-  @combinations.generate(test_base.default_test_combinations())
-  def testIsNested(self):
-    self.assertFalse(nest.is_nested("1234"))
-    self.assertFalse(nest.is_nested([1, 3, [4, 5]]))
-    self.assertTrue(nest.is_nested(((7, 8), (5, 6))))
-    self.assertFalse(nest.is_nested([]))
-    self.assertFalse(nest.is_nested(set([1, 2])))
+  def testIsSequence(self):
+    self.assertFalse(nest.is_sequence("1234"))
+    self.assertFalse(nest.is_sequence([1, 3, [4, 5]]))
+    self.assertTrue(nest.is_sequence(((7, 8), (5, 6))))
+    self.assertFalse(nest.is_sequence([]))
+    self.assertFalse(nest.is_sequence(set([1, 2])))
     ones = array_ops.ones([2, 3])
-    self.assertFalse(nest.is_nested(ones))
-    self.assertFalse(nest.is_nested(math_ops.tanh(ones)))
-    self.assertFalse(nest.is_nested(np.ones((4, 5))))
-    self.assertTrue(nest.is_nested({"foo": 1, "bar": 2}))
+    self.assertFalse(nest.is_sequence(ones))
+    self.assertFalse(nest.is_sequence(math_ops.tanh(ones)))
+    self.assertFalse(nest.is_sequence(np.ones((4, 5))))
+    self.assertTrue(nest.is_sequence({"foo": 1, "bar": 2}))
     self.assertFalse(
-        nest.is_nested(sparse_tensor.SparseTensorValue([[0]], [0], [1])))
+        nest.is_sequence(sparse_tensor.SparseTensorValue([[0]], [0], [1])))
     self.assertFalse(
-        nest.is_nested(ragged_factory_ops.constant_value([[[0]], [[1]]])))
+        nest.is_sequence(ragged_factory_ops.constant_value([[[0]], [[1]]])))
 
-  @combinations.generate(test_base.default_test_combinations())
   def testAssertSameStructure(self):
     structure1 = (((1, 2), 3), 4, (5, 6))
     structure2 = ((("foo1", "foo2"), "foo3"), "foo4", ("foo5", "foo6"))
@@ -197,20 +191,20 @@ class NestTest(test_base.DatasetTestBase, parameterized.TestCase):
     nest.assert_same_structure("abc", np.array([0, 1]))
     nest.assert_same_structure("abc", constant_op.constant([0, 1]))
 
-    with self.assertRaisesRegex(ValueError,
-                                "don't have the same nested structure"):
+    with self.assertRaisesRegexp(ValueError,
+                                 "don't have the same nested structure"):
       nest.assert_same_structure(structure1, structure_different_num_elements)
 
-    with self.assertRaisesRegex(ValueError,
-                                "don't have the same nested structure"):
+    with self.assertRaisesRegexp(ValueError,
+                                 "don't have the same nested structure"):
       nest.assert_same_structure((0, 1), np.array([0, 1]))
 
-    with self.assertRaisesRegex(ValueError,
-                                "don't have the same nested structure"):
+    with self.assertRaisesRegexp(ValueError,
+                                 "don't have the same nested structure"):
       nest.assert_same_structure(0, (0, 1))
 
-    with self.assertRaisesRegex(ValueError,
-                                "don't have the same nested structure"):
+    with self.assertRaisesRegexp(ValueError,
+                                 "don't have the same nested structure"):
       nest.assert_same_structure(structure1, structure_different_nesting)
 
     named_type_0 = collections.namedtuple("named_0", ("a", "b"))
@@ -223,23 +217,24 @@ class NestTest(test_base.DatasetTestBase, parameterized.TestCase):
     self.assertRaises(TypeError, nest.assert_same_structure,
                       named_type_0(3, 4), named_type_1(3, 4))
 
-    with self.assertRaisesRegex(ValueError,
-                                "don't have the same nested structure"):
+    with self.assertRaisesRegexp(ValueError,
+                                 "don't have the same nested structure"):
       nest.assert_same_structure(named_type_0(3, 4), named_type_0((3,), 4))
 
-    with self.assertRaisesRegex(ValueError,
-                                "don't have the same nested structure"):
+    with self.assertRaisesRegexp(ValueError,
+                                 "don't have the same nested structure"):
       nest.assert_same_structure(((3,), 4), (3, (4,)))
 
     structure1_list = {"a": ((1, 2), 3), "b": 4, "c": (5, 6)}
     structure2_list = {"a": ((1, 2), 3), "b": 4, "d": (5, 6)}
-    with self.assertRaisesRegex(TypeError, "don't have the same sequence type"):
+    with self.assertRaisesRegexp(TypeError,
+                                 "don't have the same sequence type"):
       nest.assert_same_structure(structure1, structure1_list)
     nest.assert_same_structure(structure1, structure2, check_types=False)
     nest.assert_same_structure(structure1, structure1_list, check_types=False)
-    with self.assertRaisesRegex(ValueError, "don't have the same set of keys"):
+    with self.assertRaisesRegexp(ValueError, "don't have the same set of keys"):
       nest.assert_same_structure(structure1_list, structure2_list)
-    with self.assertRaisesRegex(ValueError, "don't have the same set of keys"):
+    with self.assertRaisesRegexp(ValueError, "don't have the same set of keys"):
       nest.assert_same_structure(structure_dictionary,
                                  structure_dictionary_diff_nested)
     nest.assert_same_structure(
@@ -249,7 +244,6 @@ class NestTest(test_base.DatasetTestBase, parameterized.TestCase):
     nest.assert_same_structure(
         structure1_list, structure2_list, check_types=False)
 
-  @combinations.generate(test_base.default_test_combinations())
   def testMapStructure(self):
     structure1 = (((1, 2), 3), 4, (5, 6))
     structure2 = (((7, 8), 9), 10, (11, 12))
@@ -268,45 +262,44 @@ class NestTest(test_base.DatasetTestBase, parameterized.TestCase):
 
     self.assertEqual(7, nest.map_structure(lambda x, y: x + y, 3, 4))
 
-    with self.assertRaisesRegex(TypeError, "callable"):
+    with self.assertRaisesRegexp(TypeError, "callable"):
       nest.map_structure("bad", structure1_plus1)
 
-    with self.assertRaisesRegex(ValueError, "same nested structure"):
+    with self.assertRaisesRegexp(ValueError, "same nested structure"):
       nest.map_structure(lambda x, y: None, 3, (3,))
 
-    with self.assertRaisesRegex(TypeError, "same sequence type"):
+    with self.assertRaisesRegexp(TypeError, "same sequence type"):
       nest.map_structure(lambda x, y: None, ((3, 4), 5), {"a": (3, 4), "b": 5})
 
-    with self.assertRaisesRegex(ValueError, "same nested structure"):
+    with self.assertRaisesRegexp(ValueError, "same nested structure"):
       nest.map_structure(lambda x, y: None, ((3, 4), 5), (3, (4, 5)))
 
-    with self.assertRaisesRegex(ValueError, "same nested structure"):
+    with self.assertRaisesRegexp(ValueError, "same nested structure"):
       nest.map_structure(lambda x, y: None, ((3, 4), 5), (3, (4, 5)),
                          check_types=False)
 
-    with self.assertRaisesRegex(ValueError, "Only valid keyword argument"):
+    with self.assertRaisesRegexp(ValueError, "Only valid keyword argument"):
       nest.map_structure(lambda x: None, structure1, foo="a")
 
-    with self.assertRaisesRegex(ValueError, "Only valid keyword argument"):
+    with self.assertRaisesRegexp(ValueError, "Only valid keyword argument"):
       nest.map_structure(lambda x: None, structure1, check_types=False, foo="a")
 
-  @combinations.generate(test_base.default_test_combinations())
   def testAssertShallowStructure(self):
     inp_ab = ("a", "b")
     inp_abc = ("a", "b", "c")
     expected_message = (
         "The two structures don't have the same sequence length. Input "
         "structure has length 2, while shallow structure has length 3.")
-    with self.assertRaisesRegex(ValueError, expected_message):
+    with self.assertRaisesRegexp(ValueError, expected_message):
       nest.assert_shallow_structure(inp_abc, inp_ab)
 
     inp_ab1 = ((1, 1), (2, 2))
     inp_ab2 = {"a": (1, 1), "b": (2, 2)}
     expected_message = (
         "The two structures don't have the same sequence type. Input structure "
-        "has type 'tuple', while shallow structure has type "
-        "'dict'.")
-    with self.assertRaisesRegex(TypeError, expected_message):
+        "has type <(type|class) 'tuple'>, while shallow structure has type "
+        "<(type|class) 'dict'>.")
+    with self.assertRaisesRegexp(TypeError, expected_message):
       nest.assert_shallow_structure(inp_ab2, inp_ab1)
     nest.assert_shallow_structure(inp_ab2, inp_ab1, check_types=False)
 
@@ -316,14 +309,13 @@ class NestTest(test_base.DatasetTestBase, parameterized.TestCase):
         r"The two structures don't have the same keys. Input "
         r"structure has keys \['c'\], while shallow structure has "
         r"keys \['d'\].")
-    with self.assertRaisesRegex(ValueError, expected_message):
+    with self.assertRaisesRegexp(ValueError, expected_message):
       nest.assert_shallow_structure(inp_ab2, inp_ab1)
 
     inp_ab = collections.OrderedDict([("a", 1), ("b", (2, 3))])
     inp_ba = collections.OrderedDict([("b", (2, 3)), ("a", 1)])
     nest.assert_shallow_structure(inp_ab, inp_ba)
 
-  @combinations.generate(test_base.default_test_combinations())
   def testFlattenUpTo(self):
     input_tree = (((2, 2), (3, 3)), ((4, 9), (5, 5)))
     shallow_tree = ((True, True), (False, True))
@@ -394,15 +386,15 @@ class NestTest(test_base.DatasetTestBase, parameterized.TestCase):
     input_tree = "input_tree"
     shallow_tree = ("shallow_tree",)
     expected_message = ("If shallow structure is a sequence, input must also "
-                        "be a sequence. Input has type: 'str'.")
-    with self.assertRaisesRegex(TypeError, expected_message):
+                        "be a sequence. Input has type: <(type|class) 'str'>.")
+    with self.assertRaisesRegexp(TypeError, expected_message):
       flattened_input_tree = nest.flatten_up_to(shallow_tree, input_tree)
     flattened_shallow_tree = nest.flatten_up_to(shallow_tree, shallow_tree)
     self.assertEqual(flattened_shallow_tree, list(shallow_tree))
 
     input_tree = "input_tree"
     shallow_tree = ("shallow_tree_9", "shallow_tree_8")
-    with self.assertRaisesRegex(TypeError, expected_message):
+    with self.assertRaisesRegexp(TypeError, expected_message):
       flattened_input_tree = nest.flatten_up_to(shallow_tree, input_tree)
     flattened_shallow_tree = nest.flatten_up_to(shallow_tree, shallow_tree)
     self.assertEqual(flattened_shallow_tree, list(shallow_tree))
@@ -411,15 +403,15 @@ class NestTest(test_base.DatasetTestBase, parameterized.TestCase):
     input_tree = 0
     shallow_tree = (9,)
     expected_message = ("If shallow structure is a sequence, input must also "
-                        "be a sequence. Input has type: 'int'.")
-    with self.assertRaisesRegex(TypeError, expected_message):
+                        "be a sequence. Input has type: <(type|class) 'int'>.")
+    with self.assertRaisesRegexp(TypeError, expected_message):
       flattened_input_tree = nest.flatten_up_to(shallow_tree, input_tree)
     flattened_shallow_tree = nest.flatten_up_to(shallow_tree, shallow_tree)
     self.assertEqual(flattened_shallow_tree, list(shallow_tree))
 
     input_tree = 0
     shallow_tree = (9, 8)
-    with self.assertRaisesRegex(TypeError, expected_message):
+    with self.assertRaisesRegexp(TypeError, expected_message):
       flattened_input_tree = nest.flatten_up_to(shallow_tree, input_tree)
     flattened_shallow_tree = nest.flatten_up_to(shallow_tree, shallow_tree)
     self.assertEqual(flattened_shallow_tree, list(shallow_tree))
@@ -432,7 +424,6 @@ class NestTest(test_base.DatasetTestBase, parameterized.TestCase):
     self.assertEqual(flattened_input_tree, [(2, 2), (3, 3), (4, 9), (5, 5)])
     self.assertEqual(flattened_shallow_tree, [True, True, False, True])
 
-  @combinations.generate(test_base.default_test_combinations())
   def testMapStructureUpTo(self):
     ab_tuple = collections.namedtuple("ab_tuple", "a, b")
     op_tuple = collections.namedtuple("op_tuple", "add, mul")

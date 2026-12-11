@@ -35,7 +35,6 @@ limitations under the License.
 #include "tensorflow/compiler/xrt/xrt.pb.h"
 #include "tensorflow/compiler/xrt/xrt_device.h"
 #include "tensorflow/compiler/xrt/xrt_memory_manager.h"
-#include "tensorflow/compiler/xrt/xrt_metrics.h"
 #include "tensorflow/compiler/xrt/xrt_state.h"
 #include "tensorflow/core/common_runtime/dma_helper.h"
 #include "tensorflow/core/framework/op_kernel.h"
@@ -47,8 +46,6 @@ limitations under the License.
 #include "tensorflow/core/lib/core/refcount.h"
 #include "tensorflow/core/lib/core/status.h"
 #include "tensorflow/core/lib/gtl/cleanup.h"
-#include "tensorflow/core/lib/monitoring/percentile_sampler.h"
-#include "tensorflow/core/lib/monitoring/timed.h"
 #include "tensorflow/core/platform/types.h"
 
 namespace tensorflow {
@@ -62,7 +59,7 @@ class XRTStateHelpers {
   static Status MakeLiteral(const xla::LiteralProto& proto,
                             xla::Literal* literal) {
     TF_ASSIGN_OR_RETURN(*literal, xla::Literal::CreateFromProto(proto));
-    return OkStatus();
+    return Status::OK();
   }
 
   // ParseTupleNode is the recursive function used to parse a recursive
@@ -106,13 +103,13 @@ class XRTStateHelpers {
         // We haven't dereferenced this handle yet.
         TF_RET_CHECK(
             TensorShapeUtils::IsScalar(input_tensor_list[input_index].shape()));
-        int64_t key = input_tensor_list[input_index].scalar<int64_t>()();
+        int64 key = input_tensor_list[input_index].scalar<int64>()();
         TF_ASSIGN_OR_RETURN(input.allocation,
                             XRTMemoryManager::Get(rm)->Lookup(key));
         input.release_allocation_after_use = release_this_input;
       }
     }
-    return OkStatus();
+    return Status::OK();
   }
 
   // Parses a xrt::XLATupleNode proto recursively and returns the corresponding
@@ -158,7 +155,7 @@ class XRTStateHelpers {
             *device_ordinal = (*element).allocation->device_ordinal();
           }
         });
-    return OkStatus();
+    return Status::OK();
   }
 };
 
@@ -173,17 +170,16 @@ class XRTAllocateOp : public OpKernel {
 
   void Compute(OpKernelContext* ctx) override {
     VLOG(1) << "XRTAllocateOp::Compute";
-    auto timed = monitoring::MakeTimed(xrt_metrics::GetAllocateCell());
 
     const Tensor& allocation_info = ctx->input(0);
     OP_REQUIRES(ctx, TensorShapeUtils::IsScalar(allocation_info.shape()),
                 errors::Internal("allocation input should be a string scalar"));
     xrt::XLAAllocation allocation_proto;
-    OP_REQUIRES(ctx,
-                ParseFromTString(allocation_info.scalar<tstring>()(),
-                                 &allocation_proto),
-                errors::InvalidArgument(
-                    "Unable to parse allocation input to XLAAllocation"));
+    OP_REQUIRES(
+        ctx,
+        allocation_proto.ParseFromString(allocation_info.scalar<tstring>()()),
+        errors::InvalidArgument(
+            "Unable to parse allocation input to XLAAllocation"));
 
     xla::Literal literal;
     OP_REQUIRES_OK(
@@ -201,11 +197,10 @@ class XRTAllocateOp : public OpKernel {
     XRTTupleAllocation* allocation;
     OP_REQUIRES_OK(ctx, XRTTupleAllocation::CreateAndTransfer(
                             literal, memory_manager.get(), device_ref.backend(),
-                            device_ref.device_ordinal(), &allocation,
-                            device_ref.allocator()));
+                            device_ref.device_ordinal(), &allocation));
 
     Tensor output(DT_INT64, TensorShape({}));
-    output.scalar<int64_t>()() = memory_manager->Register(allocation);
+    output.scalar<int64>()() = memory_manager->Register(allocation);
     ctx->set_output(0, output);
   }
 };
@@ -228,8 +223,6 @@ class XRTAllocateUninitializedOp : public OpKernel {
 
   void Compute(OpKernelContext* ctx) override {
     VLOG(1) << "XRTAllocateUninitializedOp::Compute";
-    auto timed =
-        monitoring::MakeTimed(xrt_metrics::GetAllocateUninitializedCell());
     ResourceMgr* rm;
     OP_REQUIRES_OK(ctx, DeviceAccessor::GetResourceManager(ctx, &rm));
 
@@ -240,13 +233,13 @@ class XRTAllocateUninitializedOp : public OpKernel {
 
     RefPtr<XRTMemoryManager> memory_manager = XRTMemoryManager::Get(rm);
     XRTTupleAllocation* allocation;
-    OP_REQUIRES_OK(ctx, XRTTupleAllocation::CreateUninitialized(
-                            xla_shape_, memory_manager.get(),
-                            device_ref.backend(), device_ref.device_ordinal(),
-                            &allocation, device_ref.allocator()));
+    OP_REQUIRES_OK(ctx,
+                   XRTTupleAllocation::CreateUninitialized(
+                       xla_shape_, memory_manager.get(), device_ref.backend(),
+                       device_ref.device_ordinal(), &allocation));
 
     Tensor output(DT_INT64, TensorShape({}));
-    output.scalar<int64_t>()() = memory_manager->Register(allocation);
+    output.scalar<int64>()() = memory_manager->Register(allocation);
     ctx->set_output(0, output);
   }
 
@@ -266,7 +259,7 @@ class XRTAllocateFromTensorOp : public OpKernel {
     OP_REQUIRES_OK(ctx, ctx->GetAttr("shapes", &tf_shapes_));
     OP_REQUIRES_OK(ctx, ctx->GetAttr("dtypes", &dtypes_));
     OP_REQUIRES_OK(ctx, ctx->GetAttr("make_tuple", &make_tuple));
-    std::vector<int64_t> minor_to_major;
+    std::vector<int64> minor_to_major;
     if (ctx->HasAttr("layouts")) {
       OP_REQUIRES_OK(ctx, ctx->GetAttr("layouts", &minor_to_major));
     }
@@ -301,8 +294,6 @@ class XRTAllocateFromTensorOp : public OpKernel {
 
   void Compute(OpKernelContext* ctx) override {
     VLOG(1) << "XRTAllocateFromTensorOp::Compute";
-    auto timed =
-        monitoring::MakeTimed(xrt_metrics::GetAllocateFromTensorCell());
 
     OpInputList values;
     OP_REQUIRES_OK(ctx, ctx->input_list("inputs", &values));
@@ -346,11 +337,10 @@ class XRTAllocateFromTensorOp : public OpKernel {
     XRTTupleAllocation* allocation;
     OP_REQUIRES_OK(ctx, XRTTupleAllocation::CreateAndTransfer(
                             literal, memory_manager.get(), device_ref.backend(),
-                            device_ref.device_ordinal(), &allocation,
-                            device_ref.allocator()));
+                            device_ref.device_ordinal(), &allocation));
 
     Tensor output(DT_INT64, TensorShape({}));
-    output.scalar<int64_t>()() = memory_manager->Register(allocation);
+    output.scalar<int64>()() = memory_manager->Register(allocation);
     ctx->set_output(0, output);
   }
 
@@ -372,13 +362,12 @@ class XRTSubTupleOp : public OpKernel {
 
   void Compute(OpKernelContext* ctx) override {
     VLOG(1) << "XRTSubTupleOp::Compute";
-    auto timed = monitoring::MakeTimed(xrt_metrics::GetSubTupleCell());
 
     const Tensor& handle_tensor = ctx->input(0);
     OP_REQUIRES(
         ctx, TensorShapeUtils::IsScalar(handle_tensor.shape()),
         errors::Internal("computation input should be an int64 scalar"));
-    int64_t allocation_handle = handle_tensor.scalar<int64_t>()();
+    int64 allocation_handle = handle_tensor.scalar<int64>()();
 
     const Tensor& subtuple_info = ctx->input(1);
     OP_REQUIRES(
@@ -407,7 +396,7 @@ class XRTSubTupleOp : public OpKernel {
                                                &suballocation, !discard_));
 
     Tensor output(DT_INT64, TensorShape({}));
-    output.scalar<int64_t>()() = memory_manager->Register(suballocation);
+    output.scalar<int64>()() = memory_manager->Register(suballocation);
     ctx->set_output(0, output);
   }
 };
@@ -423,7 +412,6 @@ class XRTMakeTupleOp : public OpKernel {
 
   void Compute(OpKernelContext* ctx) override {
     VLOG(1) << "XRTMakeTupleOp::Compute";
-    auto timed = monitoring::MakeTimed(xrt_metrics::GetMakeTupleCell());
 
     const Tensor& tuple_info = ctx->input(0);
     OP_REQUIRES(
@@ -431,7 +419,7 @@ class XRTMakeTupleOp : public OpKernel {
         errors::Internal("tuple description input should be a string scalar"));
     xrt::XLATupleNode tuple_proto;
     OP_REQUIRES(
-        ctx, ParseFromTString(tuple_info.scalar<tstring>()(), &tuple_proto),
+        ctx, tuple_proto.ParseFromString(tuple_info.scalar<tstring>()()),
         errors::InvalidArgument("Unable to parse tuple input to XLATupleNode"));
 
     OpInputList arg_list;
@@ -467,18 +455,17 @@ class XRTMakeTupleOp : public OpKernel {
     OP_REQUIRES_OK(ctx, XRTTupleAllocation::MakeTuple(
                             memory_manager.get(), device_ref.backend(),
                             device_ref.device_ordinal(), tuple_shape_tree,
-                            &output_allocation, device_ref.allocator()));
+                            &output_allocation));
     RefPtr<XRTTupleAllocation> output_ptr(output_allocation);
     for (int i = 0; i < input_vector.size(); ++i) {
       if (input_vector[i].release_allocation_after_use) {
-        OP_REQUIRES_OK(
-            ctx, memory_manager->Release(arg_list[i].scalar<int64_t>()()));
+        OP_REQUIRES_OK(ctx,
+                       memory_manager->Release(arg_list[i].scalar<int64>()()));
       }
     }
 
     Tensor output(DT_INT64, TensorShape({}));
-    output.scalar<int64_t>()() =
-        memory_manager->Register(std::move(output_ptr));
+    output.scalar<int64>()() = memory_manager->Register(std::move(output_ptr));
     ctx->set_output(0, output);
   }
 };
@@ -495,13 +482,12 @@ class XRTReadLiteralOp : public OpKernel {
 
   void Compute(OpKernelContext* ctx) override {
     VLOG(1) << "XRTReadLiteralOp::Compute";
-    auto timed = monitoring::MakeTimed(xrt_metrics::GetReadLiteralCell());
 
     const Tensor& handle_tensor = ctx->input(0);
     OP_REQUIRES(
         ctx, TensorShapeUtils::IsScalar(handle_tensor.shape()),
         errors::Internal("computation input should be an int64 scalar"));
-    int64_t allocation_handle = handle_tensor.scalar<int64_t>()();
+    int64 allocation_handle = handle_tensor.scalar<int64>()();
 
     ResourceMgr* rm;
     OP_REQUIRES_OK(ctx, DeviceAccessor::GetResourceManager(ctx, &rm));
@@ -526,7 +512,7 @@ class XRTReadLiteralOp : public OpKernel {
     xla::LiteralProto literal_proto = literal.ToProto();
 
     Tensor output(DT_STRING, TensorShape({}));
-    SerializeToTString(literal_proto, &output.scalar<tstring>()());
+    literal_proto.SerializeToString(&output.scalar<string>()());
     ctx->set_output(0, output);
   }
 };
@@ -546,7 +532,6 @@ class XRTReadToTensorOp : public OpKernel {
 
   void Compute(OpKernelContext* ctx) override {
     VLOG(1) << "XRTReadToTensorOp::Compute";
-    auto timed = monitoring::MakeTimed(xrt_metrics::GetReadToTensorCell());
 
     const Tensor& handle_tensor = ctx->input(0);
     // TODO(phawkins,dlibenzi): accept multiple handles (i.e., vectors, not
@@ -554,7 +539,7 @@ class XRTReadToTensorOp : public OpKernel {
     OP_REQUIRES(
         ctx, TensorShapeUtils::IsScalar(handle_tensor.shape()),
         errors::Internal("computation input should be an int64 scalar"));
-    int64_t allocation_handle = handle_tensor.scalar<int64_t>()();
+    int64 allocation_handle = handle_tensor.scalar<int64>()();
 
     ResourceMgr* rm;
     OP_REQUIRES_OK(ctx, DeviceAccessor::GetResourceManager(ctx, &rm));
@@ -579,7 +564,7 @@ class XRTReadToTensorOp : public OpKernel {
     Status status = xla::ShapeUtil::ForEachMutableSubshapeWithStatus(
         &shape,
         [&](xla::Shape* subshape, const xla::ShapeIndex& index) -> Status {
-          if (subshape->IsTuple()) return OkStatus();
+          if (subshape->IsTuple()) return Status::OK();
 
           xla::PrimitiveType xla_type;
           TF_RETURN_IF_ERROR(DataTypeToPrimitiveType(
@@ -611,7 +596,7 @@ class XRTReadToTensorOp : public OpKernel {
           TF_RETURN_IF_ERROR(sub->ToLiteral(device_ref.backend(), &literal));
 
           ++output;
-          return OkStatus();
+          return Status::OK();
         });
     OP_REQUIRES_OK(ctx, status);
   }
@@ -630,22 +615,21 @@ class XRTWriteLiteralOp : public OpKernel {
 
   void Compute(OpKernelContext* ctx) override {
     VLOG(1) << "XRTWriteLiteralOp::Compute";
-    auto timed = monitoring::MakeTimed(xrt_metrics::GetWriteLiteralCell());
 
     const Tensor& handle_tensor = ctx->input(0);
     OP_REQUIRES(
         ctx, TensorShapeUtils::IsScalar(handle_tensor.shape()),
         errors::Internal("computation input should be an int64 scalar"));
-    int64_t allocation_handle = handle_tensor.scalar<int64_t>()();
+    int64 allocation_handle = handle_tensor.scalar<int64>()();
 
     const Tensor& literal_info = ctx->input(1);
     OP_REQUIRES(ctx, TensorShapeUtils::IsScalar(literal_info.shape()),
                 errors::Internal("literal input should be a string scalar"));
     xla::LiteralProto literal_proto;
-    OP_REQUIRES(
-        ctx, ParseFromTString(literal_info.scalar<tstring>()(), &literal_proto),
-        errors::InvalidArgument(
-            "Unable to parse allocation input to LiteralProto"));
+    OP_REQUIRES(ctx,
+                literal_proto.ParseFromString(literal_info.scalar<tstring>()()),
+                errors::InvalidArgument(
+                    "Unable to parse allocation input to LiteralProto"));
     xla::Literal literal;
     OP_REQUIRES_OK(ctx, XRTStateHelpers::MakeLiteral(literal_proto, &literal));
 
@@ -665,7 +649,7 @@ class XRTWriteLiteralOp : public OpKernel {
                    allocation->WriteLiteral(device_ref.backend(), literal));
 
     Tensor output(DT_INT64, TensorShape({}));
-    output.scalar<int64_t>()() = allocation_handle;
+    output.scalar<int64>()() = allocation_handle;
     ctx->set_output(0, output);
   }
 };
@@ -681,16 +665,15 @@ class XRTReleaseAllocationOp : public OpKernel {
 
   void Compute(OpKernelContext* ctx) override {
     VLOG(1) << "XRTReleaseAllocationOp::Compute";
-    auto timed = monitoring::MakeTimed(xrt_metrics::GetReleaseAllocationCell());
 
     ResourceMgr* rm;
     OP_REQUIRES_OK(ctx, DeviceAccessor::GetResourceManager(ctx, &rm));
 
     RefPtr<XRTMemoryManager> memory_manager = XRTMemoryManager::Get(rm);
     const Tensor& allocation_handle = ctx->input(0);
-    auto flat_keys = allocation_handle.flat<int64_t>();
-    for (int64_t i = 0; i < flat_keys.size(); ++i) {
-      int64_t key = flat_keys(i);
+    auto flat_keys = allocation_handle.flat<int64>();
+    for (int64 i = 0; i < flat_keys.size(); ++i) {
+      int64 key = flat_keys(i);
       OP_REQUIRES_OK(ctx, memory_manager->Release(key));
       VLOG(2) << "Released allocation handle " << key;
     }
@@ -710,8 +693,6 @@ class XRTReleaseAllAllocationsOp : public OpKernel {
 
   void Compute(OpKernelContext* ctx) override {
     VLOG(1) << "XRTReleaseAllAllocationsOp::Compute";
-    auto timed =
-        monitoring::MakeTimed(xrt_metrics::GetReleaseAllAllocationsCell());
 
     ResourceMgr* rm;
     OP_REQUIRES_OK(ctx, DeviceAccessor::GetResourceManager(ctx, &rm));
@@ -729,8 +710,6 @@ class XRTCompactAllocationsOp : public OpKernel {
 
   void Compute(OpKernelContext* ctx) override {
     VLOG(1) << "XRTCompactAllocationsOp::Compute";
-    auto timed =
-        monitoring::MakeTimed(xrt_metrics::GetCompactAllocationsCell());
 
     ResourceMgr* rm;
     OP_REQUIRES_OK(ctx, DeviceAccessor::GetResourceManager(ctx, &rm));
@@ -738,44 +717,7 @@ class XRTCompactAllocationsOp : public OpKernel {
     class DeviceAccessor::ScopedRef device_ref;
     OP_REQUIRES_OK(ctx, DeviceAccessor::InitScopedRef(ctx, &device_ref));
     OP_REQUIRES_OK(ctx, memory_manager->CompactAllocations(
-                            device_ref.backend(), device_ref.device_ordinal(),
-                            device_ref.allocator()));
-  }
-};
-
-template <class DeviceAccessor>
-class XRTMemoryInfoOp : public OpKernel {
- public:
-  explicit XRTMemoryInfoOp(OpKernelConstruction* ctx) : OpKernel(ctx) {}
-  ~XRTMemoryInfoOp() override = default;
-  XRTMemoryInfoOp(const XRTMemoryInfoOp&) = delete;
-  XRTMemoryInfoOp& operator=(const XRTMemoryInfoOp&) = delete;
-
-  void Compute(OpKernelContext* ctx) override {
-    auto kernel_fn = [&]() -> Status {
-      VLOG(1) << "XRTMemoryInfoOp::Compute";
-
-      class DeviceAccessor::ScopedRef device_ref;
-      TF_RETURN_IF_ERROR(DeviceAccessor::InitScopedRef(ctx, &device_ref));
-      TF_ASSIGN_OR_RETURN(
-          se::StreamExecutor * stream_executor,
-          device_ref.backend()->stream_executor(device_ref.device_ordinal()));
-      int64_t mem_free = -1;
-      int64_t mem_total = -1;
-      if (!stream_executor->DeviceMemoryUsage(&mem_free, &mem_total)) {
-        VLOG(2) << "Device " << ctx->device()->name()
-                << " does not expose memory information";
-      }
-      xrt::MemoryInfo mem_info;
-      mem_info.set_kb_total((mem_total >= 0) ? mem_total / 1024 : -1);
-      mem_info.set_kb_free((mem_free >= 0) ? mem_free / 1024 : -1);
-
-      Tensor output(DT_STRING, TensorShape({}));
-      output.scalar<tstring>()() = mem_info.SerializeAsString();
-      ctx->set_output(0, output);
-      return OkStatus();
-    };
-    OP_REQUIRES_OK(ctx, kernel_fn());
+                            device_ref.backend(), device_ref.device_ordinal()));
   }
 };
 

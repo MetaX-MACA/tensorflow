@@ -15,8 +15,6 @@ limitations under the License.
 
 #include "tensorflow/core/framework/shape_inference_testutil.h"
 
-#include <string>
-
 #include "tensorflow/core/framework/node_def_builder.h"
 #include "tensorflow/core/framework/op.h"
 #include "tensorflow/core/framework/shape_inference.h"
@@ -62,8 +60,8 @@ string RunInferShapes(const string& op_name, const string& ins,
                   .Attr("N", num_inputs)
                   .Finalize(&op.node_def));
   global_fn_ptr = &fn;
-  return std::string(
-      ShapeInferenceTestutil::InferShapes(op, ins, expected_outs).message());
+  return ShapeInferenceTestutil::InferShapes(op, ins, expected_outs)
+      .error_message();
 }
 
 }  // namespace
@@ -71,25 +69,25 @@ string RunInferShapes(const string& op_name, const string& ins,
 TEST(ShapeInferenceTestutilTest, Failures) {
   auto fn_copy_input_0 = [](InferenceContext* c) {
     c->set_output(0, c->input(0));
-    return OkStatus();
+    return Status::OK();
   };
   auto fn_copy_input_2 = [](InferenceContext* c) {
     c->set_output(0, c->input(2));
-    return OkStatus();
+    return Status::OK();
   };
   auto fn_output_unknown_shapes = [](InferenceContext* c) {
     for (int i = 0; i < c->num_outputs(); ++i) {
       c->set_output(i, c->UnknownShape());
     }
-    return OkStatus();
+    return Status::OK();
   };
   auto fn_output_1_2 = [](InferenceContext* c) {
     c->set_output(0, c->Matrix(1, 2));
-    return OkStatus();
+    return Status::OK();
   };
   auto fn_output_u_2 = [](InferenceContext* c) {
     c->set_output(0, c->Matrix(InferenceContext::kUnknownDim, 2));
-    return OkStatus();
+    return Status::OK();
   };
   const string& op = "OpOneOut";
 
@@ -97,10 +95,11 @@ TEST(ShapeInferenceTestutilTest, Failures) {
             RunInferShapes(op, "[1];[2];[1]", "e", fn_copy_input_0));
   EXPECT_CONTAINS(RunInferShapes(op, "[1];[2];[1]", "[1];[2]", fn_copy_input_0),
                   "wrong number of outputs");
-  auto s = ShapeInferenceTestutil::InferShapes(ShapeInferenceTestOp("NoSuchOp"),
-                                               "", "");
+  auto error_message = ShapeInferenceTestutil::InferShapes(
+                           ShapeInferenceTestOp("NoSuchOp"), "", "")
+                           .error_message();
   EXPECT_TRUE(
-      absl::StartsWith(s.message(), "Op type not registered 'NoSuchOp'"));
+      absl::StartsWith(error_message, "Op type not registered 'NoSuchOp'"));
 
   // Wrong shape error messages.
   EXPECT_CONTAINS(RunInferShapes(op, "[1];[2];[1]", "?", fn_copy_input_0),
@@ -141,7 +140,7 @@ TEST(ShapeInferenceTestutilTest, Failures) {
   auto fn = [](InferenceContext* c) {
     c->set_output(0, c->MakeShape({c->Dim(c->input(0), 1), c->MakeDim(2),
                                    c->UnknownDim(), c->Dim(c->input(2), 0)}));
-    return OkStatus();
+    return Status::OK();
   };
   const string ins = "[0,1,?];[2];[1]";
   EXPECT_CONTAINS(RunInferShapes(op, ins, "[?,2,?,d2_0]", fn),

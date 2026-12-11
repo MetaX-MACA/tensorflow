@@ -13,7 +13,12 @@
 # limitations under the License.
 # ==============================================================================
 """Tests for debugger functionalities in tf.Session with file:// URLs."""
+from __future__ import absolute_import
+from __future__ import division
+from __future__ import print_function
+
 import os
+import shutil
 import tempfile
 
 from tensorflow.core.protobuf import config_pb2
@@ -24,9 +29,8 @@ from tensorflow.python.debug.lib import session_debug_testlib
 from tensorflow.python.framework import constant_op
 from tensorflow.python.framework import ops
 from tensorflow.python.framework import test_util
-from tensorflow.python.lib.io import file_io
 from tensorflow.python.ops import math_ops
-from tensorflow.python.ops import variable_v1
+from tensorflow.python.ops import variables
 from tensorflow.python.platform import googletest
 
 
@@ -56,9 +60,9 @@ class SessionDebugFileTest(session_debug_testlib.SessionDebugTestBase):
       v_name = "diff_Watch/v"
 
       u_init = constant_op.constant(u_init_val, shape=[2, 2])
-      u = variable_v1.VariableV1(u_init, name=u_name)
+      u = variables.VariableV1(u_init, name=u_name)
       v_init = constant_op.constant(v_init_val, shape=[2, 1])
-      v = variable_v1.VariableV1(v_init, name=v_name)
+      v = variables.VariableV1(v_init, name=v_name)
 
       w = math_ops.matmul(u, v, name="diff_Watch/matmul")
 
@@ -124,7 +128,7 @@ class SessionDebugConcurrentTest(
     ops.reset_default_graph()
     for dump_root in self._dump_roots:
       if os.path.isdir(dump_root):
-        file_io.delete_recursively(dump_root)
+        shutil.rmtree(dump_root)
 
   def _get_concurrent_debug_urls(self):
     return [("file://%s" % dump_root) for dump_root in self._dump_roots]

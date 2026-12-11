@@ -28,7 +28,7 @@ Status IsolatePlacerInspectionRequiredOpsPass::Run(
   if (options.graph == nullptr) {
     VLOG(1) << "Not running IsolatePlacerInspectionRequiredOpsPass because no "
                "graph is provided";
-    return OkStatus();
+    return Status::OK();
   }
 
   VLOG(1) << "IsolatePlacerInspectionRequiredOpsPass::Run";
@@ -38,7 +38,9 @@ Status IsolatePlacerInspectionRequiredOpsPass::Run(
     DumpGraphToFile("isolate_deep_ops_before", *graph, nullptr, "/tmp");
   }
 
-  Status status = IsolatePlacerInspectionRequiredOps(*options.flib_def, graph);
+  const FunctionLibraryDefinition* flib_def =
+      options.flib_def == nullptr ? &graph->flib_def() : options.flib_def;
+  Status status = IsolatePlacerInspectionRequiredOps(*flib_def, graph);
 
   if (VLOG_IS_ON(3) && status.ok()) {
     DumpGraphToFile("isolate_deep_ops_after", *graph, nullptr, "/tmp");
@@ -46,7 +48,7 @@ Status IsolatePlacerInspectionRequiredOpsPass::Run(
   return status;
 }
 
-REGISTER_OPTIMIZATION(OptimizationPassRegistry::PRE_PLACEMENT, 35,
+REGISTER_OPTIMIZATION(OptimizationPassRegistry::PRE_PLACEMENT, 25,
                       IsolatePlacerInspectionRequiredOpsPass);
 
 }  // namespace tensorflow

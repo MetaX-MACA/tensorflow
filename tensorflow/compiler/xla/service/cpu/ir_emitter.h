@@ -17,38 +17,39 @@ limitations under the License.
 #define TENSORFLOW_COMPILER_XLA_SERVICE_CPU_IR_EMITTER_H_
 
 #include <stddef.h>
-
-#include <functional>
 #include <map>
 #include <memory>
-#include <ostream>
 #include <string>
-#include <utility>
+#include <unordered_map>
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
+#include "llvm/ADT/Triple.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Value.h"
-#include "llvm/TargetParser/Triple.h"
-#include "mlir/IR/MLIRContext.h"  // from @llvm-project
-#include "tensorflow/compiler/xla/hlo/ir/dfs_hlo_visitor_with_default.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_computation.h"
+#include "llvm/Target/TargetMachine.h"
 #include "tensorflow/compiler/xla/service/buffer_assignment.h"
 #include "tensorflow/compiler/xla/service/cpu/ir_function.h"
 #include "tensorflow/compiler/xla/service/cpu/target_machine_features.h"
+#include "tensorflow/compiler/xla/service/dfs_hlo_visitor_with_default.h"
+#include "tensorflow/compiler/xla/service/hlo_computation.h"
+#include "tensorflow/compiler/xla/service/hlo_instruction.h"
+#include "tensorflow/compiler/xla/service/hlo_instructions.h"
 #include "tensorflow/compiler/xla/service/hlo_module_config.h"
 #include "tensorflow/compiler/xla/service/llvm_ir/alias_analysis.h"
-#include "tensorflow/compiler/xla/service/llvm_ir/fused_ir_emitter.h"
 #include "tensorflow/compiler/xla/service/llvm_ir/ir_array.h"
 #include "tensorflow/compiler/xla/service/llvm_ir/ir_builder_mixin.h"
 #include "tensorflow/compiler/xla/service/llvm_ir/loop_emitter.h"
 #include "tensorflow/compiler/xla/service/name_uniquer.h"
 #include "tensorflow/compiler/xla/statusor.h"
+#include "tensorflow/compiler/xla/types.h"
 #include "tensorflow/compiler/xla/xla_data.pb.h"
+#include "tensorflow/core/platform/macros.h"
+#include "tensorflow/core/platform/types.h"
 
 namespace xla {
 namespace cpu {
@@ -57,8 +58,6 @@ namespace cpu {
 // functions.
 class IrEmitter : public DfsHloVisitorWithDefault,
                   public IrBuilderMixin<IrEmitter> {
-  friend class CpuElementalIrEmitter;
-
  public:
   using GeneratorForOperandIrArrays =
       std::function<std::vector<llvm_ir::IrArray>()>;
@@ -68,29 +67,21 @@ class IrEmitter : public DfsHloVisitorWithDefault,
   // hlo_module: the HLO module we are emitting IR for.
   // assignment: a BufferAssignment from which we know which buffers are used by
   //             the HLO nodes.
-  // mlir_context: the MLIR context used for IR emission.
-  // llvm_module: the LLVM module to emit IR into. It's built using the LLVM
-  //              context inside of mlir_context.
+  // llvm_module: the LLVM module to emit IR into.
   // instruction_to_profile_idx: the mapping from HLO instructions to their
   //              index in the profiling array.
   // computation_to_profile_idx: the mapping from HLO computations to their
   //              index in the profiling array.
-  // computation_transitively_contains_custom_call: the mapping from HLO
-  //   computations to whether or not they transitively contain a custom-call
-  //   instruction. All computations in the module must have a key in this
-  //   map.
   // emit_code_for_msan: whether emitted code should be compatible with msan.
-  IrEmitter(mlir::MLIRContext* mlir_context, const HloModule& hlo_module,
-            const BufferAssignment& assignment, llvm::Module* llvm_module,
-            absl::flat_hash_map<const HloInstruction*, int64_t>
+  IrEmitter(const HloModule& hlo_module, const BufferAssignment& assignment,
+            llvm::Module* llvm_module,
+            std::unordered_map<const HloInstruction*, int64>
                 instruction_to_profile_idx,
-            absl::flat_hash_map<const HloComputation*, int64_t>
+            std::unordered_map<const HloComputation*, int64>
                 computation_to_profile_idx,
-            absl::flat_hash_map<const HloComputation*, bool>
-                computation_transitively_contains_custom_call,
             const TargetMachineFeatures* target_machine,
             bool emit_code_for_msan);
-  ~IrEmitter() override = default;
+  ~IrEmitter() override;
 
   // Emit and return the given HLO computation as an LLVM IR
   // function.
@@ -109,14 +100,10 @@ class IrEmitter : public DfsHloVisitorWithDefault,
   // in the given order.  In this case, 'instruction_order' must be a
   // topological sort of the set of nodes accessible from the root of the
   // computation.
-  //
-  // If 'allow_reassociation' is true, the fast-math reassociation flag will
-  // be enabled in the function's body. This is used when emitting reducers.
   StatusOr<llvm::Function*> EmitComputation(
-      HloComputation* computation, absl::string_view function_name_prefix,
+      HloComputation* computation, const string& function_name_prefix,
       bool is_top_level_computation,
-      absl::Span<HloInstruction* const> instruction_order,
-      bool allow_reassociation);
+      absl::Span<HloInstruction* const> instruction_order);
 
   llvm::IRBuilder<>* b() { return &b_; }
 
@@ -125,6 +112,29 @@ class IrEmitter : public DfsHloVisitorWithDefault,
 
   // Emit an LLVM global variable for every constant buffer allocation.
   Status EmitConstantGlobals();
+
+  // Emit code to map one element according to `map_instr`.
+  llvm::Value* EmitElementalMap(
+      const HloMapInstruction& map_instr,
+      absl::Span<llvm::Value* const> elemental_operands,
+      absl::string_view name);
+  // Emit code to emit the element at `index` for a reduce window instruction.
+  StatusOr<llvm::Value*> EmitElementalReduceWindow(
+      const HloReduceWindowInstruction* reduce_window,
+      const llvm_ir::ElementGenerator& input_generator,
+      const llvm_ir::IrArray::Index& index);
+  // Emit code to emit the element at `index` for a convolution instruction.
+  StatusOr<llvm::Value*> EmitElementalConvolution(
+      const HloConvolutionInstruction* convolution,
+      const llvm_ir::ElementGenerator& input_generator,
+      const llvm_ir::ElementGenerator& kernel_generator,
+      const llvm_ir::IrArray::Index& index);
+  // Emit code to emit the element at `index` for a reduce instruction.
+  StatusOr<llvm::Value*> EmitElementalReduce(
+      const HloReduceInstruction* reduce,
+      std::vector<llvm_ir::ElementGenerator> input_generators,
+      std::vector<llvm_ir::ElementGenerator> initial_value_generator,
+      const llvm_ir::IrArray::Index& index);
 
  protected:
   //
@@ -140,14 +150,14 @@ class IrEmitter : public DfsHloVisitorWithDefault,
   Status HandleCopy(HloInstruction* copy) override;
   Status HandleGetTupleElement(HloInstruction* get_tuple_element) override;
   Status HandleSelect(HloInstruction* select) override;
+  Status HandleTupleSelect(HloInstruction* tuple_select) override;
   Status HandleDot(HloInstruction* dot) override;
   Status HandleConvolution(HloInstruction* convolution) override;
   Status HandleFft(HloInstruction* fft) override;
   Status HandleAllReduce(HloInstruction* crs) override;
-  Status HandleCollectivePermute(HloInstruction* crs) override;
-  Status HandleInfeed(HloInstruction* instruction) override;
+  Status HandleInfeed(HloInstruction* infeed) override;
   Status HandleOutfeed(HloInstruction* outfeed) override;
-  Status HandleSort(HloInstruction* hlo) override;
+  Status HandleSort(HloInstruction* sort) override;
   Status HandleParameter(HloInstruction* parameter) override;
   Status HandleReduce(HloInstruction* reduce) override;
   Status HandleReduceWindow(HloInstruction* reduce_window) override;
@@ -171,8 +181,6 @@ class IrEmitter : public DfsHloVisitorWithDefault,
   Status HandleScatter(HloInstruction* scatter) override;
   Status HandleAfterAll(HloInstruction* after_all) override;
   Status HandleAddDependency(HloInstruction* add_dependency) override;
-  Status HandlePartitionId(HloInstruction* hlo) override;
-  Status HandleReplicaId(HloInstruction* hlo) override;
   Status HandleRng(HloInstruction* rng) override;
   Status HandleRngGetAndUpdateState(HloInstruction* rng_state) override;
   Status FinishVisit(HloInstruction* root) override;
@@ -183,18 +191,12 @@ class IrEmitter : public DfsHloVisitorWithDefault,
   // A convenient helper for calling BufferAssignment::GetUniqueSlice.
   BufferAllocation::Slice GetAllocationSlice(
       const HloInstruction& hlo, const ShapeIndex& index = {}) const {
-    return assignment_.GetUniqueSlice(&hlo, index).value();
+    return assignment_.GetUniqueSlice(&hlo, index).ConsumeValueOrDie();
   }
 
  private:
-  Status HandleSliceToDynamic(HloInstruction* hlo);
-  Status HandlePadToStatic(HloInstruction* hlo);
-  Status HandleTopK(HloInstruction* hlo);
-  Status HandleAllReduceSingleReplica(HloInstruction* crs);
-  Status HandleAllReduceMultipleReplica(HloInstruction* crs);
-
   // Private helper to initialize an IR function for the computation.
-  void InitializeIrFunction(const std::string& function_name);
+  void InitializeIrFunction(const string& function_name);
 
   // Emits the copying epilogue for the function,
   // where it copies the returned value to the reserved alloca.
@@ -214,7 +216,7 @@ class IrEmitter : public DfsHloVisitorWithDefault,
   template <typename T>
   llvm::Value* GetProfileCounterCommon(
       const T& hlo,
-      const absl::flat_hash_map<const T*, int64_t>& profile_index_map);
+      const std::unordered_map<const T*, int64>& profile_index_map);
 
   // Gets the IR Value emitted previously for the given hlo.
   //
@@ -233,9 +235,10 @@ class IrEmitter : public DfsHloVisitorWithDefault,
   std::vector<llvm_ir::IrArray> GetIrArraysForOperandsOf(
       const HloInstruction* hlo);
 
-  // Bind all argument IrArrays of `fusion` to `fused_emitter`.
-  void BindFusionArguments(const HloInstruction* fusion,
-                           FusedIrEmitter* fused_emitter);
+  GeneratorForOperandIrArrays GetGeneratorForOperandIrArrays(
+      HloInstruction* unnested_hlo) {
+    return [=]() { return GetIrArraysForOperandsOf(unnested_hlo); };
+  }
 
   // Augments IrArray with aliasing information.
   void AddAliasingInformationToIrArray(const HloInstruction& hlo,
@@ -250,10 +253,6 @@ class IrEmitter : public DfsHloVisitorWithDefault,
   // computation function being emitted by this emitter.
   llvm::Value* GetProfileCountersArgument();
 
-  // Get the llvm::Value* that represents the "status" argument of the
-  // computation function being emitted by this emitter.
-  llvm::Value* GetStatusArgument();
-
   // Get the xla::ExecutableRunOptions that represents the "run_options"
   // argument of the computation function being emitted by this emitter.
   llvm::Value* GetExecutableRunOptionsArgument();
@@ -261,13 +260,6 @@ class IrEmitter : public DfsHloVisitorWithDefault,
   // Get the llvm::Value* that represents the "buffer_table" argument of the
   // computation function being emitted by this emitter.
   llvm::Value* GetBufferTableArgument();
-
-  // Get the llvm::BasicBlock that contains the return instruction.
-  llvm::BasicBlock* GetReturnBlock();
-
-  // Emits code to check the state of the status object being threaded through
-  // each computation and return early if it's in an error state.
-  void EmitEarlyReturnIfErrorStatus();
 
   // Helper for EmitBufferPointer.
   llvm::Value* EmitGlobalBufferPointer(const BufferAllocation::Slice& slice,
@@ -290,7 +282,7 @@ class IrEmitter : public DfsHloVisitorWithDefault,
   // callee.  The return value is the scalar returned by the callee.
   std::vector<llvm::Value*> EmitThreadLocalCall(
       const HloComputation& callee, absl::Span<llvm::Value* const> parameters,
-      absl::string_view name, bool is_reducer);
+      absl::string_view name);
 
   // Similar to EmitThreadLocal, yet assumes that the function returns a scalar.
   llvm::Value* EmitScalarReturningThreadLocalCall(
@@ -298,7 +290,7 @@ class IrEmitter : public DfsHloVisitorWithDefault,
       absl::string_view name);
 
   // Emits a call to a "global" function (e.g. to the computation nested within
-  // a kWhile or a kCall).  Buffer assignment unabiguously assigns buffers to
+  // a kWhile or a kCall).  Buffer assignment unabiguously assignes buffers to
   // the parameters and return values for these computations so there is no need
   // to explicitly pass parameters or return results.
   void EmitGlobalCall(const HloComputation& callee, absl::string_view name);
@@ -348,7 +340,7 @@ class IrEmitter : public DfsHloVisitorWithDefault,
   // most-minor dimension).
   llvm::Constant* CreateInitializerForConstantArray(
       const std::vector<llvm::Constant*>& array_elements, const Shape& shape,
-      int64_t dimension_index);
+      int64 dimension_index);
 
   // Tries to codegen a reduction operation using vectorized instructions.
   // Returns true if successful, and false on failure.  On failure, sets
@@ -362,15 +354,15 @@ class IrEmitter : public DfsHloVisitorWithDefault,
   StatusOr<bool> EmitVectorizedReduce(HloInstruction* reduce,
                                       HloInstruction* arg,
                                       HloInstruction* init_value,
-                                      absl::Span<const int64_t> dimensions,
+                                      absl::Span<const int64> dimensions,
                                       HloComputation* function,
-                                      std::string* failure_reason);
+                                      string* failure_reason);
 
   // We'd like to keep one or two one cache-line's worth of data in registers
   // without generating IR with illegal (e.g. excessively large or
   // non-power-of-two) vector types.  We do this by introducing a layer of
   // abstraction: we introduce a high level vector-like concept called a
-  // "sharded vector" that models data parallelism, and is mapped to a sequence
+  // "sharded vector" that models data paralleism, and is mapped to a sequence
   // scalar and vector llvm::Value s.
   //
   // For example, we can represent 29 f32 elements by a sharded vector mapped to
@@ -395,7 +387,7 @@ class IrEmitter : public DfsHloVisitorWithDefault,
   // "store_address".
   void EmitShardedVectorStore(llvm::Value* store_address,
                               const ShardedVector& value_to_store,
-                              llvm::Align alignment,
+                              const int alignment,
                               const llvm_ir::IrArray& containing_array);
 
   using ReductionGenerator = std ::function<llvm::Value*(
@@ -406,7 +398,7 @@ class IrEmitter : public DfsHloVisitorWithDefault,
   // which can be used to generate the LLVM IR corresponding to said reduction.
   // On failure, this stores a reason string into "failure_reason".
   ReductionGenerator MatchReductionGenerator(HloComputation* function,
-                                             std::string* failure_reason) const;
+                                             string* failure_reason) const;
 
   // Emits the inner loop nest that runs the reduction.  Helper function for
   // EmitVectorizedReduce.
@@ -414,36 +406,22 @@ class IrEmitter : public DfsHloVisitorWithDefault,
       const ReductionGenerator& reduction_generator,
       const llvm_ir::IrArray::Index& output_index,
       const ShardedVectorType& accumulator_type, HloInstruction* init_value,
-      HloInstruction* arg, absl::Span<const int64_t> dimensions,
-      llvm::Align element_alignment);
+      HloInstruction* arg, absl::Span<const int64> dimensions,
+      unsigned element_alignment);
 
   // Tries to emit a fast concatenate operation using memcpy.  Returns true if
   // successful, and false on failure.  On failure, sets "failure_reason" to a
   // string describing why it could not emit a fast concatenate.
   StatusOr<bool> EmitFastConcatenate(HloInstruction* concatenate,
                                      absl::Span<HloInstruction* const> operands,
-                                     std::string* failure_reason);
+                                     string* failure_reason);
 
   // Emits LLVM IR to transfer "element_count" elements of type "primitive_type"
   // from the address "source" to the address "target".
   void EmitTransferElements(llvm::Value* target, llvm::Value* source,
-                            int64_t element_count, PrimitiveType primitive_type,
+                            int64 element_count, PrimitiveType primitive_type,
                             const llvm_ir::IrArray& target_array,
                             const llvm_ir::IrArray& source_array);
-
-  // Emits printing during the execution.
-  llvm::Value* EmitPrintf(absl::string_view fmt,
-                          absl::Span<llvm::Value* const> arguments);
-  llvm::Value* EmitPrintfToStderr(absl::string_view fmt,
-                                  absl::Span<llvm::Value* const> arguments);
-
-  // Emits a call to a non-variadic function `func_name` with arguments
-  // `arguments` assuming C calling convention.
-  llvm::Value* EmitCallToFunc(
-      std::string func_name, const std::vector<llvm::Value*>& arguments,
-      llvm::Type* return_type, bool does_not_throw = true,
-      bool only_accesses_arg_memory = false,
-      bool only_accesses_inaccessible_mem_or_arg_mem = false);
 
   // Assignment of the buffers needed by the computation and their shape
   // information.
@@ -458,27 +436,8 @@ class IrEmitter : public DfsHloVisitorWithDefault,
   // Used to produce unique names for generated functions.
   NameUniquer name_uniquer_;
 
-  struct ComputationToEmit {
-    const HloComputation* computation;
-    bool allow_reassociation;
-
-    bool operator==(const ComputationToEmit& other) const {
-      return computation == other.computation &&
-             allow_reassociation == other.allow_reassociation;
-    }
-
-    template <typename H>
-    friend H AbslHashValue(H h, const ComputationToEmit& c) {
-      return H::combine(std::move(h), c.computation, c.allow_reassociation);
-    }
-    friend std::ostream& operator<<(std::ostream& os,
-                                    const ComputationToEmit& c) {
-      return os << c.computation->name() << ", " << c.allow_reassociation;
-    }
-  };
-
   // Map containing all previously emitted computations.
-  absl::flat_hash_map<ComputationToEmit, llvm::Function*> emitted_functions_;
+  std::map<const HloComputation*, llvm::Function*> emitted_functions_;
 
   // Map containing all previously emitted thread-local temporary buffers.
   std::map<std::pair<llvm::Function*, BufferAllocation::Slice>, llvm::Value*>
@@ -490,8 +449,6 @@ class IrEmitter : public DfsHloVisitorWithDefault,
   // module's function list).
   std::unique_ptr<IrFunction> compute_function_;
   llvm::IRBuilder<> b_;
-  mlir::MLIRContext* mlir_context_;
-  bool allow_reassociation_;
 
   // The buffer allocation slice for the root of the computation being compiled.
   // Only relevant for thread local computations.
@@ -500,43 +457,25 @@ class IrEmitter : public DfsHloVisitorWithDefault,
   // Maps the buffer allocation slices for the parameters to the computation
   // being compiled to their parameter numbers.  Only relevant for thread local
   // computations.
-  absl::flat_hash_map<BufferAllocation::Index, int64_t>
+  absl::flat_hash_map<BufferAllocation::Index, int64>
       computation_parameter_allocations_;
 
   // Maps HLO instructions to their index into the profile counter array.
-  const absl::flat_hash_map<const HloInstruction*, int64_t>
+  const std::unordered_map<const HloInstruction*, int64>
       instruction_to_profile_idx_;
 
   // Maps HLO computations to their index into the profile counter array.
-  const absl::flat_hash_map<const HloComputation*, int64_t>
+  const std::unordered_map<const HloComputation*, int64>
       computation_to_profile_idx_;
-
-  // Maps HLO computations to whether they contain a custom-call instruction
-  // (either directly, or transitively by e.g. calling another computation that
-  // does).
-  const absl::flat_hash_map<const HloComputation*, bool>
-      computation_transitively_contains_custom_call_;
-
-  // Accessor for the custom-call mapping that enforces the precondition that
-  // all computations must have a key in the map.
-  bool ComputationTransitivelyContainsCustomCall(
-      const HloComputation* computation) const {
-    auto it = computation_transitively_contains_custom_call_.find(computation);
-    CHECK(it != computation_transitively_contains_custom_call_.cend())
-        << "Must provide 'contains CustomCall' annotation for all computations "
-           "in the module";
-    return it->second;
-  }
 
   // Maps HLOs to Values emitted for them.
   absl::flat_hash_map<const HloInstruction*, llvm::Value*> emitted_value_;
 
   llvm_ir::AliasAnalysis alias_analysis_;
 
-  // The number of outer dimensions of the root instruction's shape that
-  // will be partitioned when emitting parallel loops. (See
-  // ParallelLoopEmitter).
-  int64_t num_dynamic_loop_bounds_ = 0;
+  // The number of root instruction outer dimensions used in parallel loop
+  // emission (ParallelLoopEmitter).
+  int64 num_dynamic_loop_bounds_ = 0;
 
   // Returns whether the given instruction should be emitted as a parallel loop.
   bool ShouldEmitParallelLoopFor(const HloInstruction& op) const {
@@ -582,9 +521,13 @@ class IrEmitter : public DfsHloVisitorWithDefault,
     // The last read cycle counter in the program.
     llvm::Value* last_read_cycle_end_ = nullptr;
 
+    // An alloca used to hold the output of the aux value returned by the rdtscp
+    // intrinsic.
+    llvm::Value* aux_i8ptr_ = nullptr;
+
     // Maps HLOs to the value the cycle counter contained right before the HLO
     // began to execute.
-    absl::flat_hash_map<const HloInstruction*, llvm::Value*> cycle_starts_;
+    std::unordered_map<const HloInstruction*, llvm::Value*> cycle_starts_;
   };
 
   ProfilingState profiling_state_;
@@ -601,22 +544,21 @@ class IrEmitter : public DfsHloVisitorWithDefault,
    private:
     bool enabled_;
     // Maps from HLO to the activity id returned by xprof::TraceMe.
-    absl::flat_hash_map<const HloInstruction*, llvm::Value*> activity_ids_;
+    std::unordered_map<const HloInstruction*, llvm::Value*> activity_ids_;
   };
   TracingState tracing_state_;
 
   // Given a load instruction and a shape or buffer size, annotate the load's
   // result with the alignment required by the shape or size.
   void AttachAlignmentMetadataForLoad(llvm::LoadInst* load, const Shape& shape);
-  void AttachAlignmentMetadataForLoad(llvm::LoadInst* load,
-                                      int64_t buffer_size);
+  void AttachAlignmentMetadataForLoad(llvm::LoadInst* load, int64 buffer_size);
 
   // Given a load instruction and a shape or buffer size, annotate the load's
   // result with the dereferenceable bytes required by the shape / buffer size.
   void AttachDereferenceableMetadataForLoad(llvm::LoadInst* load,
                                             const Shape& shape);
   void AttachDereferenceableMetadataForLoad(llvm::LoadInst* load,
-                                            int64_t buffer_size);
+                                            int64 buffer_size);
 
   // Calculate the alignment of a buffer allocated for a given shape.
   int MinimumAlignmentForShape(const Shape& shape);
@@ -625,7 +567,7 @@ class IrEmitter : public DfsHloVisitorWithDefault,
   int MinimumAlignmentForPrimitiveType(PrimitiveType primitive_type);
 
   // Returns the number of bytes within the shape.
-  int64_t ByteSizeOf(const Shape& shape) const;
+  int64 ByteSizeOf(const Shape& shape) const;
 
   enum class XfeedKind {
     kInfeed,
@@ -647,9 +589,7 @@ class IrEmitter : public DfsHloVisitorWithDefault,
   const TargetMachineFeatures& target_machine_features_;
 
   struct LiteralPtrHashFunctor {
-    size_t operator()(const Literal* literal) const {
-      return absl::HashOf(*literal);
-    }
+    size_t operator()(const Literal* literal) const { return literal->Hash(); }
   };
 
   struct LiteralPtrEqualityFunctor {
@@ -670,8 +610,7 @@ class IrEmitter : public DfsHloVisitorWithDefault,
 
   bool emit_code_for_msan_;
 
-  IrEmitter(const IrEmitter&) = delete;
-  IrEmitter& operator=(const IrEmitter&) = delete;
+  TF_DISALLOW_COPY_AND_ASSIGN(IrEmitter);
 };
 
 }  // namespace cpu

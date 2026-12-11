@@ -14,12 +14,17 @@ limitations under the License.
 ==============================================================================*/
 // Unit test for TFLite Bidirectional LSTM op.
 
-#include <tuple>
+#include <initializer_list>
+#include <iomanip>
+#include <memory>
 #include <vector>
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
-#include "flatbuffers/flatbuffers.h"  // from @flatbuffers
+#include "tensorflow/lite/interpreter.h"
+#include "tensorflow/lite/kernels/register.h"
 #include "tensorflow/lite/kernels/test_util.h"
+#include "tensorflow/lite/model.h"
 #include "tensorflow/lite/schema/schema_generated.h"
 
 namespace tflite {
@@ -35,8 +40,7 @@ class BidirectionalLSTMOpModel : public SingleOpModel {
                            bool use_projection_bias, bool merge_outputs,
                            bool use_aux_input, float cell_clip, float proj_clip,
                            bool quantize_weights, bool time_major,
-                           const std::vector<std::vector<int>>& input_shapes,
-                           bool asymmetric_quantize_inputs = false)
+                           const std::vector<std::vector<int>>& input_shapes)
       : n_batch_(n_batch),
         n_input_(n_input),
         n_fw_cell_(n_cell),
@@ -89,7 +93,7 @@ class BidirectionalLSTMOpModel : public SingleOpModel {
       fw_input_gate_bias_ = AddInput(TensorType_FLOAT32);
     }
     fw_forget_gate_bias_ = AddInput(TensorType_FLOAT32);
-    fw_cell_gate_bias_ = AddInput(TensorType_FLOAT32);
+    fw_cell_bias_ = AddInput(TensorType_FLOAT32);
     fw_output_gate_bias_ = AddInput(TensorType_FLOAT32);
 
     if (use_projection_weights) {
@@ -144,7 +148,7 @@ class BidirectionalLSTMOpModel : public SingleOpModel {
       bw_input_gate_bias_ = AddInput(TensorType_FLOAT32);
     }
     bw_forget_gate_bias_ = AddInput(TensorType_FLOAT32);
-    bw_cell_gate_bias_ = AddInput(TensorType_FLOAT32);
+    bw_cell_bias_ = AddInput(TensorType_FLOAT32);
     bw_output_gate_bias_ = AddInput(TensorType_FLOAT32);
 
     if (use_projection_weights) {
@@ -160,16 +164,20 @@ class BidirectionalLSTMOpModel : public SingleOpModel {
     }
 
     // Adding the 2 input state tensors.
-    fw_input_activation_state_ = AddVariableInput(
-        TensorData{TensorType_FLOAT32, {n_fw_output_ * n_batch_}});
-    fw_input_cell_state_ = AddVariableInput(
-        TensorData{TensorType_FLOAT32, {n_fw_cell_ * n_batch_}});
+    fw_input_activation_state_ =
+        AddInput(TensorData{TensorType_FLOAT32, {n_fw_output_ * n_batch_}},
+                 /*is_variable=*/true);
+    fw_input_cell_state_ =
+        AddInput(TensorData{TensorType_FLOAT32, {n_fw_cell_ * n_batch_}},
+                 /*is_variable=*/true);
 
     // Adding the 2 input state tensors.
-    bw_input_activation_state_ = AddVariableInput(
-        TensorData{TensorType_FLOAT32, {n_bw_output_ * n_batch_}});
-    bw_input_cell_state_ = AddVariableInput(
-        TensorData{TensorType_FLOAT32, {n_bw_cell_ * n_batch_}});
+    bw_input_activation_state_ =
+        AddInput(TensorData{TensorType_FLOAT32, {n_bw_output_ * n_batch_}},
+                 /*is_variable=*/true);
+    bw_input_cell_state_ =
+        AddInput(TensorData{TensorType_FLOAT32, {n_bw_cell_ * n_batch_}},
+                 /*is_variable=*/true);
 
     fw_output_ = AddOutput(TensorType_FLOAT32);
 
@@ -199,13 +207,12 @@ class BidirectionalLSTMOpModel : public SingleOpModel {
       bw_aux_input_to_output_weights_ = AddNullInput();
     }
 
-    SetBuiltinOp(
-        BuiltinOperator_BIDIRECTIONAL_SEQUENCE_LSTM,
-        BuiltinOptions_BidirectionalSequenceLSTMOptions,
-        CreateBidirectionalSequenceLSTMOptions(
-            builder_, ActivationFunctionType_TANH, cell_clip, proj_clip,
-            merge_outputs, time_major, asymmetric_quantize_inputs)
-            .Union());
+    SetBuiltinOp(BuiltinOperator_BIDIRECTIONAL_SEQUENCE_LSTM,
+                 BuiltinOptions_BidirectionalSequenceLSTMOptions,
+                 CreateBidirectionalSequenceLSTMOptions(
+                     builder_, ActivationFunctionType_TANH, cell_clip,
+                     proj_clip, merge_outputs, time_major)
+                     .Union());
     BuildInterpreter(input_shapes);
   }
 
@@ -284,8 +291,8 @@ class BidirectionalLSTMOpModel : public SingleOpModel {
   }
 
   void SetCellBias(const std::vector<float>& f) {
-    PopulateTensor(fw_cell_gate_bias_, f);
-    PopulateTensor(bw_cell_gate_bias_, f);
+    PopulateTensor(fw_cell_bias_, f);
+    PopulateTensor(bw_cell_bias_, f);
   }
 
   void SetOutputGateBias(const std::vector<float>& f) {
@@ -360,7 +367,7 @@ class BidirectionalLSTMOpModel : public SingleOpModel {
 
   int fw_input_gate_bias_;
   int fw_forget_gate_bias_;
-  int fw_cell_gate_bias_;
+  int fw_cell_bias_;
   int fw_output_gate_bias_;
 
   int fw_projection_weights_;
@@ -382,7 +389,7 @@ class BidirectionalLSTMOpModel : public SingleOpModel {
 
   int bw_input_gate_bias_;
   int bw_forget_gate_bias_;
-  int bw_cell_gate_bias_;
+  int bw_cell_bias_;
   int bw_output_gate_bias_;
 
   int bw_projection_weights_;
@@ -417,14 +424,11 @@ class BidirectionalLSTMOpModel : public SingleOpModel {
   bool quantize_weights_;
 };
 
-// Declare LSTMOpTest as a parameterized test.
-class LSTMOpTest
-    : public ::testing::TestWithParam<::testing::tuple<bool, bool>> {};
+// Declare LSTMOpTest as a parameterized test, where the parameter is a boolean
+// indicating whether to use quantization or not.
+class LSTMOpTest : public ::testing::TestWithParam<bool> {};
 
-INSTANTIATE_TEST_SUITE_P(QuantizationOrNot, LSTMOpTest,
-                         ::testing::Combine(
-                             /*quantize_weights*/ ::testing::Bool(),
-                             /*asymmetric_quantize_inputs*/ ::testing::Bool()));
+INSTANTIATE_TEST_SUITE_P(QuantizationOrNot, LSTMOpTest, ::testing::Bool());
 
 TEST_P(LSTMOpTest, BlackBoxTestNoCifgNoPeepholeNoProjectionNoClipping) {
   const int n_batch = 1;
@@ -433,9 +437,7 @@ TEST_P(LSTMOpTest, BlackBoxTestNoCifgNoPeepholeNoProjectionNoClipping) {
   const int n_cell = 4;
   const int n_output = 4;
   const int sequence_length = 3;
-  auto params = GetParam();
-  const bool quantize_weights = std::get<0>(params);
-  const bool asymmetric_quantize_inputs = std::get<1>(params);
+  const bool quantize_weights = GetParam();
 
   BidirectionalLSTMOpModel lstm(
       n_batch, n_input, n_cell, n_output, sequence_length, /*use_cifg=*/false,
@@ -463,7 +465,7 @@ TEST_P(LSTMOpTest, BlackBoxTestNoCifgNoPeepholeNoProjectionNoClipping) {
 
           {n_cell},  // input_gate_bias tensor
           {n_cell},  // forget_gate_bias tensor
-          {n_cell},  // cell_gate_bias tensor
+          {n_cell},  // cell_bias tensor
           {n_cell},  // output_gate_bias tensor
 
           {0, 0},  // projection_weight tensor
@@ -486,7 +488,7 @@ TEST_P(LSTMOpTest, BlackBoxTestNoCifgNoPeepholeNoProjectionNoClipping) {
 
           {n_cell},  // input_gate_bias tensor
           {n_cell},  // forget_gate_bias tensor
-          {n_cell},  // cell_gate_bias tensor
+          {n_cell},  // cell_bias tensor
           {n_cell},  // output_gate_bias tensor
 
           {0, 0},  // projection_weight tensor
@@ -507,8 +509,7 @@ TEST_P(LSTMOpTest, BlackBoxTestNoCifgNoPeepholeNoProjectionNoClipping) {
           {0},                            // aux_bw_input_to_forget tensor
           {0},                            // aux_bw_input_to_cell tensor
           {0},                            // aux_bw_input_to_output tensor
-      },
-      asymmetric_quantize_inputs);
+      });
 
   lstm.SetInputToInputWeights({-0.45018822, -0.02338299, -0.0870589,
                                -0.34550029, 0.04266912, -0.15680569,
@@ -569,7 +570,7 @@ TEST_P(LSTMOpTest, BlackBoxTestNoCifgNoPeepholeNoProjectionNoClipping) {
 
   lstm.SetInput(0, batch0_start, batch0_end);
 
-  ASSERT_EQ(lstm.Invoke(), kTfLiteOk);
+  lstm.Invoke();
 
   float* fw_golden_start = lstm_fw_golden_output;
   float* fw_golden_end =
@@ -599,9 +600,7 @@ TEST_P(LSTMOpTest, BlackBoxTestMergedOutput) {
   const int n_cell = 4;
   const int n_output = 4;
   const int sequence_length = 3;
-  auto params = GetParam();
-  const bool quantize_weights = std::get<0>(params);
-  const bool asymmetric_quantize_inputs = std::get<1>(params);
+  const bool quantize_weights = GetParam();
 
   BidirectionalLSTMOpModel lstm(
       n_batch, n_input, n_cell, n_output, sequence_length, /*use_cifg=*/false,
@@ -629,7 +628,7 @@ TEST_P(LSTMOpTest, BlackBoxTestMergedOutput) {
 
           {n_cell},  // input_gate_bias tensor
           {n_cell},  // forget_gate_bias tensor
-          {n_cell},  // cell_gate_bias tensor
+          {n_cell},  // cell_bias tensor
           {n_cell},  // output_gate_bias tensor
 
           {0, 0},  // projection_weight tensor
@@ -652,7 +651,7 @@ TEST_P(LSTMOpTest, BlackBoxTestMergedOutput) {
 
           {n_cell},  // input_gate_bias tensor
           {n_cell},  // forget_gate_bias tensor
-          {n_cell},  // cell_gate_bias tensor
+          {n_cell},  // cell_bias tensor
           {n_cell},  // output_gate_bias tensor
 
           {0, 0},  // projection_weight tensor
@@ -673,8 +672,7 @@ TEST_P(LSTMOpTest, BlackBoxTestMergedOutput) {
           {0},                            // aux_bw_input_to_forget tensor
           {0},                            // aux_bw_input_to_cell tensor
           {0},                            // aux_bw_input_to_output tensor
-      },
-      asymmetric_quantize_inputs);
+      });
 
   lstm.SetInputToInputWeights({-0.45018822, -0.02338299, -0.0870589,
                                -0.34550029, 0.04266912, -0.15680569,
@@ -740,7 +738,7 @@ TEST_P(LSTMOpTest, BlackBoxTestMergedOutput) {
 
   lstm.SetInput(0, batch0_start, batch0_end);
 
-  ASSERT_EQ(lstm.Invoke(), kTfLiteOk);
+  lstm.Invoke();
 
   std::vector<float> merged_expected;
   for (int k = 0; k < lstm.sequence_length() * lstm.num_batches(); k++) {
@@ -792,7 +790,7 @@ TEST(LSTMOpTest, BlackBoxTestNoCifgNoPeepholeNoProjectionNoClippingReverse) {
 
           {n_cell},  // input_gate_bias tensor
           {n_cell},  // forget_gate_bias tensor
-          {n_cell},  // cell_gate_bias tensor
+          {n_cell},  // cell_bias tensor
           {n_cell},  // output_gate_bias tensor
 
           {0, 0},  // projection_weight tensor
@@ -815,7 +813,7 @@ TEST(LSTMOpTest, BlackBoxTestNoCifgNoPeepholeNoProjectionNoClippingReverse) {
 
           {n_cell},  // input_gate_bias tensor
           {n_cell},  // forget_gate_bias tensor
-          {n_cell},  // cell_gate_bias tensor
+          {n_cell},  // cell_bias tensor
           {n_cell},  // output_gate_bias tensor
 
           {0, 0},  // projection_weight tensor
@@ -898,7 +896,7 @@ TEST(LSTMOpTest, BlackBoxTestNoCifgNoPeepholeNoProjectionNoClippingReverse) {
 
   lstm.SetInput(0, batch0_start, batch0_end);
 
-  ASSERT_EQ(lstm.Invoke(), kTfLiteOk);
+  lstm.Invoke();
 
   std::vector<float> fw_expected;
   for (int s = 0; s < lstm.sequence_length(); s++) {
@@ -952,7 +950,7 @@ TEST(LSTMOpTest, BlackBoxTestWithCifgWithPeepholeNoProjectionNoClipping) {
 
           {0},       // input_gate_bias tensor
           {n_cell},  // forget_gate_bias tensor
-          {n_cell},  // cell_gate_bias tensor
+          {n_cell},  // cell_bias tensor
           {n_cell},  // output_gate_bias tensor
 
           {0, 0},  // projection_weight tensor
@@ -974,7 +972,7 @@ TEST(LSTMOpTest, BlackBoxTestWithCifgWithPeepholeNoProjectionNoClipping) {
 
           {0},       // input_gate_bias tensor
           {n_cell},  // forget_gate_bias tensor
-          {n_cell},  // cell_gate_bias tensor
+          {n_cell},  // cell_bias tensor
           {n_cell},  // output_gate_bias tensor
 
           {0, 0},  // projection_weight tensor
@@ -1050,7 +1048,7 @@ TEST(LSTMOpTest, BlackBoxTestWithCifgWithPeepholeNoProjectionNoClipping) {
 
   lstm.SetInput(0, batch0_start, batch0_end);
 
-  ASSERT_EQ(lstm.Invoke(), kTfLiteOk);
+  lstm.Invoke();
 
   float* fw_golden_start = lstm_fw_golden_output;
   float* fw_golden_end =
@@ -1103,7 +1101,7 @@ TEST(LSTMOpTest,
 
           {0},       // input_gate_bias tensor
           {n_cell},  // forget_gate_bias tensor
-          {n_cell},  // cell_gate_bias tensor
+          {n_cell},  // cell_bias tensor
           {n_cell},  // output_gate_bias tensor
 
           {0, 0},  // projection_weight tensor
@@ -1125,7 +1123,7 @@ TEST(LSTMOpTest,
 
           {0},       // input_gate_bias tensor
           {n_cell},  // forget_gate_bias tensor
-          {n_cell},  // cell_gate_bias tensor
+          {n_cell},  // cell_bias tensor
           {n_cell},  // output_gate_bias tensor
 
           {0, 0},  // projection_weight tensor
@@ -1201,7 +1199,7 @@ TEST(LSTMOpTest,
 
   lstm.SetInput(0, batch0_start, batch0_end);
 
-  ASSERT_EQ(lstm.Invoke(), kTfLiteOk);
+  lstm.Invoke();
 
   std::vector<float> fw_expected;
   for (int s = 0; s < lstm.sequence_length(); s++) {
@@ -1254,7 +1252,7 @@ TEST(LSTMOpTest, BlackBoxTestWithPeepholeWithProjectionNoClipping) {
 
           {n_cell},  // input_gate_bias tensor
           {n_cell},  // forget_gate_bias tensor
-          {n_cell},  // cell_gate_bias tensor
+          {n_cell},  // cell_bias tensor
           {n_cell},  // output_gate_bias tensor
 
           {n_output, n_cell},  // projection_weight tensor
@@ -1276,7 +1274,7 @@ TEST(LSTMOpTest, BlackBoxTestWithPeepholeWithProjectionNoClipping) {
 
           {n_cell},  // input_gate_bias tensor
           {n_cell},  // forget_gate_bias tensor
-          {n_cell},  // cell_gate_bias tensor
+          {n_cell},  // cell_bias tensor
           {n_cell},  // output_gate_bias tensor
 
           {n_output, n_cell},  // projection_weight tensor
@@ -1889,7 +1887,7 @@ TEST(LSTMOpTest, BlackBoxTestWithPeepholeWithProjectionNoClipping) {
     lstm.SetInput((2 * i + 1) * lstm.num_inputs(), batch1_start, batch1_end);
   }
 
-  ASSERT_EQ(lstm.Invoke(), kTfLiteOk);
+  lstm.Invoke();
 
   std::vector<float> expected;
   for (int i = 0; i < lstm.sequence_length(); i++) {
@@ -1957,7 +1955,7 @@ TEST(LSTMOpTest, BlackBoxTestWithPeepholeWithProjectionNoClippingBatchMajor) {
 
           {n_cell},  // input_gate_bias tensor
           {n_cell},  // forget_gate_bias tensor
-          {n_cell},  // cell_gate_bias tensor
+          {n_cell},  // cell_bias tensor
           {n_cell},  // output_gate_bias tensor
 
           {n_output, n_cell},  // projection_weight tensor
@@ -1979,7 +1977,7 @@ TEST(LSTMOpTest, BlackBoxTestWithPeepholeWithProjectionNoClippingBatchMajor) {
 
           {n_cell},  // input_gate_bias tensor
           {n_cell},  // forget_gate_bias tensor
-          {n_cell},  // cell_gate_bias tensor
+          {n_cell},  // cell_bias tensor
           {n_cell},  // output_gate_bias tensor
 
           {n_output, n_cell},  // projection_weight tensor
@@ -2591,7 +2589,7 @@ TEST(LSTMOpTest, BlackBoxTestWithPeepholeWithProjectionNoClippingBatchMajor) {
   float* batch1_end = batch1_start + input_sequence_size;
   lstm.SetInput(input_sequence_size, batch1_start, batch1_end);
 
-  ASSERT_EQ(lstm.Invoke(), kTfLiteOk);
+  lstm.Invoke();
 
   const int output_sequence_size =
       lstm.sequence_length() * lstm.num_fw_outputs();
@@ -2633,9 +2631,7 @@ TEST_P(LSTMOpTest, BlackBoxTestWithAuxInputZeroAuxWeight) {
   const int n_cell = 4;
   const int n_output = 4;
   const int sequence_length = 3;
-  auto params = GetParam();
-  const bool quantize_weights = std::get<0>(params);
-  const bool asymmetric_quantize_inputs = std::get<1>(params);
+  const bool quantize_weights = GetParam();
 
   BidirectionalLSTMOpModel lstm(
       n_batch, n_input, n_cell, n_output, sequence_length, /*use_cifg=*/false,
@@ -2663,7 +2659,7 @@ TEST_P(LSTMOpTest, BlackBoxTestWithAuxInputZeroAuxWeight) {
 
           {n_cell},  // input_gate_bias tensor
           {n_cell},  // forget_gate_bias tensor
-          {n_cell},  // cell_gate_bias tensor
+          {n_cell},  // cell_bias tensor
           {n_cell},  // output_gate_bias tensor
 
           {0, 0},  // projection_weight tensor
@@ -2686,7 +2682,7 @@ TEST_P(LSTMOpTest, BlackBoxTestWithAuxInputZeroAuxWeight) {
 
           {n_cell},  // input_gate_bias tensor
           {n_cell},  // forget_gate_bias tensor
-          {n_cell},  // cell_gate_bias tensor
+          {n_cell},  // cell_bias tensor
           {n_cell},  // output_gate_bias tensor
 
           {0, 0},  // projection_weight tensor
@@ -2707,8 +2703,7 @@ TEST_P(LSTMOpTest, BlackBoxTestWithAuxInputZeroAuxWeight) {
           {n_cell, n_input},                    // aux_bw_input_to_forget tensor
           {n_cell, n_input},                    // aux_bw_input_to_cell tensor
           {n_cell, n_input},                    // aux_bw_input_to_output tensor
-      },
-      asymmetric_quantize_inputs);
+      });
 
   lstm.SetInputToInputWeights({-0.45018822, -0.02338299, -0.0870589,
                                -0.34550029, 0.04266912, -0.15680569,
@@ -2771,13 +2766,13 @@ TEST_P(LSTMOpTest, BlackBoxTestWithAuxInputZeroAuxWeight) {
   // Aux input and input are the same, so we should observe the same outputs
   // as there's no aux input.
   lstm.SetAuxInput(0, batch0_start, batch0_end);
-  std::vector<float> dummy_weights(n_cell * n_input, 0.0f);
-  lstm.SetAuxInputToInputWeights(dummy_weights);
-  lstm.SetAuxInputToForgetWeights(dummy_weights);
-  lstm.SetAuxInputToCellWeights(dummy_weights);
-  lstm.SetAuxInputToOutputWeights(dummy_weights);
+  std::vector<float> dummpy_weights(n_cell * n_input, 0.0f);
+  lstm.SetAuxInputToInputWeights(dummpy_weights);
+  lstm.SetAuxInputToForgetWeights(dummpy_weights);
+  lstm.SetAuxInputToCellWeights(dummpy_weights);
+  lstm.SetAuxInputToOutputWeights(dummpy_weights);
 
-  ASSERT_EQ(lstm.Invoke(), kTfLiteOk);
+  lstm.Invoke();
 
   float* fw_golden_start = lstm_fw_golden_output;
   float* fw_golden_end =
@@ -2807,9 +2802,7 @@ TEST_P(LSTMOpTest, BlackBoxTestWithAuxInput) {
   const int n_cell = 4;
   const int n_output = 4;
   const int sequence_length = 3;
-  auto params = GetParam();
-  const bool quantize_weights = std::get<0>(params);
-  const bool asymmetric_quantize_inputs = std::get<1>(params);
+  const bool quantize_weights = GetParam();
 
   BidirectionalLSTMOpModel lstm(
       n_batch, n_input, n_cell, n_output, sequence_length, /*use_cifg=*/false,
@@ -2837,7 +2830,7 @@ TEST_P(LSTMOpTest, BlackBoxTestWithAuxInput) {
 
           {n_cell},  // input_gate_bias tensor
           {n_cell},  // forget_gate_bias tensor
-          {n_cell},  // cell_gate_bias tensor
+          {n_cell},  // cell_bias tensor
           {n_cell},  // output_gate_bias tensor
 
           {0, 0},  // projection_weight tensor
@@ -2860,7 +2853,7 @@ TEST_P(LSTMOpTest, BlackBoxTestWithAuxInput) {
 
           {n_cell},  // input_gate_bias tensor
           {n_cell},  // forget_gate_bias tensor
-          {n_cell},  // cell_gate_bias tensor
+          {n_cell},  // cell_bias tensor
           {n_cell},  // output_gate_bias tensor
 
           {0, 0},  // projection_weight tensor
@@ -2881,8 +2874,7 @@ TEST_P(LSTMOpTest, BlackBoxTestWithAuxInput) {
           {n_cell, n_input},                    // aux_bw_input_to_forget tensor
           {n_cell, n_input},                    // aux_bw_input_to_cell tensor
           {n_cell, n_input},                    // aux_bw_input_to_output tensor
-      },
-      asymmetric_quantize_inputs);
+      });
 
   lstm.SetInputToInputWeights({-0.45018822, -0.02338299, -0.0870589,
                                -0.34550029, 0.04266912, -0.15680569,
@@ -2948,7 +2940,7 @@ TEST_P(LSTMOpTest, BlackBoxTestWithAuxInput) {
   lstm.SetInput(0, batch0_start, batch0_end);
   lstm.SetAuxInput(0, batch0_start, batch0_end);
 
-  ASSERT_EQ(lstm.Invoke(), kTfLiteOk);
+  lstm.Invoke();
 
   float* fw_golden_start = lstm_fw_golden_output;
   float* fw_golden_end =

@@ -15,11 +15,13 @@ limitations under the License.
 
 #include <array>
 
+#include "absl/strings/str_cat.h"
+#include "tensorflow/compiler/xla/service/hlo_parser.h"
 #include "tensorflow/compiler/xla/service/hlo_verifier.h"
 #include "tensorflow/compiler/xla/tests/hlo_test_base.h"
 #include "tensorflow/compiler/xla/tests/test_macros.h"
-#include "tensorflow/compiler/xla/tests/test_utils.h"
-#include "tensorflow/tsl/platform/test.h"
+#include "tensorflow/core/platform/test.h"
+#include "tensorflow/core/platform/types.h"
 
 namespace xla {
 namespace {
@@ -27,11 +29,7 @@ namespace {
 class TokenHloTest : public HloTestBase {};
 
 XLA_TEST_F(TokenHloTest, SingleTokenInstruction) {
-  if (IsMlirLoweringEnabled()) {
-    // The MLIR pipeline doesn't support returning tokens.
-    GTEST_SKIP() << "Returning tokens unsupported by MLIR";
-  }
-  std::unique_ptr<HloModule> module = CreateNewVerifiedModule();
+  std::unique_ptr<HloModule> module = CreateNewUnverifiedModule();
   auto builder = HloComputation::Builder(TestName());
   builder.AddInstruction(HloInstruction::CreateToken());
 
@@ -42,11 +40,7 @@ XLA_TEST_F(TokenHloTest, SingleTokenInstruction) {
 }
 
 XLA_TEST_F(TokenHloTest, TokenInTuple) {
-  if (IsMlirLoweringEnabled()) {
-    // The MLIR pipeline doesn't support returning tokens.
-    GTEST_SKIP() << "Returning tokens unsupported by MLIR";
-  }
-  std::unique_ptr<HloModule> module = CreateNewVerifiedModule();
+  std::unique_ptr<HloModule> module = CreateNewUnverifiedModule();
   auto builder = HloComputation::Builder(TestName());
   auto token = builder.AddInstruction(HloInstruction::CreateToken());
   builder.AddInstruction(HloInstruction::CreateTuple({token}));
@@ -60,11 +54,7 @@ XLA_TEST_F(TokenHloTest, TokenInTuple) {
 }
 
 XLA_TEST_F(TokenHloTest, TokenTree) {
-  if (IsMlirLoweringEnabled()) {
-    // The MLIR pipeline doesn't support returning tokens.
-    GTEST_SKIP() << "Returning tokens unsupported by MLIR";
-  }
-  std::unique_ptr<HloModule> module = CreateNewVerifiedModule();
+  std::unique_ptr<HloModule> module = CreateNewUnverifiedModule();
   auto builder = HloComputation::Builder(TestName());
   auto token0 = builder.AddInstruction(HloInstruction::CreateToken());
   auto token1 = builder.AddInstruction(HloInstruction::CreateToken());
@@ -86,7 +76,7 @@ XLA_TEST_F(TokenHloTest, InvalidTokenShapedEntryParameter) {
   builder.AddInstruction(
       HloInstruction::CreateParameter(1, ShapeUtil::MakeTokenShape(), "p1"));
   builder.AddInstruction(
-      HloInstruction::CreateConstant(LiteralUtil::CreateR0<int32_t>(42)));
+      HloInstruction::CreateConstant(LiteralUtil::CreateR0<int32>(42)));
   module->AddEntryComputation(builder.Build());
 
   Status status =
@@ -95,7 +85,7 @@ XLA_TEST_F(TokenHloTest, InvalidTokenShapedEntryParameter) {
           .status();
   ASSERT_IS_NOT_OK(status);
   EXPECT_THAT(
-      status.message(),
+      status.error_message(),
       ::testing::HasSubstr("Entry parameter 1 is or contains a token shape"));
 }
 
@@ -115,14 +105,14 @@ XLA_TEST_F(TokenHloTest, InvalidTupleTokenShapedEntryParameter) {
           .status();
   ASSERT_IS_NOT_OK(status);
   EXPECT_THAT(
-      status.message(),
+      status.error_message(),
       ::testing::HasSubstr("Entry parameter 0 is or contains a token shape"));
 }
 
 XLA_TEST_F(TokenHloTest, TokenInWhileLoop) {
   // Thread a token around a while loop. Token is created and consumed by a
   // AfterAll instruction in the while body.
-  std::string module_string = R"(
+  string module_string = R"(
 HloModule TokenInWhileLoop
 
 %Body (param.1: (s32[], token[])) -> (s32[], token[]) {
@@ -162,7 +152,7 @@ ENTRY %TokenInWhileLoop () -> s32[] {
 }
 
 XLA_TEST_F(TokenHloTest, TokenInConditional) {
-  std::string module_string = R"(
+  string module_string = R"(
 HloModule TokenInConditional
 
 %True (param.1: token[]) -> (s32[], token[]) {
@@ -197,7 +187,7 @@ ENTRY %TokenInConditional (param.3: pred[]) -> s32[] {
         HloRunner::CreateModuleFromString(module_string, debug_options));
     auto arg = LiteralUtil::CreateR0<bool>(true);
     TF_ASSERT_OK_AND_ASSIGN(Literal result, Execute(std::move(module), {&arg}));
-    EXPECT_EQ(42, result.Get<int32_t>({}));
+    EXPECT_EQ(42, result.Get<int32>({}));
   }
 
   {
@@ -207,16 +197,12 @@ ENTRY %TokenInConditional (param.3: pred[]) -> s32[] {
         HloRunner::CreateModuleFromString(module_string, debug_options));
     auto arg = LiteralUtil::CreateR0<bool>(false);
     TF_ASSERT_OK_AND_ASSIGN(Literal result, Execute(std::move(module), {&arg}));
-    EXPECT_EQ(7, result.Get<int32_t>({}));
+    EXPECT_EQ(7, result.Get<int32>({}));
   }
 }
 
 XLA_TEST_F(TokenHloTest, AddDependency) {
-  if (IsMlirLoweringEnabled()) {
-    // This test generates invalid HLO. The after-all op only takes tokens.
-    GTEST_SKIP() << "Invalid HLO unsupported by MLIR";
-  }
-  std::string module_string = R"(
+  string module_string = R"(
 HloModule AddDependency, is_scheduled=true
 
 // Computes (p0 + 42) * (-p1)
@@ -236,7 +222,7 @@ ENTRY %AddDependency (p0: f32[], p1: f32[]) -> f32[] {
 )";
   TF_ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<HloModule> module,
-      ParseAndReturnVerifiedModule(module_string, GetModuleConfigForTest()));
+      ParseAndReturnUnverifiedModule(module_string, GetModuleConfigForTest()));
   auto p0 = LiteralUtil::CreateR0<float>(10.0);
   auto p1 = LiteralUtil::CreateR0<float>(3.0);
   auto expected = LiteralUtil::CreateR0<float>(-156.0);
@@ -244,11 +230,7 @@ ENTRY %AddDependency (p0: f32[], p1: f32[]) -> f32[] {
 }
 
 XLA_TEST_F(TokenHloTest, AddDependencyOfConstant) {
-  if (IsMlirLoweringEnabled()) {
-    // This test generates invalid HLO. The after-all op only takes tokens.
-    GTEST_SKIP() << "Invalid HLO unsupported by MLIR";
-  }
-  std::string module_string = R"(
+  string module_string = R"(
 HloModule AddDependencyOfConstant, is_scheduled=true
 
 ENTRY %AddDependency (p0: f32[]) -> f32[] {
@@ -261,14 +243,14 @@ ENTRY %AddDependency (p0: f32[]) -> f32[] {
 )";
   TF_ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<HloModule> module,
-      ParseAndReturnVerifiedModule(module_string, GetModuleConfigForTest()));
+      ParseAndReturnUnverifiedModule(module_string, GetModuleConfigForTest()));
   auto p0 = LiteralUtil::CreateR0<float>(10.0);
   auto expected = LiteralUtil::CreateR0<float>(420.0);
   EXPECT_EQ(expected, ExecuteNoHloPasses(std::move(module), {&p0}));
 }
 
 XLA_TEST_F(TokenHloTest, AddDependencyAsRoot) {
-  std::string module_string = R"(
+  string module_string = R"(
 HloModule AddDependencyAsRoot, is_scheduled=true
 ENTRY %AddDependency (p: f32[3]) -> f32[3] {
   %p = f32[3] parameter(0)
@@ -279,19 +261,14 @@ ENTRY %AddDependency (p: f32[3]) -> f32[3] {
 )";
   TF_ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<HloModule> module,
-      ParseAndReturnVerifiedModule(module_string, GetModuleConfigForTest()));
+      ParseAndReturnUnverifiedModule(module_string, GetModuleConfigForTest()));
   auto input = LiteralUtil::CreateR1<float>({1.0, 3.0, 7.0});
   auto expected = LiteralUtil::CreateR1<float>({-1.0, -3.0, -7.0});
   EXPECT_EQ(expected, ExecuteNoHloPasses(std::move(module), {&input}));
 }
 
 XLA_TEST_F(TokenHloTest, TupleShapedAddDependency) {
-  if (IsMlirLoweringEnabled()) {
-    // This test generates invalid MHLO. The add-dependency op doesn't take
-    // tuples.
-    GTEST_SKIP() << "Invalid MHLO";
-  }
-  std::string module_string = R"(
+  string module_string = R"(
 HloModule TupleShapedAddDependency, is_scheduled=true
 ENTRY %TupleShapedAddDependency (p0: f32[3], p1: f32[3]) -> f32[3] {
   %p0 = f32[3] parameter(0)
@@ -307,7 +284,7 @@ ENTRY %TupleShapedAddDependency (p0: f32[3], p1: f32[3]) -> f32[3] {
 )";
   TF_ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<HloModule> module,
-      ParseAndReturnVerifiedModule(module_string, GetModuleConfigForTest()));
+      ParseAndReturnUnverifiedModule(module_string, GetModuleConfigForTest()));
   auto p0 = LiteralUtil::CreateR1<float>({3.0, 3.0, 47.0});
   auto p1 = LiteralUtil::CreateR1<float>({1.0, -2.0, 2.0});
   auto expected = LiteralUtil::CreateR1<float>({2.0, 5.0, 45.0});

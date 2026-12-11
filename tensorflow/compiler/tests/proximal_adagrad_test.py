@@ -14,6 +14,10 @@
 # ==============================================================================
 """Tests for Proximal Adagrad optimizer."""
 
+from __future__ import absolute_import
+from __future__ import division
+from __future__ import print_function
+
 import numpy as np
 
 from tensorflow.compiler.tests import xla_test
@@ -39,7 +43,7 @@ class ProximalAdagradOptimizerTest(xla_test.XLATestCase):
           l1_regularization_strength=0.0,
           l2_regularization_strength=0.0)
       update = opt.apply_gradients(zip([grads0, grads1], [var0, var1]))
-      self.evaluate(variables.global_variables_initializer())
+      variables.global_variables_initializer().run()
 
       self.assertAllClose([0.0, 0.0], self.evaluate(var0))
       self.assertAllClose([0.0, 0.0], self.evaluate(var1))
@@ -70,7 +74,7 @@ class ProximalAdagradOptimizerTest(xla_test.XLATestCase):
           l1_regularization_strength=0.0,
           l2_regularization_strength=0.0)
       update = opt.apply_gradients(zip([grads0, grads1], [var0, var1]))
-      self.evaluate(variables.global_variables_initializer())
+      variables.global_variables_initializer().run()
 
       self.assertAllClose([1.0, 2.0], self.evaluate(var0))
       self.assertAllClose([4.0, 3.0], self.evaluate(var1))
@@ -94,7 +98,7 @@ class ProximalAdagradOptimizerTest(xla_test.XLATestCase):
           l1_regularization_strength=0.001,
           l2_regularization_strength=0.0)
       update = opt.apply_gradients(zip([grads0, grads1], [var0, var1]))
-      self.evaluate(variables.global_variables_initializer())
+      variables.global_variables_initializer().run()
 
       self.assertAllClose([1.0, 2.0], self.evaluate(var0))
       self.assertAllClose([4.0, 3.0], self.evaluate(var1))
@@ -118,7 +122,7 @@ class ProximalAdagradOptimizerTest(xla_test.XLATestCase):
           l1_regularization_strength=0.001,
           l2_regularization_strength=2.0)
       update = opt.apply_gradients(zip([grads0, grads1], [var0, var1]))
-      self.evaluate(variables.global_variables_initializer())
+      variables.global_variables_initializer().run()
 
       self.assertAllClose([1.0, 2.0], self.evaluate(var0))
       self.assertAllClose([4.0, 3.0], self.evaluate(var1))
@@ -137,7 +141,7 @@ class ProximalAdagradOptimizerTest(xla_test.XLATestCase):
     grads1 = constant_op.constant([0.01, 0.02])
 
     update = opt.apply_gradients(zip([grads0, grads1], [var0, var1]))
-    self.evaluate(variables.global_variables_initializer())
+    variables.global_variables_initializer().run()
 
     self.assertAllClose([1.0, 2.0], self.evaluate(var0))
     self.assertAllClose([3.0, 4.0], self.evaluate(var1))

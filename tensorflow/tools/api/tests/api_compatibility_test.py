@@ -23,11 +23,16 @@ incompatible changes are not allowed. You can run the test with
 the public TF python API.
 """
 
+from __future__ import absolute_import
+from __future__ import division
+from __future__ import print_function
+
 import argparse
 import os
 import re
 import sys
 
+import six
 import tensorflow as tf
 
 from google.protobuf import message
@@ -41,14 +46,6 @@ from tensorflow.tools.api.lib import api_objects_pb2
 from tensorflow.tools.api.lib import python_object_to_proto_visitor
 from tensorflow.tools.common import public_api
 from tensorflow.tools.common import traverse
-
-# pylint: disable=g-import-not-at-top,unused-import
-_TENSORBOARD_AVAILABLE = True
-try:
-  import tensorboard as _tb
-except ImportError:
-  _TENSORBOARD_AVAILABLE = False
-# pylint: enable=g-import-not-at-top,unused-import
 
 # FLAGS defined at the bottom:
 FLAGS = None
@@ -72,56 +69,13 @@ _VERBOSE_DIFFS_HELP = """
      false, only print which libraries have differences.
 """
 
-# Initialized with _InitPathConstants function below.
-_API_GOLDEN_FOLDER_V1 = None
-_API_GOLDEN_FOLDER_V2 = None
+_API_GOLDEN_FOLDER_V1 = 'tensorflow/tools/api/golden/v1'
+_API_GOLDEN_FOLDER_V2 = 'tensorflow/tools/api/golden/v2'
+_TEST_README_FILE = 'tensorflow/tools/api/tests/README.txt'
+_UPDATE_WARNING_FILE = 'tensorflow/tools/api/tests/API_UPDATE_WARNING.txt'
 
+_NON_CORE_PACKAGES = ['estimator']
 
-def _InitPathConstants():
-  global _API_GOLDEN_FOLDER_V1
-  global _API_GOLDEN_FOLDER_V2
-  root_golden_path_v2 = os.path.join(resource_loader.get_data_files_path(),
-                                     '..', 'golden', 'v2', 'tensorflow.pbtxt')
-
-  if FLAGS.update_goldens:
-    root_golden_path_v2 = os.path.realpath(root_golden_path_v2)
-  # Get API directories based on the root golden file. This way
-  # we make sure to resolve symbolic links before creating new files.
-  _API_GOLDEN_FOLDER_V2 = os.path.dirname(root_golden_path_v2)
-  _API_GOLDEN_FOLDER_V1 = os.path.normpath(
-      os.path.join(_API_GOLDEN_FOLDER_V2, '..', 'v1'))
-
-
-_TEST_README_FILE = resource_loader.get_path_to_datafile('README.txt')
-_UPDATE_WARNING_FILE = resource_loader.get_path_to_datafile(
-    'API_UPDATE_WARNING.txt')
-
-_NON_CORE_PACKAGES = ['estimator', 'keras']
-_V1_APIS_FROM_KERAS = ['layers', 'nn.rnn_cell']
-_V2_APIS_FROM_KERAS = ['initializers', 'losses', 'metrics', 'optimizers']
-
-_PY311_INT_ENUM_METHODS = [
-    ('__init__', "args=['self'], varargs=args, keywords=kwds, defaults=None"),
-    ('as_integer_ratio', None),
-    ('bit_count', None),
-    ('bit_length', None),
-    ('conjugate', None),
-    ('from_bytes', None),
-    ('to_bytes', None),
-]
-_PY311_INT_ENUM_MEMBERS = [
-    ('denominator', "<type 'getset_descriptor'>"),
-    ('imag', "<type 'getset_descriptor'>"),
-    ('numerator', "<type 'getset_descriptor'>"),
-    ('real', "<type 'getset_descriptor'>"),
-]
-# pylint: disable=line-too-long
-_PY311_UPDATED_MEMBER_TYPES = {
-    "<class 'enum.EnumMeta'>": "<class 'enum.EnumType'>",
-    "<class \'google.protobuf.pyext.cpp_message.GeneratedProtocolMessageType\'>":
-    "<class \'google.protobuf.internal.python_message.GeneratedProtocolMessageType\'>",
-}
-# pylint: enable=line-too-long
 
 # TODO(annarev): remove this once we test with newer version of
 # estimator that actually has compat v1 version.
@@ -150,13 +104,6 @@ def _KeyToFilePath(key, api_version):
   case_insensitive_key = re.sub('([A-Z]{1})', _ReplaceCapsWithDash, key)
   api_folder = (
       _API_GOLDEN_FOLDER_V2 if api_version == 2 else _API_GOLDEN_FOLDER_V1)
-  if key.startswith('tensorflow.experimental.numpy'):
-    # Jumps up one more level in order to let Copybara find the
-    # 'tensorflow/third_party' string to replace
-    api_folder = os.path.join(
-        api_folder, '..', '..', '..', '..', '../third_party',
-        'py', 'numpy', 'tf_numpy_api')
-    api_folder = os.path.normpath(api_folder)
   return os.path.join(api_folder, '%s.pbtxt' % case_insensitive_key)
 
 
@@ -190,23 +137,12 @@ def _VerifyNoSubclassOfMessageVisitor(path, parent, unused_children):
 
 def _FilterNonCoreGoldenFiles(golden_file_list):
   """Filter out non-core API pbtxt files."""
-  return _FilterGoldenFilesByPrefix(golden_file_list, _NON_CORE_PACKAGES)
-
-
-def _FilterV1KerasRelatedGoldenFiles(golden_file_list):
-  return _FilterGoldenFilesByPrefix(golden_file_list, _V1_APIS_FROM_KERAS)
-
-
-def _FilterV2KerasRelatedGoldenFiles(golden_file_list):
-  return _FilterGoldenFilesByPrefix(golden_file_list, _V2_APIS_FROM_KERAS)
-
-
-def _FilterGoldenFilesByPrefix(golden_file_list, package_prefixes):
   filtered_file_list = []
-  filtered_package_prefixes = ['tensorflow.%s.' % p for p in package_prefixes]
+  filtered_package_prefixes = ['tensorflow.%s.' % p for p in _NON_CORE_PACKAGES]
   for f in golden_file_list:
     if any(
-        f.rsplit('/')[-1].startswith(pre) for pre in filtered_package_prefixes):
+        f.rsplit('/')[-1].startswith(pre) for pre in filtered_package_prefixes
+    ):
       continue
     filtered_file_list.append(f)
   return filtered_file_list
@@ -217,7 +153,7 @@ def _FilterGoldenProtoDict(golden_proto_dict, omit_golden_symbols_map):
   if not omit_golden_symbols_map:
     return golden_proto_dict
   filtered_proto_dict = dict(golden_proto_dict)
-  for key, symbol_list in omit_golden_symbols_map.items():
+  for key, symbol_list in six.iteritems(omit_golden_symbols_map):
     api_object = api_objects_pb2.TFAPIObject()
     api_object.CopyFrom(filtered_proto_dict[key])
     filtered_proto_dict[key] = api_object
@@ -233,56 +169,6 @@ def _FilterGoldenProtoDict(golden_proto_dict, omit_golden_symbols_map):
         del members[:]
         members.extend(filtered_members)
   return filtered_proto_dict
-
-
-def _GetTFNumpyGoldenPattern(api_version):
-  return os.path.join(resource_loader.get_root_dir_with_all_resources(),
-                      _KeyToFilePath('tensorflow.experimental.numpy*',
-                                     api_version))
-
-
-def _UpdateExpectedDict(expected_dict):
-  """Update the expected dictionary of TFAPIObject protos.
-
-  Given an expected dictionary of TFAPIObject protos, update it such that it
-  conforms to the Python 3.11 API.
-
-  Args:
-    expected_dict: a dict of TFAPIObject protos constructed from golden files.
-
-  Returns:
-    A modified expected_dict that conforms to the Python 3.11 API.
-  """
-  for key in expected_dict:
-    module_or_class = None
-    if expected_dict[key].HasField('tf_module'):
-      module_or_class = expected_dict[key].tf_module
-    elif expected_dict[key].HasField('tf_class'):
-      module_or_class = expected_dict[key].tf_class
-      instances = ' '.join(module_or_class.is_instance)
-      if 'exceptions' in instances or 'TypeError' in instances:
-        # BaseException has a new method, add_note()
-        module_or_class.member_method.add(name='add_note')
-      elif (
-          'AutoShardPolicy' in instances
-          or 'ShardingPolicy' in instances
-          or 'PaddingSpec' in instances
-      ):
-        # For classes that inherit from enum.IntEnum, the TFAPIObject protos
-        # constructed using the TF package have these additional members and
-        # methods. So we need to add them to the golden files as well.
-        for member_name, member_type in _PY311_INT_ENUM_MEMBERS:
-          module_or_class.member.add(name=member_name, mtype=member_type)
-        for method_name, argspec in _PY311_INT_ENUM_METHODS:
-          module_or_class.member_method.add(name=method_name, argspec=argspec)
-
-    if module_or_class is not None:
-      # Update member types that have changed in Python 3.11
-      for member in module_or_class.member:
-        if member.mtype in _PY311_UPDATED_MEMBER_TYPES:
-          member.mtype = _PY311_UPDATED_MEMBER_TYPES[member.mtype]
-
-  return expected_dict
 
 
 class ApiCompatibilityTest(test.TestCase):
@@ -311,7 +197,7 @@ class ApiCompatibilityTest(test.TestCase):
 
     Args:
       expected_dict: a dict of TFAPIObject protos constructed from golden files.
-      actual_dict: a dict of TFAPIObject protos constructed by reading from the
+      actual_dict: a ict of TFAPIObject protos constructed by reading from the
         TF package linked to the test.
       verbose: Whether to log the full diffs, or simply report which files were
         different.
@@ -322,10 +208,6 @@ class ApiCompatibilityTest(test.TestCase):
     """
     diffs = []
     verbose_diffs = []
-    # Update the expected protos if on Python 3.11
-    # TODO(b/264951243): Need to come up with a better solution post TF 2.12.
-    if sys.version_info.major == 3 and sys.version_info.minor >= 11:
-      expected_dict = _UpdateExpectedDict(expected_dict)
 
     expected_keys = set(expected_dict.keys())
     actual_keys = set(actual_dict.keys())
@@ -369,6 +251,9 @@ class ApiCompatibilityTest(test.TestCase):
       diff_count = len(diffs)
       logging.error(self._test_readme_message)
       logging.error('%d differences found between API and golden.', diff_count)
+      messages = verbose_diffs if verbose else diffs
+      for i in range(diff_count):
+        print('Issue %d\t: %s' % (i + 1, messages[i]), file=sys.stderr)
 
       if update_goldens:
         # Write files if requested.
@@ -387,10 +272,6 @@ class ApiCompatibilityTest(test.TestCase):
           file_io.write_string_to_file(
               filepath, text_format.MessageToString(actual_dict[key]))
       else:
-        # Include the actual differences to help debugging.
-        for d, verbose_d in zip(diffs, verbose_diffs):
-          logging.error('    %s', d)
-          logging.error('    %s', verbose_d)
         # Fail if we cannot fix the test by updating goldens.
         self.fail('%d differences found between API and golden.' % diff_count)
 
@@ -400,7 +281,6 @@ class ApiCompatibilityTest(test.TestCase):
   def testNoSubclassOfMessage(self):
     visitor = public_api.PublicAPIVisitor(_VerifyNoSubclassOfMessageVisitor)
     visitor.do_not_descend_map['tf'].append('contrib')
-    # visitor.do_not_descend_map['tf'].append('keras')
     # Skip compat.v1 and compat.v2 since they are validated in separate tests.
     visitor.private_map['tf.compat'] = ['v1', 'v2']
     traverse.traverse(tf, visitor)
@@ -412,7 +292,6 @@ class ApiCompatibilityTest(test.TestCase):
     visitor.do_not_descend_map['tf'].append('contrib')
     if FLAGS.only_test_core_api:
       visitor.do_not_descend_map['tf'].extend(_NON_CORE_PACKAGES)
-    visitor.private_map['tf.compat'] = ['v1', 'v2']
     traverse.traverse(tf.compat.v1, visitor)
 
   def testNoSubclassOfMessageV2(self):
@@ -427,7 +306,7 @@ class ApiCompatibilityTest(test.TestCase):
 
   def _checkBackwardsCompatibility(self,
                                    root,
-                                   golden_file_patterns,
+                                   golden_file_pattern,
                                    api_version,
                                    additional_private_map=None,
                                    omit_golden_symbols_map=None):
@@ -435,26 +314,13 @@ class ApiCompatibilityTest(test.TestCase):
     visitor = python_object_to_proto_visitor.PythonObjectToProtoVisitor()
 
     public_api_visitor = public_api.PublicAPIVisitor(visitor)
-    public_api_visitor.private_map['tf'].append('contrib')
+    public_api_visitor.private_map['tf'] = ['contrib']
     if api_version == 2:
       public_api_visitor.private_map['tf'].append('enable_v2_behavior')
 
     public_api_visitor.do_not_descend_map['tf.GPUOptions'] = ['Experimental']
-    # Do not descend into these numpy classes because their signatures may be
-    # different between internal and OSS.
-    public_api_visitor.do_not_descend_map['tf.experimental.numpy'] = [
-        'bool_', 'complex_', 'complex128', 'complex64', 'float_', 'float16',
-        'float32', 'float64', 'inexact', 'int_', 'int16', 'int32', 'int64',
-        'int8', 'object_', 'string_', 'uint16', 'uint32', 'uint64', 'uint8',
-        'unicode_', 'iinfo']
-    public_api_visitor.do_not_descend_map['tf'].append('keras')
     if FLAGS.only_test_core_api:
       public_api_visitor.do_not_descend_map['tf'].extend(_NON_CORE_PACKAGES)
-      if api_version == 2:
-        public_api_visitor.do_not_descend_map['tf'].extend(_V2_APIS_FROM_KERAS)
-      else:
-        public_api_visitor.do_not_descend_map['tf'].extend(['layers'])
-        public_api_visitor.do_not_descend_map['tf.nn'] = ['rnn_cell']
     if additional_private_map:
       public_api_visitor.private_map.update(additional_private_map)
 
@@ -462,13 +328,9 @@ class ApiCompatibilityTest(test.TestCase):
     proto_dict = visitor.GetProtos()
 
     # Read all golden files.
-    golden_file_list = file_io.get_matching_files(golden_file_patterns)
+    golden_file_list = file_io.get_matching_files(golden_file_pattern)
     if FLAGS.only_test_core_api:
       golden_file_list = _FilterNonCoreGoldenFiles(golden_file_list)
-      if api_version == 2:
-        golden_file_list = _FilterV2KerasRelatedGoldenFiles(golden_file_list)
-      else:
-        golden_file_list = _FilterV1KerasRelatedGoldenFiles(golden_file_list)
 
     def _ReadFileToProto(filename):
       """Read a filename, create a protobuf from its contents."""
@@ -493,63 +355,56 @@ class ApiCompatibilityTest(test.TestCase):
         api_version=api_version)
 
   def testAPIBackwardsCompatibility(self):
-    api_version = 1
-    if hasattr(tf, '_major_api_version') and tf._major_api_version == 2:
-      api_version = 2
-    golden_file_patterns = [
-        os.path.join(resource_loader.get_root_dir_with_all_resources(),
-                     _KeyToFilePath('*', api_version)),
-        _GetTFNumpyGoldenPattern(api_version)]
+    api_version = 2 if '_api.v2' in tf.bitwise.__name__ else 1
+    golden_file_pattern = os.path.join(
+        resource_loader.get_root_dir_with_all_resources(),
+        _KeyToFilePath('*', api_version))
     omit_golden_symbols_map = {}
-    if (api_version == 2 and FLAGS.only_test_core_api and
-        not _TENSORBOARD_AVAILABLE):
+    if api_version == 2 and FLAGS.only_test_core_api:
       # In TF 2.0 these summary symbols are imported from TensorBoard.
       omit_golden_symbols_map['tensorflow.summary'] = [
-          'audio', 'histogram', 'image', 'scalar', 'text'
-      ]
+          'audio', 'histogram', 'image', 'scalar', 'text']
 
     self._checkBackwardsCompatibility(
         tf,
-        golden_file_patterns,
+        golden_file_pattern,
         api_version,
         # Skip compat.v1 and compat.v2 since they are validated
         # in separate tests.
         additional_private_map={'tf.compat': ['v1', 'v2']},
         omit_golden_symbols_map=omit_golden_symbols_map)
 
+    # Also check that V1 API has contrib
+    self.assertTrue(
+        api_version == 2 or
+        'tensorflow.python.util.lazy_loader.LazyLoader'
+        in str(type(tf.contrib)))
     # Check that V2 API does not have contrib
     self.assertTrue(api_version == 1 or not hasattr(tf, 'contrib'))
 
   def testAPIBackwardsCompatibilityV1(self):
     api_version = 1
-    golden_file_patterns = os.path.join(
+    golden_file_pattern = os.path.join(
         resource_loader.get_root_dir_with_all_resources(),
         _KeyToFilePath('*', api_version))
     self._checkBackwardsCompatibility(
-        tf.compat.v1,
-        golden_file_patterns,
-        api_version,
-        additional_private_map={
-            'tf': ['pywrap_tensorflow'],
-            'tf.compat': ['v1', 'v2'],
-        },
+        tf.compat.v1, golden_file_pattern, api_version,
+        additional_private_map={'tf': ['pywrap_tensorflow']},
         omit_golden_symbols_map={'tensorflow': ['pywrap_tensorflow']})
 
   def testAPIBackwardsCompatibilityV2(self):
     api_version = 2
-    golden_file_patterns = [
-        os.path.join(resource_loader.get_root_dir_with_all_resources(),
-                     _KeyToFilePath('*', api_version)),
-        _GetTFNumpyGoldenPattern(api_version)]
+    golden_file_pattern = os.path.join(
+        resource_loader.get_root_dir_with_all_resources(),
+        _KeyToFilePath('*', api_version))
     omit_golden_symbols_map = {}
-    if FLAGS.only_test_core_api and not _TENSORBOARD_AVAILABLE:
+    if FLAGS.only_test_core_api:
       # In TF 2.0 these summary symbols are imported from TensorBoard.
       omit_golden_symbols_map['tensorflow.summary'] = [
-          'audio', 'histogram', 'image', 'scalar', 'text'
-      ]
+          'audio', 'histogram', 'image', 'scalar', 'text']
     self._checkBackwardsCompatibility(
         tf.compat.v2,
-        golden_file_patterns,
+        golden_file_pattern,
         api_version,
         additional_private_map={'tf.compat': ['v1', 'v2']},
         omit_golden_symbols_map=omit_golden_symbols_map)
@@ -569,7 +424,6 @@ if __name__ == '__main__':
   parser.add_argument(
       '--verbose_diffs', type=bool, default=True, help=_VERBOSE_DIFFS_HELP)
   FLAGS, unparsed = parser.parse_known_args()
-  _InitPathConstants()
 
   # Now update argv, so that unittest library does not get confused.
   sys.argv = [sys.argv[0]] + unparsed

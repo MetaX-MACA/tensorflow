@@ -22,29 +22,20 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include "absl/algorithm/container.h"
-#include "absl/container/flat_hash_set.h"
 #include "absl/strings/str_join.h"
-#include "absl/types/optional.h"
-#include "tensorflow/core/common_runtime/composite_device.h"
 #include "tensorflow/core/common_runtime/device.h"
-#include "tensorflow/core/common_runtime/device_set.h"
+#include "tensorflow/core/common_runtime/function.h"
 #include "tensorflow/core/common_runtime/input_colocation_exemption_registry.h"
 #include "tensorflow/core/common_runtime/inspecting_placer.h"
 #include "tensorflow/core/common_runtime/partitioning_utils.h"
 #include "tensorflow/core/framework/attr_value.pb.h"
 #include "tensorflow/core/framework/attr_value_util.h"
-#include "tensorflow/core/framework/dataset.h"
 #include "tensorflow/core/framework/device_attributes.pb.h"
-#include "tensorflow/core/framework/full_type.pb.h"
-#include "tensorflow/core/framework/full_type_util.h"
 #include "tensorflow/core/framework/function.h"
 #include "tensorflow/core/framework/node_def_util.h"
 #include "tensorflow/core/framework/op_kernel.h"
 #include "tensorflow/core/framework/types.h"
 #include "tensorflow/core/framework/types.pb.h"
-#include "tensorflow/core/graph/algorithm.h"
-#include "tensorflow/core/graph/graph_node_util.h"
 #include "tensorflow/core/lib/core/errors.h"
 #include "tensorflow/core/lib/core/stringpiece.h"
 #include "tensorflow/core/lib/strings/str_util.h"
@@ -127,40 +118,6 @@ bool ArePrioritiesSame(const PrioritizedDeviceTypeVector& a_types,
   return true;
 }
 
-bool IsXlaDevice(absl::string_view device_type) {
-  if (device_type == "XLA_CPU_JIT" || device_type == "XLA_GPU_JIT" ||
-      device_type == "XLA_TPU_JIT") {
-    // Symbolic XLA device.
-    return true;
-  }
-
-  return (device_type == "XLA_CPU" || device_type == "XLA_GPU" ||
-          device_type == "TPU");
-}
-
-bool IsCompositeDevice(absl::string_view device_type) {
-  return device_type == kCompositeDeviceType;
-}
-
-// TODO(mdan): This is still too coarse.
-// Host-memory constraints are specific to kernel registrations, so in theory
-// they depend on the assigned device.
-// So we need a constraint model of the kind: <<node device>>: <<output_device>>
-bool HasHostMemoryOutType(const Node& node) {
-  if (!node.def().has_experimental_type()) {
-    return false;
-  }
-  const FullTypeDef& ft = node.def().experimental_type();
-  DCHECK(ft.type_id() == TFT_PRODUCT) << ft.DebugString();
-
-  for (const auto& arg : ft.args()) {
-    if (full_type::IsHostMemoryType(arg)) {
-      return true;
-    }
-  }
-
-  return false;
-}
 }  // namespace
 
 Status Member::SetParentAndSupportedDevices(
@@ -188,7 +145,7 @@ Status Member::SetAssignedDeviceName(const string& device_name) {
   // Set requested device to assigned_device to maintain the invariant that
   // requested is a specialization of assigned.
   requested_device_name_ = assigned_device_name_;
-  return OkStatus();
+  return Status::OK();
 }
 
 Status Member::SetResourceDeviceName(const Node& node) {
@@ -208,7 +165,7 @@ Status Member::SetResourceDeviceName(const Node& node) {
   // Set requested device to resource device to maintain the invariant that
   // requested is a specialization of resource.
   requested_device_name_ = resource_device_name_;
-  return OkStatus();
+  return Status::OK();
 }
 
 Status Member::SetRequestedDeviceName(const Node& node) {
@@ -228,7 +185,7 @@ Status Member::SetRequestedDeviceName(const Node& node) {
                                    node.requested_device(),
                                    "' in node: ", node.DebugString());
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 Status Member::FillPossibleDevices(PossibleDevices* possible_device) const {
@@ -242,27 +199,7 @@ Status Member::FillPossibleDevices(PossibleDevices* possible_device) const {
   possible_device->requested_device_name = requested_device_name_;
   possible_device->resource_device_name = resource_device_name_;
   possible_device->device_types = supported_device_types_;
-  return OkStatus();
-}
-
-bool Member::IsEdgeFromCompositeDeviceToPhysicalDevice(
-    const Member& src_root) const {
-  auto compatible_edge_from_composite_device_to_physical_device =
-      [](const DeviceNameUtils::ParsedName& src_device,
-         const DeviceNameUtils::ParsedName& dst_device) -> bool {
-    return src_device.has_type && dst_device.has_type &&
-           IsCompositeDevice(src_device.type) &&
-           !IsCompositeDevice(dst_device.type);
-  };
-  if (compatible_edge_from_composite_device_to_physical_device(
-          src_root.assigned_device_name_, assigned_device_name_) ||
-      compatible_edge_from_composite_device_to_physical_device(
-          src_root.resource_device_name_, resource_device_name_) ||
-      compatible_edge_from_composite_device_to_physical_device(
-          src_root.requested_device_name_, requested_device_name_)) {
-    return true;
-  }
-  return false;
+  return Status::OK();
 }
 
 Status Member::EnsureCompatibilityAcrossResourceEdge(
@@ -276,9 +213,8 @@ Status Member::EnsureCompatibilityAcrossResourceEdge(
         "connects colocation groups with incompatible assigned devices: ",
         DeviceNameUtils::ParsedNameToString(src_root.assigned_device_name_),
         " vs ", DeviceNameUtils::ParsedNameToString(assigned_device_name_),
-        ". The edge src node is name='", src.name(), "' (op='", src.def().op(),
-        "'), and the dst node is name='", dst.name(), "' (op='", dst.def().op(),
-        "').");
+        ". The edge src node is ", src.name(), " , and the dst node is ",
+        dst.name());
   }
 
   if (!DeviceNameUtils::AreCompatibleDevNames(src_root.resource_device_name_,
@@ -288,14 +224,13 @@ Status Member::EnsureCompatibilityAcrossResourceEdge(
         "connects colocation groups with incompatible resource devices: ",
         DeviceNameUtils::ParsedNameToString(src_root.resource_device_name_),
         " vs ", DeviceNameUtils::ParsedNameToString(resource_device_name_),
-        ". The edge src node is name='", src.name(), "' (op='", src.def().op(),
-        "'), and the dst node is name='", dst.name(), "' (op='", dst.def().op(),
-        "').");
+        ". The edge src node is ", src.name(), " , and the dst node is ",
+        dst.name());
   }
 
   if (DeviceNameUtils::AreCompatibleDevNames(src_root.requested_device_name_,
                                              requested_device_name_)) {
-    return OkStatus();
+    return Status::OK();
   }
 
   // If we are here, assigned and resource devices are compatible but requested
@@ -317,7 +252,7 @@ Status Member::EnsureCompatibilityAcrossResourceEdge(
                                        assigned_device_name_);
   DeviceNameUtils::EnsureSpecification(&requested_device_name_,
                                        resource_device_name_);
-  return OkStatus();
+  return Status::OK();
 }
 
 void Member::Merge(std::vector<Member>* tree, int x_root, int y_root,
@@ -413,10 +348,10 @@ Status Member::MergeDeviceNames(const Member& other,
                                        resource_device_name_copy);
 
   // We checked for all errors, now change the devices.
-  assigned_device_name_ = std::move(assigned_device_name_copy);
-  resource_device_name_ = std::move(resource_device_name_copy);
-  requested_device_name_ = std::move(requested_device_name_copy);
-  return OkStatus();
+  assigned_device_name_ = assigned_device_name_copy;
+  resource_device_name_ = resource_device_name_copy;
+  requested_device_name_ = requested_device_name_copy;
+  return Status::OK();
 }
 
 // Updates this to contain the intersection of the device types in
@@ -432,7 +367,6 @@ bool Member::MergeSupportedDevices(
   // The priorities are taken from the corresponding source vector.
   PrioritizedDeviceTypeVector target_intersection;
   PrioritizedDeviceTypeVector other_intersection;
-
   for (const auto& prioritized_device_type : supported_device_types_) {
     bool found = false;
     for (const auto& other_prioritized_device_type : other_devices) {
@@ -448,8 +382,26 @@ bool Member::MergeSupportedDevices(
     }
   }
 
-  DeviceSet::SortPrioritizedDeviceTypeVector(&target_intersection);
-  DeviceSet::SortPrioritizedDeviceTypeVector(&other_intersection);
+  // Sort the devices by priority order.
+  auto device_sort = [](const std::pair<DeviceType, int32>& a,
+                        const std::pair<DeviceType, int32>& b) {
+    // First look at set priorities.
+    if (a.second != b.second) {
+      return a.second > b.second;
+    }
+    // Then fallback to default priorities.
+    auto a_priority = DeviceSet::DeviceTypeOrder(a.first);
+    auto b_priority = DeviceSet::DeviceTypeOrder(b.first);
+    if (a_priority != b_priority) {
+      return a_priority > b_priority;
+    }
+    // Finally just look at the Device type strings.
+    return a.first.type_string() < b.first.type_string();
+  };
+
+  std::sort(target_intersection.begin(), target_intersection.end(),
+            device_sort);
+  std::sort(other_intersection.begin(), other_intersection.end(), device_sort);
 
   PrioritizedDeviceTypeVector result;
 
@@ -476,7 +428,7 @@ bool Member::MergeSupportedDevices(
       for (const auto& prioritized_device : target_intersection) {
         result.push_back(std::make_pair(prioritized_device.first, 0));
       }
-      DeviceSet::SortPrioritizedDeviceTypeVector(&result);
+      std::sort(result.begin(), result.end(), device_sort);
     }
   }
 
@@ -489,7 +441,7 @@ bool Member::MergeSupportedDevices(
 
 Status Member::AssignDevice(const Node& node) {
   if (node.assigned_device_name_index() == assigned_device_name_index_) {
-    return OkStatus();
+    return Status::OK();
   }
 
   DeviceNameUtils::ParsedName parsed;
@@ -501,7 +453,7 @@ Status Member::AssignDevice(const Node& node) {
         "root's assigned device name: ",
         DeviceNameUtils::ParsedNameToString(assigned_device_name_),
         " node's assigned device name \"", node.assigned_device_name(),
-        ". Error: ", s.message());
+        ". Error: ", s.error_message());
   }
   s = DeviceNameUtils::MergeOverrideDevNames(&resource_device_name_, parsed);
   if (!s.ok()) {
@@ -510,7 +462,7 @@ Status Member::AssignDevice(const Node& node) {
         "root's resource device name: ",
         DeviceNameUtils::ParsedNameToString(resource_device_name_),
         " node's assigned device name \"", node.assigned_device_name(),
-        ". Error: ", s.message());
+        ". Error: ", s.error_message());
   }
   s = DeviceNameUtils::MergeOverrideDevNames(&requested_device_name_, parsed);
   if (!s.ok()) {
@@ -519,38 +471,13 @@ Status Member::AssignDevice(const Node& node) {
         "root's requested device name: \"",
         DeviceNameUtils::ParsedNameToString(requested_device_name_),
         "\", node's assigned device name \"", node.assigned_device_name(),
-        "\". Error: ", s.message());
+        "\". Error: ", s.error_message());
   }
 
   assigned_device_name_index_ = node.assigned_device_name_index();
   // Clear cached possible_devices, if any.
   possible_devices_.clear();
-  return OkStatus();
-}
-
-void Member::MaybeExcludeXlaDevices() {
-  for (const auto& parsed_name :
-       {requested_device_name_, assigned_device_name_, resource_device_name_}) {
-    // Don't exculde XLA devices from supported devices if member is explicitly
-    // assigned to a CompositeDevice.
-    if (parsed_name.has_type && (IsXlaDevice(parsed_name.type) ||
-                                 IsCompositeDevice(parsed_name.type))) {
-      return;
-    }
-  }
-
-  PrioritizedDeviceTypeVector non_xla_types;
-  absl::c_copy_if(supported_device_types_, std::back_inserter(non_xla_types),
-                  [&](const std::pair<DeviceType, int32>& entry) {
-                    return !IsXlaDevice(entry.first.type_string());
-                  });
-
-  // TODO(b/141216278) Remove all XLA device types from the supported device
-  // types if the node has no requested/assigned/resource XLA device.
-  if (!non_xla_types.empty() &&
-      non_xla_types.size() < supported_device_types_.size()) {
-    supported_device_types_ = std::move(non_xla_types);
-  }
+  return Status::OK();
 }
 
 Status Member::LimitToPossibleDevices(const PossibleDevices& devices,
@@ -561,7 +488,7 @@ Status Member::LimitToPossibleDevices(const PossibleDevices& devices,
   TF_RETURN_IF_ERROR(DeviceNameUtils::MergeDevNames(
       &resource_device_name_, devices.resource_device_name));
   MergeSupportedDevices(devices.device_types);
-  return OkStatus();
+  return Status::OK();
 }
 
 string Member::DebugString() const {
@@ -632,6 +559,7 @@ ColocationGraph::ColocationGraph(const Graph* graph, const FunctionStack& stack,
                                  bool log_device_placement)
     : graph_(*graph),
       stack_(stack),
+      flib_def_(*flib_def),
       inspecting_placer_(stack, flib_def, device_set, default_local_device,
                          allow_soft_placement, log_device_placement),
       inspection_required_checker_(graph, flib_def),
@@ -678,30 +606,32 @@ Status ColocationGraph::ColocateAllNodes() {
     // backing store of the std::vector<string> as well as the copies of the
     // strings within it).  Instead, we combine the query of the colocation
     // attribute with the calls to ColocateNodeToGroup.
+    bool found_spec = false;
     const AttrValue* attr_value =
         node->attrs().Find(kColocationAttrNameStringPiece);
-    if (attr_value != nullptr) {
-      if (attr_value->has_list()) {
-        for (const string& class_spec : attr_value->list().s()) {
-          StringPiece spec(class_spec);
-          if (absl::ConsumePrefix(&spec, kColocationGroupPrefixStringPiece)) {
-            TF_RETURN_IF_ERROR(
-                ColocateNodeToGroup(&colocation_group_root, node, spec));
-          }
+    if (attr_value != nullptr && attr_value->has_list()) {
+      for (const string& class_spec : attr_value->list().s()) {
+        StringPiece spec(class_spec);
+        if (absl::ConsumePrefix(&spec, kColocationGroupPrefixStringPiece)) {
+          found_spec = true;
+          TF_RETURN_IF_ERROR(
+              ColocateNodeToGroup(&colocation_group_root, node, spec));
         }
-      } else if (!attr_value->s().empty()) {
-        LOG(ERROR) << "The value for colocation attribute '_class' must be a "
-                      "list of strings, not a single string: "
-                   << node->DebugString();
       }
     }
 
-    // Each node belongs to a colocation group with the node's name.
-    TF_RETURN_IF_ERROR(
-        ColocateNodeToGroup(&colocation_group_root, node, node->name()));
+    // TODO(iga): Even when the node has a spec, we need to colocate the
+    // node to its "name group" because other nodes can still use
+    // "loc:@<this_node_name>" in their colocation specs.
+    if (!found_spec) {
+      // If the node does not specify a colocation group, then use the
+      // name of this node as the colocation group.
+      TF_RETURN_IF_ERROR(
+          ColocateNodeToGroup(&colocation_group_root, node, node->name()));
+    }
   }
 
-  return OkStatus();
+  return Status::OK();
 }
 
 Status ColocationGraph::ColocateResourceOrRefEdge(const Node* src,
@@ -713,25 +643,19 @@ Status ColocationGraph::ColocateResourceOrRefEdge(const Node* src,
   auto& src_root = members_[src_root_id];
   auto& dst_root = members_[dst_root_id];
 
-  if (dst_root.IsEdgeFromCompositeDeviceToPhysicalDevice(src_root)) {
-    // If the src root is assigned to a composite device and the dst root is
-    // assigned to a physical device, don't colocate the dst root with the src
-    // root.
-    return OkStatus();
-  }
   TF_RETURN_IF_ERROR(dst_root.EnsureCompatibilityAcrossResourceEdge(
       *src, src_root, *dst, log_device_placement_));
   Status status = ColocateNodes(*src, src_root_id, *dst, dst_root_id);
   if (!status.ok()) {
     return AttachDef(
-        errors::InvalidArgument(
-            "Nodes were connected by a reference or resource connection "
-            "(requiring them to be on the same device), but the two nodes "
-            "were assigned two different devices: ",
-            status.message()),
+        errors::InvalidArgument("Nodes were connected by a "
+                                "reference connection (requiring them to "
+                                "be on the same device), but the two nodes "
+                                "were assigned two different devices: ",
+                                status.error_message()),
         *dst);
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 Status ColocationGraph::ColocateResourceAndRefEdges(
@@ -759,16 +683,6 @@ Status ColocationGraph::ColocateResourceAndRefEdges(
     }
 
     DataType input_type = dst->input_type(edge->dst_input());
-
-    // Colocate two DatasetOp nodes connected by edge of dtype=DT_VARIANT.
-    // This is needed to get around the issue in b/135705778.
-    if (input_type == DT_VARIANT &&
-        data::DatasetOpKernel::IsDatasetOp(src->op_def()) &&
-        data::DatasetOpKernel::IsDatasetOp(dst->op_def())) {
-      TF_RETURN_IF_ERROR(ColocateResourceOrRefEdge(src, dst));
-      continue;
-    }
-
     // Even though we can look inside function calling ops, we make an exception
     // here mostly for performance reasons. Looking inside function calling ops
     // is extra overhead. It is only necessary when they return resources. When
@@ -781,136 +695,7 @@ Status ColocationGraph::ColocateResourceAndRefEdges(
     }
   }
 
-  return OkStatus();
-}
-
-namespace {
-// Returns tensor list element data type, if the node is one of the ops that
-// operate with TensorLists. Otherwise returns DT_INVALID.
-// TODO(b/199443424): Don't use op names, use FullType here.
-DataType GetElementDataType(const Node& node) {
-  static absl::flat_hash_set<std::string>* tensor_list_ops =
-      new absl::flat_hash_set<std::string>(
-          {"TensorListReserve", "TensorListFromTensor", "EmptyTensorList",
-           "TensorListSplit", "TensorListScatter", "TensorListScatterV2",
-           "TensorListScatterIntoExistingList", "TensorListPushBack",
-           "TensorListPushBackBatch", "TensorListPopBack", "TensorListStack",
-           "TensorListConcat", "TensorListConcatV2", "TensorListGetItem",
-           "TensorListSetItem", "TensorListGather", "TensorListConcatLists"});
-
-  if (tensor_list_ops->contains(node.type_string())) {
-    DataType element_type;
-    if (GetNodeAttr(node.attrs(), "element_dtype", &element_type).ok()) {
-      return element_type;
-    }
-  }
-
-  return DT_INVALID;
-}
-}  // namespace
-
-Status ColocationGraph::AddHostOnlyDataTypesConstraints() {
-  auto is_variant = [](DataType dtype) -> bool { return dtype == DT_VARIANT; };
-
-  auto is_cpu_device = [](const std::pair<DeviceType, int32>& entry) -> bool {
-    return entry.first == DEVICE_CPU;
-  };
-
-  for (Node* node : graph_.nodes()) {
-    // Skip nodes that do not have DT_VARIANT inputs.
-    if (absl::c_none_of(node->input_types(), is_variant)) {
-      continue;
-    }
-
-    // Skip nodes that can't be placed on GPU anyway.
-    Member& root = members_[FindAndUpdateRoot(node->id())];
-    if (absl::c_all_of(root.supported_device_types(), is_cpu_device)) {
-      continue;
-    }
-
-    absl::optional<bool> constrain_to_host;
-
-    // This is a list of special nodes that we know to have no HostMemory
-    // inputs, so if they receive a host-only data type, they must necessarily
-    // be constrained to the host.
-    // This is brittle. In general, this should be handled by accounting for
-    // HostMemory as a constraint when the node's device is known, not ahead of
-    // time.
-    // A less ideal, but still better alternative is to look for ops which
-    // have no HostMemory kernels for the corresponding input. Unfortunately,
-    // determining that is challenging because we lack a map from input names
-    // to node input indices.
-    // TODO(mdan): Fix this.
-    if (node->IsRetval() || node->IsIdentity() || node->IsControlFlow() ||
-        node->IsFunctionCall()) {
-      for (const auto& edge : node->in_edges()) {
-        if (HasHostMemoryOutType(*edge->src())) {
-          // Skip nodes in colocation groups that already have a device
-          // assignment
-          if (root.has_assigned_device_name()) {
-            VLOG(4) << "Special node has host-only data type input "
-                    << "but is in a colocation group that already has a device "
-                    << "assignment, so NOT adding constraint:\n"
-                    << node->def().DebugString() << "\nedge:\n"
-                    << edge->DebugString();
-            break;
-          } else {
-            VLOG(4) << "Special node has host-only data type input, "
-                    << "adding constraint:\n"
-                    << node->def().DebugString() << "\nedge:\n"
-                    << edge->DebugString();
-            constrain_to_host = true;
-            break;
-          }
-        }
-      }
-    }
-
-    if (!constrain_to_host.has_value()) {
-      // Legacy slow path. This covers legacy data types and ops which have not
-      // been upgraded to FullType.
-      auto edge_filter = [&](const Edge& edge) -> bool {
-        // We already found the underlying data type.
-        if (constrain_to_host.has_value()) return false;
-
-        // Otherwise follow only DT_VARIANT data edges.
-        auto edge_dtype = [&]() -> DataType {
-          return edge.src()->output_type(edge.src_output());
-        };
-        return !edge.IsControlEdge() && edge_dtype() == DT_VARIANT;
-      };
-
-      auto enter = [&](Node* n) -> void {
-        DataType element_type = GetElementDataType(*n);
-        // To handle nested lists continue traversal after finding a TensorList
-        // operation that uses DT_VARIANT for element type.
-        if (element_type == DT_INVALID || element_type == DT_VARIANT) {
-          return;
-        }
-        constrain_to_host = DataTypeAlwaysOnHost(element_type);
-      };
-
-      ReverseDFSFrom(graph_, {node}, enter, /*leave=*/nullptr,
-                     /*stable_comparator=*/nullptr, edge_filter);
-    }
-
-    if (constrain_to_host.has_value() && *constrain_to_host) {
-      VLOG(2) << "Constraining node " << node->name()
-              << " to CPU: it has an input with host-only "
-                 "underlying data type.";
-
-      // Restrict possible device types to CPU only.
-      PossibleDevices possible_devices;
-      absl::c_copy_if(root.supported_device_types(),
-                      std::back_inserter(possible_devices.device_types),
-                      is_cpu_device);
-
-      TF_RETURN_IF_ERROR(root.LimitToPossibleDevices(
-          possible_devices, /*allow_soft_placement=*/false));
-    }
-  }
-
-  return OkStatus();
+  return Status::OK();
 }
 
 Status ColocationGraph::AddInspectionConstraints(
@@ -923,7 +708,7 @@ Status ColocationGraph::AddInspectionConstraints(
             << ":\n\t" << groups.DebugString();
     TF_RETURN_IF_ERROR(ApplyIOColocationGroups(groups, *node));
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 Status ColocationGraph::Initialize() {
@@ -932,15 +717,8 @@ Status ColocationGraph::Initialize() {
   std::unordered_set<Node*> inspection_required;
   TF_RETURN_IF_ERROR(ColocateResourceAndRefEdges(&inspection_required));
   TF_RETURN_IF_ERROR(AddInspectionConstraints(inspection_required));
-  TF_RETURN_IF_ERROR(ColocateAllNodes());
-  TF_RETURN_IF_ERROR(AddHostOnlyDataTypesConstraints());
 
-  for (Node* node : graph_.op_nodes()) {
-    int root_id = FindAndUpdateRoot(node->id());
-    members_[root_id].MaybeExcludeXlaDevices();
-  }
-
-  return OkStatus();
+  return ColocateAllNodes();
 }
 
 // pair containing a node and whether this node has a resource input
@@ -995,16 +773,7 @@ Status GetGroupNodes(const IOColocationGroups& groups, const Node& node,
               << "]";
     }
   }
-  return OkStatus();
-}
-
-// Returns whether the device_type in `device_attributes` is supported.
-bool IsSupportedDeviceType(const DeviceAttributes& device_attributes,
-                           const DeviceType& supported_type) {
-  if (DeviceType(device_attributes.device_type()) == supported_type) {
-    return true;
-  }
-  return IsCompositeDevice(device_attributes.device_type());
+  return Status::OK();
 }
 
 }  // namespace
@@ -1065,7 +834,7 @@ Status ColocationGraph::ApplyIOColocationGroups(
     TF_RETURN_IF_ERROR(LimitToPossibleDevices(*group_node, possible_devices));
   }
 
-  return OkStatus();
+  return Status::OK();
 }
 
 Status ColocationGraph::ColocateNodeToGroup(
@@ -1094,7 +863,7 @@ Status ColocationGraph::ColocateNodeToGroup(
       }
     }
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 // Merge the (possibly disjoint) sets containing nodes "x" and
@@ -1115,7 +884,7 @@ Status ColocationGraph::ColocateNodes(const Node& x, const Node& y) {
 Status ColocationGraph::ColocateNodes(const Node& x, int x_root, const Node& y,
                                       int y_root) {
   if (x_root == y_root) {
-    return OkStatus();
+    return Status::OK();
   }
 
   Member* new_root_member;
@@ -1135,7 +904,8 @@ Status ColocationGraph::ColocateNodes(const Node& x, int x_root, const Node& y,
     return errors::InvalidArgument(
         "Cannot colocate nodes ",
         errors::FormatColocationNodeForError(x.name()), " and ",
-        errors::FormatColocationNodeForError(y.name()), ": ", s.message());
+        errors::FormatColocationNodeForError(y.name()), ": ",
+        s.error_message());
   }
 
   // Ensure that the common root has at least one supported device
@@ -1155,7 +925,7 @@ Status ColocationGraph::ColocateNodes(const Node& x, int x_root, const Node& y,
   // All error checks are done, merge the colocation graphs.
   Member::Merge(&members_, x_root, y_root, &new_root_member, &old_root_member,
                 /*dry_run=*/false);
-  return OkStatus();
+  return Status::OK();
 }
 
 Status ColocationGraph::LimitToAssignedDevice(const Node& node) {
@@ -1200,7 +970,7 @@ void ColocationGraph::GetSoftDeviceCandidates(
 
   // Failed to find supported devices that don't violate resource devices.
   // Try finding some devices that violated resource devices.
-  // If we succeed, we will log a warning below.
+  // If we succceed, we will log a warning below.
   soft_device_name = root_member.GetSoftDeviceName();
   device_set_.FindMatchingDevices(soft_device_name, possible_devices);
   if (!possible_devices->empty()) {
@@ -1234,7 +1004,7 @@ Status ColocationGraph::GetDevicesForNode(
   const int node_root = FindAndUpdateRoot(node->id());
   if (!members_[node_root].possible_devices().empty()) {
     *possible_devices = &members_[node_root].possible_devices();
-    return OkStatus();
+    return Status::OK();
   }
 
   Member& root_member = members_[node_root];
@@ -1361,7 +1131,7 @@ Status ColocationGraph::GetDevicesForNode(
   // Cache the result of the possible devices for this node group.
   root_member.set_possible_devices(std::move(devices));
   *possible_devices = &root_member.possible_devices();
-  return OkStatus();
+  return Status::OK();
 }
 
 Status ColocationGraph::InitializeMembers() {
@@ -1371,7 +1141,7 @@ Status ColocationGraph::InitializeMembers() {
       return AttachDef(status, *node);
     }
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 string ColocationGraph::DebugString() const {
@@ -1476,12 +1246,13 @@ Status ColocationGraph::InitializeMemberWithAssignedDevice(
         "available on this machine: [",
         absl::StrJoin(DevicesToString(device_set_.devices()), ", "), "].",
         "If you are seeing this error when running using a tf.Session, set "
-        "share_cluster_devices_in_session to true in the tf.ConfigProto.");
+        "experimental.share_cluster_devices_in_session to true in the "
+        "tf.ConfigProto.");
   }
 
   for (const auto& d : member->supported_device_types()) {
-    if (IsSupportedDeviceType(assigned_device->attributes(), d.first)) {
-      return OkStatus();
+    if (DeviceType(assigned_device->attributes().device_type()) == d.first) {
+      return Status::OK();
     }
   }
 
@@ -1513,7 +1284,7 @@ Status ColocationGraph::InitializeMember(const Node& node, Member* member) {
       return errors::InvalidArgument(
           "No OpKernel was registered to support Op '", node.type_string(),
           "' used by ", errors::FormatNodeNameForError(node.name()),
-          " with these attrs: [", node.attrs().DebugString(),
+          "with these attrs: [", node.attrs().DebugString(),
           "]\n"
           "Registered devices: [",
           absl::StrJoin(registered_device_types, ", "), "]\n",
@@ -1537,7 +1308,7 @@ Status ColocationGraph::InitializeMember(const Node& node, Member* member) {
       }
     }
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 // Returns a list of devices having type in supported_device_types.  The
@@ -1547,11 +1318,11 @@ Status ColocationGraph::InitializeMember(const Node& node, Member* member) {
     const PrioritizedDeviceTypeVector& supported_device_types,
     const Device* default_local_device) {
   Device* filtered_default_device = nullptr;
-  PrioritizedDeviceVector prioritized_filtered_devices;
+  std::vector<std::pair<Device*, int32>> prioritized_filtered_devices;
   for (const auto& supported_device_type : supported_device_types) {
     for (Device* device : devices) {
-      if (IsSupportedDeviceType(device->attributes(),
-                                supported_device_type.first)) {
+      if (DeviceType(device->attributes().device_type()) ==
+          supported_device_type.first) {
         if (default_local_device &&
             (device == default_local_device ||
              // TODO(nareshmodi, fishx): At times the device pointer in the
@@ -1566,7 +1337,26 @@ Status ColocationGraph::InitializeMember(const Node& node, Member* member) {
       }
     }
   }
-  DeviceSet::SortPrioritizedDeviceVector(&prioritized_filtered_devices);
+
+  auto device_sort = [](const std::pair<Device*, int32>& a,
+                        const std::pair<Device*, int32>& b) {
+    if (a.second != b.second) {
+      return a.second > b.second;
+    }
+
+    auto a_priority =
+        DeviceSet::DeviceTypeOrder(DeviceType(a.first->device_type()));
+    auto b_priority =
+        DeviceSet::DeviceTypeOrder(DeviceType(b.first->device_type()));
+    // First sort by prioritized device type (higher is preferred) and
+    // then by device name (lexicographically).
+    if (a_priority != b_priority) {
+      return a_priority > b_priority;
+    }
+    return StringPiece(a.first->name()) < StringPiece(b.first->name());
+  };
+  std::sort(prioritized_filtered_devices.begin(),
+            prioritized_filtered_devices.end(), device_sort);
 
   std::vector<Device*> filtered_devices;
   if (filtered_default_device != nullptr) {

@@ -15,9 +15,7 @@ limitations under the License.
 
 #include "tensorflow/compiler/xla/tools/hlo_extractor.h"
 
-#include <string>
-
-#include "tensorflow/compiler/xla/hlo/utils/hlo_matchers.h"
+#include "tensorflow/compiler/xla/service/hlo_matchers.h"
 #include "tensorflow/compiler/xla/tests/hlo_test_base.h"
 
 namespace xla {
@@ -28,7 +26,7 @@ namespace op = testing::opcode_matchers;
 using HloExtractorTest = HloTestBase;
 
 TEST_F(HloExtractorTest, ExtractTopLevel) {
-  const std::string& hlo_string = R"(
+  const string& hlo_string = R"(
 HloModule test
 
 ENTRY %entry {
@@ -64,7 +62,7 @@ ENTRY %entry {
 }
 
 TEST_F(HloExtractorTest, ExtractDag) {
-  const std::string& hlo_string = R"(
+  const string& hlo_string = R"(
 HloModule test
 
 ENTRY %entry {
@@ -109,7 +107,7 @@ ENTRY %entry {
 }
 
 TEST_F(HloExtractorTest, ExtractWithConstant) {
-  const std::string& hlo_string = R"(
+  const string& hlo_string = R"(
 HloModule test
 
 ENTRY %entry {

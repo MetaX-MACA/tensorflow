@@ -50,16 +50,16 @@ class SqlDatasetOp : public DatasetOpKernel {
     }
   }
   void MakeDataset(OpKernelContext* ctx, DatasetBase** output) override {
-    tstring driver_name;
+    string driver_name;
     OP_REQUIRES_OK(
-        ctx, ParseScalarArgument<tstring>(ctx, "driver_name", &driver_name));
+        ctx, ParseScalarArgument<string>(ctx, "driver_name", &driver_name));
 
-    tstring data_source_name;
-    OP_REQUIRES_OK(ctx, ParseScalarArgument<tstring>(ctx, "data_source_name",
-                                                     &data_source_name));
+    string data_source_name;
+    OP_REQUIRES_OK(ctx, ParseScalarArgument<string>(ctx, "data_source_name",
+                                                    &data_source_name));
 
-    tstring query;
-    OP_REQUIRES_OK(ctx, ParseScalarArgument<tstring>(ctx, "query", &query));
+    string query;
+    OP_REQUIRES_OK(ctx, ParseScalarArgument<string>(ctx, "query", &query));
 
     // TODO(b/64276826) Change this check when we add support for other
     // databases.
@@ -89,7 +89,7 @@ class SqlDatasetOp : public DatasetOpKernel {
 
     std::unique_ptr<IteratorBase> MakeIteratorInternal(
         const string& prefix) const override {
-      return std::make_unique<Iterator>(
+      return absl::make_unique<Iterator>(
           Iterator::Params{this, strings::StrCat(prefix, "::Sql")});
     }
 
@@ -103,12 +103,7 @@ class SqlDatasetOp : public DatasetOpKernel {
 
     string DebugString() const override { return "SqlDatasetOp::Dataset"; }
 
-    Status InputDatasets(
-        std::vector<const DatasetBase*>* inputs) const override {
-      return OkStatus();
-    }
-
-    Status CheckExternalState() const override { return OkStatus(); }
+    Status CheckExternalState() const override { return Status::OK(); }
 
    protected:
     Status AsGraphDefInternal(SerializationContext* ctx,
@@ -123,7 +118,7 @@ class SqlDatasetOp : public DatasetOpKernel {
       TF_RETURN_IF_ERROR(b->AddScalar(query_, &query_node));
       TF_RETURN_IF_ERROR(b->AddDataset(
           this, {driver_name_node, data_source_name_node, query_node}, output));
-      return OkStatus();
+      return Status::OK();
     }
 
    private:
@@ -147,14 +142,8 @@ class SqlDatasetOp : public DatasetOpKernel {
         if (!query_connection_initialized_) {
           TF_RETURN_IF_ERROR(InitializeQueryConnection());
         }
-        Status status = OkStatus();
-        if (!end_of_sequence_) {
-          next_calls_++;
-          status =
-              query_connection_->GetNext(ctx, out_tensors, &end_of_sequence_);
-        }
-        *end_of_sequence = end_of_sequence_;
-        return status;
+        next_calls_++;
+        return query_connection_->GetNext(ctx, out_tensors, end_of_sequence);
       }
 
      protected:
@@ -163,14 +152,13 @@ class SqlDatasetOp : public DatasetOpKernel {
         return model::MakeSourceNode(std::move(args));
       }
 
-      Status SaveInternal(SerializationContext* ctx,
-                          IteratorStateWriter* writer) override {
+      Status SaveInternal(IteratorStateWriter* writer) override {
         mutex_lock l(mu_);
         if (query_connection_initialized_) {
           TF_RETURN_IF_ERROR(
               writer->WriteScalar(full_name("next_calls"), next_calls_));
         }
-        return OkStatus();
+        return Status::OK();
       }
 
       Status RestoreInternal(IteratorContext* ctx,
@@ -180,25 +168,23 @@ class SqlDatasetOp : public DatasetOpKernel {
           TF_RETURN_IF_ERROR(InitializeQueryConnection());
           TF_RETURN_IF_ERROR(
               reader->ReadScalar(full_name("next_calls"), &next_calls_));
-          int64_t rem_next_calls = next_calls_;
+          int64 rem_next_calls = next_calls_;
           std::vector<Tensor> out_tensors;
-          end_of_sequence_ = false;
+          bool end_of_sequence = false;
           while (rem_next_calls--) {
             TF_RETURN_IF_ERROR(query_connection_->GetNext(ctx, &out_tensors,
-                                                          &end_of_sequence_));
+                                                          &end_of_sequence));
             out_tensors.clear();
           }
         } else {
           query_connection_initialized_ = false;
-          end_of_sequence_ = false;
         }
-        return OkStatus();
+        return Status::OK();
       }
 
      private:
-      Status InitializeQueryConnection() TF_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+      Status InitializeQueryConnection() EXCLUSIVE_LOCKS_REQUIRED(mu_) {
         query_connection_initialized_ = true;
-        end_of_sequence_ = false;
         query_connection_ =
             sql::DriverManager::CreateQueryConnection(dataset()->driver_name_);
         Status s = query_connection_->Open(dataset()->data_source_name_,
@@ -209,20 +195,18 @@ class SqlDatasetOp : public DatasetOpKernel {
           LOG(WARNING) << "Failed to connect to database: " << s;
           return s;
         }
-        return OkStatus();
+        return Status::OK();
       }
 
       mutex mu_;
       // TODO(b/129062371): explore ways to seek into a SQLite databases.
-      int64_t next_calls_ TF_GUARDED_BY(mu_) = 0;
-      std::unique_ptr<sql::QueryConnection> query_connection_
-          TF_GUARDED_BY(mu_);
-      bool query_connection_initialized_ TF_GUARDED_BY(mu_) = false;
-      bool end_of_sequence_ TF_GUARDED_BY(mu_) = false;
+      int64 next_calls_ GUARDED_BY(mu_) = 0;
+      std::unique_ptr<sql::QueryConnection> query_connection_ GUARDED_BY(mu_);
+      bool query_connection_initialized_ GUARDED_BY(mu_) = false;
     };
-    const tstring driver_name_;
-    const tstring data_source_name_;
-    const tstring query_;
+    const string driver_name_;
+    const string data_source_name_;
+    const string query_;
     const DataTypeVector output_types_;
     const std::vector<PartialTensorShape> output_shapes_;
   };

@@ -1,3 +1,5 @@
+# -*- Python -*-
+
 load("//tensorflow:tensorflow.bzl", "tf_py_test")
 
 # Create a benchmark test target of a TensorFlow C++ test (tf_cc_*_test)
@@ -6,8 +8,8 @@ def tf_cc_logged_benchmark(
         target = None,
         benchmarks = "..",
         tags = [],
-        benchmark_type = "cpp_microbenchmark",
-        **kwargs):
+        test_log_output_prefix = "",
+        benchmark_type = "cpp_microbenchmark"):
     if not name:
         fail("Must provide a name")
     if not target:
@@ -37,11 +39,10 @@ def tf_cc_logged_benchmark(
         data = [
             target,
         ],
-        main = "//tensorflow/tools/test:run_and_gather_logs.py",
-        deps = [
-            "//tensorflow/tools/test:run_and_gather_logs_main_lib",
+        main = "run_and_gather_logs.py",
+        additional_deps = [
+            "//tensorflow/tools/test:run_and_gather_logs",
         ],
-        **kwargs
     )
 
 # Create a benchmark test target of a TensorFlow python test (*py_tests)
@@ -50,7 +51,7 @@ def tf_py_logged_benchmark(
         target = None,
         benchmarks = "..",
         tags = [],
-        **kwargs):
+        test_log_output_prefix = ""):
     # For now generating a py benchmark is the same as generating a C++
     # benchmark target. In the future this may change, so we have
     # two macros just in case
@@ -59,6 +60,6 @@ def tf_py_logged_benchmark(
         target = target,
         benchmarks = benchmarks,
         tags = tags,
+        test_log_output_prefix = test_log_output_prefix,
         benchmark_type = "python_benchmark",
-        **kwargs
     )

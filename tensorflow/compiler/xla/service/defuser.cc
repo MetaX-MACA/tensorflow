@@ -23,16 +23,17 @@ limitations under the License.
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_computation.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_instruction.h"
-#include "tensorflow/compiler/xla/hlo/ir/hlo_opcode.h"
 #include "tensorflow/compiler/xla/service/call_graph.h"
+#include "tensorflow/compiler/xla/service/hlo_computation.h"
+#include "tensorflow/compiler/xla/service/hlo_instruction.h"
+#include "tensorflow/compiler/xla/service/hlo_opcode.h"
 #include "tensorflow/compiler/xla/status_macros.h"
 #include "tensorflow/compiler/xla/types.h"
 #include "tensorflow/compiler/xla/util.h"
-#include "tensorflow/tsl/platform/errors.h"
-#include "tensorflow/tsl/platform/logging.h"
-#include "tensorflow/tsl/platform/status.h"
+#include "tensorflow/core/lib/core/errors.h"
+#include "tensorflow/core/lib/core/status.h"
+#include "tensorflow/core/platform/logging.h"
+#include "tensorflow/core/platform/types.h"
 
 namespace xla {
 
@@ -52,7 +53,7 @@ Status Defuse(HloInstruction* fusion_instruction) {
       defused_instructions;
   // Initialize map to contain the fusion instruction parameters mapping
   // to the operands of the fusion instruction.
-  for (int64_t i = 0; i < fusion_instruction->operand_count(); ++i) {
+  for (int64 i = 0; i < fusion_instruction->operand_count(); ++i) {
     defused_instructions[fused_computation->parameter_instruction(i)] =
         fusion_instruction->mutable_operand(i);
   }
@@ -80,7 +81,7 @@ Status Defuse(HloInstruction* fusion_instruction) {
   TF_RETURN_IF_ERROR(fusion_instruction->ReplaceAllUsesWith(
       defused_instructions.at(fusion_instruction->fused_expression_root())));
 
-  HloModule* module = fusion_instruction->GetModule();
+  HloModule* module = fusion_instruction->parent()->parent();
   TF_RETURN_IF_ERROR(
       fusion_instruction->parent()->RemoveInstruction(fusion_instruction));
   return module->RemoveEmbeddedComputation(fused_computation);
@@ -88,9 +89,7 @@ Status Defuse(HloInstruction* fusion_instruction) {
 
 }  // namespace
 
-StatusOr<bool> Defuser::Run(
-    HloModule* module,
-    const absl::flat_hash_set<absl::string_view>& execution_threads) {
+StatusOr<bool> Defuser::Run(HloModule* module) {
   VLOG(1) << "Defusing module " << module->name();
   XLA_VLOG_LINES(2, "Before defusion:\n" + module->ToString());
 
@@ -105,7 +104,7 @@ StatusOr<bool> Defuser::Run(
           TF_RETURN_IF_ERROR(Defuse(fusion_instruction));
           changed = true;
         }
-        return OkStatus();
+        return Status::OK();
       },
       /*visit_unreachable_nodes=*/true));
 

@@ -1,115 +1,88 @@
-load("//tensorflow:strict.default.bzl", "py_strict_library", "py_strict_test")
+load("//tensorflow:tensorflow.bzl", "py_test")
 
 package(
-    # copybara:uncomment default_applicable_licenses = ["//tensorflow:license"],
-    licenses = ["notice"],
+    licenses = ["notice"],  # Apache 2.0
 )
 
-py_strict_library(
-    name = "test_lib",
+filegroup(
+    name = "all_files",
+    srcs = glob(
+        ["**/*"],
+        exclude = [
+            "**/METADATA",
+            "**/OWNERS",
+        ],
+    ),
+    visibility = ["//tensorflow:__subpackages__"],
+)
+
+py_library(
+    name = "core",
     srcs = [
-        "converter_testing.py",
+        "ag_ctx.py",
+        "config.py",
+        "config_lib.py",
+        "converter.py",
+        "function_wrappers.py",
+        "naming.py",
+        "unsupported_features_checker.py",
     ],
-    srcs_version = "PY3",
+    srcs_version = "PY2AND3",
     visibility = ["//tensorflow:__subpackages__"],
     deps = [
-        ":config",
-        ":converter",
-        "//tensorflow/python/autograph/impl:api",
-        "//tensorflow/python/framework:ops",
-        "//tensorflow/python/platform:client_testlib",
-    ],
-)
-
-py_strict_library(
-    name = "ag_ctx",
-    srcs = ["ag_ctx.py"],
-    visibility = ["//tensorflow:__subpackages__"],
-    deps = [
-        "//tensorflow/python/autograph/utils:ag_logging",
-        "//tensorflow/python/util:tf_export",
-    ],
-)
-
-py_strict_library(
-    name = "unsupported_features_checker",
-    srcs = ["unsupported_features_checker.py"],
-    visibility = ["//tensorflow:__subpackages__"],
-    deps = [
-        "//tensorflow/python/autograph/pyct:errors",
+        "//tensorflow/python:framework_ops",
+        "//tensorflow/python/autograph/pyct",
+        "//tensorflow/python/autograph/pyct/static_analysis",
+        "//tensorflow/python/autograph/utils",
         "@gast_archive//:gast",
     ],
 )
 
-py_strict_library(
-    name = "config",
-    srcs = ["config.py"],
-    visibility = ["//tensorflow:__subpackages__"],
-    deps = [":config_lib"],
-)
-
-py_strict_library(
-    name = "config_lib",
-    srcs = ["config_lib.py"],
-    visibility = ["//tensorflow:__subpackages__"],
-)
-
-py_strict_library(
-    name = "function_wrappers",
-    srcs = ["function_wrappers.py"],
+py_library(
+    name = "test_lib",
+    srcs = [
+        "converter_testing.py",
+    ],
+    srcs_version = "PY2AND3",
     visibility = ["//tensorflow:__subpackages__"],
     deps = [
-        ":ag_ctx",
-        ":converter",
-        "//tensorflow/python:framework_ops",
-        "//tensorflow/python/autograph/operators:variables",
-        "//tensorflow/python/framework:auto_control_deps",
-        "//tensorflow/python/framework:tensor_util",
-        "//tensorflow/python/util:nest",
+        ":core",
+        "//tensorflow/python/autograph/operators",
+        "//tensorflow/python/autograph/pyct",
+        "//tensorflow/python/autograph/pyct/static_analysis",
+        "//tensorflow/python/autograph/utils",
+        "@gast_archive//:gast",
+        "@six_archive//:six",
     ],
 )
 
-py_strict_library(
-    name = "converter",
-    srcs = ["converter.py"],
-    visibility = ["//tensorflow:__subpackages__"],
-    deps = [
-        "//tensorflow/python/autograph/pyct:anno",
-        "//tensorflow/python/autograph/pyct:ast_util",
-        "//tensorflow/python/autograph/pyct:parser",
-        "//tensorflow/python/autograph/pyct:templates",
-        "//tensorflow/python/autograph/pyct:transformer",
-        "//tensorflow/python/util:tf_export",
-    ],
-)
-
-py_strict_test(
+py_test(
     name = "converter_test",
     srcs = ["converter_test.py"],
-    python_version = "PY3",
-    srcs_version = "PY3",
+    srcs_version = "PY2AND3",
     deps = [
-        ":converter",
+        ":core",
         ":test_lib",
         "//tensorflow/python:client_testlib",
-        "//tensorflow/python/autograph/pyct:anno",
-        "//tensorflow/python/autograph/pyct:loader",
-        "//tensorflow/python/autograph/pyct:parser",
-        "//tensorflow/python/autograph/pyct:templates",
     ],
 )
 
-py_strict_test(
+py_test(
     name = "function_wrappers_test",
     srcs = ["function_wrappers_test.py"],
-    python_version = "PY3",
-    srcs_version = "PY3",
+    srcs_version = "PY2AND3",
     deps = [
-        ":converter",
-        ":function_wrappers",
+        ":core",
         "//tensorflow/python:client_testlib",
-        "//tensorflow/python:variables",
-        "//tensorflow/python/eager:context",
-        "//tensorflow/python/framework:constant_op",
+    ],
+)
+
+py_test(
+    name = "naming_test",
+    srcs = ["naming_test.py"],
+    srcs_version = "PY2AND3",
+    deps = [
+        ":core",
+        "//tensorflow/python:client_testlib",
     ],
 )

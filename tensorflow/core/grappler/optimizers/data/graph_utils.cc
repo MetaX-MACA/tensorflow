@@ -15,14 +15,11 @@ limitations under the License.
 
 #include "tensorflow/core/grappler/optimizers/data/graph_utils.h"
 
-#include <cstddef>
-
-#include "tensorflow/core/framework/dataset_metadata.pb.h"
 #include "tensorflow/core/framework/device_base.h"
 #include "tensorflow/core/framework/op_def.pb.h"
 #include "tensorflow/core/lib/core/errors.h"
 #include "tensorflow/core/lib/gtl/map_util.h"
-#include "tensorflow/core/platform/strcat.h"
+#include "tensorflow/core/util/ptr_util.h"
 
 namespace tensorflow {
 namespace grappler {
@@ -30,11 +27,6 @@ namespace graph_utils {
 namespace {
 
 constexpr char kConstOpName[] = "Const";
-constexpr char kRetValOp[] = "_Retval";
-
-constexpr char kOutputShapes[] = "output_shapes";
-constexpr char kOutputTypes[] = "output_types";
-constexpr char kToutputTypes[] = "Toutput_types";
 
 template <typename Predicate, typename Collection>
 std::vector<int> GetElementIndicesWithPredicate(const Predicate& predicate,
@@ -85,9 +77,9 @@ NodeDef* AddScalarConstNodeHelper(
 
   (*node.mutable_attr())["dtype"].set_type(dtype);
   std::unique_ptr<tensorflow::TensorProto> tensor =
-      std::make_unique<tensorflow::TensorProto>();
+      tensorflow::MakeUnique<tensorflow::TensorProto>();
   std::unique_ptr<tensorflow::TensorShapeProto> tensor_shape =
-      std::make_unique<tensorflow::TensorShapeProto>();
+      tensorflow::MakeUnique<tensorflow::TensorShapeProto>();
   tensor->set_allocated_tensor_shape(tensor_shape.release());
   tensor->set_dtype(dtype);
   add_value(tensor.get());
@@ -122,7 +114,7 @@ NodeDef* AddNode(StringPiece name, StringPiece op,
   for (const string& input : inputs) {
     node.add_input(input);
   }
-  for (const auto& attr : attributes) {
+  for (auto attr : attributes) {
     (*node.mutable_attr())[attr.first] = attr.second;
   }
   return graph->AddNode(std::move(node));
@@ -153,7 +145,7 @@ NodeDef* AddScalarConstNode(int v, MutableGraphView* graph) {
 }
 
 template <>
-NodeDef* AddScalarConstNode(int64_t v, MutableGraphView* graph) {
+NodeDef* AddScalarConstNode(int64 v, MutableGraphView* graph) {
   return AddScalarConstNodeHelper(
       DT_INT64, [v](TensorProto* proto) { proto->add_int64_val(v); }, graph);
 }
@@ -189,14 +181,14 @@ Status GetScalarConstNodeValueHelper(
 
   get_value(tensor);
 
-  return OkStatus();
+  return Status::OK();
 }
 
 template <>
-Status GetScalarConstNodeValue(const NodeDef& node, int64_t* value) {
+Status GetScalarConstNodeValue(const NodeDef& node, int64* value) {
   return GetScalarConstNodeValueHelper(
       node, DT_INT64,
-      [value](const Tensor& tensor) { *value = tensor.scalar<int64_t>()(); });
+      [value](const Tensor& tensor) { *value = tensor.scalar<int64>()(); });
 }
 
 template <>
@@ -282,7 +274,7 @@ NodeDef* GetInputNode(const NodeDef& node, const MutableGraphView& graph) {
 }
 
 NodeDef* GetInputNode(const NodeDef& node, const MutableGraphView& graph,
-                      int64_t i) {
+                      int64 i) {
   if (node.input_size() <= i) return nullptr;
   MutableGraphView::InputPort input_port = graph.GetInputPort(node.name(), i);
   return graph.GetRegularFanin(input_port).node;
@@ -316,8 +308,7 @@ void SetUniqueGraphNodeName(StringPiece prefix, GraphDef* graph,
   node->set_name(std::move(name));
 }
 
-void SetUniqueGraphFunctionName(StringPiece prefix,
-                                const FunctionDefLibrary* library,
+void SetUniqueGraphFunctionName(StringPiece prefix, FunctionDefLibrary* library,
                                 FunctionDef* function) {
   string name = string(prefix);
   int id = library->function_size();
@@ -360,7 +351,7 @@ Status EnsureNodeNamesUnique(Graph* g) {
     }
   }
 
-  return OkStatus();
+  return Status::OK();
 }
 
 Status GetFetchNode(const MutableGraphView& graph, const GrapplerItem& item,
@@ -373,100 +364,7 @@ Status GetFetchNode(const MutableGraphView& graph, const GrapplerItem& item,
 
   *fetch_node = graph.GetNode(item.fetch.at(0));
 
-  return OkStatus();
-}
-
-bool IsItemDerivedFromFunctionDef(const GrapplerItem& item,
-                                  const MutableGraphView& graph_view) {
-  for (const auto& fetch_name : item.fetch) {
-    auto fetch = graph_view.GetNode(fetch_name);
-    if (fetch != nullptr && fetch->op() != kRetValOp) {
-      // We found a fetch node which is not a `Retval` op.
-      return false;
-    }
-  }
-  // All fetch nodes are `Retval` ops (or we don't have any fetch nodes).
-  return true;
-}
-
-void MaybeSetFusedMetadata(const NodeDef& node1, const NodeDef& node2,
-                           NodeDef* fused_node) {
-  data::Metadata metadata1;
-  if (node1.attr().contains("metadata")) {
-    metadata1.ParseFromString(node1.attr().at("metadata").s());
-  }
-  data::Metadata metadata2;
-  if (node2.attr().contains("metadata")) {
-    metadata2.ParseFromString(node2.attr().at("metadata").s());
-  }
-  data::Metadata fused_metadata;
-  auto normalize_name = [](const string& name) {
-    return name.empty() ? "?" : name;
-  };
-  *fused_metadata.mutable_name() =
-      strings::StrCat("fused(", normalize_name(metadata1.name()), ",",
-                      normalize_name(metadata2.name()), ")");
-  fused_metadata.SerializeToString(
-      (*fused_node->mutable_attr())["metadata"].mutable_s());
-}
-
-bool CopyShapesAndTypesAttrs(const NodeDef& from, NodeDef* to_node) {
-  auto* attr = gtl::FindOrNull(from.attr(), kOutputTypes);
-  attr = (attr == nullptr ? gtl::FindOrNull(from.attr(), kToutputTypes) : attr);
-
-  if (attr == nullptr) return false;
-  (*to_node->mutable_attr())[kOutputTypes] = *attr;
-
-  attr = gtl::FindOrNull(from.attr(), kOutputShapes);
-  if (attr == nullptr) return false;
-  (*to_node->mutable_attr())[kOutputShapes] = *attr;
-  return true;
-}
-
-namespace {
-const auto* kSloppyAttrOps = new absl::flat_hash_set<string>{
-    "ParallelInterleaveDatasetV2",
-    "ParallelMapDataset",
-    "ParseExampleDataset",
-};
-
-const auto* kReplicateOnSplitAttrOps = new absl::flat_hash_set<string>{
-    "TensorSliceDataset",
-    "RangeDataset",
-};
-
-const auto* kDeterministicAttrOps = new absl::flat_hash_set<string>{
-    "LegacyParallelInterleaveDatasetV2",
-    "ParallelInterleaveDatasetV3",
-    "ParallelInterleaveDatasetV4",
-    "ParallelMapDatasetV2",
-    "ParallelBatchDataset",
-};
-}  // anonymous namespace
-
-bool HasSloppyAttr(const string& op) { return kSloppyAttrOps->contains(op); }
-
-bool HasReplicateOnSplitAttr(const string& op) {
-  return kReplicateOnSplitAttrOps->contains(op);
-}
-
-bool HasDeterministicAttr(const string& op) {
-  return kDeterministicAttrOps->contains(op);
-}
-
-Status SetMetadataName(const std::string& name, NodeDef* node) {
-  data::Metadata metadata;
-  if (node->attr().contains("metadata")) {
-    metadata.ParseFromString(node->attr().at("metadata").s());
-  }
-  if (!metadata.name().empty()) {
-    return errors::InvalidArgument("Node ", node->name(),
-                                   " already has a metadata name \"",
-                                   metadata.name(), "\".");
-  }
-  *metadata.mutable_name() = name;
-  metadata.SerializeToString((*node->mutable_attr())["metadata"].mutable_s());
-  return OkStatus();
+  return Status::OK();
 }
 
 }  // namespace graph_utils

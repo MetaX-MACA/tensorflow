@@ -26,8 +26,7 @@ namespace graph_transforms {
 
 namespace {
 inline bool IsMerge(const NodeDef& node_def) {
-  return node_def.op() == "Merge" || node_def.op() == "RefMerge" ||
-         node_def.op() == "_XlaMerge";
+  return node_def.op() == "Merge" || node_def.op() == "RefMerge";
 }
 
 void RecordMatchedNodes(const NodeMatch& match,
@@ -200,7 +199,7 @@ Status SortByExecutionOrder(const GraphDef& input_graph_def,
     const NodeDef& node_def(input_graph_def.node(n));
     if (IsMerge(node_def)) {
       // for merge only wait for one non-control input.
-      int32_t num_control_edges = 0;
+      int32 num_control_edges = 0;
       for (int i = 0; i < node_def.input_size(); ++i) {
         if (absl::StartsWith(node_def.input(i), "^")) {
           num_control_edges++;
@@ -252,7 +251,7 @@ Status SortByExecutionOrder(const GraphDef& input_graph_def,
   if (processed < num_nodes) {
     LOG(WARNING) << "IN " << __func__ << (num_nodes - processed)
                  << " NODES IN A CYCLE";
-    for (int64_t i = 0; i < num_nodes; i++) {
+    for (int64 i = 0; i < num_nodes; i++) {
       if (pending_count[i] != 0) {
         LOG(WARNING) << "PENDING: " << SummarizeNodeDef(input_graph_def.node(i))
                      << "WITH PENDING COUNT = " << pending_count[i];
@@ -260,7 +259,7 @@ Status SortByExecutionOrder(const GraphDef& input_graph_def,
     }
     return errors::InvalidArgument(num_nodes - processed, " nodes in a cycle");
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 string OpTypePattern::DebugString() const {
@@ -302,7 +301,7 @@ Status GraphMatcher::GetOpTypeMatches(const OpTypePattern& pattern,
       matches->push_back(match);
     }
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 bool GraphMatcher::DoesOpTypeMatch(
@@ -471,7 +470,7 @@ Status ReplaceMatchingOpTypes(
     }
   }
 
-  return OkStatus();
+  return Status::OK();
 }
 
 Status RenameNodeInputs(const GraphDef& input_graph_def,
@@ -537,7 +536,7 @@ Status RenameNodeInputs(const GraphDef& input_graph_def,
       *(new_node->mutable_input()->Add()) = new_input_name;
     }
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 void CopyOriginalMatch(const NodeMatch& match,
@@ -583,7 +582,7 @@ Status IsGraphValid(const GraphDef& graph_def) {
     return errors::Internal(
         "Invalid graph with inputs referring to nonexistent nodes");
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 Status GetInOutTypes(const NodeDef& node_def, DataTypeVector* inputs,
@@ -591,17 +590,17 @@ Status GetInOutTypes(const NodeDef& node_def, DataTypeVector* inputs,
   const OpDef* op_def;
   TF_RETURN_IF_ERROR(OpRegistry::Global()->LookUpOpDef(node_def.op(), &op_def));
   TF_RETURN_IF_ERROR(InOutTypesForNode(node_def, *op_def, inputs, outputs));
-  return OkStatus();
+  return Status::OK();
 }
 
 Status TensorShapeFromString(const string& shape_string, TensorShape* result) {
   if (shape_string.empty()) {
-    return errors::InvalidArgument("Specified shape is empty.");
+    return errors::InvalidArgument("Specificed shape is empty.");
   }
   std::vector<string> dims_as_str = str_util::Split(shape_string, ",");
-  std::vector<int64_t> dims;
+  std::vector<int64> dims;
   for (const string& dim : dims_as_str) {
-    int64_t tmp;
+    int64 tmp;
     if (strings::safe_strto64(dim, &tmp)) {
       dims.push_back(tmp);
     } else {
@@ -610,7 +609,7 @@ Status TensorShapeFromString(const string& shape_string, TensorShape* result) {
     }
   }
   *result = TensorShape(dims);
-  return OkStatus();
+  return Status::OK();
 }
 
 int TransformFuncContext::CountParameters(const string& name) const {
@@ -627,10 +626,10 @@ Status TransformFuncContext::GetOneStringParameter(const string& name,
   const int params_count = CountParameters(name);
   if (params_count == 0) {
     *result = default_value;
-    return OkStatus();
+    return Status::OK();
   } else if (params_count == 1) {
     *result = params.at(name).at(0);
-    return OkStatus();
+    return Status::OK();
   } else {
     return errors::InvalidArgument("Expected a single '", name,
                                    "' parameter, but found ", params_count,
@@ -639,12 +638,12 @@ Status TransformFuncContext::GetOneStringParameter(const string& name,
 }
 
 Status TransformFuncContext::GetOneInt32Parameter(const string& name,
-                                                  int32_t default_value,
+                                                  int32 default_value,
                                                   int32* result) const {
   const int params_count = CountParameters(name);
   if (params_count == 0) {
     *result = default_value;
-    return OkStatus();
+    return Status::OK();
   }
   string string_value;
   TF_RETURN_IF_ERROR(GetOneStringParameter(name, "", &string_value));
@@ -652,16 +651,16 @@ Status TransformFuncContext::GetOneInt32Parameter(const string& name,
     return errors::InvalidArgument("Couldn't interpret the ", name,
                                    " argument as a number:", string_value);
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 Status TransformFuncContext::GetOneInt64Parameter(const string& name,
-                                                  int64_t default_value,
-                                                  int64_t* result) const {
+                                                  int64 default_value,
+                                                  int64* result) const {
   const int params_count = CountParameters(name);
   if (params_count == 0) {
     *result = default_value;
-    return OkStatus();
+    return Status::OK();
   }
   string string_value;
   TF_RETURN_IF_ERROR(GetOneStringParameter(name, "", &string_value));
@@ -669,7 +668,7 @@ Status TransformFuncContext::GetOneInt64Parameter(const string& name,
     return errors::InvalidArgument("Couldn't interpret the ", name,
                                    " argument as a number:", string_value);
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 Status TransformFuncContext::GetOneFloatParameter(const string& name,
@@ -678,7 +677,7 @@ Status TransformFuncContext::GetOneFloatParameter(const string& name,
   const int params_count = CountParameters(name);
   if (params_count == 0) {
     *result = default_value;
-    return OkStatus();
+    return Status::OK();
   }
   string string_value;
   TF_RETURN_IF_ERROR(GetOneStringParameter(name, "", &string_value));
@@ -687,7 +686,7 @@ Status TransformFuncContext::GetOneFloatParameter(const string& name,
         "Couldn't interpret the ", name,
         " argument as a float number:", string_value);
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 Status TransformFuncContext::GetOneBoolParameter(const string& name,
@@ -696,7 +695,7 @@ Status TransformFuncContext::GetOneBoolParameter(const string& name,
   const int params_count = CountParameters(name);
   if (params_count == 0) {
     *result = default_value;
-    return OkStatus();
+    return Status::OK();
   }
   string string_value;
   TF_RETURN_IF_ERROR(GetOneStringParameter(name, "", &string_value));
@@ -709,7 +708,7 @@ Status TransformFuncContext::GetOneBoolParameter(const string& name,
                                    " argument as a boolean:", string_value,
                                    " (expected true, false, 0 or 1)");
   }
-  return OkStatus();
+  return Status::OK();
 }
 
 }  // namespace graph_transforms
